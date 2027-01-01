@@ -11,8 +11,9 @@ test "every Windows download is complete in the table" {
         assert d.license != "" && !d.take.is_empty()
         for t in d.take { if t.to == "lib/" { libs.push(file_name(t.from)) } }
     }
-    // The libraries that the packages link. LibRaw is built from its source.
-    for name in ["SDL3", "avformat", "avcodec", "avutil", "swscale", "turbojpeg"] { assert libs.contains("$name.lib") }
+    // The libraries that the packages link. LibRaw is built from its source, and the .lib files of
+    // FFmpeg from its .def files.
+    for name in ["SDL3.lib", "turbojpeg.lib", "avformat-*.def", "avcodec-*.def", "avutil-*.def", "swscale-*.def"] { assert libs.contains(name) }
 }
 
 test "a change in the table makes the Windows libraries again" {
