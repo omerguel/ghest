@@ -12,6 +12,9 @@ permissions:
 env:
   # The Blood installer asks the API of GitHub, which has a low limit without a token.
   GITHUB_TOKEN: ${{ github.token }}
+  # The GPU of the runners is slow. Nothing keeps the results of tests for the next run.
+  BLOOD_TEST_TIMEOUT_MS: 120000
+  BLOOD_NO_VERDICT_CACHE: 1
 
 concurrency:
   group: ci-${{ github.ref }}
