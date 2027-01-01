@@ -148,7 +148,8 @@ test "export: the original is never written, and no file is replaced" {
         assert file_of(c.export_path(.{ output_dir: other.clone(), template: "x", overwrite: true }, id, 1)) == "x 2.jpg"
         assert !path_exists("$other/X.JPG") || file_of(c.export_path(.{ output_dir: other.clone(), template: "X", overwrite: true }, id, 1)) == "X 2.jpg"
         // For an external editor: next to the original.
-        assert c.export_path(.{ edit_in: true, format: .TIFF16 }, id, 1) == .Some("$from/photo-Edit.tif")
+        let edit = c.export_path(.{ edit_in: true, format: .TIFF16 }, id, 1) ?? ""
+        assert edit.replace("\\", "/") == "$from/photo-Edit.tif".replace("\\", "/")
         c.dirs.export = "$to/new/folder"
         assert file_of(c.export_path(.{ template: "{seq}" }, id, 7)) == "0007.jpg" && is_dir(c.dirs.export)
         assert c.export_path(.{}, PhotoId { raw: 1 }, 1).is_none()
