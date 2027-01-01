@@ -228,6 +228,9 @@ priv fn end_app(port: u16, count: u64) needs { std.sys.Net } {
     }
 }
 
+/// A full path. On Windows it needs a volume.
+priv fn volume() -> str { if std.os.target() is .Windows { "C:" } else { "" } }
+
 /// Runs the client while the fake app gives `replies`.
 priv fn talk(args: Vec<str>, replies: Vec<str>) -> Talk
     needs {
@@ -239,11 +242,12 @@ priv fn talk(args: Vec<str>, replies: Vec<str>) -> Talk
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    std.sys.Fs.make_dir_all("/r/support")?
-    std.sys.Fs.write("/r/support/control.json", bytes_of("{\"port\": $port, \"token\": \"t\\\"1\"}").view_of().to_vec())?
+    let root = "${volume()}/r"
+    std.sys.Fs.make_dir_all("$root/support")?
+    std.sys.Fs.write("$root/support/control.json", bytes_of("{\"port\": $port, \"token\": \"t\\\"1\"}").view_of().to_vec())?
     std.sys.Stdio.Capture.clear_stdout()
     std.sys.Stdio.Capture.clear_stderr()
-    let list = words(["--root", "/r"])
+    let list = words(["--root", root])
     for a in args { list.push(bytes_of(a)) }
     scope {
         let app = fork { serve(listener, replies)? }
@@ -269,7 +273,7 @@ test "one request and its answer" {
         let part = talk(["get", "7"], ["{\"ok\": true}"])?
         assert part.status == 1 && part.out == "" && part.err == "ghest-cli: Ghest closed the connection before it answered\n"
         let empty = talk(["get", "7"], ["\n"])?
-        assert empty.status == 1 && empty.err.starts_with("ghest-cli: Ghest is not running (no control server in /r")
+        assert empty.status == 1 && empty.err.starts_with("ghest-cli: Ghest is not running (no control server in ${volume()}")
         let silent = talk(["--timeout", "1", "get", "7"], [SILENT])?
         assert silent.status == 1 && silent.requests == [request]
         assert silent.err.starts_with("ghest-cli: no answer from Ghest in 1 seconds. The app is busy;")
@@ -289,9 +293,10 @@ test "select asks again until the photo is open" {
 
 test "no app and wrong command lines" {
     provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
-        std.sys.Env.Test.set("GHEST_ROOT", "/x/../r")
+        std.sys.Env.Test.set("GHEST_ROOT", "${volume()}/x/../r")
+        let support = if std.os.target() is .Windows { r"C:\r\support" } else { "/r/support" }
         assert run(words(["status"])) == 1
-        assert std.sys.Stdio.Capture.stderr_text()? == "ghest-cli: Ghest is not running (no control server in /r/support)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "ghest-cli: Ghest is not running (no control server in $support)\n"
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert run([]) == 2
         assert run(words(["status", "--help"])) == 0

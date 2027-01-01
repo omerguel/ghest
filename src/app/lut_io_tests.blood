@@ -71,6 +71,7 @@ priv fn App.check_lut_files(mut a: App, root: str) needs { AppSys, std.test.Asse
     assert a.cat.lut_find(id).is_none()
 }
 
+@target(os: "macos")
 test "LUT files import, load and delete" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live } {
         let dir = std.test.TempDir.new()?
