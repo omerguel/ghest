@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, ci]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -15,9 +15,14 @@ concurrency:
 
 jobs:
   mac:
+    name: mac ${{ matrix.mode }}
     # The image has macOS 27.
     runs-on: xcode-27
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [bundle, test]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,20 +33,21 @@ jobs:
         run: brew install libraw jpeg-turbo sdl3 onnxruntime
       - name: Metal toolchain
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
-      - name: Bundle
-        run: ./build.sh bundle
-      - name: Test
-        run: ./build.sh test
+      - name: Ghest
+        run: ./build.sh ${{ matrix.mode }}
 
   windows:
+    name: windows ${{ matrix.mode }}
     runs-on: windows-2025
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [bundle, test]
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Bundle
-        run: .\build.ps1 bundle
-      - name: Test
-        run: .\build.ps1 test
+      - name: Ghest
+        run: .\build.ps1 ${{ matrix.mode }}
