@@ -38,7 +38,8 @@ jobs:
 
   windows:
     name: windows ${{ matrix.mode }}
-    runs-on: windows-2025
+    # Visual Studio 2022: the C++ headers of newer images need a newer LLVM than the image has.
+    runs-on: windows-2022
     timeout-minutes: 60
     strategy:
       fail-fast: false
