@@ -1,5 +1,5 @@
 /// Stock character (shaders/look.h). The engine prints and scans a frame to a neutral,
-/// metered result; what makes a lab scan of a stock look like that stock (the ghest-inspo
+/// metered result; what makes a lab scan of a stock look like that stock (the
 /// reference scans) is a signature on top: a lifted, tinted black, a soft shoulder, a tint
 /// in the shadows and highlights, and each stock's own move of greens, blues and reds.
 /// Values in OkLab (a, b), display linear Y for the tone, degrees for the hue moves. Skin

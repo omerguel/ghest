@@ -1574,7 +1574,7 @@ kernel void film_scan_stats(texture2d<float, access::read> H [[texture(0)]],
 		// frame. The black: the operator's shadow point, the 1 % point toward
 		// L* 5, but at most x1.2 below the gray card (x1.5 pulled soft frames
 		// 12 L* under film off on Oahu; without it frames kept the film
-		// base's grey, p1 L* 10 against 2-7 in lab scans, ghest-inspo).
+		// base's grey, p1 L* 10 against 2-7 in lab scans).
 		float2 k = 1.0;
 		if (u.path == PATH_SCAN) {
 			float xw = shared_e.y + dens;

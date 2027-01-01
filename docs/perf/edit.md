@@ -5,7 +5,7 @@ frame is under 8 ms at 120 Hz and no frame is over 16 ms.
 
 ## Update: full resolution drags (no draft)
 
-The user saw the drag image get softer: with film on, a drag (7cec911) and
+The drag image got softer: with film on, a drag (7cec911) and
 quick value steps (ef843a4) rendered a half-size draft with a 512 px coarse
 field. Both are gone (`View.draft`, `DRAFT_SCALE`, `DRAFT_HOLD`,
 `Source.film_draft` removed). Every frame of a drag now renders at device

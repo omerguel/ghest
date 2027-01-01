@@ -228,7 +228,7 @@ pub enum RenderMode {
 ///
 /// Pipeline v2 look: the lab print scale and a gentler grain. Edits saved before
 /// keep Full and grain 1 (catalog read_film).
-/// Pipeline v3: a lab machine print or scan, as the reference scans (ghest-inspo)
+/// Pipeline v3: a lab machine print or scan, as the reference scans
 /// and the camera's own rendering show: no hand dodging and burning (it lifted the
 /// frame's black from L* 9 to 13), no viewing flare of a print in a lit room (the
 /// display adds its own). Both stay sliders.
