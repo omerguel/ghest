@@ -16,8 +16,7 @@ concurrency:
 jobs:
   mac:
     name: mac ${{ matrix.mode }}
-    # The image has macOS 27.
-    runs-on: xcode-27
+    runs-on: blacksmith-6vcpu-macos-27
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -38,8 +37,7 @@ jobs:
 
   windows:
     name: windows ${{ matrix.mode }}
-    # Visual Studio 2022: the C++ headers of newer images need a newer LLVM than the image has.
-    runs-on: windows-2022
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 60
     strategy:
       fail-fast: false
