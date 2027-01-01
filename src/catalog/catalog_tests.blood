@@ -180,6 +180,7 @@ priv fn folder_checks(root: str) needs { core.Sys, Writer, Scanner, Native } fai
     c.close()
 }
 
+@target(os: "macos")
 test "catalog: links and folders in a scan" {
     provide { LibraryHost, core.Assets.Dir("build/assets") } { with_workers({ root => try folder_checks(root) })? }
 }

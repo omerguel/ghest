@@ -187,7 +187,9 @@ priv fn test_env(mut c: Console) -> Vec<(str, str)> needs { Host } fails { Stop,
     setup_deps(mut c, w)?
     // The app has the DLLs beside it. A test program is in the store of Blood and finds them here.
     let bin = std.path.join_in(.Windows, std.sys.Fs.resolve(".")?, "$DEPS/bin".replace("/", "\\"))
-    [(name.clone(), if name == "PATH" { "$bin;$value" } else { value.clone() }) for (name, value) in w.env]
+    let env = [(name.clone(), if name == "PATH" { "$bin;$value" } else { value.clone() }) for (name, value) in w.env]
+    env.push(("LINK", delay_options([e.name.clone() for e in entries("$DEPS/bin")?])))
+    env
 }
 
 /// `blood check` or `blood test` on this terminal, for one package or for all.

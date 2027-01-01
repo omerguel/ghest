@@ -102,10 +102,11 @@ test "export: the original is never written, and no file is replaced" {
         defer std.test.TempDir.close_quiet(move tmp)
         let from = tmp.join("源 фото ğ")?
         let to = tmp.join("出力 out")?
-        let link = tmp.join("link λ")?
+        // Windows lets only some users make links.
+        let link = if std.os.target() is .Windows { from.clone() } else { tmp.join("link λ")? }
         std.sys.Fs.make_dir_all(from)?
         std.sys.Fs.make_dir_all(to)?
-        std.sys.Fs.symlink(from, link)?
+        if link != from { std.sys.Fs.symlink(from, link)? }
         let src = "$from/photo.jpg"
         let tiny: Vec<u8> = [(i % 256).to_u8() for i in 0..768u64]
         let original = jpeg_encode(tiny, 16, 16, 90, false, []) ?? []

@@ -474,6 +474,8 @@ priv fn gray_tiff(w: u64, h: u64, bits: u64, zero_is_white: bool, px: [u8]) -> V
     out.into_vec()
 }
 
+// Windows has no such decoder: FFmpeg reads these files there, with other rounding.
+@target(os: "macos")
 test "the decoder of the system gives the values of the file" {
     provide { TestHost } {
         let dir = std.test.TempDir.new()?
@@ -520,6 +522,7 @@ test "the decoder of the system gives the values of the file" {
     }
 }
 
+@target(os: "macos")
 test "a HEIC and a WebP file" {
     provide { TestHost } {
         let dir = std.test.TempDir.new()?
@@ -542,6 +545,7 @@ test "a HEIC and a WebP file" {
     }
 }
 
+@target(os: "macos")
 test "a file that is not complete" {
     provide { TestHost } {
         let dir = std.test.TempDir.new()?

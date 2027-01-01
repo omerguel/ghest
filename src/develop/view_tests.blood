@@ -1046,6 +1046,8 @@ priv fn proof_entry(t: [f32], r: u64, g: u64, b: u64) -> [f32; 4] {
     [t[i], t[i + 1], t[i + 2], t[i + 3]]
 }
 
+// The profiles are files of macOS.
+@target(os: "macos")
 test "tables of soft proofs" {
     provide { std.sys.SystemFs } {
         let last = PROOF_N - 1
