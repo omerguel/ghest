@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # The Blood installer asks the API of GitHub, which has a low limit without a token.
+  GITHUB_TOKEN: ${{ github.token }}
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
