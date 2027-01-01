@@ -11,8 +11,9 @@ test "every Windows download is complete in the table" {
         assert d.license != "" && !d.take.is_empty()
         for t in d.take { if t.to == "lib/" { libs.push(file_name(t.from)) } }
     }
-    // The libraries that the packages link. LibRaw is built from its source.
-    for name in ["SDL3", "avformat", "avcodec", "avutil", "swscale", "turbojpeg"] { assert libs.contains("$name.lib") }
+    // The libraries that the packages link. LibRaw is built from its source, and the .lib files of
+    // FFmpeg from its .def files.
+    for name in ["SDL3.lib", "turbojpeg.lib", "avformat-*.def", "avcodec-*.def", "avutil-*.def", "swscale-*.def"] { assert libs.contains(name) }
 }
 
 test "a change in the table makes the Windows libraries again" {
@@ -351,4 +352,9 @@ test "only the expected linker warnings are hidden" {
 test "sizes and times are short" {
     assert size_text(205_400_000) == "205M" && size_text(1_460_000_000) == "1.4G" && size_text(10) == "0M"
     assert seconds(1_290_000_000) == "1.2s" && seconds(40_000_000) == "0.0s" && seconds(83_100_000_000) == "83.1s"
+}
+
+test "the libraries of test programs load late" {
+    assert delay_options(["SDL3.dll", "onnxruntime.dll", "libraw.dll", "swscale-9.dll", "vcruntime140.dll"])
+        == "delayimp.lib /DELAYLOAD:SDL3.dll /DELAYLOAD:libraw.dll /DELAYLOAD:swscale-9.dll"
 }

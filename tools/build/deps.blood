@@ -40,7 +40,7 @@ pub fn windows_deps() -> Vec<Dep> {
             ],
         },
         Dep {
-            name: "FFmpeg", version: "9.0.2-39-g7adfbe40dc", file: "ffmpeg-9.0.2-39-g7adfbe40dc.zip",
+            name: FFMPEG, version: "9.0.2-39-g7adfbe40dc", file: "ffmpeg-9.0.2-39-g7adfbe40dc.zip",
             url: "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0.zip",
             sha256: "e907b01fa4783913151237e37df2a10fa97d99a1598a021bf59d4ae62ffed4c0",
             license: "LGPL, shared build of https://github.com/FFmpeg-Builds/FFmpeg-Builds",
@@ -48,10 +48,10 @@ pub fn windows_deps() -> Vec<Dep> {
             root: "ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0",
             take: [
                 Take { from: "include", to: "include/" },
-                Take { from: "lib/avformat.lib", to: "lib/" },
-                Take { from: "lib/avcodec.lib", to: "lib/" },
-                Take { from: "lib/avutil.lib", to: "lib/" },
-                Take { from: "lib/swscale.lib", to: "lib/" },
+                Take { from: "lib/avformat-*.def", to: "lib/" },
+                Take { from: "lib/avcodec-*.def", to: "lib/" },
+                Take { from: "lib/avutil-*.def", to: "lib/" },
+                Take { from: "lib/swscale-*.def", to: "lib/" },
                 Take { from: "bin/avformat-*.dll", to: "bin/" },
                 Take { from: "bin/avcodec-*.dll", to: "bin/" },
                 Take { from: "bin/avutil-*.dll", to: "bin/" },
@@ -128,6 +128,7 @@ pub fn windows_deps() -> Vec<Dep> {
     ]
 }
 
+const FFMPEG: str = "FFmpeg"
 const ZLIB: str = "zlib"
 const LIBRAW: str = "LibRaw"
 /// Options of clang-cl for the libraries that come as source code. The C runtime is inside.
@@ -139,7 +140,10 @@ const DEPS: str = "build/deps"
 /// The text of build/deps/stamp.txt. When it changes, build/deps is made again.
 priv fn deps_stamp(deps: Vec<Dep>) -> str {
     let out = "$SOURCE_FLAGS\n"
-    for d in deps { out.push("${d.name} ${d.version} ${d.sha256}\n") }
+    for d in deps {
+        out.push("${d.name} ${d.version} ${d.sha256}\n")
+        for t in d.take { out.push("${t.from} ${t.to}\n") }
+    }
     out
 }
 
@@ -165,6 +169,7 @@ priv fn setup_deps(mut c: Console, w: Windows) needs { Host } fails { Stop, std.
         unpack(d, archive, work)?
         for t in d.take { take_files(d, t, std.path.join(work, d.root))? }
         let dir = std.path.join(work, d.root)
+        if d.name == FFMPEG { build_import_libs(w)? }
         if d.name == ZLIB { build_zlib(w, dir)? }
         if d.name == LIBRAW { build_libraw(w, dir)? }
         std.sys.Fs.remove_tree(work)?
@@ -279,6 +284,19 @@ priv fn build_libraw(w: Windows, dir: str) needs { Host } fails { Stop, std.sys.
     link.append_move(compile_sources(w, dir, sources)?)
     link.append_move(["$DEPS/lib/jpeg-static.lib", "$DEPS/lib/zlib.lib", "ws2_32.lib"])
     run(w.command(w.lld_link, move link))?
+}
+
+/// Makes swscale.lib from swscale-10.def. The .lib files of FFmpeg are in the GNU format, and with
+/// them the linker cannot load a DLL late.
+priv fn build_import_libs(w: Windows) needs { Host } fails { Stop, std.sys.IoError } {
+    for e in entries("$DEPS/lib")? {
+        if !e.name.ends_with(".def") { continue }
+        let dll = e.name[..e.name.len() - 4].clone()
+        let path = "$DEPS/lib/${e.name}"
+        let text = "LIBRARY $dll.dll\n${read_or_empty(path)}"
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        run(w.command(w.lld_link, ["/lib", "/nologo", "/machine:x64", "/def:$path", "/out:$DEPS/lib/${dll.split("-")[0]}.lib"]))?
+    }
 }
 
 /// Builds zlib.lib without the functions for gzip files.

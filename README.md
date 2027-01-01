@@ -4,7 +4,7 @@
 
 <p align="center">
 A photo editor for macOS with film looks, nodes and masks. Written in <a href="https://github.com/anomalyco/blood">Blood</a><br>
-<a href="https://github.com/omerguel/ghest/releases/latest"><b>Download</b></a> ·
+<a href="https://github.com/rosehaus/ghest/releases/latest"><b>Download</b></a> ·
 <a href="#build">Build</a> ·
 <a href="#agents">Agents</a> ·
 <a href="ARCHITECTURE.md">Architecture</a>

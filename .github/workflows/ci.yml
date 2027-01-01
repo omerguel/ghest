@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The Blood installer asks the API of GitHub, which has a low limit without a token.
+  GITHUB_TOKEN: ${{ github.token }}
+  # The GPU of the runners is slow. Nothing keeps the results of tests for the next run.
+  BLOOD_TEST_TIMEOUT_MS: 120000
+  BLOOD_NO_VERDICT_CACHE: 1
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: mac ${{ matrix.mode }}
+    # The image has macOS 27.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [bundle, test]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The build number is the number of commits.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Libraries
+        run: brew install libraw jpeg-turbo sdl3 onnxruntime
+      - name: Metal toolchain
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Ghest
+        run: ./build.sh ${{ matrix.mode }}
+
+  windows:
+    name: windows ${{ matrix.mode }}
+    # Visual Studio 2022: the C++ headers of newer images need a newer LLVM than the image has.
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [bundle, test]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Ghest
+        run: .\build.ps1 ${{ matrix.mode }}

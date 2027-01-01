@@ -268,11 +268,13 @@ test "a slow disk gives turns by priority" {
         Disks.turn(7, a)
         Disks.turn(7, urgent)
         let order: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+        let started: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
         scope {
-            let t1 = fork { wait_turn(b, 1, order) }
-            std.sys.Clock.sleep(std.time.millis(30))
-            let t2 = fork { wait_turn(c, 2, order) }
-            std.sys.Clock.sleep(std.time.millis(30))
+            let t1 = fork { wait_turn(b, 1, order, started) }
+            let t2 = fork { wait_turn(c, 2, order, started) }
+            // A busy computer can start a task late.
+            while started.load(.Acquire) < 2 { std.sys.Clock.sleep(std.time.millis(2)) }
+            std.sys.Clock.sleep(std.time.millis(200))
             assert order.with { mut o => o.is_empty() }
             Disks.turn_end(7, a)
             std.tasks.Task.join_ok(move t1)
@@ -297,7 +299,8 @@ test "a slow disk gives turns by priority" {
     }
 }
 
-priv fn wait_turn(job: Flags, name: u64, order: std.sync.Mutex<Vec<u64>>) needs { Disks } {
+priv fn wait_turn(job: Flags, name: u64, order: std.sync.Mutex<Vec<u64>>, started: std.sync.Atomic<u64>) needs { Disks } {
+    let _ = started.fetch_add(1, .AcqRel)
     Disks.turn(7, job)
     order.with { mut o => o.push(name) }
     Disks.turn_end(7, job)

@@ -187,6 +187,18 @@ priv fn link_options(resources: str) -> str {
     "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /FORCE:MULTIPLERES \"$resources\""
 }
 
+/// Options for the linker of test programs: a DLL of build/deps loads at the first call. Blood
+/// starts a test without needs in an empty environment, where no PATH leads to the DLLs.
+priv fn delay_options(dlls: [str]) -> str {
+    let out = "delayimp.lib"
+    for name in dlls {
+        for start in ["SDL", "av", "sw", "turbojpeg", "libraw"] {
+            if name.starts_with(start) && name.ends_with(".dll") { out.push(" /DELAYLOAD:$name") }
+        }
+    }
+    out
+}
+
 /// The warnings of a build without the expected ones: that our resources win.
 priv fn unexpected(warnings: str) -> str {
     let out = ""

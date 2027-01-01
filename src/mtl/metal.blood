@@ -332,6 +332,9 @@ pub layer Gpu.Metal: Gpu needs { Objc, Copy, core.Assets } {
         let .Some(f) = Objc.new_function(obj(l.raw), ns(entry)) else { fail GpuError { what: "no kernel $entry" } }
         let err: Option<Obj> = .None
         let p = raw(Objc.new_compute(obj(dev), f, mut err))
+        // The GPU of a virtual Mac gives nothing and no error when the build takes more than 10
+        // seconds. The second call gets the result.
+        if p == 0 && err.is_none() { p = raw(Objc.new_compute(obj(dev), f, mut err)) }
         Objc.release(f)
         if p == 0 { fail GpuError { what: "$entry: ${reason(err)}" } }
         Pipeline { raw: p }
