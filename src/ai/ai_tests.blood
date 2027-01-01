@@ -1,0 +1,820 @@
+/// The expected hashes and numbers are from the Odin version of this package with the same
+/// input and, where a network takes part, the same fake network.
+namespace ai
+
+/// FNV-1a over the bits of the values.
+@overflow(wrap)
+priv fn hash_f32(v: [f32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in v { h = (h ^ x.to_bits().to_u64()) * 0x100000001b3 }
+    h
+}
+
+@overflow(wrap)
+priv fn hash_u8(v: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in v { h = (h ^ x.to_u64()) * 0x100000001b3 }
+    h
+}
+
+@overflow(wrap)
+priv fn hash_u16(v: [u16]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in v { h = (h ^ x.to_u64()) * 0x100000001b3 }
+    h
+}
+
+@overflow(wrap)
+priv fn rnd(mut s: u32) -> f32 {
+    s = s * 1664525 + 1013904223
+    (s >> 8).to_f32() / 16777216.0
+}
+
+/// A gradient with noise and hard edges.
+priv fn image(w: u64, h: u64, c: u64, seed: u32) -> Vec<f32> {
+    let s = seed
+    let out: Vec<f32> = std.Vec.filled(w * h * c, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            for k in 0..c {
+                let v = 0.35 * x.to_f32() / w.to_f32() + 0.35 * y.to_f32() / h.to_f32() + 0.3 * rnd(mut s)
+                if (x / 16 + y / 16) % 2 == 0 { v *= 0.5 }
+                out[(y * w + x) * c + k] = v
+            }
+        }
+    }
+    out
+}
+
+/// An ellipse with a soft edge, in hundredths of the image height.
+priv fn blob(mut px: [f32], w: u64, h: u64, at: [f32; 2], r: [f32; 2], soft: f32, col: [f32; 3]) {
+    let u = h.to_f32() / 100.0
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x.to_f32() / u - at[0]) / r[0]
+            let dy = (y.to_f32() / u - at[1]) / r[1]
+            let a = unit((1.0 - dx * dx - dy * dy) * soft)
+            for c in 0..3u64 {
+                let i = (y * w + x) * 3 + c
+                px[i] += (col[c] - px[i]) * a
+            }
+        }
+    }
+}
+
+/// A drawn head with shoulders. The face network finds it.
+priv fn person(w: u64, h: u64, cx: f32) -> Vec<f32> {
+    let px: Vec<f32> = std.Vec.filled(w * h * 3, 0.0)
+    for y in 0..h {
+        for x in 0..w { for c in 0..3u64 { px[(y * w + x) * 3 + c] = 0.55 + 0.1 * c.to_f32() + 0.1 * y.to_f32() / h.to_f32() } }
+    }
+    let dark: [f32; 3] = [0.1, 0.07, 0.05]
+    let skin: [f32; 3] = [0.85, 0.64, 0.52]
+    let shade: [f32; 3] = [0.62, 0.43, 0.33]
+    blob(mut px, w, h, [cx, 112.0], [40.0, 42.0], 8.0, [0.15, 0.2, 0.42])
+    blob(mut px, w, h, [cx, 40.0], [21.0, 26.0], 6.0, dark)
+    blob(mut px, w, h, [cx, 68.0], [8.0, 14.0], 6.0, shade)
+    blob(mut px, w, h, [cx, 45.0], [16.5, 22.0], 4.0, skin)
+    for side in [-1.0f32, 1.0] {
+        blob(mut px, w, h, [cx + side * 6.6, 41.0], [4.4, 2.8], 1.5, shade)
+        blob(mut px, w, h, [cx + side * 6.6, 41.4], [2.8, 1.3], 4.0, [0.93, 0.92, 0.9])
+        blob(mut px, w, h, [cx + side * 6.6, 41.3], [1.3, 1.4], 4.0, dark)
+        blob(mut px, w, h, [cx + side * 6.8, 36.6], [4.6, 1.1], 3.0, dark)
+        blob(mut px, w, h, [cx + side * 1.7, 51.8], [1.0, 0.7], 2.0, dark)
+    }
+    blob(mut px, w, h, [cx, 47.0], [1.5, 6.0], 0.6, [0.96, 0.78, 0.66])
+    blob(mut px, w, h, [cx, 53.0], [3.6, 1.0], 0.8, shade)
+    blob(mut px, w, h, [cx, 58.6], [6.0, 2.0], 3.0, [0.72, 0.32, 0.31])
+    blob(mut px, w, h, [cx, 58.4], [5.6, 0.5], 3.0, [0.3, 0.1, 0.1])
+    px
+}
+
+/// A network with a simple formula.
+@overflow(wrap)
+priv fn fake_run(k: Kind, inputs: [Input], two_tokens: bool) -> Option<Vec<f32>> {
+    let a = inputs[0].data
+    let s = inputs[0].shape
+    let out: Vec<f32> = []
+    match k {
+        .Subject | .People | .Depth | .Sky => {
+            let w = s[3].to_u64()
+            let n = s[2].to_u64() * w
+            assert s[0] == 1 && s[1] == 3 && a.len() == 3 * n
+            for i in 0..n { out.push(a[i] * 0.5 + a[n + i] * 0.25 - a[2 * n + i] * 0.125 + (i % w).to_f32() * 0.001) }
+            // More values than the plane has.
+            for _ in 0..5 { out.push(1000.0) }
+        }
+        .SuperRes => {
+            let th = s[2].to_u64()
+            let tw = s[3].to_u64()
+            for c in 0..3u64 {
+                for y in 0..4 * th {
+                    for x in 0..4 * tw { out.push(a[(c * th + y / 4) * tw + x / 4] * 1.1 + ((x + 2 * y) % 7).to_f32() * 0.01 - 0.05) }
+                }
+            }
+        }
+        .Inpaint => {
+            let b = inputs[1].data
+            let n = b.len()
+            assert s[1] == 3 && inputs[1].shape[1] == 1 && a.len() == 3 * n
+            for c in 0..3u64 { for i in 0..n { out.push((a[c * n + i] * (1.0 - b[i]) + 0.4 * b[i]) * 290.0 - 10.0) } }
+        }
+        .FaceEmbed => {
+            for j in 0..FACE_DIM {
+                let v: f32 = 0.0
+                for i in 0..10u64 { v += a[(j * 97 + i * 13001) % a.len()] * 0.01 }
+                out.push(v - 3.0)
+            }
+        }
+        .SamEncoder => {
+            assert s[2] == 3 && (s[0] * s[1] * s[2]).to_u64() == a.len()
+            for i in 0..SAM_EMBED { out.push(a[(i * 31 + s[1].to_u64()) % a.len()] * 0.04 - 5.0) }
+        }
+        .SamDecoder => {
+            let coords = inputs[1].data
+            let labels = inputs[2].data
+            let n = inputs[1].shape[1].to_u64()
+            assert coords.len() == 2 * n && labels.len() == n && inputs[2].shape[1].to_u64() == n
+            assert inputs[3].data.len() == 65536 && inputs[4].data.len() == 1
+            if two_tokens && n > 2 { return .None }
+            let bias = inputs[3].data[0] + inputs[4].data[0]
+            for t in 0..n { bias += (labels[t] - 0.5) * (coords[2 * t] * 0.001 + coords[2 * t + 1] * 0.002) }
+            let size = inputs[5].data
+            for i in 0..size[1].to_u64() * size[0].to_u64() { out.push(a[(i * 7) % a.len()] + bias) }
+            for _ in 0..3 { out.push(0.0) }
+        }
+        .FaceDetect => return .None
+    }
+    .Some(out)
+}
+
+/// The outputs of the face network: random cells.
+@overflow(wrap)
+priv fn fake_faces(input: [f32]) -> Vec<Output> {
+    let out: Vec<Output> = []
+    let seed: u32 = 99
+    for name in ["cls", "obj", "bbox", "kps"] {
+        for s in [8u64, 16, 32] {
+            let cells = (640 / s) * (640 / s)
+            let data: Vec<f32> = []
+            for q in 0..cells * (if name == "bbox" { 4 } else if name == "kps" { 10 } else { 1 }) {
+                let v = rnd(mut seed)
+                if name == "bbox" { v = v * 2.0 - 0.5 }
+                if name == "kps" { v = v * 2.0 - 1.0 }
+                data.push(v * 0.97 + input[(q * 101) % input.len()] * 1.0e-4)
+            }
+            out.push(Output { name: "${name}_$s", data: move data })
+        }
+    }
+    out
+}
+
+/// What a test reads and sets on the fake networks.
+shareable service FakeNet {
+    fn encodes() -> u64
+    /// The decoder takes two tokens only.
+    fn two_tokens(on: bool)
+}
+
+layer FakeModels: Models, FakeNet {
+    let cache: std.sync.Mutex<SamCache> = std.sync.Mutex.new(SamCache {})
+    let encoded: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let fixed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn encodes() -> u64 { encoded.load(.Acquire) }
+    fn two_tokens(on: bool) { fixed.store(on, .Release) }
+    fn available() -> bool { true }
+    fn runtime_version() -> str { "" }
+    fn set_dir(dir: str) { let _ = dir }
+    fn path(k: Kind) -> str { "" }
+    fn info(k: Kind) -> Option<ModelInfo> { .None }
+    fn present(k: Kind) -> bool { true }
+    fn loaded(k: Kind) -> bool { true }
+    fn unload_idle() -> f32 { -1.0 }
+    fn load(k: Kind) fails { AiError } {}
+    fn run(k: Kind, inputs: [Input]) -> Vec<f32> fails { AiError } { fake_run(k, inputs, false) ?? fail .Failed }
+    fn run_all(k: Kind, inputs: [Input]) -> Vec<Output> fails { AiError } { fake_faces(inputs[0].data) }
+    fn sam(rgb: [f32], w: u64, h: u64, prompt: SamPrompt) -> Vec<f32> fails { AiError } {
+        let two = fixed.load(.Acquire)
+        cache.with { mut c =>
+            sam_logits(mut c, rgb, w, h, prompt) { k, inputs =>
+                if k == .SamEncoder { let _ = encoded.fetch_add(1, .AcqRel) }
+                fake_run(k, inputs, two)
+            }?
+        }
+    }
+}
+
+test "resample has the values of the Odin version" {
+    assert hash_f32(resample(image(64, 48, 3, 1), 64, 48, 3, 320, 320)) == 0x7a361b78fe291bf2
+    assert hash_f32(resample(image(7, 5, 3, 1), 7, 5, 3, 3, 9)) == 0xbb7750a3de187940
+    assert hash_f32(resample(image(1, 1, 1, 1), 1, 1, 1, 4, 4)) == 0x46175367b80c0f25
+    assert hash_f32(resample(image(640, 480, 3, 1), 640, 480, 3, 512, 384)) == 0xd8d437a2ea0fa0f6
+}
+
+test "the guided filter has the values of the Odin version" {
+    for (w, h, r, eps, want) in [
+        (97u64, 61u64, 2u64, 1.0e-4f32, 0x5c8197da2e9f5177u64), (200, 150, 8, 1.0e-2, 0x1901d86a9a927631),
+        (5, 4, 10, 1.0e-4, 0x70c48cd24d0ab296), (1, 1, 2, 1.0e-4, 0xc1229ba6b3290b19),
+    ] {
+        let p = image(w, h, 1, 3)
+        guided_filter(image(w, h, 1, 2), mut p, w, h, r, eps)
+        assert hash_f32(p) == want
+    }
+}
+
+test "luminance and unit range" {
+    let l = luma(image(90, 70, 3, 4), 90 * 70)
+    assert hash_f32(l) == 0x42c81a1c7990b420
+    normalize_unit(mut l)
+    assert hash_f32(l) == 0x4c0fb0d913232ebe
+    let flat: Vec<f32> = [0.25, 0.25]
+    normalize_unit(mut flat)
+    assert flat == [0.0, 0.0]
+}
+
+test "model sizes are multiples of the step" {
+    let all: Vec<f32> = []
+    for i in 0..163u64 {
+        for j in 0..147u64 {
+            let w = 2 + i * 37
+            let h = 2 + j * 41
+            let (a, b) = fit_multiple(w, h, std.num.min(w, h), 512, 32)
+            let (c, d) = fit_multiple(w, h, std.num.max(w, h), 518, 14)
+            for v in [a, b, c, d] { all.push(v.to_f32()) }
+        }
+    }
+    assert hash_f32(all) == 0x77d4ad8e32ee5375
+}
+
+test "tile spans and their weights" {
+    let all: Vec<f32> = []
+    for n in [1u64, 16, 100, 224, 225, 240, 256, 448, 449, 1000, 2000] {
+        let sum: Vec<f32> = std.Vec.filled(2 * n, 0.0)
+        for s in spans(n) {
+            for v in [s.c0, s.c1, s.w0, s.w1] { all.push(v.to_f32()) }
+            for i in 0..2 * (s.w1 - s.w0) {
+                let v = span_weight(s, s.w0.to_f32() + (i.to_f32() + 0.5) / 2.0, n)
+                all.push(v)
+                sum[2 * s.w0 + i] += v
+            }
+        }
+        // The weights of the tiles sum to 1.
+        assert sum.all { v => (v - 1.0).abs() < 1.0e-5 }
+    }
+    assert hash_f32(all) == 0x03c8eb5c4b2b2ffd
+    assert tile_count(1, 1) == 1 && tile_count(224, 225) == 2 && tile_count(6000, 4000) == 486
+}
+
+test "masks have the pre and post steps of the Odin version" {
+    provide { FakeModels } {
+        for (w, h, k, want) in [
+            (200u64, 150u64, Kind.Subject, 0xca2d82c83bbd3ecbu64), (200, 150, .People, 0x16b2c23dd0177df2),
+            (200, 150, .Depth, 0x6b2fde305e018fce), (200, 150, .Sky, 0xb822836db9b0ed56),
+            (131, 317, .Subject, 0x4061fb916057dd4f), (131, 317, .People, 0x1edf733f8ae4c92e),
+            (131, 317, .Depth, 0xf9d7de6ece12846a), (131, 317, .Sky, 0xf7f662a8ff5458de),
+        ] {
+            let m = mask(k, image(w, h, 3, 5), w, h)?
+            assert m.len() == w * h
+            assert hash_u8(m) == want
+        }
+        assert (try mask(.Subject, image(4, 4, 3, 5), 4, 5)).err() == .Some(.BadInput)
+        assert (try mask(.Subject, [0.0, 0.0, 0.0], 1, 1)).err() == .Some(.BadInput)
+        assert (try mask(.Inpaint, image(4, 4, 3, 5), 4, 4)).err() == .Some(.BadInput)
+    }
+}
+
+test "inpaint has the pre and post steps of the Odin version" {
+    provide { FakeModels } {
+        for (w, h, want) in [(512u64, 512u64, 0xb413b4244855a39au64), (300, 200, 0x73740f0f0caf420d)] {
+            let hole = image(w, h, 1, 7)
+            for v in mut hole { v = if v > 0.45 { 1.0 } else { 0.0 } }
+            assert hash_f32(inpaint(image(w, h, 3, 6), hole, w, h)?) == want
+        }
+        assert (try inpaint(image(4, 4, 3, 5), [0.0], 4, 4)).err() == .Some(.BadInput)
+    }
+}
+
+test "upscale joins its tiles as the Odin version" {
+    provide { FakeModels } {
+        for (w, h, tiles, want) in [(30u64, 20u64, 1u64, 0x7124abc95378007bu64), (300, 250, 4, 0x63c09f91aa66aab3)] {
+            let out: Vec<u16> = std.Vec.filled(12 * w * h, 0)
+            let ticks: Vec<u64> = []
+            upscale(image(w, h, 3, 8), w, h, mut out) { done, total =>
+                ticks.push(done)
+                total == tiles
+            }?
+            assert ticks == [i for i in 0..tiles + 1]
+            assert hash_u16(out) == want
+        }
+        assert measure_tile()? > 0.0
+    }
+}
+
+test "upscale stops when it is canceled" {
+    provide { FakeModels } {
+        let px = image(300, 20, 3, 8)
+        let out: Vec<u16> = std.Vec.filled(12 * 300 * 20, 7)
+        assert (try upscale(px, 300, 20, mut out) { done, _ => done < 1 }).err() == .Some(.Canceled)
+        assert out.all { v => v == 7 }
+        assert (try upscale(px, 300, 20, mut out[0..5]) { _, _ => true }).err() == .Some(.BadInput)
+    }
+}
+
+test "faces align to the template as in the Odin version" {
+    let photo = image(400, 300, 3, 10)
+    provide { FakeModels } {
+        for (lm, crop, embed) in [
+            ([150.0f32, 120.0, 200.0, 118.0, 176.0, 150.0, 155.0, 180.0, 196.0, 178.0], 0xed4795147d49f476u64, 0x7205cd4724765691u64),
+            ([380.0, 20.0, 420.0, 60.0, 370.0, 70.0, 350.0, 40.0, 390.0, 90.0], 0x2529403e6af19a98, 0x86d96eeacd90d16c),
+            ([5.0; 10], 0xb66221b0d8f77425, 0xb5c3b6c10a1064e3),
+        ] {
+            assert hash_f32(align_face(photo, 400, 300, lm)) == crop
+            assert hash_f32(face_embed(photo, 400, 300, lm)?) == embed
+        }
+        assert (try face_embed(photo, 300, 300, [5.0; 10])).err() == .Some(.BadInput)
+    }
+    assert hash_u8(face_thumb(photo, 400, 300, [100.0, 50.0, 180.0, 170.0], 64)) == 0x630bd1931b57986c
+    assert hash_u8(face_thumb(photo, 400, 300, [-20.0, 250.0, 60.0, 340.0], 48)) == 0x2137fd68c3682c29
+}
+
+test "boxes that overlap" {
+    assert (box_iou([0.0, 0.0, 10.0, 10.0], [5.0, 5.0, 15.0, 15.0]) - 25.0 / 175.0).abs() < 1.0e-6
+    assert box_iou([0.0, 0.0, 1.0, 1.0], [2.0, 2.0, 3.0, 3.0]) == 0.0
+    assert box_iou([0.0; 4], [0.0; 4]) == 0.0
+}
+
+test "object prompts have the pre and post steps of the Odin version" {
+    provide { FakeModels } {
+        let runs: u64 = 0
+        for (w, h, one, two, three, four) in [
+            (200u64, 150u64, 0x6b3e289808e6809fu64, 0xb9306495f37c76deu64, 0x3c5a39fb8bf9cd01u64, 0xadb4146d9b1fbcdcu64),
+            (90, 160, 0x7a97274c8e545a68, 0x907ab1ee5e9af5ab, 0x103b0091ec277f46, 0x1b86cf78dc868181),
+        ] {
+            let px = image(w, h, 3, 11)
+            assert hash_u8(sam_mask(px, w, h, [20.0, 30.0, 70.0, 90.0])?) == one
+            assert hash_u8(sam_mask_point(px, w, h, core.v2(40.0, 50.0))?) == two
+            let points = [SamPoint { at: core.v2(10.0, 12.0) }, SamPoint { at: core.v2(30.0, 40.0), positive: false }, SamPoint { at: core.v2(55.0, 21.0) }]
+            assert hash_u8(sam_mask_prompt(px, w, h, points, .Some([5.0, 6.0, 80.0, 81.0]))?) == three
+            // A decoder for two tokens gets the box alone.
+            FakeNet.two_tokens(true)
+            assert hash_u8(sam_mask_prompt(px, w, h, points, .Some([5.0, 6.0, 80.0, 81.0]))?) == four
+            FakeNet.two_tokens(false)
+            assert (try sam_mask_prompt(px, w, h, [points[1]], .None)).err() == .Some(.BadInput)
+            // The encoder runs one time for each photo.
+            runs += 1
+            assert FakeNet.encodes() == runs
+        }
+    }
+}
+
+test "faces decode as in the Odin version" {
+    provide { FakeModels } {
+        for (w, h, count, scores, marks, sums) in [
+            (640u64, 480u64, 1865u64, 0x36f1d872ea768b50u64, 0xaee327e35fc1892du64, [570011.288f64, 577513.878, 605932.722, 612668.070]),
+            (333, 500, 1842, 0xb17f7613bd5f7d17, 0xe6aaa6afe4ee653e, [439697.796, 445505.774, 467290.413, 472558.799]),
+            // Two of these faces have the same score, so the order of their marks is not fixed.
+            (1500, 1000, 1867, 0x2f25b852abdbb43b, 0, [1335163.754, 1360846.173, 1419293.478, 1443121.807]),
+        ] {
+            let faces = detect_faces(image(w, h, 3, 9), w, h)?
+            assert faces.len() == count
+            let score: Vec<f32> = []
+            let lm: Vec<f32> = []
+            let sum: [f64; 4] = [0.0; 4]
+            for f in faces {
+                score.push(f.score)
+                for v in f.lm { lm.push(v) }
+                for i in 0..4u64 { sum[i] += f.box[i].to_f64() }
+            }
+            assert hash_f32(score) == scores
+            assert marks == 0 || hash_f32(lm) == marks
+            // The exponential of the two languages differs in the last bit.
+            for i in 0..4u64 { assert (sum[i] - sums[i]).abs() < 0.1 }
+        }
+        assert (try detect_faces(image(40, 31, 3, 9), 40, 31)).err() == .Some(.BadInput)
+    }
+}
+
+priv bundle Host = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, Ort }
+
+priv const REGISTRY_DIR: str = "data"
+
+test "the registry has each model" {
+    provide { Host, std.sys.SystemStdio, core.Assets.Dir(REGISTRY_DIR), Models.Live(ModelOptions {}) } {
+        assert Models.info(.Subject) is .None && Models.path(.Subject) == ""
+        Models.set_dir("/models")
+        for k in Kind.values() {
+            let .Some(i) = Models.info(k) else { std.test.fail_msg("no entry"); return }
+            assert i.id == k.name() && i.file == k.file() && i.bytes > 0
+            assert i.sha256.len() == 64 && i.url.starts_with("https://")
+            assert core.file_name(Models.path(k)) == k.file()
+            assert Models.present(k) == k.bundled().is_some() && !Models.loaded(k)
+            if k.bundled() is .Some(name) { assert bytes_match(core.Assets.read(name)?, i) }
+        }
+    }
+}
+
+test "options from the environment" {
+    provide { std.sys.Env.Test } {
+        let o = ModelOptions.from_env()
+        assert o.library == "" && o.idle == MODEL_IDLE
+        std.sys.Env.Test.set("GHEST_ORT_PATH", "none")
+        std.sys.Env.Test.set("GHEST_MODEL_IDLE", "0.5")
+        let p = ModelOptions.from_env()
+        assert p.library == "none" && p.idle == 0.5
+        std.sys.Env.Test.set("GHEST_MODEL_IDLE", "-1")
+        assert ModelOptions.from_env().idle == MODEL_IDLE
+    }
+}
+
+test "the app works without the library" {
+    for library in ["none", "/no/such/library"] {
+        provide { Host, std.sys.SystemStdio, core.Assets.Dir(REGISTRY_DIR), Models.Live(ModelOptions { library: library.clone() }) } {
+            assert !Models.available() && Models.runtime_version() == "" && Models.unload_idle() == -1.0
+            assert (try mask(.People, image(8, 8, 3, 1), 8, 8)).err() == .Some(.NoRuntime)
+            assert (try Models.load(.People)).err() == .Some(.NoRuntime)
+        }
+    }
+}
+
+test "the bundled networks run" {
+    provide { Host, std.sys.SystemStdio, core.Assets.Dir(REGISTRY_DIR), Models.Live(ModelOptions {}) } {
+        if !Models.available() { return }
+        assert Models.runtime_version().starts_with("1.") && Models.unload_idle() == -1.0
+        let px = person(480, 320, 75.0)
+        assert hash_f32(px) == 0x46dbf60b0a634e2f
+        let faces = detect_faces(px, 480, 320)?
+        assert faces.len() == 1
+        let want: [f32; 14] = [189.6576, 78.41309, 288.37524, 207.99783, 218.80714, 132.15858, 262.3651, 130.88982, 244.12477, 157.46574, 223.81253, 175.26204, 261.51535, 174.1199]
+        for i in 0..14u64 { assert ((if i < 4 { faces[0].box[i] } else { faces[0].lm[i - 4] }) - want[i]).abs() < 0.5 }
+        assert (faces[0].score - 0.9307794).abs() < 0.01
+        let m = mask(.People, px, 480, 320)?
+        let sum: u64 = 0
+        for v in m { sum += v.to_u64() }
+        assert (sum.to_f64() / m.len().to_f64() - 43.442).abs() < 0.5
+        assert Models.loaded(.FaceDetect) && Models.loaded(.People) && !Models.loaded(.Sky)
+        assert Models.unload_idle() > 200.0
+        // A model that is not there, and an input that the network does not take. The next
+        // run works again.
+        assert (try mask(.Sky, px, 480, 320)).err() == .Some(.NoModel)
+        assert (try Models.run(.FaceDetect, [Input { data: px, shape: [1, 3, 320, 480] }])).err() == .Some(.Failed)
+        assert (try Models.run(.FaceDetect, [Input { data: px, shape: [1, 3] }])).err() == .Some(.Failed)
+        assert (try Models.run(.FaceDetect, [])).err() == .Some(.Failed)
+        assert detect_faces(px, 480, 320)?.len() == 1
+    }
+}
+
+/// A field of an ONNX file (protobuf) that holds bytes.
+priv fn field(mut out: Vec<u8>, id: u8, bytes: [u8]) {
+    out.push((id << 3) | 2)
+    let n = bytes.len()
+    while n > 127 {
+        out.push((n % 128 + 128).to_u8())
+        n /= 128
+    }
+    out.push(n.to_u8())
+    for b in bytes { out.push(b) }
+}
+
+/// An input or output of a network. kind: 1 = f32, 7 = i64. An axis of 0 has any size.
+priv fn tensor(name: str, kind: u8, axes: [u8]) -> Vec<u8> {
+    let shape: Vec<u8> = []
+    for a in axes {
+        let axis: Vec<u8> = [8, a]
+        if a == 0 {
+            axis = []
+            field(mut axis, 2, "n")
+        }
+        field(mut shape, 1, axis)
+    }
+    let values: Vec<u8> = [8, kind]
+    field(mut values, 2, shape)
+    let of: Vec<u8> = []
+    field(mut of, 1, values)
+    let out: Vec<u8> = []
+    field(mut out, 1, name)
+    field(mut out, 2, of)
+    out
+}
+
+priv fn node(op: str, inputs: [str], output: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in inputs { field(mut out, 1, i) }
+    field(mut out, 2, output)
+    field(mut out, 4, op)
+    out
+}
+
+/// An ONNX file with the inputs a (1 x n x 2), b (1 x n) and c (2). The outputs are
+/// first = a - c, and second = b + b or, with ints, the shape of a.
+priv fn small_network(ints: bool) -> Vec<u8> {
+    let graph: Vec<u8> = []
+    field(mut graph, 1, node("Sub", ["a", "c"], "first"))
+    field(mut graph, 1, if ints { node("Shape", ["a"], "second") } else { node("Add", ["b", "b"], "second") })
+    field(mut graph, 2, "small")
+    field(mut graph, 11, tensor("a", 1, [1, 0, 2]))
+    field(mut graph, 11, tensor("b", 1, [1, 0]))
+    field(mut graph, 11, tensor("c", 1, [2]))
+    field(mut graph, 12, tensor("first", 1, [1, 0, 2]))
+    field(mut graph, 12, if ints { tensor("second", 7, [3]) } else { tensor("second", 1, [1, 0]) })
+    // Version 8 of the format, version 13 of the operators.
+    let out: Vec<u8> = [8, 8]
+    field(mut out, 8, [16, 13])
+    field(mut out, 7, graph)
+    out
+}
+
+test "a network gets its inputs in model order" {
+    provide { Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(core.join_path(root, "film/people"))?
+        for ints in [false, true] {
+            // In the place of the face network.
+            std.sys.Fs.write(core.join_path(root, "film/people/yunet.onnx"), small_network(ints))?
+            provide { std.sys.Stdio.Null, core.Assets.Dir(root), Models.Live(ModelOptions {}) } {
+                if !Models.available() { return }
+                let c = Input { data: [10.0, 20.0], shape: [2] }
+                for n in [1u64, 2, 5] {
+                    let a = image(n, 2, 1, 20)
+                    let b = image(n, 1, 1, 21)
+                    let rows = n.to_i64()
+                    let first = [a[i] - (if i % 2 == 0 { 10.0 } else { 20.0 }) for i in 0..2 * n]
+                    let ia = Input { data: a, shape: [1, rows, 2] }
+                    let ib = Input { data: b, shape: [1, rows] }
+                    assert Models.run(.FaceDetect, [ia, ib, c])? == first
+                    let all = try Models.run_all(.FaceDetect, [ia, ib, c])
+                    if ints {
+                        assert all.err() == .Some(.Failed)
+                    } else if all is .Ok(outs) {
+                        assert outs.len() == 2 && outs[0].name == "first" && outs[1].name == "second"
+                        assert outs[0].data == first && outs[1].data == [v + v for v in b]
+                    } else {
+                        assert false
+                    }
+                    assert (try Models.run(.FaceDetect, [ia, ib])).err() == .Some(.Failed)
+                    assert (try Models.run(.FaceDetect, [ia, ib, c, c])).err() == .Some(.Failed)
+                    assert (try Models.run(.FaceDetect, [ib, ia, c])).err() == .Some(.Failed)
+                }
+            }
+        }
+    }
+}
+
+priv fn count_faces(px: [f32], w: u64, h: u64) -> u64 needs { Models } { match try detect_faces(px, w, h) { .Ok(f) => f.len(), .Err(_) => 99 } }
+
+test "threads share the networks, which close after the idle time" {
+    provide { Host, std.sys.SystemStdio, core.Assets.Dir(REGISTRY_DIR), Models.Live(ModelOptions { idle: 0.4 }) } {
+        if !Models.available() { return }
+        let px = person(480, 320, 75.0)
+        let empty = image(480, 320, 3, 1)
+        scope {
+            let a = fork { count_faces(px, 480, 320) }
+            let b = fork { count_faces(empty, 480, 320) }
+            let c = fork { count_faces(px, 480, 320) }
+            assert std.tasks.Task.join_ok(move a) == 1
+            assert std.tasks.Task.join_ok(move b) == 0
+            assert std.tasks.Task.join_ok(move c) == 1
+        }
+        let start = core.now()
+        Models.load(.FaceDetect)?
+        loop {
+            let next = Models.unload_idle()
+            if next < 0.0 { break }
+            assert next > 0.0 && next <= 0.4 && Models.loaded(.FaceDetect)
+            std.sys.Clock.sleep(std.time.millis((next * 1000.0).to_i64() + 1))
+        }
+        assert core.now() - start >= 400_000_000 && !Models.loaded(.FaceDetect)
+        assert detect_faces(px, 480, 320)?.len() == 1
+    }
+}
+
+/// A folder with ai_models.json, whose only entry is the subject model, and the folder of
+/// the models. The model is the file of the face network, so that it opens.
+priv fn model_folder(dir: str, url: str, model: [u8], sha256: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(core.join_path(dir, "models"))?
+    std.sys.write_text(core.join_path(dir, "ai_models.json"), "{\"models\": [{\"id\": \"subject\", \"file\": \"u2netp.onnx\", \"url\": \"$url\", \"sha256\": \"$sha256\", \"bytes\": ${model.len()}}]}")?
+}
+
+priv fn file_url(path: str) -> str { "file://${if path.starts_with("/") { "" } else { "/" }}${path.replace("\\", "/")}" }
+
+priv fn sha256_hex(data: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    std.enc.hex_32(h.finish())
+}
+
+priv fn download_end() -> DownloadEnd needs { Downloads, std.sys.Clock } {
+    loop {
+        if Downloads.poll() is .Some(e) { return e }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Runs the download of the subject model of a model_folder.
+priv fn download(dir: str) -> Option<DownloadError> needs { Models, Downloads, std.sys.Clock, std.test.Asserts } {
+    Models.set_dir(core.join_path(dir, "models"))
+    assert Downloads.start(.Subject) && !Downloads.start(.Subject)
+    let end = download_end()
+    assert Downloads.current() is .None && Downloads.poll() is .None
+    assert end.kind == .Subject && Models.present(.Subject) == end.error.is_none()
+    end.error
+}
+
+test "a download puts the model in place" {
+    provide { Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let model = std.sys.Fs.read("data/film/people/yunet.onnx")?
+        let source = core.join_path(root, "source.onnx")
+        let dest = core.join_path(root, "models/u2netp.onnx")
+        std.sys.Fs.write(source, model)?
+        model_folder(root, file_url(source), model, sha256_hex(model))?
+        // A file of another size does not count as the model.
+        std.sys.write_text(dest, "old")?
+        provide { std.sys.Stdio.Null, core.Assets.Dir(root), Models.Live(ModelOptions {}), Downloads.Live } {
+            scope {
+                let t = fork { download_worker() }
+                assert !Downloads.start(.Subject)
+                assert download(root) is .None
+                assert !Downloads.start(.Subject) && !Downloads.start(.Sky) && !Downloads.start(.People)
+                Downloads.stop()
+                std.tasks.Task.join_ok(move t)
+            }
+            assert std.sys.Fs.read(dest)? == model && !std.sys.Fs.exists("$dest.part")?
+            if Models.available() {
+                Models.load(.Subject)?
+                assert Models.loaded(.Subject)
+                // A model that ships with the app and does not read is not tried again.
+                assert Models.present(.People) && (try Models.load(.People)).err() == .Some(.NoModel)
+            }
+        }
+        // The hash of a file is checked on its first load: a bad file goes away.
+        model[1000] ^= 1
+        std.sys.Fs.write(dest, model)?
+        provide { std.sys.Stdio.Null, core.Assets.Dir(root), Models.Live(ModelOptions {}) } {
+            if !Models.available() { return }
+            Models.set_dir(core.join_path(root, "models"))
+            assert Models.present(.Subject) && (try Models.load(.Subject)).err() == .Some(.NoModel)
+            assert !Models.present(.Subject) && !std.sys.Fs.exists(dest)?
+        }
+    }
+}
+
+test "a download continues its part file" {
+    provide { Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let model: Vec<u8> = []
+        for i in 0..200_000u64 { model.push((i * i / 7).to_u8()) }
+        let source = core.join_path(root, "source.onnx")
+        let dest = core.join_path(root, "models/u2netp.onnx")
+        let part = "$dest.part"
+        model_folder(root, file_url(source), model, sha256_hex(model))?
+        let bad = model.clone()
+        bad[10] ^= 1
+        let long = bad.clone()
+        long.push(0)
+        provide { std.sys.Stdio.Null, core.Assets.Dir(root), Models.Live(ModelOptions {}), Downloads.Live } {
+            scope {
+                // The waits of this worker take no time.
+                let t = fork { provide { std.sys.Clock.Test } { download_worker() } }
+                for (from, start) in [
+                    // The start of the source is not right, so the result shows that curl
+                    // took only the end of it.
+                    (bad.clone(), model.view_of()[0..100_000].to_vec()),
+                    // A complete part file needs no transfer.
+                    (bad.clone(), model.clone()),
+                    // A bad part file, and one that is too large: all of the file again.
+                    (model.clone(), bad.view_of()[0..100_000].to_vec()),
+                    (model.clone(), long.clone()),
+                ] {
+                    let _ = try std.sys.Fs.remove(dest)
+                    assert (try std.sys.Fs.write(source, from)).is_ok() && (try std.sys.Fs.write(part, start)).is_ok()
+                    assert download(root) is .None
+                    assert (try std.sys.Fs.read(dest)).ok() == .Some(model.clone())
+                }
+                Downloads.stop()
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+    }
+}
+
+test "a download that fails says why" {
+    provide { Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let source = core.join_path(root, "source.onnx")
+        let part = core.join_path(root, "models/u2netp.onnx.part")
+        let model: Vec<u8> = std.Vec.filled(5000, 3)
+        std.sys.Fs.write(source, model)?
+        model_folder(root, file_url(source), model, sha256_hex([1, 2]))?
+        provide { std.sys.Stdio.Null, core.Assets.Dir(root), Models.Live(ModelOptions {}), Downloads.Live } {
+            scope {
+                let t = fork { provide { std.sys.Clock.Test } { download_worker() } }
+                let bad = download(root)
+                assert bad == .Some(.Checksum) && "${bad ?? .NoCurl}" == "checksum mismatch"
+                assert !((try std.sys.Fs.exists(part)).ok() ?? true)
+                // The transfer stops each time: the next download continues the part file.
+                assert (try std.sys.Fs.remove(source)).is_ok()
+                assert (try std.sys.Fs.write(part, model.view_of()[0..10].to_vec())).is_ok()
+                let stopped = download(root)
+                assert stopped == .Some(.Stopped) && "${stopped ?? .NoCurl}" == "download failed"
+                assert file_size(part) == .Some(10)
+                Downloads.stop()
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+    }
+}
+
+/// Reads a request and gives the file as a whole, also for a byte range. No file: 404.
+priv fn answer(c: std.os.Fd, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let request = std.bytes.Bytes.new()
+    while !request.view_of().ends_with(b"\r\n\r\n") { if std.sys.Net.recv(c, mut request)? == 0 { return } }
+    let status = if body.is_empty() { "404 Not Found" } else { "200 OK" }
+    std.sys.Net.send(c, "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")?
+    std.sys.Net.send(c, body)?
+    std.sys.Net.shutdown_write(c)?
+}
+
+/// Answers one request for each of the bodies.
+priv fn serve(listener: std.os.Fd, bodies: [Vec<u8>]) needs { std.sys.Net } {
+    for body in bodies {
+        let c = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+        // curl can hang up before the end.
+        let _ = try answer(c, body)
+        std.sys.Net.close_quiet(move c)
+    }
+}
+
+test "the part file goes away when the server does not continue it" {
+    provide { Host, std.sys.Net.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let part = core.join_path(root, "models/u2netp.onnx.part")
+        let model: Vec<u8> = std.Vec.filled(5000, 3)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        model_folder(root, "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/model", model, sha256_hex(model))?
+        provide { std.sys.Stdio.Null, core.Assets.Dir(root), Models.Live(ModelOptions {}), Downloads.Live } {
+            scope {
+                let t = fork { provide { std.sys.Clock.Test } { download_worker() } }
+                // Four tries with an HTTP error.
+                assert (try std.sys.Fs.write(part, model.view_of()[0..10].to_vec())).is_ok()
+                let errors = fork { serve(listener, [[], [], [], []]) }
+                assert download(root) == .Some(.Stopped)
+                std.tasks.Task.join_ok(move errors)
+                assert file_size(part) is .None
+                // The first try cannot continue the part file, the second gets all of it.
+                assert (try std.sys.Fs.write(part, model.view_of()[0..10].to_vec())).is_ok()
+                let files = fork { serve(listener, [model.clone(), model.clone()]) }
+                assert download(root) is .None
+                std.tasks.Task.join_ok(move files)
+                Downloads.stop()
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+    }
+}
+
+test "cancel and stop end a transfer that hangs" {
+    if std.os.target() is .Windows { return }
+    provide { Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let source = core.join_path(root, "source.onnx")
+        let part = core.join_path(root, "models/u2netp.onnx.part")
+        // curl waits for a writer of the pipe.
+        let mkfifo = std.sys.command("mkfifo")
+        std.sys.arg(mut mkfifo, source)
+        let _ = std.sys.Process.run(mkfifo)?
+        let model: Vec<u8> = std.Vec.filled(5000, 3)
+        model_folder(root, file_url(source), model, sha256_hex(model))?
+        for stop in [false, true] {
+            std.sys.Fs.write(part, model.view_of()[0..10].to_vec())?
+            provide { std.sys.Stdio.Null, core.Assets.Dir(root), Models.Live(ModelOptions {}), Downloads.Live } {
+                scope {
+                    let t = fork { download_worker() }
+                    Models.set_dir(core.join_path(root, "models"))
+                    assert Downloads.start(.Subject)
+                    std.sys.Clock.sleep(std.time.millis(400))
+                    assert Downloads.current() == .Some(.Subject) && Downloads.poll() is .None
+                    assert (Downloads.progress() - 0.002).abs() < 1.0e-6
+                    if stop { Downloads.stop() } else { Downloads.cancel() }
+                    assert download_end().error == .Some(if stop { .Stopped } else { .Canceled })
+                    Downloads.stop()
+                    std.tasks.Task.join_ok(move t)
+                }
+            }
+            // The user does not want a canceled model: its part file goes away.
+            assert std.sys.Fs.exists(part)? == stop
+        }
+    }
+}

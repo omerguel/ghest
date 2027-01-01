@@ -1,0 +1,123 @@
+{
+  "stock_id": "kodak_portra_400",
+  "name": "Kodak Professional Portra 400",
+  "maker": "Kodak",
+  "documents": [
+    {
+      "title": "E-4050",
+      "url": "https://imaging.kodakalaris.com/sites/default/files/files/products/e4050_portra_400.pdf",
+      "revision": "2016-02 (Revised 2-16)",
+      "pages": [
+        1,
+        2,
+        3,
+        4
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF (pymupdf get_drawings), axes fitted to tick marks; tools/filmdata/digitize_color.py",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": -1.44,
+  "facts": {
+    "iso": 400,
+    "iso_filtered": [
+      {
+        "light": "photolamp 3400 K",
+        "filter": "WRATTEN 80B",
+        "iso": 125
+      },
+      {
+        "light": "tungsten 3200 K",
+        "filter": "WRATTEN 80A",
+        "iso": 100
+      }
+    ],
+    "base_thickness_um": {
+      "135": 100,
+      "120": 100,
+      "sheet": 190
+    },
+    "base_type": {
+      "135": "ESTAR Thick",
+      "120": "ESTAR Thick",
+      "sheet": "ESTAR Thick"
+    },
+    "antihalation": null,
+    "process": "C-41",
+    "densitometry": "Status M",
+    "gray_card_density": [
+      0.77,
+      0.87
+    ],
+    "gray_scale_lightest_step_density": [
+      1.13,
+      1.23
+    ],
+    "forehead_density": {
+      "light": [
+        1.08,
+        1.18
+      ],
+      "dark": [
+        0.93,
+        1.03
+      ]
+    },
+    "reciprocity": [
+      {
+        "t_s": 0.0001,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 1,
+        "stops": 0,
+        "filter": ""
+      }
+    ],
+    "pgi": {
+      "scale": "Kodak Print Grain Index",
+      "viewing_distance_in": 14,
+      "by_format": {
+        "135": {
+          "4x6": 37,
+          "8x10": 59,
+          "16x20": 89,
+          "magnification": [
+            4.4,
+            8.8,
+            17.8
+          ]
+        },
+        "120 (6x6)": {
+          "4x6": 25,
+          "8x10": 37,
+          "16x20": 59,
+          "magnification": [
+            2.6,
+            4.4,
+            8.8
+          ]
+        },
+        "4x5 sheet": {
+          "4x6": "<25",
+          "8x10": "<25",
+          "16x20": 36,
+          "magnification": [
+            1.2,
+            2,
+            4
+          ]
+        }
+      }
+    },
+    "rms48_at_1": null,
+    "other": "Reciprocity: no filter or exposure correction from 1/10000 s to 1 s; longer: make tests. Gray card and gray scale densities are Status M red.",
+    "base_note": "Kodak E-4050 (2025 revision) prints 0.10 mm ESTAR Thick Base for 135 and 120; older revisions printed acetate"
+  },
+  "rms_x": null,
+  "pgi_note": "Kodak Print Grain Index: diffuse-printing illumination, 14 in viewing distance for all print sizes, 4 units = 1 JND for 90 % of observers, 25 = visual threshold; not comparable to rms granularity",
+  "mtf_note": "response in percent vs cycles/mm, as printed (log-log plot); daylight exposure",
+  "sensitivity_note": "log10 sensitivity, sensitivity = 1/(exposure in erg/cm^2) to reach the stated density",
+  "notes": "p1: ISO, base; p2: reciprocity; p3: exposure aims, PGI; p4: all plots. The plots on p4 carry figure numbers E4040C / E4040P (Portra 800 numbers), but the curves differ from the Portra 800 sheet, so they are taken as Portra 400 data. Spectral sensitivity: density 0.2 above D-min, effective exposure 1/50 s, daylight. The magenta-forming layer curve starts at 390 nm with a ~1.5 blue plateau (as printed). Plot range is exactly Log H Ref +/- 2.0 (-3.44 .. 0.56). No antihalation information in the sheet."
+}

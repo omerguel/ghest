@@ -1,0 +1,440 @@
+/// The photo grid of the Library: squares or justified rows.
+namespace app
+
+pub const CELL_MIN: f32 = 96.0
+pub const CELL_MAX: f32 = 420.0
+pub const CELL_DEFAULT: f32 = 168.0
+pub const GRID_PAD: f32 = 12.0
+priv const GRID_GAP: f32 = 8.0
+/// Image inset inside a square cell.
+priv const CELL_INSET: f32 = 8.0
+
+/// Cell rects relative to the content origin. Squares are computed; rows are laid out once per
+/// width, size and query, and kept.
+pub struct GridLayout {
+    priv mode: GridMode = GridMode.Rows
+    priv width: f32 = 0.0
+    priv size: f32 = 0.0
+    priv cols: u64 = 0
+    priv cell: f32 = 0.0
+    priv height: f32 = 0.0
+    /// All inputs but the thumbnail aspects.
+    priv key: u64 = 0
+    priv aspect_gen: u64 = 0
+    /// Rows mode.
+    priv rects: Vec<core.Rect> = []
+    /// Rows mode, photo_aspect by index.
+    priv aspects: Vec<f32> = []
+}
+
+/// Grid aspect of a photo: its thumbnail, else its metadata.
+pub fn App.photo_aspect(a: App, id: catalog.PhotoId) -> f32 {
+    if a.thumb_peek(id) is .Some(t) && !t.tex.is_none() && t.size[1] > 0 { return cell_aspect(t.size[0].to_f32(), t.size[1].to_f32()) }
+    let .Some(p) = a.cat.photo(id) else { return 1.5 }
+    if !p.has_meta || p.meta.full_height == 0 { return 1.5 }
+    let w = p.meta.full_width.to_f32()
+    let h = p.meta.full_height.to_f32()
+    if develop.swaps_axes(p.meta.orientation) { cell_aspect(h, w) } else { cell_aspect(w, h) }
+}
+
+priv fn cell_aspect(w: f32, h: f32) -> f32 { (w / h).max(0.4).min(3.0) }
+
+// Layout
+
+priv fn App.grid_update(mut a: App, width: f32) {
+    let n = a.ids.len()
+    a.grid.mode = a.grid_mode
+    a.grid.width = width
+    a.grid.size = a.thumb_size
+    if a.grid.mode == .Squares {
+        let cols = std.num.max(((width + GRID_GAP) / (a.thumb_size + GRID_GAP)).max(0.0).to_u64(), 1)
+        a.grid.cols = cols
+        a.grid.cell = (width - GRID_GAP * (cols - 1).to_f32()) / cols.to_f32()
+        let rows = (n + cols - 1) / cols
+        a.grid.height = if rows > 0 { rows.to_f32() * (a.grid.cell + GRID_GAP) - GRID_GAP } else { 0.0 }
+        return
+    }
+    let key = core.HASH_SEED
+    core.hash_mix(mut key, width)
+    core.hash_mix(mut key, a.thumb_size)
+    core.hash_mix(mut key, a.query_gen)
+    core.hash_mix(mut key, n)
+    core.hash_mix(mut key, a.cat.generation)
+    if key == a.grid.key && a.grid.rects.len() == n && a.grid.aspects.len() == n && !a.thumbs.aspect_all {
+        if a.grid.aspect_gen == a.thumbs.aspect_gen { return }
+        // Only thumbnails changed: take their aspects, not those of all photos.
+        for id in a.thumbs.aspect_ids { if a.index_of.lookup(id) is .Some(i) && i < n { a.grid.aspects[i] = a.photo_aspect(id) } }
+    } else {
+        a.grid.aspects = [a.photo_aspect(id) for id in a.ids]
+    }
+    a.thumbs.aspect_ids.clear()
+    a.thumbs.aspect_all = false
+    a.grid.key = key
+    a.grid.aspect_gen = a.thumbs.aspect_gen
+    a.grid.cols = 0
+    a.grid.place_rows(width, a.thumb_size * 0.8)
+}
+
+/// Fills rows of about the target height until they are as wide as the grid.
+priv fn GridLayout.place_rows(mut g: GridLayout, width: f32, target: f32) {
+    let n = g.aspects.len()
+    g.rects.clear()
+    g.rects.reserve(n)
+    let y: f32 = 0.0
+    let start: u64 = 0
+    let sum: f32 = 0.0
+    for i in 0..n {
+        sum += g.aspects[i]
+        let gaps = GRID_GAP * (i - start).to_f32()
+        let row_w = sum * target + gaps
+        if row_w < width && i < n - 1 { continue }
+        let h = if row_w >= width { (width - gaps) / sum } else { target }
+        let x: f32 = 0.0
+        for k in start..i + 1 {
+            let w = g.aspects[k] * h
+            g.rects.push(core.rect(x, y, w, h))
+            x += w + GRID_GAP
+        }
+        // Snap the row end to the right edge.
+        if row_w >= width { g.rects[i].w = width - g.rects[i].x }
+        y += h + GRID_GAP
+        start = i + 1
+        sum = 0.0
+    }
+    g.height = (y - GRID_GAP).max(0.0)
+}
+
+@inline
+priv fn GridLayout.rect_at(g: GridLayout, i: u64) -> core.Rect {
+    if g.mode == .Rows { return g.rects[i] }
+    core.rect((i % g.cols).to_f32() * (g.cell + GRID_GAP), (i / g.cols).to_f32() * (g.cell + GRID_GAP), g.cell, g.cell)
+}
+
+/// First and one past the last index of n with cells between y0 and y1 (content space).
+priv fn GridLayout.range(g: GridLayout, n: u64, y0: f32, y1: f32) -> (u64, u64) {
+    if g.mode == .Squares {
+        let stride = g.cell + GRID_GAP
+        let r0 = (y0 / stride).floor().max(0.0).to_u64()
+        let r1 = (y1 / stride).ceil().max(0.0).to_u64()
+        return (std.num.min(r0 * g.cols, n), std.num.min(r1 * g.cols, n))
+    }
+    // Rows are in y order.
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if g.rects[mid].bottom() < y0 { lo = mid + 1 } else { hi = mid }
+    }
+    let last = lo
+    while last < n && g.rects[last].y <= y1 { last += 1 }
+    (lo, last)
+}
+
+/// Index offset of the cell above (dir < 0) or below in the grid.
+pub fn App.grid_row_step(a: App, dir: i64) -> i64 {
+    if a.grid.mode == .Squares { return dir * std.num.max(a.grid.cols, 1).to_i64() }
+    let .Some(from) = a.current_index() else { return dir }
+    if from >= a.grid.rects.len() { return dir }
+    let i = from.to_i64()
+    let n = std.num.min(a.ids.len(), a.grid.rects.len()).to_i64()
+    let cur = a.grid.rects[from]
+    let cx = cur.x + cur.w / 2.0
+    // Walk to the next row, then to the cell nearest in x.
+    let j = i
+    while j >= 0 && j < n && a.grid.rects[j.to_u64()].y == cur.y { j += dir }
+    if j < 0 || j >= n { return 0 }
+    let row_y = a.grid.rects[j.to_u64()].y
+    let best = j
+    let best_d: f32 = 1e9
+    while j >= 0 && j < n && a.grid.rects[j.to_u64()].y == row_y {
+        let r = a.grid.rects[j.to_u64()]
+        let d = (r.x + r.w / 2.0 - cx).abs()
+        if d < best_d {
+            best = j
+            best_d = d
+        }
+        j += dir
+    }
+    best - i
+}
+
+// View
+
+pub fn App.grid_view(mut a: App, r: core.Rect) needs { AppSys } {
+    let pinch = a.ui.input.pinch
+    if pinch != 0.0 && a.ui.hoverable(r) { let v = a.thumb_size * (1.0 + pinch); a.set_thumb_size(v) }
+    a.grid_relayout(r)
+
+    a.ui.scroll_begin("grid", r, core.v2(GRID_PAD, GRID_PAD))
+    let area = a.ui.next_rect(a.grid.height)
+    let clip = a.ui.current_clip()
+    let (first, last) = a.grid.range(a.ids.len(), clip.y - area.y, clip.y + clip.h - area.y)
+    a.grid_request(first, last)
+    let origin = area.pos()
+    for i in first..last { a.grid_cell(i, a.grid_cell_rect(i, origin)) }
+    a.grid_cols = a.grid.cols
+    if !a.lib.drag_id.is_none() { a.grid_drop(origin, first, last) }
+    if a.lib.stacks_gen != .Some(a.cat.generation) {
+        a.lib.stack_sizes = a.cat.stack_sizes()
+        a.lib.stacks_gen = .Some(a.cat.generation)
+    }
+    a.ui.scroll_end()
+
+    // A click on empty space clears the selection.
+    let bg = a.ui.interact(a.ui.id("grid bg"), r)
+    if bg.clicked && a.ui.input.modifiers.is_empty() { a.select_none() }
+
+    if a.scroll_to_current {
+        a.scroll_to_current = false
+        if a.current_index() is .Some(i) {
+            let cr = a.grid.rect_at(i)
+            let y1 = cr.y + cr.h + 2.0 * GRID_PAD
+            let off = a.ui.scroll_offset("grid")
+            if cr.y < off { a.ui.scroll_to("grid", cr.y) } else if y1 > off + r.h { a.ui.scroll_to("grid", y1 - r.h) }
+        }
+    }
+
+    if a.ids.is_empty() && a.cat.sources.is_empty() {
+        // Empty catalog: one quiet button.
+        a.ui.set_next_rect(core.rect(r.x + r.w / 2.0 - 70.0, r.y + r.h / 2.0 - 16.0, 140.0, 32.0))
+        if a.ui.button("Add Folder") { a.open_folder_dialog() }
+    }
+}
+
+priv fn App.grid_cell_rect(a: App, i: u64, origin: core.Vec2) -> core.Rect {
+    let c = a.grid.rect_at(i)
+    core.rect(origin.x + c.x, origin.y + c.y, c.w, c.h)
+}
+
+/// Lays out the cells for the view r. The current photo keeps its place when they reflow.
+priv fn App.grid_relayout(mut a: App, r: core.Rect) {
+    let width = r.w - 2.0 * GRID_PAD
+    let at = a.current_index()
+    let old: Option<f32> = if at is .Some(i) && a.grid.width > 0.0 && (a.grid.mode == .Squares || i < a.grid.rects.len()) { .Some(a.grid.rect_at(i).y) } else { .None }
+    let same = a.grid.width == width && a.grid.mode == a.grid_mode && a.grid.size == a.thumb_size
+    a.grid_update(width)
+    if same { return }
+    if old is .Some(y) && at is .Some(i) {
+        let view_y = y - a.ui.scroll_offset("grid")
+        let cell = a.grid.rect_at(i)
+        if view_y > -cell.h && view_y < r.h { a.ui.scroll_to("grid", cell.y - view_y) }
+    }
+}
+
+/// Asks for the thumbnails of first..last. One screen above and below comes first, then the cells
+/// in view, each from the far end: the queues run the newest request first, so the screen loads
+/// first, in reading order, then the rows next to it.
+priv fn App.grid_request(mut a: App, first: u64, last: u64) needs { AppSys } {
+    let n = last - first
+    a.thumbs_screen_range(first, last)
+    a.thumbs_batch_begin()
+    for i in first - std.num.min(n, first)..first {
+        let id = a.ids[i]
+        let _ = a.thumb_get(id, PRIO_PREFETCH, false)
+    }
+    a.thumbs_request_down(last, std.num.min(last + n, a.ids.len()), PRIO_PREFETCH)
+    a.thumbs_request_down(first, last, PRIO_VISIBLE)
+    a.thumbs_batch_end()
+}
+
+/// Asks for the thumbnails of the photos from..to, the last one first.
+pub fn App.thumbs_request_down(mut a: App, from: u64, to: u64, prio: i64) needs { AppSys } {
+    let i = to
+    while i > from {
+        i -= 1
+        let id = a.ids[i]
+        let _ = a.thumb_get(id, prio, false)
+    }
+}
+
+/// The grid shows a user collection.
+pub fn App.in_user_collection(a: App) -> bool { a.filter.collection is .User(_) }
+
+/// Drop of a dragged thumbnail in a collection: a bar marks the cell it goes in front of.
+priv fn App.grid_drop(mut a: App, origin: core.Vec2, first: u64, last: u64) {
+    let mouse = a.ui.input.mouse_pos
+    let at: Option<u64> = .None
+    for i in first..last {
+        if a.grid_cell_rect(i, origin).contains(mouse) {
+            if a.ids[i] != a.lib.drag_id { at = .Some(i) }
+            break
+        }
+    }
+    if at is .Some(i) {
+        let c = a.grid_cell_rect(i, origin)
+        a.ui.draw_rect(core.rect(c.x - 5.0, c.y, 3.0, c.h), a.ui.theme.accent, radius: 1.0)
+    }
+    if !a.ui.input.mouse_released.contains(.Left) { return }
+    if at is .Some(i) {
+        if a.filter.collection is .User(c) { a.cat.collection_move(c, a.lib.drag_id, a.ids[i]) }
+        a.query_dirty = true
+    }
+    a.lib.drag_id = catalog.NO_PHOTO
+}
+
+// Cells
+
+/// The marks of a photo that its cell shows.
+@derive(Copy)
+pub struct CellMarks {
+    pub rating: u64
+    pub flag: catalog.Flag
+    pub label: catalog.ColorLabel
+    priv copy: bool
+    priv missing: bool
+    /// Photos of the stack that it is the top of, else 0.
+    priv stack: u64
+}
+
+pub fn App.cell_marks(a: App, id: catalog.PhotoId) -> Option<CellMarks> {
+    let .Some(p) = a.cat.photo(id) else { return .None }
+    let stack = if p.stack == p.id { a.lib.stack_sizes.lookup(id) ?? 0 } else { 0 }
+    .Some(CellMarks { rating: p.rating.to_u64(), flag: p.flag, label: p.label, copy: !p.master.is_none(), missing: p.missing, stack })
+}
+
+/// The thumbnail in r, or a dark rect until it is there. Gives the rect of the image.
+pub fn draw_thumb(mut u: ui.Ui, t: Thumb, r: core.Rect, fit: ui.ImageFit, radius: f32, alpha: f32) -> core.Rect {
+    if t.tex.is_none() {
+        u.draw_rect(r, u.theme.inset, radius: 2.0)
+        return r
+    }
+    let at = ui.image_placement(r, core.v2(t.size[0].to_f32(), t.size[1].to_f32()), fit)
+    u.draw_image(at.dst, t.tex, uv: at.uv, tint: core.WHITE.fade(alpha), radius: radius, version: t.rev)
+    at.dst
+}
+
+priv fn App.grid_cell(mut a: App, i: u64, r: core.Rect) needs { AppSys } {
+    let id = a.ids[i]
+    let .Some(m) = a.cell_marks(id) else { return }
+    let th = a.ui.theme
+    let cid = ui.sub_id(ui.Id { n: id.raw }, 0x9e1d)
+    let ia = a.ui.interact(cid, r)
+    if ia.hovered { a.srcs.hover = id }
+    let h = a.ui.hover_fade(cid, ia.hovered)
+    let sel = a.is_selected(id)
+    let squares = a.grid.mode == .Squares
+
+    // Hover lifts the cell with a flat fill; no border at rest.
+    if h > 0.0 { a.ui.draw_rect(r, th.raised_hover.fade(h), radius: th.radius) }
+    let t = a.thumb_get(id, PRIO_VISIBLE)
+    let box = if squares { ui.inset(r, CELL_INSET, CELL_INSET) } else { r }
+    let alpha: f32 = if m.flag == .Reject { 0.35 } else { 1.0 }
+    let img = draw_thumb(mut a.ui, t, box, if squares { .Fit } else { .Fill }, if squares { 1.0 } else { 2.0 }, alpha)
+    if !squares && h > 0.0 { a.ui.draw_rect(r, th.hover_tint.fade(h), radius: 2.0) }
+    if id == a.current {
+        a.ui.draw_frame(ui.inset(img, -3.0, -3.0), th.accent, radius: 4.0, width: 2.0)
+    } else if sel {
+        a.ui.draw_frame(ui.inset(img, -2.0, -2.0), th.text_dim, radius: 4.0, width: 1.0)
+    }
+
+    if m.copy { copy_badge(mut a.ui, img) }
+    if m.missing { missing_badge(mut a.ui, img) }
+    if m.stack >= 2 { stack_badge(mut a.ui, img, m.stack) }
+    if ia.dragged && a.lib.drag_id.is_none() && a.in_user_collection() {
+        // Dragging in a collection orders it by hand.
+        if a.sort.key != .Custom {
+            a.sort.key = .Custom
+            a.query_dirty = true
+        }
+        a.lib.drag_id = id
+    }
+    if cell_pill(mut a.ui, m, img, ia.hovered, h.max(if sel { 1.0 } else { 0.0 })) is .Some(rating) {
+        a.cat.set_rating(id, rating)
+        return
+    }
+
+    if ia.pressed {
+        if ia.double_clicked {
+            a.select_only(id)
+            a.set_current(id)
+            a.open_loupe()
+        } else {
+            let mods = a.ui.input.modifiers
+            a.click_photo(i, mods)
+        }
+    }
+    if a.ui.right_clicked(r) { a.photo_menu_open(id) }
+}
+
+/// Rating, label and flag on a small dark badge at the bottom of the image: all of it while
+/// hovered or selected (full = 1), else only what is set. Gives the new rating when a star took
+/// the click.
+priv fn cell_pill(mut u: ui.Ui, m: CellMarks, img: core.Rect, hovered: bool, full: f32) -> Option<i64> {
+    let all = full > 0.01
+    if !all && m.rating == 0 && m.flag == .None && m.label == .None { return .None }
+    let th = u.theme
+    let star: f32 = 9.0
+    let step = star + 2.0
+    let stars = if all { 5 } else { m.rating }
+    let stars_w = if stars > 0 { stars.to_f32() * step - 2.0 } else { 0.0 }
+    let label_w: f32 = if m.label != .None { 12.0 } else { 0.0 }
+    let flag_w: f32 = if m.flag != .None { 16.0 } else { 0.0 }
+    let w = stars_w + label_w + flag_w + (if stars > 0 { 12.0 } else { 6.0 })
+    let ph: f32 = 18.0
+    if img.w < w + 8.0 || img.h < ph + 8.0 { return .None }
+    let pill = core.rect(img.x + 5.0, img.y + img.h - ph - 5.0, w, ph)
+    let alpha = full.max(0.85)
+    u.draw_rect(pill, th.bg.fade(0.9 * alpha), radius: th.radius_sm, border: u.px(), border_color: th.text.fade(0.1 * alpha))
+    let x = pill.x + 6.0
+    let cy = pill.y + ph / 2.0
+    if m.label != .None {
+        u.draw_circle(core.v2(x + 3.0, cy), 3.0, label_color(m.label))
+        x += label_w
+    }
+    let out: Option<i64> = .None
+    if stars > 0 {
+        let sr = core.rect(x, cy - 4.0, stars_w, star)
+        let mouse = u.input.mouse_pos
+        let hover: Option<u64> = if hovered && ui.inset(sr, -3.0, -5.0).contains(mouse) { .Some(star_at(mouse.x, sr.x, step)) } else { .None }
+        let lit = if hover is .Some(k) { k + 1 } else { m.rating }
+        for k in 0..stars {
+            let s = core.rect(sr.x + k.to_f32() * step, sr.y, star, star)
+            if k < lit { u.draw_icon(.StarFilled, s, th.text.fade(0.95)) } else { u.draw_icon(.Star, s, th.text_faint.fade(full), 1.0) }
+        }
+        if hover is .Some(k) && u.input.mouse_pressed.contains(.Left) { out = .Some(if k + 1 == m.rating { 0 } else { (k + 1).to_i64() }) }
+        x += stars_w + 6.0
+    }
+    let flag = core.rect(x, cy - 5.0, 10.0, 10.0)
+    match m.flag {
+        .None => {}
+        .Pick => u.draw_icon(.Flag, flag, th.text)
+        .Reject => u.draw_icon(.Reject, flag, th.text)
+    }
+    out
+}
+
+/// A small dark badge in a corner of the image.
+priv fn draw_badge(mut u: ui.Ui, r: core.Rect) {
+    let th = u.theme
+    u.draw_rect(r, th.bg.fade(0.9), radius: th.radius_sm, border: u.px(), border_color: th.text.fade(0.1))
+}
+
+/// Small page with a folded corner at the top left of the image: a virtual copy.
+priv fn copy_badge(mut u: ui.Ui, img: core.Rect) {
+    if img.w < 40.0 || img.h < 40.0 { return }
+    let b = core.rect(img.x + 5.0, img.y + 5.0, 18.0, 18.0)
+    draw_badge(mut u, b)
+    let c = u.theme.text
+    draw_app_icon(mut u, .PageCurl, ui.inset(b, 3.0, 3.0), c)
+}
+
+/// "?" at the top right of the image: the file is not where the catalog has it.
+priv fn missing_badge(mut u: ui.Ui, img: core.Rect) needs { ui.Font } {
+    if img.w < 40.0 || img.h < 40.0 { return }
+    let th = u.theme
+    let b = core.rect(img.x + img.w - 23.0, img.y + 5.0, 18.0, 18.0)
+    u.draw_rect(b, th.bg, radius: th.radius_sm, border: u.px(), border_color: th.separator)
+    u.draw_text_rect("?", b, th.text, align: .Center, font: .Medium, size: th.font_size_small)
+}
+
+/// The stack icon and the photo count, on the top photo of a stack.
+priv fn stack_badge(mut u: ui.Ui, img: core.Rect, n: u64) needs { ui.Font } {
+    if img.w < 40.0 || img.h < 40.0 { return }
+    let th = u.theme
+    let tw = u.measure("$n", size: th.font_size_small).x
+    let w = 18.0 + tw + 8.0
+    let b = core.rect(img.x + img.w - w - 5.0, img.y + 5.0, w, 18.0)
+    draw_badge(mut u, b)
+    draw_app_icon(mut u, .Stack, core.rect(b.x + 2.0, b.y + 2.0, 14.0, 14.0), th.text)
+    u.draw_text_rect("$n", core.rect(b.x + 18.0, b.y, tw + 4.0, b.h), th.text, size: th.font_size_small)
+}

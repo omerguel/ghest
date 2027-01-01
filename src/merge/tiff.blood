@@ -1,0 +1,83 @@
+namespace merge
+
+const TAGS: u64 = 12
+/// Codes that go to the file at once.
+const WRITE_CODES: u64 = 1 << 19
+
+/// Writes RGB 16-bit linear TIFF, uncompressed, one strip, little endian. px holds 3 codes per
+/// pixel (already divided by 2^ev). The ImageDescription marks the file for
+/// decode.read_linear_tiff_marker. Orientation is the decoder's orientation of the sources. The
+/// file must not exist; a write that fails leaves no file.
+pub fn write_linear_tiff(
+    path: str, w: u64, h: u64, px: [u16], ev: f32, primaries: core.Primaries, orientation: core.Orientation,
+) needs { std.sys.Fs } fails { Error } {
+    let desc = decode.linear_tiff_description(ev, primaries)
+    let desc_len = desc.len() + 1
+    let bps_off = 8 + 2 + TAGS * 12 + 4
+    let desc_off = bps_off + 6
+    let data_off = (desc_off + desc_len + 1) / 2 * 2
+    let strip_size = w * h * 6
+    if strip_size > std.u32.MAX.to_u64() - data_off { fail .WriteFailed }
+
+    let head = std.bytes.Bytes.with_capacity(data_off)
+    head.push_bytes(b"II\x2a\x00")
+    head.push_u32_le(8)
+    head.push_u16_le(TAGS.to_u16())
+    put_tag(mut head, 256, 4, 1, w)
+    put_tag(mut head, 257, 4, 1, h)
+    put_tag(mut head, 258, 3, 3, bps_off)
+    put_tag(mut head, 259, 3, 1, 1)
+    put_tag(mut head, 262, 3, 1, 2)
+    put_tag(mut head, decode.TIFF_TAG_IMAGE_DESCRIPTION, 2, desc_len, desc_off)
+    put_tag(mut head, 273, 4, 1, data_off)
+    // The EXIF value.
+    put_tag(mut head, 274, 3, 1, orientation.index() + 1)
+    put_tag(mut head, 277, 3, 1, 3)
+    put_tag(mut head, 278, 4, 1, h)
+    put_tag(mut head, 279, 4, 1, strip_size)
+    put_tag(mut head, 284, 3, 1, 1)
+    // No next IFD, then the bits of each sample.
+    head.push_u32_le(0)
+    for _ in 0..3 { head.push_u16_le(16) }
+    head.push_str(desc)
+    while head.len() < data_off { head.push_byte(0) }
+
+    let f = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { .. } => fail .WriteFailed }
+    let written = try write_parts(f, head, px[0..w * h * 3])
+    let closed = try std.sys.Fs.close(move f)
+    if written.is_err() || closed.is_err() {
+        std.sys.Fs.remove(path) ?? ()
+        fail .WriteFailed
+    }
+}
+
+/// The head, then the codes as little endian bytes.
+priv fn write_parts(f: std.os.Fd, head: [u8], px: [u16]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(f, head)?
+    let bytes: Vec<u8> = Vec.filled(std.num.min(px.len(), WRITE_CODES) * 2, 0)
+    let at: u64 = 0
+    while at < px.len() {
+        let n = std.num.min(px.len() - at, WRITE_CODES)
+        let part = bytes.items.slice_mut(0, n * 2)
+        codes_le(px[at..at + n], mut part)
+        std.sys.Fs.write_all(f, part)?
+        at += n
+    }
+}
+
+@overflow(wrap)
+priv fn codes_le(px: [u16], mut out: [u8]) {
+    assert out.len() == px.len() * 2
+    for i in 0..px.len() {
+        out[i * 2] = px[i].to_u8()
+        out[i * 2 + 1] = (px[i] >> 8).to_u8()
+    }
+}
+
+/// One entry of the IFD. A single short is in the value itself.
+priv fn put_tag(mut b: std.bytes.Bytes, id: u16, kind: u16, count: u64, value: u64) {
+    b.push_u16_le(id)
+    b.push_u16_le(kind)
+    b.push_u32_le(count.to_u32())
+    b.push_u32_le(value.to_u32())
+}

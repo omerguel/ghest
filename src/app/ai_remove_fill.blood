@@ -1,0 +1,366 @@
+/// The fill of a generative remove, made to sit in the photo (ai_remove.blood). The model gives a fill that is right in
+/// its shapes, but its tone can be off against the photo around the hole and it has no grain: at 100 % the fill is a
+/// smooth disc that is lighter or darker than the photo. Here the tone step across the edge of the hole is measured and
+/// taken out, and the fine texture of the fill becomes the grain of the photo. All images are side x side display values
+/// (the sRGB curve of the linear photo), 3 floats per texel; a hole is 1 in the hole, else 0.
+namespace app
+
+/// Texels, the reach of the means on the two sides of the edge.
+priv const REMOVE_TONE_RADIUS: u64 = 4
+/// Cells per side of the grid that carries the tone step over the hole.
+priv const REMOVE_TONE_GRID: u64 = 64
+/// Texels, box radius (two passes) that splits texture from tone.
+priv const REMOVE_GRAIN_RADIUS: u64 = 2
+/// Texels, the side of a grain sample.
+priv const REMOVE_GRAIN_BLOCK: u64 = 32
+/// Grain samples in use.
+priv const REMOVE_GRAIN_SAMPLES: u64 = 8
+// Limits of a grain sample (grain_only). Grain of a raw file gives about 0.2, 0.05 and 0.07; cloth, gravel and leaves
+// give 0.7 or more, 0.25 or more, 0.15 or more.
+/// Change of the tone in the block (a plane taken out), as a part of the texture level.
+priv const REMOVE_GRAIN_FLAT: f64 = 0.5
+/// Part of the texture that has one direction (coherence of the gradients).
+priv const REMOVE_GRAIN_DIRECTION: f64 = 0.15
+/// Correlation of the texture with itself 3 texels away.
+priv const REMOVE_GRAIN_REPEAT: f64 = 0.13
+/// Part of the blocks around the hole that are grain samples, from which the area counts as smooth.
+priv const REMOVE_GRAIN_AREA: f32 = 0.5
+
+/// One line of n values of a box blur: they start at base, step apart. sums holds the prefix sums, so the time does not
+/// depend on the radius.
+priv fn blur_line(from: [f32], mut to: [f32], mut sums: [f64], base: u64, step: u64, n: u64, radius: u64) {
+    sums[0] = 0.0
+    for i in 0..n { sums[i + 1] = sums[i] + from[base + i * step].to_f64() }
+    let first = from[base].to_f64()
+    let last = from[base + (n - 1) * step].to_f64()
+    let norm = 1.0 / (2 * radius + 1).to_f64()
+    for i in 0..n {
+        let sum = sums[std.num.min(i + radius, n - 1) + 1] - sums[i.saturating_sub(radius)]
+        // The values past the ends are those of the ends.
+        if i < radius { sum += first * (radius - i).to_f64() }
+        if i + radius >= n { sum += last * (i + radius + 1 - n).to_f64() }
+        to[base + i * step] = (sum * norm).to_f32()
+    }
+}
+
+/// Two box blurs, rows then columns each (edges clamped): near to a Gaussian. The image has c channels.
+fn remove_blur(src: [f32], side: u64, c: u64, radius: u64) -> Vec<f32> {
+    let out = src.to_vec()
+    let rows: Vec<f32> = Vec.filled(src.len(), 0.0)
+    let sums: Vec<f64> = Vec.filled(side + 1, 0.0)
+    for _ in 0..2u64 {
+        for y in 0..side { for k in 0..c { blur_line(out, mut rows, mut sums, y * side * c + k, c, side, radius) } }
+        for x in 0..side { for k in 0..c { blur_line(rows, mut out, mut sums, x * c + k, side * c, side, radius) } }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum ToneCell { Unused, Edge, Hole }
+
+/// The tone step between the photo and the fill, on a grid over the crop.
+priv struct ToneGrid {
+    /// Cells per side.
+    n: u64
+    cells: Vec<ToneCell>
+    step: Vec<[f32; 3]>
+}
+
+/// Measures the step across the edge of the hole: the mean of the photo on the outer side against the mean of the fill
+/// on the inner side. The other cells get the mean step. None without an edge.
+priv fn ToneGrid.measure(disp: [f32], filled: [f32], hole: [f32], side: u64) -> Option<ToneGrid> {
+    // Weighted means: the sum of the values of one side, by the weight of that side.
+    let around: Vec<f32> = [1.0 - h for h in hole]
+    let photo: Vec<f32> = Vec.with_capacity(disp.len())
+    let fill: Vec<f32> = Vec.with_capacity(disp.len())
+    for i in 0..disp.len() {
+        photo.push(disp[i] * around[i / 3])
+        fill.push(filled[i] * hole[i / 3])
+    }
+    photo = remove_blur(photo, side, 3, REMOVE_TONE_RADIUS)
+    fill = remove_blur(fill, side, 3, REMOVE_TONE_RADIUS)
+    let photo_weight = remove_blur(around, side, 1, REMOVE_TONE_RADIUS)
+    let fill_weight = remove_blur(hole, side, 1, REMOVE_TONE_RADIUS)
+
+    let n = std.num.clamp(side / 8, 4, REMOVE_TONE_GRID)
+    let t = ToneGrid { n, cells: Vec.filled(n * n, .Unused), step: Vec.filled(n * n, [0.0; 3]) }
+    let count: Vec<f32> = Vec.filled(n * n, 0.0)
+    for y in 0..side {
+        for x in 0..side {
+            let i = y * side + x
+            let g = y * n / side * n + x * n / side
+            if hole[i] > 0.0 { t.cells[g] = .Hole }
+            // The edge: texels that have enough of the two sides in reach.
+            if photo_weight[i] <= 0.25 || fill_weight[i] <= 0.25 { continue }
+            for c in 0..3u64 { t.step[g][c] += photo[3 * i + c] / photo_weight[i] - fill[3 * i + c] / fill_weight[i] }
+            count[g] += 1.0
+        }
+    }
+    let mean: [f32; 3] = [0.0; 3]
+    let edges: f32 = 0.0
+    for g in 0..n * n {
+        if count[g] == 0.0 { continue }
+        t.cells[g] = .Edge
+        for c in 0..3u64 {
+            t.step[g][c] /= count[g]
+            mean[c] += t.step[g][c]
+        }
+        edges += 1.0
+    }
+    if edges == 0.0 { return .None }
+    for g in 0..n * n { if t.cells[g] != .Edge { for c in 0..3u64 { t.step[g][c] = mean[c] / edges } } }
+    .Some(move t)
+}
+
+/// Solves the cells of the hole: the harmonic function with the values of the edge cells.
+priv fn ToneGrid.solve(mut t: ToneGrid) {
+    let n = t.n.to_i64()
+    for _ in 0..300u64 {
+        for y in 0..n {
+            for x in 0..n {
+                let g = (y * n + x).to_u64()
+                if t.cells[g] != .Hole { continue }
+                let sum: [f32; 3] = [0.0; 3]
+                let near: f32 = 0.0
+                for (dx, dy) in [(0i64, -1i64), (0, 1), (-1, 0), (1, 0)] {
+                    if x + dx < 0 || x + dx >= n || y + dy < 0 || y + dy >= n { continue }
+                    let at = ((y + dy) * n + x + dx).to_u64()
+                    if t.cells[at] == .Unused { continue }
+                    for c in 0..3u64 { sum[c] += t.step[at][c] }
+                    near += 1.0
+                }
+                // Over-relaxation: fewer passes for the same result.
+                if near > 0.0 { for c in 0..3u64 { t.step[g][c] += 1.7 * (sum[c] / near - t.step[g][c]) } }
+            }
+        }
+    }
+}
+
+/// The two cells on the sides of a texel, and the part of the second one.
+priv fn ToneGrid.between(t: ToneGrid, texel: u64, side: u64) -> (u64, u64, f32) {
+    let at = (texel.to_f32() + 0.5) / (side.to_f32() / t.n.to_f32()) - 0.5
+    let i = at.floor().max(0.0).to_u64()
+    (i, std.num.min(i + 1, t.n - 1), (at - i.to_f32()).max(0.0))
+}
+
+/// Takes the tone step between the photo and the fill out of the fill. The model returns the photo unchanged outside the
+/// hole, so the step is measured across the edge, carried over the hole as a smooth field and added to the fill.
+fn remove_tone(disp: [f32], mut filled: [f32], hole: [f32], side: u64) {
+    let .Some(t) = ToneGrid.measure(disp, filled, hole, side) else { return }
+    t.solve()
+    // The field at each texel of the hole: bilinear between the cell centers.
+    for y in 0..side {
+        let (y0, y1, ty) = t.between(y, side)
+        for x in 0..side {
+            let i = y * side + x
+            if hole[i] <= 0.0 { continue }
+            let (x0, x1, tx) = t.between(x, side)
+            for c in 0..3u64 {
+                let top = t.step[y0 * t.n + x0][c] + (t.step[y0 * t.n + x1][c] - t.step[y0 * t.n + x0][c]) * tx
+                let bottom = t.step[y1 * t.n + x0][c] + (t.step[y1 * t.n + x1][c] - t.step[y1 * t.n + x0][c]) * tx
+                filled[3 * i + c] += top + (bottom - top) * ty
+            }
+        }
+    }
+}
+
+/// A block of the photo that has grain only.
+@derive(Copy)
+priv struct GrainSample {
+    /// Mean square of the texture.
+    energy: f32
+    luma: f32
+    /// Origin, texels.
+    x: u64
+    y: u64
+}
+
+/// True when a block has grain only, and no texture of the scene (low: the tone of the block, texture: the block minus
+/// its tone, REMOVE_GRAIN_BLOCK^2 values each). A block of cloth as a grain sample puts a pattern of turned cloth pieces
+/// into the fill. Grain does not change the tone of a block, has no direction, and does not repeat; a texture of the
+/// scene fails one of the three.
+priv fn grain_only(low: [f32], texture: [f32]) -> bool {
+    let b = REMOVE_GRAIN_BLOCK
+    let side = b.to_f64()
+    let n = side * side
+    // Sum of the squares of the centered coordinate over the block.
+    let spread = side * (side * side * side - side) / 12.0
+    let energy: f64 = 0.0
+    let sum: f64 = 0.0
+    let sum2: f64 = 0.0
+    let sum_x: f64 = 0.0
+    let sum_y: f64 = 0.0
+    for y in 0..b {
+        for x in 0..b {
+            let l = low[y * b + x].to_f64()
+            let t = texture[y * b + x].to_f64()
+            energy += t * t
+            sum += l
+            sum2 += l * l
+            sum_x += l * (x.to_f64() - (side - 1.0) / 2.0)
+            sum_y += l * (y.to_f64() - (side - 1.0) / 2.0)
+        }
+    }
+    energy /= n
+    if energy <= 1.0e-12 { return false }
+    // The tone without its best plane: a slow change of the light stays out.
+    let rest = (sum2 - sum * sum / n - sum_x * sum_x / spread - sum_y * sum_y / spread).max(0.0) / n
+    if rest > REMOVE_GRAIN_FLAT * REMOVE_GRAIN_FLAT * energy { return false }
+
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    for y in 1..b - 1 {
+        for x in 1..b - 1 {
+            let gx = (texture[y * b + x + 1] - texture[y * b + x - 1]).to_f64()
+            let gy = (texture[(y + 1) * b + x] - texture[(y - 1) * b + x]).to_f64()
+            xx += gx * gx
+            yy += gy * gy
+            xy += gx * gy
+        }
+    }
+    if ((xx - yy) * (xx - yy) + 4.0 * xy * xy).sqrt() > REMOVE_GRAIN_DIRECTION * (xx + yy) { return false }
+
+    // The mean product of the texture with itself, moved by 3 texels along the rows, the columns and the diagonals.
+    let lag: u64 = 3
+    for (dx, dy) in [(lag, 0u64), (0, lag), (lag, lag)] {
+        let along: f64 = 0.0
+        let across: f64 = 0.0
+        for y in 0..b - dy {
+            for x in 0..b - dx {
+                along += texture[y * b + x].to_f64() * texture[(y + dy) * b + x + dx].to_f64()
+                across += texture[y * b + x + dx].to_f64() * texture[(y + dy) * b + x].to_f64()
+            }
+        }
+        if along.abs().max(across.abs()) / ((b - dx) * (b - dy)).to_f64() > REMOVE_GRAIN_REPEAT * energy { return false }
+    }
+    true
+}
+
+/// The blocks around the hole that have grain only, and the number of all blocks that the remove does not touch and that
+/// are not clipped. low: the photo without its texture.
+priv fn grain_samples(disp: [f32], low: [f32], soft: [f32], side: u64) -> (Vec<GrainSample>, u64) {
+    let b = REMOVE_GRAIN_BLOCK
+    let values = (b * b * 3).to_f32()
+    let samples: Vec<GrainSample> = []
+    let blocks: u64 = 0
+    for by in 0..side / b {
+        for bx in 0..side / b {
+            let s = GrainSample { energy: 0.0, luma: 0.0, x: bx * b, y: by * b }
+            let block_low: Vec<f32> = Vec.with_capacity(b * b)
+            let block_texture: Vec<f32> = Vec.with_capacity(b * b)
+            let touched = false
+            for y in s.y..s.y + b {
+                for x in s.x..s.x + b {
+                    let i = y * side + x
+                    touched = touched || soft[i] > 0.0
+                    for c in 3 * i..3 * i + 3 {
+                        let d = disp[c] - low[c]
+                        s.energy += d * d
+                        s.luma += low[c]
+                    }
+                    let l = (low[3 * i] + low[3 * i + 1] + low[3 * i + 2]) / 3.0
+                    block_low.push(l)
+                    block_texture.push((disp[3 * i] + disp[3 * i + 1] + disp[3 * i + 2]) / 3.0 - l)
+                }
+            }
+            s.energy /= values
+            s.luma /= values
+            if touched || s.luma < 0.02 || s.luma > 0.98 { continue }
+            blocks += 1
+            if grain_only(block_low, block_texture) { samples.push(s) }
+        }
+    }
+    (samples, blocks)
+}
+
+/// The grain that fits a fill.
+priv struct FillGrain {
+    samples: Vec<GrainSample>
+    /// Mean energy of the samples.
+    energy: f32
+    /// The part of the texture of the fill that stays.
+    keep: f32
+    /// The new grain that brings the total to the grain level.
+    gain: f32
+}
+
+/// The grain samples nearest to the fill in tone. None when the photo gives no sample: around the hole all is texture of
+/// the scene (cloth, leaves, gravel).
+priv fn FillGrain.choose(disp: [f32], low_photo: [f32], filled: [f32], low_fill: [f32], hole: [f32], soft: [f32], side: u64) -> Option<FillGrain> {
+    let (samples, blocks) = grain_samples(disp, low_photo, soft, side)
+    if samples.len() < REMOVE_GRAIN_SAMPLES { return .None }
+    let area = samples.len().to_f32() / blocks.to_f32()
+    // The level of the grain: that of the smoothest fifth of the blocks. The others have texture of the scene in them.
+    samples.sort_by { a, b => a.energy.cmp(b.energy) }
+    let floor = samples[samples.len() / 5].energy
+
+    let fill_luma: f32 = 0.0
+    let fill_energy: f32 = 0.0
+    let values: f32 = 0.0
+    for i in 0..filled.len() {
+        if hole[i / 3] <= 0.0 { continue }
+        let d = filled[i] - low_fill[i]
+        fill_energy += d * d
+        fill_luma += low_fill[i]
+        values += 1.0
+    }
+    if floor <= 1.0e-10 || values == 0.0 { return .None }
+    fill_energy /= values
+    fill_luma /= values
+    // Of the smooth blocks, those nearest to the fill in tone: grain changes with the level.
+    samples = [s for s in samples if s.energy <= 2.0 * floor]
+    samples.sort_by { a, b => (a.luma - fill_luma).abs().cmp((b.luma - fill_luma).abs()) }
+    samples.truncate(REMOVE_GRAIN_SAMPLES)
+    let energy: f32 = 0.0
+    for s in samples { energy += s.energy }
+    energy /= samples.len().to_f32()
+    if energy <= 1.0e-10 { return .None }
+
+    // In a smooth area no texture of the fill stays up to 1.5 times the grain level (the model made a pattern of its own,
+    // not grain), and all from 4 times. Where most of the photo around the hole is texture of the scene, the fill
+    // continues that texture: all of it stays.
+    let ratio = fill_energy / energy
+    let keep = ((ratio - 1.5) / 2.5).clamp(0.0, 1.0).max(((REMOVE_GRAIN_AREA - area) / (REMOVE_GRAIN_AREA / 2.0)).clamp(0.0, 1.0))
+    .Some(FillGrain { samples: move samples, energy, keep, gain: (1.0 - keep * keep * ratio).max(0.0).sqrt() })
+}
+
+/// The values of the grain, 0 where the photo stays: the samples in tiles with random flips.
+priv fn FillGrain.noise(g: FillGrain, disp: [f32], low_photo: [f32], soft: [f32], side: u64, key: u64) -> Vec<f32> {
+    let b = REMOVE_GRAIN_BLOCK
+    let noise: Vec<f32> = Vec.filled(disp.len(), 0.0)
+    for y in 0..side {
+        for x in 0..side {
+            let i = y * side + x
+            if soft[i] <= 0.0 { continue }
+            // One sample per tile, flipped and turned by the hash of the tile.
+            let h = tile_hash(x / b, y / b, key)
+            let s = g.samples[(h >> 8) % g.samples.len()]
+            let sx = if h & 1 != 0 { b - 1 - x % b } else { x % b }
+            let sy = if h & 2 != 0 { b - 1 - y % b } else { y % b }
+            let from = if h & 4 != 0 { (s.y + sx) * side + s.x + sy } else { (s.y + sy) * side + s.x + sx }
+            let scale = g.gain * (g.energy / s.energy.max(1.0e-12)).sqrt().clamp(0.7, 1.4)
+            for c in 0..3u64 { noise[3 * i + c] = (disp[3 * from + c] - low_photo[3 * from + c]) * scale }
+        }
+    }
+    noise
+}
+
+/// Gives the fill the fine texture of the photo (soft: the blend weight of the fill, 0 where the photo stays): takes the
+/// texture of the model out of filled and returns the grain to put on it. The grain of a photo is in all of its parts;
+/// the fill of the model has none, or a regular pattern in its place. A fill with much texture of its own (a pattern that
+/// the model continued) keeps it. None: the fill gets no grain.
+fn remove_grain(disp: [f32], mut filled: [f32], hole: [f32], soft: [f32], side: u64, key: u64) -> Option<Vec<f32>> {
+    let low_photo = remove_blur(disp, side, 3, REMOVE_GRAIN_RADIUS)
+    let low_fill = remove_blur(filled, side, 3, REMOVE_GRAIN_RADIUS)
+    let g = FillGrain.choose(disp, low_photo, filled, low_fill, hole, soft, side)?
+    for i in 0..filled.len() { filled[i] = low_fill[i] + g.keep * (filled[i] - low_fill[i]) }
+    if g.gain <= 0.0 { return .None }
+    .Some(g.noise(disp, low_photo, soft, side, key))
+}
+
+priv fn tile_hash(x: u64, y: u64, key: u64) -> u64 {
+    let h = x.wrapping_mul(0x9E3779B97F4A7C15) ^ y.wrapping_mul(0xC2B2AE3D27D4EB4F) ^ key
+    h = (h ^ (h >> 29)).wrapping_mul(0xBF58476D1CE4E5B9)
+    h ^ (h >> 32)
+}

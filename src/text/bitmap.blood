@@ -1,0 +1,42 @@
+/// Characters as 8-bit coverage, for text in pixels on the CPU (exports). Each character stands
+/// by itself: no shaping and no kerning.
+namespace text
+
+/// One face of a font file. End it with close.
+pub struct BitmapFont {
+    priv face: u64
+    /// Font units, y up.
+    pub ascent: i32
+    pub descent: i32
+}
+
+/// Coverage 0..255, the top row first. x and y go from the pen to the top left pixel.
+pub struct CharBitmap { pub width: u64, pub height: u64, pub x: i64, pub y: i64, pub coverage: Vec<u8> }
+
+/// .None when the file is missing or is no font.
+pub fn BitmapFont.open(path: str, index: i32) -> Option<BitmapFont> needs { Native } {
+    let m = Metrics {}
+    let face = Native.face_open(path, index, mut m)
+    if face == 0 { return .None }
+    .Some(BitmapFont { face, ascent: m.ascent, descent: m.descent })
+}
+
+pub fn BitmapFont.close(move f: BitmapFont) needs { Native } { Native.face_close(f.face) }
+
+/// Pixels per font unit when the font is height pixels high, from the ascent to the descent.
+pub fn BitmapFont.scale(f: BitmapFont, height: f32) -> f32 { height / (f.ascent - f.descent).to_f32() }
+
+/// How far the pen moves after c, in font units.
+pub fn BitmapFont.advance(f: BitmapFont, c: std.text.Char) -> i32 needs { Native } { Native.char_advance(f.face, c.to_i32()) }
+
+/// .None for a character without pixels.
+pub fn BitmapFont.bitmap(f: BitmapFont, scale: f32, c: std.text.Char) -> Option<CharBitmap> needs { Native } {
+    let b = NativeBox {}
+    let bitmap = Native.char_bitmap(f.face, scale, c.to_i32(), mut b)
+    if bitmap == 0 { return .None }
+    let width = b.width.to_u64()
+    let height = b.height.to_u64()
+    let coverage: Vec<u8> = Vec.zeroed_u8(width * height)
+    Native.take_bitmap(bitmap, mut coverage)
+    .Some(CharBitmap { width, height, x: b.x.to_i64(), y: b.y.to_i64(), coverage: move coverage })
+}

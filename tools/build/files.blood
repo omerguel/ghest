@@ -1,0 +1,119 @@
+namespace build
+
+/// Whether an output must be made again: it is not there, or an input is newer.
+/// Times in nanoseconds, `.None` is a file that is not there.
+priv fn is_stale(out: Option<i64>, inputs: [Option<i64>]) -> bool {
+    let .Some(made) = out else { return true }
+    for t in inputs {
+        let .Some(changed) = t else { return true }
+        if changed > made { return true }
+    }
+    false
+}
+
+/// The time of the last change of a file.
+priv fn mtime(path: str) -> Option<i64> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?.modified.ns) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The directory of a file, `.` for a bare name.
+priv fn parent(path: str) -> str {
+    let dir = std.path.parent_view_in(std.path.host_flavor(), path) ?? ""
+    if dir == "" { "." } else { dir.to_owned() }
+}
+
+priv fn file_name(path: str) -> str { (std.path.file_name_view_in(std.path.host_flavor(), path) ?? path).to_owned() }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The entries of a directory without the files of Finder.
+priv fn entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.sys.Fs.list(dir)?
+    all.retain { e => e.name != ".DS_Store" }
+    all
+}
+
+/// Makes `to` equal to `from`: copies new and changed files, removes what `from` does not
+/// have. Entries of `to` with a name in `keep` stay. Returns the number of changes.
+/// A copy gets the time of its source, so the next call sees that nothing changed.
+priv fn sync(from: str, to: str, keep: [str]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changes: u64 = 0
+    std.sys.Fs.make_dir_all(to)?
+    let names: Set<str> = Set.new()
+    for e in entries(from)? {
+        let a = std.path.join(from, e.name)
+        let b = std.path.join(to, e.name)
+        names.insert(e.name.clone())
+        if e.kind is .Dir {
+            changes += sync(a, b, [])?
+        } else if sync_file(a, b)? {
+            changes += 1
+        }
+    }
+    for e in entries(to)? {
+        if !names.contains(e.name) && !contains(keep, e.name) {
+            std.sys.Fs.remove_tree(std.path.join(to, e.name))?
+            changes += 1
+        }
+    }
+    changes
+}
+
+/// Copies one file if its size or time is not the same. Tells if it did.
+priv fn sync_file(from: str, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(from)?
+    let a = std.sys.Fs.stat(real)?
+    let same = try {
+        let b = std.sys.Fs.stat(to)?
+        b.kind is .File && a.len == b.len && a.modified.ns == b.modified.ns
+    } catch { std.sys.IoError { .. } => false }
+    if same { return false }
+    std.sys.Fs.make_dir_all(parent(to))?
+    if exists(to) { std.sys.Fs.remove_tree(to)? }
+    std.sys.Fs.copy_file(real, to)?
+    std.sys.Fs.set_times(to, .Omit, .At(a.modified))?
+    true
+}
+
+/// Writes text to a file if the file has other text. Tells if it did.
+priv fn write_changed(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if read_or_empty(path) == text && exists(path) { return false }
+    std.sys.Fs.make_dir_all(parent(path))?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    true
+}
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+/// Bytes of all files below dir.
+priv fn size_of_tree(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sum: u64 = 0
+    for e in entries(dir)? {
+        let path = std.path.join(dir, e.name)
+        sum += if e.kind is .Dir { size_of_tree(path)? } else { std.sys.Fs.stat(path)?.len }
+    }
+    sum
+}
+
+/// `205M` or `1.4G`.
+priv fn size_text(bytes: u64) -> str {
+    let mb = bytes / 1_000_000
+    if mb < 1000 { "${mb}M" } else { "${mb / 1000}.${mb % 1000 / 100}G" }
+}
+
+/// Whether a file name matches a pattern with at most one `*`.
+priv fn matches(pattern: str, name: str) -> bool {
+    let at = pattern.find("*") catch { NotFound { .. } => return pattern == name }
+    let head = pattern[..at]
+    let tail = pattern[at + 1..]
+    name.len() >= head.len() + tail.len() && name.starts_with(head) && name.ends_with(tail)
+}
+
+priv fn contains(list: [str], x: str) -> bool {
+    for y in list { if x == y { return true } }
+    false
+}

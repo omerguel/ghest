@@ -1,0 +1,155 @@
+/// Brush strokes of each photo (core.BrushStore). The store stays in memory after its first use
+/// and is saved with the edit sidecar (key "brush"; the brush_rev of the edit is in the masks).
+/// Presets leave strokes out.
+namespace catalog
+
+/// Strokes of a photo, .None before brush_ensure.
+pub fn Catalog.brush(c: Catalog, id: PhotoId) -> Option<view core.BrushStore> { c.brushes.get_view(id) }
+
+/// Index of the strokes of a photo in brushes, read from its sidecar on first use.
+pub fn Catalog.brush_ensure(mut c: Catalog, id: PhotoId) -> u64 needs { std.sys.Fs } {
+    if c.brushes.index_of_opt(id) is .Some(i) { return i }
+    let s = core.BrushStore {}
+    if (try std.sys.Fs.read(c.edit_sidecar_path(id))) is .Ok(data) && parse_json5(data) is .Some(root) {
+        if root.get_view("brush") is .Some(b) { brush_read(b, mut s) }
+    }
+    c.brushes.put(id, move s)
+}
+
+/// Encodes the new tiles of a photo for its sidecar. A tile never changes, so each one is
+/// compressed one time and not on every save. Call it before brush_write.
+priv fn brush_encode_tiles(mut c: Catalog, id: PhotoId) {
+    let i = c.brushes.index_of_opt(id) ?? return
+    c.brushes.with_value_mut(i) { mut s => for t in mut s.tiles { if t.encoded.is_empty() { t.encoded = tile_text(t.data) } } }
+}
+
+/// base64(zlib(data))
+priv fn tile_text(data: [u8]) -> str { std.enc.base64_str(std.compress.deflate.deflate_zlib_level(data, 6), .Standard) }
+
+/// {"next": n, "strokes": [[id, comp, size, feather, flow, density, erase, first, count, auto,
+/// ref l, ref a, ref b], ...], "points": [x, y, ...], "tiles": [[uid, w, h, "base64(zlib R8)"], ...]}
+/// The last four stroke values come with auto masks only; older sidecars have 9.
+/// used_by: only the tiles of this edit, .None = all (undo needs the deleted ones).
+priv fn brush_write(mut b: str, s: core.BrushStore, used_by: Option<view core.EditParams>) {
+    b.push("{\"next\": ${s.next}, \"strokes\": [")
+    for i in 0..s.strokes.len() {
+        let st = s.strokes[i]
+        if i > 0 { b.push(", ") }
+        b.push("[${st.id}, ${st.comp}")
+        for v in [st.size, st.feather, st.flow, st.density] {
+            b.push(", ")
+            write_num(mut b, v)
+        }
+        b.push(if st.erase { ", 1, " } else { ", 0, " })
+        b.push("${st.first}, ${st.count}")
+        b.push(if st.auto { ", 1" } else { ", 0" })
+        for v in st.reference {
+            b.push(", ")
+            write_num(mut b, v)
+        }
+        b.push("]")
+    }
+    b.push("], \"points\": [")
+    for i in 0..s.points.len() {
+        if i > 0 { b.push(", ") }
+        write_num(mut b, s.points[i][0])
+        b.push(", ")
+        write_num(mut b, s.points[i][1])
+    }
+    if s.tiles.is_empty() {
+        b.push("]}")
+        return
+    }
+    b.push("], \"tiles\": [")
+    let first = true
+    for t in s.tiles {
+        if used_by is .Some(p) && !brush_in_use(p, t.uid) { continue }
+        if !first { b.push(", ") }
+        first = false
+        b.push("[${t.uid}, ${t.w}, ${t.h}, \"")
+        b.push(if t.encoded.is_empty() { tile_text(t.data) } else { t.encoded })
+        b.push("\"]")
+    }
+    b.push("]}")
+}
+
+priv fn brush_in_use(params: core.EditParams, uid: u32) -> bool {
+    for g in 0..params.mask_count {
+        for k in 0..params.mask_groups[g].count {
+            if params.mask_groups[g].masks[k].kind is .Brush && params.mask_groups[g].masks[k].uid == uid { return true }
+        }
+    }
+    false
+}
+
+priv fn brush_read(obj: std.json.Value, mut s: core.BrushStore) {
+    s.next = get_num(obj, "next", 0.0).to_u32()
+    for item in get_list(obj, "strokes") ?? [] {
+        let vals = as_list(item) ?? continue
+        if vals.len() != 9 && vals.len() != 13 { continue }
+        let v: [f32; 13] = [0.0; 13]
+        for i in 0..vals.len() { v[i] = num(vals[i]) ?? 0.0 }
+        s.strokes.push(core.BrushStroke {
+            id: v[0].to_u32(), comp: v[1].to_u32(), size: v[2], feather: v[3], flow: v[4], density: v[5], erase: v[6] != 0.0
+            first: v[7].to_u32(), count: v[8].to_u32(), auto: v[9] != 0.0, reference: [v[10], v[11], v[12]]
+        })
+    }
+    let points = get_list(obj, "points") ?? []
+    for i in 0..points.len() / 2 { s.points.push([num(points[2 * i]) ?? 0.0, num(points[2 * i + 1]) ?? 0.0]) }
+    // Strokes of a damaged file must not name points that are not there.
+    s.strokes.retain { st => st.first.to_u64() + st.count.to_u64() <= s.points.len() }
+    for item in get_list(obj, "tiles") ?? [] {
+        let vals = as_list(item) ?? continue
+        if vals.len() != 4 { continue }
+        let uid = num(vals[0]) ?? 0.0
+        let (w, h) = ((num(vals[1]) ?? 0.0).to_i64(), (num(vals[2]) ?? 0.0).to_i64())
+        if vals[3] is .Str { value: text } && w > 0 && h > 0 && w <= 1024 && h <= 1024 && uid > 0.0 && uid < 4294967296.0 {
+            let data = tile_data(text, (w * h).to_u64()) ?? continue
+            // The text stays: the next save writes the same bytes.
+            if s.set_tile(uid.to_u32(), w.to_u64(), h.to_u64(), data) { s.tiles[s.tiles.len() - 1].encoded = text.clone() }
+        }
+    }
+}
+
+/// The n texels of a tile text.
+priv fn tile_data(text: str, n: u64) -> Option<Vec<u8>> {
+    let .Ok(z) = try std.enc.base64_decode_vec(text, .Standard) else { return .None }
+    let .Ok(data) = try std.compress.deflate.inflate_zlib(z, std.compress.deflate.Options { max_out: n }) else { return .None }
+    if data.len() == n { .Some(move data) } else { .None }
+}
+
+/// The strokes in use at rev and their points, for a settings clipboard.
+priv fn brush_clip_copy(s: core.BrushStore, rev: u32) -> (Vec<core.BrushStroke>, Vec<[f32; 2]>) {
+    let n = s.in_use(rev)
+    if n == 0 { return ([], []) }
+    let last = s.strokes[n - 1]
+    (s.strokes.slice(0, n), s.points.slice(0, last.first.to_u64() + last.count.to_u64()))
+}
+
+/// Gives the mask components of src new uids (they must not share the uids of the photo's own
+/// components) and adds the copied strokes to the store of id. Strokes of components that are
+/// not in src are left out.
+pub fn Catalog.brush_paste_masks(
+    mut c: Catalog, id: PhotoId, mut params: core.EditParams, mut src: core.EditParams, strokes: [core.BrushStroke], points: [[f32; 2]]
+    tiles: [core.BrushTile],
+) needs { std.sys.Fs } {
+    let i = c.brush_ensure(id)
+    let rev = params.brush_rev
+    c.brushes.with_value_mut(i) { mut s =>
+        s.truncate(rev)
+        let uids: Map<u32, u32> = Map.new()
+        for g in 0..src.mask_count {
+            for k in 0..src.mask_groups[g].count {
+                let uid = s.new_id()
+                uids.insert(src.mask_groups[g].masks[k].uid, uid)
+                src.mask_groups[g].masks[k].uid = uid
+            }
+        }
+        for t in tiles { if uids.lookup(t.uid) is .Some(uid) { let _ = s.set_tile(uid, t.w, t.h, t.data) } }
+        for st in strokes {
+            let comp = uids.lookup(st.comp) ?? continue
+            rev = s.add(core.BrushStroke { comp, ..st }, points[st.first.to_u64()..st.first.to_u64() + st.count.to_u64()])
+        }
+    }
+    params.brush_rev = rev
+}

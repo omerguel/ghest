@@ -1,0 +1,1125 @@
+/// The develop sources of the photo on screen and of its filmstrip neighbors.
+///
+/// Decodes read the screen-size preview file first (decode.write_preview) and upload on the aux
+/// queue; ready sources stay in a list within a GPU budget, so a step to a neighbor shows it
+/// sharp in the same frame. Full resolution loads only for the current photo, after it settles
+/// or when zoom needs it.
+namespace app
+
+/// The two sources of a photo. Full holds all that Preview holds, and more pixels.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum SrcKind { Preview, Full }
+
+pub fn SrcKind.label(k: SrcKind) -> str { if k == .Full { "Full" } else { "Preview" } }
+
+/// The preview file or the full resolution file of a photo.
+@derive(Copy, Eq)
+priv enum DiskState {
+    No, Yes, Writing
+    /// The photo cannot be cached (linear raw, HDR), needs no file or failed.
+    Never
+}
+
+/// A source on the GPU.
+@derive(Copy)
+pub struct SrcSlot {
+    pub src: develop.SourceId = develop.SourceId {}
+    /// Upload on the aux queue that runs: the viewer waits for it.
+    pub cmd: mtl.CommandBuffer = mtl.CommandBuffer.none()
+    /// Upload in a frame that runs: work on the aux queue waits for it.
+    priv ready_cmd: mtl.CommandBuffer = mtl.CommandBuffer.none()
+    pub raw: bool = false
+    pub has_analysis: bool = false
+    pub orientation: core.Orientation = core.Orientation.Normal
+    pub as_shot_temp: f32 = 0.0
+    pub size: [u64; 2] = [0; 2]
+    priv bytes: u64 = 0
+}
+
+/// The decode of a source.
+@derive(Copy)
+struct SrcLoad {
+    job: decode.JobId = NO_DECODE
+    prio: i64 = 0
+    /// The job gives the analysis that film reads.
+    analysis: bool = false
+    failed: bool = false
+    failed_at: i64 = 0
+    /// Failed because the file is gone.
+    missing: bool = false
+    /// The colors of the auto brush are on their way.
+    brush_wait: bool = false
+}
+
+pub struct SrcEntry {
+    pub photo: catalog.PhotoId
+    pub preview: SrcSlot = SrcSlot {}
+    pub full: SrcSlot = SrcSlot {}
+    priv loads: [SrcLoad; 2] = [SrcLoad {}; 2]
+    /// Size of the file from its metadata, 0 = unknown.
+    priv full_size: [u64; 2] = [0; 2]
+    /// Without pixels until the worker has made it.
+    pub sample: Sample = Sample {}
+    /// The Preview sample is on its way.
+    priv sampling: bool = false
+    /// Frame of the last use.
+    priv used: u64 = 0
+    /// A GPU raw Full that waits for the analysis of the Preview.
+    priv pending_raw: Option<decode.Decoded> = .None
+}
+
+/// A photo that the user may open next, and since when.
+@derive(Copy)
+struct NextPhoto { id: catalog.PhotoId = catalog.NO_PHOTO, since: f64 = 0.0 }
+
+pub struct Sources {
+    priv list: Vec<SrcEntry> = []
+    priv jobs: Map<decode.JobId, catalog.PhotoId> = Map.new()
+    /// GPU bytes of ready sources.
+    priv budget: u64 = 0
+    priv current: catalog.PhotoId = catalog.NO_PHOTO
+    /// Direction of the last step, 0 = unknown.
+    priv dir: i64 = 0
+    /// Input time of the last change of the current photo.
+    priv changed_at: f64 = 0.0
+    /// The last change came soon after the one before.
+    priv quick: bool = false
+    /// Two quick changes in a row: a held key.
+    priv rapid: bool = false
+    /// Zoom or crop needs full resolution now.
+    priv full_wanted: bool = false
+    /// The photo under the mouse, set by the views in each frame.
+    pub hover: catalog.PhotoId = catalog.NO_PHOTO
+    /// See sources_next.
+    priv next: [NextPhoto; 2] = [NextPhoto {}; 2]
+    /// Preview files, checked once.
+    priv disk: Map<catalog.PhotoId, DiskState> = Map.new()
+    /// Photos with a preview file from a quick decode (Decoded.draft) or in the size of another
+    /// window. The background makes a better one.
+    priv drafts: Set<catalog.PhotoId> = Set.new()
+    /// Photos whose best preview file was made in this session.
+    priv best: Set<catalog.PhotoId> = Set.new()
+    /// Full resolution files, checked once.
+    priv disk_full: Map<catalog.PhotoId, DiskState> = Map.new()
+    /// Bytes of the preview and the full resolution files, and the limit of the second. 0 until
+    /// PruneCaches is done.
+    priv preview_bytes: u64 = 0
+    priv full_bytes: u64 = 0
+    priv full_budget: u64 = 0
+    /// Photos of the catalog that the background has looked at, see fill_next.
+    priv filled: u64 = 0
+    /// Cache file that the background makes.
+    priv warm_kind: SrcKind = SrcKind.Preview
+    priv warm_job: decode.JobId = NO_DECODE
+    priv warm_photo: catalog.PhotoId = catalog.NO_PHOTO
+    /// The film analysis of the current photo, made before Film turns on (analyse_current).
+    priv analysis_job: decode.JobId = NO_DECODE
+    /// The library of the AI models loads after the first photo.
+    priv ai_started: bool = false
+    /// Photos with an analysis on the disk or in memory from this session.
+    priv analysed: Set<catalog.PhotoId> = Set.new()
+    /// A GPU raw upload failed: use the CPU full decode.
+    priv gpu_raw_off: bool = false
+    /// The sources that the view does not need are free (sources_rest).
+    priv rested: bool = false
+}
+
+pub const NO_DECODE: decode.JobId = decode.JobId {}
+
+@inline
+pub fn is_no_decode(id: decode.JobId) -> bool { id.n == 0 }
+
+priv const PRIO_CURRENT: i64 = 100
+/// Minus the rank in the window.
+priv const PRIO_NEIGHBOR: i64 = 80
+/// The settled photo comes before its neighbors.
+priv const PRIO_FULL: i64 = decode.URGENT_PRIORITY
+priv const PRIO_FULL_NOW: i64 = 95
+priv const PRIO_NEXT: i64 = 60
+/// Seconds under the mouse until a photo loads.
+priv const NEXT_DELAY: f64 = 0.05
+priv const PRIO_WARM: i64 = 4
+/// Seconds on a photo without Film until its film analysis starts.
+priv const ANALYSIS_DELAY: f64 = 0.6
+/// Survey and compare photos, minus the rank in the group.
+priv const PRIO_GROUP: i64 = 85
+/// Seconds on a photo before its full resolution decode.
+priv const FULL_SETTLE: f64 = 0.3
+/// Changes closer than this come from a held key.
+priv const RAPID_STEP: f64 = 0.2
+/// While keys repeat, photos without a preview file wait this long.
+priv const MOVING: f64 = 0.12
+priv const MAX_ENTRIES: u64 = 40
+/// After this long on a photo, the cache files of the photos within WARM_RANGE in the filmstrip
+/// are written, nearest first, one at a time, so a step shows them sharp. Then those of all other
+/// photos, while there is room.
+priv const WARM_DELAY: f64 = 1.5
+priv const WARM_RANGE: u64 = 20
+/// Photos of the catalog to look at in one frame.
+priv const FILL_STEP: u64 = 64
+/// A usual preview file.
+priv const PREVIEW_BYTES: u64 = 8 << 20
+/// After this long on one photo (or in Library) the view keeps only what it needs: the photo and
+/// the previews of its neighbors. A step back to a photo of before loads it again from its
+/// preview file.
+priv const SOURCES_REST: f64 = 20.0
+
+pub fn App.sources_init(mut a: App) needs { AppSys } {
+    // A sixteenth of the memory, at most 2 GB.
+    a.srcs.budget = std.num.clamp(platform.system_memory() / 16, 512 << 20, 2 << 30)
+    a.prune_caches()
+}
+
+pub fn App.prune_caches(a: App) needs { AppSys } {
+    Io.submit(.PruneCaches { previews: a.cat.dirs.previews.clone(), thumbs: a.cat.dirs.thumbs.clone(), full: a.cat.dirs.full.clone() })
+}
+
+pub fn App.sources_on_caches(mut a: App, previews: u64, full: u64, full_budget: u64) {
+    a.srcs.preview_bytes = previews
+    a.srcs.full_bytes = full
+    a.srcs.full_budget = full_budget
+}
+
+pub fn App.sources_destroy(mut a: App) needs { AppSys } {
+    for id in a.srcs.jobs.keys() { decode.Pool.cancel(id) }
+    if !is_no_decode(a.srcs.analysis_job) { decode.Pool.cancel(a.srcs.analysis_job) }
+    if !is_no_decode(a.srcs.warm_job) { decode.Pool.cancel(a.srcs.warm_job) }
+    while a.srcs.list.try_pop() is .Some(e) { a.source_entry_free(move e) }
+    a.srcs = Sources {}
+}
+
+/// Forgets all sources and what is known of the preview files. The viewer is closed.
+pub fn App.sources_reset(mut a: App) needs { AppSys } {
+    while a.srcs.list.try_pop() is .Some(e) { a.source_entry_free(move e) }
+    a.srcs.jobs.clear()
+    a.warm_cancel()
+    a.srcs.disk.clear()
+    a.srcs.disk_full.clear()
+    a.srcs.drafts.clear()
+    a.srcs.best.clear()
+    a.srcs.filled = 0
+    a.srcs.quick = false
+    a.srcs.rapid = false
+}
+
+/// Long edge of Preview decodes of a photo: its fit into the window without the bars, in device
+/// pixels. A view that shows more loads full resolution (viewer_draw).
+pub fn App.preview_edge(a: App, p: catalog.Photo) -> u64 {
+    let room = core.v2(a.ui.input.window_size.x, (a.ui.input.window_size.y - a.title_h() - PREVIEW_BARS).max(0.0)).scale(a.ui.input.dpi_scale)
+    preview_edge_in(room, if p.has_meta { [p.meta.full_width, p.meta.full_height] } else { [0; 2] }, p.has_meta && develop.swaps_axes(p.meta.orientation))
+}
+
+/// The bars above and below the photo, without the title row.
+priv const PREVIEW_BARS: f32 = 44.0
+
+/// size: of the file, 0 = not known.
+priv fn preview_edge_in(room: core.Vec2, size: [u64; 2], swap: bool) -> u64 {
+    let (w, h): (f32, f32) = if size[0] == 0 || size[1] == 0 { (3.0, 2.0) } else { (size[0].to_f32(), size[1].to_f32()) }
+    if swap { std.mem.swap(mut w, mut h) }
+    std.num.clamp((w.max(h) * (room.x / w).min(room.y / h)).max(0.0).to_u64(), 1600, 4096)
+}
+
+test "edge of previews" {
+    // The height of a wide window counts, not its width.
+    assert preview_edge_in(core.v2(3000.0, 1200.0), [6000, 4000], false) == 1800
+    assert preview_edge_in(core.v2(3000.0, 1200.0), [6000, 4000], true) == 1600
+    assert preview_edge_in(core.v2(3000.0, 1200.0), [9000, 3000], false) == 3000
+    assert preview_edge_in(core.v2(3000.0, 1200.0), [0, 0], false) == 1800
+    assert preview_edge_in(core.v2(6000.0, 4000.0), [6000, 4000], false) == 4096
+}
+
+priv fn Sources.find(s: Sources, id: catalog.PhotoId) -> Option<u64> { s.list.find_index({ e => e.photo == id }) }
+
+/// The photo is in use in this frame.
+pub fn Sources.touch(mut s: Sources, id: catalog.PhotoId, frame: u64) { if s.find(id) is .Some(i) { s.list[i].used = frame } }
+
+pub fn Sources.entry(s: Sources, id: catalog.PhotoId) -> Option<view SrcEntry> {
+    let .Some(i) = s.find(id) else { return .None }
+    .Some(s.list[i])
+}
+
+/// Index of the entry of a photo; makes one when there is none.
+priv fn Sources.entry_get(mut s: Sources, id: catalog.PhotoId) -> u64 {
+    if s.find(id) is .Some(i) { return i }
+    s.list.push(SrcEntry { photo: id })
+    s.list.len() - 1
+}
+
+pub fn SrcEntry.slot(e: SrcEntry, kind: SrcKind) -> SrcSlot { if kind == .Full { e.full } else { e.preview } }
+
+priv fn SrcEntry.set_slot(mut e: SrcEntry, kind: SrcKind, s: SrcSlot) { if kind == .Full { e.full = s } else { e.preview = s } }
+
+/// The Preview failed to load.
+pub fn SrcEntry.preview_failed(e: SrcEntry) -> bool { e.loads[0].failed }
+
+/// The source is there and its upload is done.
+pub fn SrcSlot.is_ready(s: SrcSlot) -> bool { !s.src.is_none() && s.cmd.is_none() }
+
+/// No upload of the source runs on any queue.
+priv fn SrcSlot.is_settled(s: SrcSlot) -> bool { s.is_ready() && s.ready_cmd.is_none() }
+
+priv fn App.slot_release(mut a: App, s: SrcSlot) needs { AppSys } {
+    if !s.src.is_none() { a.dev.release_source(s.src) }
+    if !s.cmd.is_none() { s.cmd.release() }
+    if !s.ready_cmd.is_none() { s.ready_cmd.release() }
+}
+
+/// Frees one source of entry i.
+priv fn App.slot_drop(mut a: App, i: u64, kind: SrcKind) needs { AppSys } {
+    let s = a.srcs.list[i].slot(kind)
+    a.srcs.list[i].set_slot(kind, SrcSlot {})
+    a.slot_release(s)
+}
+
+priv fn App.source_entry_free(mut a: App, move e: SrcEntry) needs { AppSys } {
+    for l in e.loads {
+        if !is_no_decode(l.job) {
+            decode.Pool.cancel(l.job)
+            let _ = a.srcs.jobs.remove(l.job)
+        }
+    }
+    a.slot_release(e.preview)
+    a.slot_release(e.full)
+}
+
+priv fn App.disk_state(mut a: App, id: catalog.PhotoId) -> DiskState needs { AppSys } {
+    if a.srcs.disk.lookup(id) is .Some(known) { return known }
+    let there = a.cat.photo(id) is .Some(p) && file_exists(a.cat.preview_path(p))
+    let st: DiskState = if there { .Yes } else { .No }
+    a.srcs.disk.insert(id, st)
+    st
+}
+
+/// The full resolution file of a photo. Only raw and JPEG photos can have one.
+priv fn App.full_state(mut a: App, id: catalog.PhotoId) -> DiskState needs { AppSys } {
+    if a.srcs.disk_full.lookup(id) is .Some(known) { return known }
+    let .Some(p) = a.cat.photo(id) else { return .Never }
+    let st: DiskState = if !p.kind.is_raw() && p.kind != .JPEG { .Never } else if (try std.sys.Fs.stat(a.cat.full_path(p))) is .Ok(f) { if f.len > 0 { .Yes } else { .Never } } else { .No }
+    a.srcs.disk_full.insert(id, st)
+    st
+}
+
+/// Full resolution file to make a preview from, "" = none.
+pub fn App.full_file(mut a: App, p: catalog.Photo) -> str needs { AppSys } { if a.full_state(p.id) == .Yes { a.cat.full_path(p) } else { "" } }
+
+/// The full resolution file to write for a decoded photo, "" = none.
+priv fn App.claim_full_write(mut a: App, id: catalog.PhotoId, r: decode.Decoded) -> str needs { AppSys } {
+    if !decode.full_cacheable(r) || a.srcs.full_budget == 0 { return "" }
+    // The file that was there is gone or old.
+    if a.full_state(id) == .Yes { a.srcs.disk_full.insert(id, .No) }
+    if a.full_state(id) != .No { return "" }
+    let .Some(p) = a.cat.photo(id) else { return "" }
+    let path = a.cat.full_path(p)
+    a.srcs.disk_full.insert(id, .Writing)
+    path
+}
+
+pub fn App.sources_on_full(mut a: App, id: catalog.PhotoId, bytes: u64, dropped: bool) needs { AppSys } {
+    a.srcs.disk_full.insert(id, if dropped { .No } else if bytes > 0 { .Yes } else { .Never })
+    a.srcs.full_bytes += bytes
+    // The files that were not used for the longest time go.
+    if a.srcs.full_bytes > a.srcs.full_budget {
+        a.prune_caches()
+        a.srcs.full_bytes = 0
+    }
+}
+
+pub fn App.has_preview_file(mut a: App, id: catalog.PhotoId) -> bool needs { AppSys } { a.disk_state(id) == .Yes }
+
+/// The preview file to write for a decoded photo, "" = none. The claim keeps thumbnails and
+/// viewer from writing it twice.
+pub fn App.claim_preview_write(mut a: App, id: catalog.PhotoId, r: decode.Decoded) -> str needs { AppSys } {
+    // The decode did not use the file that was there: it is gone, or too small for this window.
+    if a.disk_state(id) == .Yes { a.srcs.disk.insert(id, .No) }
+    if a.disk_state(id) != .No || !decode.preview_cacheable(r.image) { return "" }
+    let .Some(p) = a.cat.photo(id) else { return "" }
+    let path = a.cat.preview_path(p)
+    a.srcs.disk.insert(id, .Writing)
+    if r.draft { a.srcs.drafts.insert(id) }
+    path
+}
+
+/// A source that work on the aux queue can use, none when no upload is done.
+pub fn App.sources_ready_src(a: App, id: catalog.PhotoId, need_film: bool) -> develop.SourceId {
+    let .Some(e) = a.srcs.entry(id) else { return develop.SourceId {} }
+    for s in [e.full, e.preview] { if s.is_settled() && (!need_film || s.has_analysis) { return s.src } }
+    develop.SourceId {}
+}
+
+/// The upload of this source is done: work on the aux queue can use it.
+pub fn App.sources_settled(a: App, id: catalog.PhotoId, src: develop.SourceId) -> bool {
+    let .Some(e) = a.srcs.entry(id) else { return false }
+    for s in [e.full, e.preview] { if s.src == src { return s.is_settled() } }
+    false
+}
+
+/// A Preview or Full of the photo decodes or uploads now.
+pub fn App.sources_preview_inflight(a: App, id: catalog.PhotoId, need_film: bool) -> bool {
+    let .Some(e) = a.srcs.entry(id) else { return false }
+    for kind in SrcKind.values() {
+        let l = e.loads[kind.index()]
+        if !is_no_decode(l.job) && (!need_film || l.analysis) { return true }
+        let s = e.slot(kind)
+        if !s.src.is_none() && !s.is_settled() && (!need_film || s.has_analysis) { return true }
+    }
+    false
+}
+
+/// The sources want a Preview of the photo, and one with this analysis will do.
+pub fn App.sources_wants_preview(mut a: App, id: catalog.PhotoId, has_analysis: bool) -> bool needs { AppSys } {
+    let .Some(e) = a.srcs.entry(id) else { return false }
+    if !e.preview.src.is_none() || !e.full.src.is_none() { return false }
+    let there = a.cat.photo(id) is .Some(p) && !p.missing
+    there && (has_analysis || !a.thumb_has_film(id))
+}
+
+/// Takes a photo that was decoded in preview size (for a thumbnail) as the Preview. Gives it
+/// back when the sources do not want it.
+pub fn App.sources_adopt_preview(mut a: App, id: catalog.PhotoId, move r: decode.Decoded, has_analysis: bool) -> Option<decode.Decoded> needs { AppSys } {
+    if !a.sources_wants_preview(id, has_analysis) { return .Some(move r) }
+    let .Some(i) = a.srcs.find(id) else { return .Some(move r) }
+    a.source_cancel(i, .Preview)
+    a.srcs.list[i].loads[0].failed = false
+    a.source_upload(i, .Preview, move r, has_analysis)
+}
+
+/// The preview already holds every pixel of the file (small images).
+pub fn App.preview_complete(a: App, e: SrcEntry) -> bool {
+    let s = e.preview
+    let full = e.full_size
+    if s.src.is_none() || s.raw || full[0] == 0 { return false }
+    if a.cat.photo(e.photo) is .Some(p) && !p.kind.is_raw() { s.size == full || s.size == [full[1], full[0]] } else { false }
+}
+
+/// The full resolution comes soon and will not look the same as the preview at fit: the viewer
+/// waits a moment for it, so that the photo appears once.
+pub fn App.sources_wait_full(a: App, e: SrcEntry) -> bool {
+    if a.srcs.quick || a.srcs.disk_full.lookup(e.photo) != .Some(.Yes) || a.preview_complete(e) { return false }
+    if is_no_decode(e.loads[1].job) && e.pending_raw.is_none() && e.full.src.is_none() { return false }
+    let (p, f) = (e.preview.size, e.full_size)
+    let exact = a.viewer.zoom == 0.0 && !a.srcs.drafts.contains(e.photo) && (p == [f[0] / 2, f[1] / 2] || p == [f[0] / 4, f[1] / 4])
+    !exact
+}
+
+/// The photo in the viewer has no Preview or Full source yet.
+pub fn App.sources_viewer_pending(a: App) -> bool {
+    if !a.viewer_active() || a.viewer.photo.is_none() { return false }
+    let there = a.cat.photo(a.viewer.photo) is .Some(p) && !p.missing
+    if !there { return false }
+    let .Some(e) = a.srcs.entry(a.viewer.photo) else { return true }
+    e.preview.src.is_none() && e.full.src.is_none()
+}
+
+/// The viewer shows another photo (NO_PHOTO = none).
+pub fn App.sources_set_current(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    let now = a.ui.input.time
+    let before = a.srcs.current
+    if !before.is_none() && !id.is_none() && id != before {
+        a.srcs.dir = 0
+        if a.index_of.lookup(before) is .Some(from) && a.index_of.lookup(id) is .Some(to) {
+            let d = to.to_i64() - from.to_i64()
+            if d.abs() <= 2 { a.srcs.dir = if d > 0 { 1 } else { -1 } }
+        }
+        let quick = now - a.srcs.changed_at < RAPID_STEP
+        a.srcs.rapid = quick && a.srcs.quick
+        a.srcs.quick = quick
+    }
+    a.srcs.current = id
+    a.srcs.changed_at = now
+    a.srcs.rested = false
+    a.srcs.full_wanted = false
+    if id.is_none() { return }
+    // The background makes files of this photo: its own jobs do that now. Others run on, they
+    // only wait for a free thread.
+    if a.srcs.warm_photo == id { a.warm_cancel() }
+    let i = a.srcs.entry_get(id)
+    a.srcs.list[i].used = a.frame
+    // A failed photo that opens again after a short pause tries again.
+    let there = a.cat.photo(id) is .Some(p) && !p.missing
+    if there {
+        for k in 0..2u64 {
+            let l = a.srcs.list[i].loads[k]
+            if l.failed && !l.missing && ms_since(l.failed_at) >= 2000.0 { a.srcs.list[i].loads[k].failed = false }
+        }
+    }
+    a.sources_schedule()
+}
+
+pub fn App.sources_want_full(mut a: App) needs { AppSys } {
+    if a.srcs.current.is_none() || a.srcs.full_wanted { return }
+    a.srcs.full_wanted = true
+    a.sources_schedule()
+}
+
+/// The view shows the photo larger than its preview is.
+pub fn App.sources_view_needs_full(mut a: App) needs { AppSys } {
+    let left = if a.srcs.quick { a.srcs.changed_at + FULL_SETTLE - a.ui.input.time } else { 0.0 }
+    if left > 0.0 { a.wake_in(left) } else { a.sources_want_full() }
+}
+
+pub fn App.sources_forget(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    let .Some(i) = a.srcs.find(id) else { return }
+    if a.srcs.list.try_remove(i) is .Some(e) { a.source_entry_free(move e) }
+}
+
+/// Every source of the photo that is there or on its way has the film analysis (noise, film
+/// input, person matte).
+pub fn App.sources_has_analysis(a: App, id: catalog.PhotoId) -> bool {
+    let .Some(e) = a.srcs.entry(id) else { return true }
+    for kind in SrcKind.values() {
+        let l = e.loads[kind.index()]
+        if !is_no_decode(l.job) && !l.analysis { return false }
+        let s = e.slot(kind)
+        if !s.src.is_none() && !s.has_analysis { return false }
+    }
+    true
+}
+
+/// Loads the photo of the viewer again when Film turns on and its source has no analysis. The
+/// view stays as it is until then.
+pub fn App.sources_refresh_viewer(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    if a.viewer.photo != id { return }
+    let (zoom, pan) = (a.viewer.zoom, a.viewer.pan)
+    a.viewer_close()
+    a.sources_forget(id)
+    a.viewer_open(id)
+    a.viewer_hold(zoom, pan)
+}
+
+priv fn App.viewer_active(a: App) -> bool { a.module is .Develop || a.loupe }
+
+/// Neighbors in filmstrip order, nearest and ahead first.
+priv fn App.prefetch_window(a: App) -> Vec<catalog.PhotoId> {
+    let .Some(i) = a.index_of.lookup(a.srcs.current) else { return [] }
+    let d = a.srcs.dir
+    let offsets: [i64; 4] = if d != 0 { [d, -d, 2 * d, 3 * d] } else { [1, -1, 2, -2] }
+    let out: Vec<catalog.PhotoId> = []
+    for o in offsets {
+        let k = i.to_i64() + o
+        if k >= 0 && k < a.ids.len().to_i64() { out.push(a.ids[k.to_u64()]) }
+    }
+    out
+}
+
+/// The source cannot load now. A failed one tries again after THUMB_RETRY_S, or when its file
+/// is back.
+priv fn App.source_failed(mut a: App, i: u64, kind: SrcKind) -> bool needs { AppSys } {
+    let l = a.srcs.list[i].loads[kind.index()]
+    if !l.failed { return false }
+    let id = a.srcs.list[i].photo
+    if a.cat.photo(id) is .Some(p) && p.missing { return true }
+    let left = THUMB_RETRY_S - ms_since(l.failed_at) / 1000.0
+    if l.missing || left <= 0.0 {
+        a.srcs.list[i].loads[kind.index()].failed = false
+        a.srcs.list[i].loads[kind.index()].missing = false
+        return false
+    }
+    if id == a.srcs.current { a.wake_in(left) }
+    true
+}
+
+priv fn App.source_request(mut a: App, i: u64, kind: SrcKind, prio: i64) needs { AppSys } {
+    let id = a.srcs.list[i].photo
+    if a.cat.at(id).is_none() { return }
+    // Noise, film input and the person matte are only read when Film is on.
+    let analysis = a.thumb_has_film(id)
+    if kind == .Preview && a.thumb_promote_decode(id, prio, analysis) { return }
+    let .Some(p) = a.cat.photo(id) else { return }
+    let job = if kind == .Full {
+        let cache = if a.full_state(id) == .Never { "" } else { a.cat.full_path(p) }
+        decode.Pool.request(p.path, .Full, 0, prio, .{ cache, file_analysis: analysis, gpu_raw: a.dev.raw_gpu_available() && !a.srcs.gpu_raw_off })
+    } else {
+        decode.Pool.request(p.path, .Preview, a.preview_edge(p), prio, .{ cache: a.cat.preview_path(p), full: a.full_file(p), file_analysis: analysis })
+    }
+    let k = kind.index()
+    a.srcs.list[i].loads[k].job = job
+    a.srcs.list[i].loads[k].prio = prio
+    a.srcs.list[i].loads[k].analysis = analysis
+    a.srcs.jobs.insert(job, id)
+    a.timing_note(id, "${kind.label()} request p$prio")
+}
+
+priv fn App.source_cancel(mut a: App, i: u64, kind: SrcKind) needs { AppSys } {
+    let job = a.srcs.list[i].loads[kind.index()].job
+    if is_no_decode(job) { return }
+    decode.Pool.cancel(job)
+    let _ = a.srcs.jobs.remove(job)
+    a.srcs.list[i].loads[kind.index()].job = NO_DECODE
+}
+
+priv fn App.source_priority(mut a: App, i: u64, kind: SrcKind, prio: i64) needs { AppSys } {
+    let l = a.srcs.list[i].loads[kind.index()]
+    if is_no_decode(l.job) || l.prio == prio { return }
+    decode.Pool.set_priority(l.job, prio)
+    a.srcs.list[i].loads[kind.index()].prio = prio
+}
+
+/// No source of the entry is there or on its way.
+priv fn App.needs_preview(mut a: App, i: u64) -> bool needs { AppSys } {
+    let id = a.srcs.list[i].photo
+    let there = a.cat.photo(id) is .Some(p) && !p.missing
+    if !there || !a.srcs.list[i].preview.src.is_none() || !a.srcs.list[i].full.src.is_none() || a.srcs.list[i].is_decoding() { return false }
+    !a.source_failed(i, .Preview)
+}
+
+priv fn SrcEntry.is_decoding(e: SrcEntry) -> bool { !is_no_decode(e.loads[0].job) || !is_no_decode(e.loads[1].job) }
+
+/// A decode or an upload of the photo runs.
+priv fn SrcEntry.is_loading(e: SrcEntry) -> bool { e.is_decoding() || e.pending_raw.is_some() || !e.preview.cmd.is_none() || !e.full.cmd.is_none() }
+
+/// Full resolution is not there, not on its way and can load.
+priv fn App.needs_full(mut a: App, i: u64) -> bool needs { AppSys } {
+    if !a.srcs.list[i].full.src.is_none() || !is_no_decode(a.srcs.list[i].loads[1].job) || a.srcs.list[i].pending_raw.is_some() { return false }
+    !a.source_failed(i, .Full) && !a.preview_complete(a.srcs.list[i])
+}
+
+/// Starts, orders and cancels decodes for the current photo and its neighbors. Never leaves old
+/// work in the queue.
+priv fn App.sources_schedule(mut a: App) needs { AppSys } {
+    if a.cold_holding() { return }
+    let now = a.ui.input.time
+    // Entries are only added below, so the index stays.
+    let cur = a.srcs.find(a.srcs.current)
+    // Held arrow keys: only photos with a preview file load while moving.
+    let moving = a.srcs.rapid && now - a.srcs.changed_at < MOVING
+    if moving { a.wake_in(a.srcs.changed_at + MOVING - now) }
+
+    let want: Map<catalog.PhotoId, i64> = Map.new()
+    if cur.is_some() { want.insert(a.srcs.current, PRIO_CURRENT) }
+    let active = cur.is_some() && a.viewer_active()
+    if cur is .Some(c) && a.cat.photo(a.srcs.current) is .Some(p) && !p.missing { a.schedule_current(c, now, moving) }
+    if active && cur is .Some(c) {
+        // Neighbors wait until the photo on screen is on the GPU: it gets the cores and the GPU.
+        let free = !a.needs_preview(c) && !a.srcs.list[c].is_loading()
+        if free {
+            if !a.srcs.ai_started {
+                a.srcs.ai_started = true
+                let _ = Jobs.start(.AiStart)
+            }
+            a.analyse_current(now)
+        }
+        let prio = PRIO_NEIGHBOR
+        for id in a.prefetch_window() {
+            let i = a.srcs.entry_get(id)
+            want.insert(id, prio)
+            if free && a.needs_preview(i) && (!moving || a.has_preview_file(id)) { a.source_request(i, .Preview, prio) }
+            prio -= 1
+        }
+    }
+    a.schedule_next(mut want, now)
+    // The survey or compare photos: their previews, and full resolution for a zoomed compare.
+    let prio = PRIO_GROUP
+    for id in a.group_ids() {
+        let i = a.srcs.entry_get(id)
+        if !want.contains(id) {
+            want.insert(id, prio)
+            if a.needs_preview(i) && (!moving || a.has_preview_file(id)) { a.source_request(i, .Preview, prio) }
+        }
+        if a.group_full(id) && a.needs_full(i) && a.cat.photo(id) is .Some(p) && !p.missing { a.source_request(i, .Full, PRIO_FULL_NOW) }
+        prio -= 1
+    }
+
+    for i in 0..a.srcs.list.len() {
+        let id = a.srcs.list[i].photo
+        if want.lookup(id) is .Some(prio) { a.source_priority(i, .Preview, prio) } else { a.source_cancel(i, .Preview) }
+        if id != a.srcs.current && !a.group_full(id) {
+            a.source_cancel(i, .Full)
+            a.srcs.list[i].pending_raw = .None
+        }
+    }
+    let gone = active && a.cat.photo(a.srcs.current) is .Some(p) && p.missing
+    if !gone { a.warm_schedule(now) }
+}
+
+/// Once per frame, after the views. The user may open the photo under the mouse or the selected
+/// photo of the grid next: they load before the click.
+pub fn App.sources_next(mut a: App) needs { AppSys } {
+    let ids = [a.srcs.hover, if a.shows_grid() { a.current } else { catalog.NO_PHOTO }]
+    a.srcs.hover = catalog.NO_PHOTO
+    for k in 0..2 {
+        if ids[k] == a.srcs.next[k].id { continue }
+        a.srcs.next[k] = NextPhoto { id: ids[k], since: a.ui.input.time }
+        if ids[k].is_none() { continue }
+        a.srcs.rested = false
+        a.wake_in(NEXT_DELAY)
+    }
+}
+
+/// Only photos with a file on the disk of the system: that is cheap.
+priv fn App.schedule_next(mut a: App, mut want: Map<catalog.PhotoId, i64>, now: f64) needs { AppSys } {
+    if a.viewer_active() && a.srcs.find(a.srcs.current) is .Some(c) && (a.needs_preview(c) || a.srcs.list[c].is_loading()) { return }
+    for NextPhoto { id, since } in a.srcs.next {
+        if id.is_none() || want.contains(id) || a.cat.at(id).is_none() { continue }
+        if since + NEXT_DELAY > now {
+            a.wake_in(since + NEXT_DELAY - now)
+            continue
+        }
+        if !a.has_preview_file(id) && a.full_state(id) != .Yes { continue }
+        let i = a.srcs.entry_get(id)
+        a.srcs.list[i].used = a.frame
+        want.insert(id, PRIO_NEXT)
+        if a.needs_preview(i) { a.source_request(i, .Preview, PRIO_NEXT) }
+    }
+}
+
+/// The sources of the photo on screen.
+priv fn App.schedule_current(mut a: App, c: u64, now: f64, moving: bool) needs { AppSys } {
+    let id = a.srcs.current
+    if a.needs_preview(c) && (!moving || a.has_preview_file(id)) { a.source_request(c, .Preview, PRIO_CURRENT) }
+    let quick = a.srcs.rapid || a.srcs.quick
+    let preview_busy = !is_no_decode(a.srcs.list[c].loads[0].job) || a.thumb_preview_inflight(id)
+    // A single photo change starts the full decode at once, beside the preview (the urgent decode
+    // threads take the preview first and the full on the second). Held arrow keys wait for the
+    // preview and the settle time so moving through the filmstrip does not decode every full file.
+    let can_full = a.srcs.full_wanted || !quick || !preview_busy
+    if a.needs_full(c) && can_full {
+        let settle = a.srcs.changed_at + if quick { FULL_SETTLE } else { 0.0 }
+        if a.srcs.full_wanted {
+            a.source_request(c, .Full, PRIO_FULL_NOW)
+        } else if a.module is .Develop {
+            if now >= settle { a.source_request(c, .Full, PRIO_FULL) } else { a.wake_in(settle - now) }
+        }
+    } else if a.srcs.full_wanted {
+        a.source_priority(c, .Full, PRIO_FULL_NOW)
+    }
+}
+
+priv fn App.warm_cancel(mut a: App) needs { AppSys } {
+    if !is_no_decode(a.srcs.warm_job) { decode.Pool.cancel(a.srcs.warm_job) }
+    a.srcs.warm_job = NO_DECODE
+    a.srcs.warm_photo = catalog.NO_PHOTO
+}
+
+/// The analysis takes some tenths of a second. Made while the photo rests, Film turns on at once.
+priv fn App.analyse_current(mut a: App, now: f64) needs { AppSys } {
+    let id = a.srcs.current
+    if !(a.module is .Develop) || a.srcs.analysed.contains(id) || !is_no_decode(a.srcs.analysis_job) || a.thumb_has_film(id) { return }
+    let left = a.srcs.changed_at + ANALYSIS_DELAY - now
+    if left > 0.0 {
+        a.wake_in(left)
+        return
+    }
+    let .Some(p) = a.cat.photo(id) else { return }
+    a.srcs.analysed.insert(id)
+    a.srcs.analysis_job = decode.Pool.request(p.path, .Preview, a.preview_edge(p), PRIO_WARM, .{ cache: a.cat.preview_path(p), full: a.full_file(p) })
+}
+
+/// Starts the next cache file once everything the screen needs is loaded.
+priv fn App.warm_schedule(mut a: App, now: f64) needs { AppSys } {
+    if a.thumbs_screen_decodes() { a.warm_cancel() }
+    if a.thumbs_decoding() {
+        a.wake_in(WARM_DELAY)
+        return
+    }
+    // One write runs beside the next decode. Each holds a photo.
+    if !is_no_decode(a.srcs.warm_job) || !a.srcs.jobs.is_empty() || Io.writes_pending() > 1 || a.srcs.full_budget == 0 { return }
+    let due = a.srcs.changed_at + WARM_DELAY
+    if now < due {
+        a.wake_in(due - now)
+        return
+    }
+    let next = a.warm_next()
+    if next.is_none() { next = a.fill_next() }
+    let .Some((id, kind)) = next else { return }
+    let .Some(p) = a.cat.photo(id) else { return }
+    a.srcs.warm_job = if kind == .Full {
+        decode.Pool.request(p.path, .Full, 0, PRIO_WARM, .{ file_analysis: false, gpu_raw: true, fill: true })
+    } else {
+        decode.Pool.request(p.path, .Preview, a.preview_edge(p), PRIO_WARM, .{ full: a.full_file(p), file_analysis: false, best: true })
+    }
+    a.srcs.warm_kind = kind
+    a.srcs.warm_photo = id
+}
+
+/// The cache file that a photo needs next. The system still has the original in memory when the
+/// second one is made, so a slow disk reads it once.
+priv fn App.cache_file_missing(mut a: App, id: catalog.PhotoId) -> Option<SrcKind> needs { AppSys } {
+    if a.cat.photo(id) is .Some(p) && p.missing { return .None }
+    // Loaded sources write their file through the sample job.
+    let loaded = a.srcs.entry(id) is .Some(e) && !(e.preview.src.is_none() && e.full.src.is_none())
+    if (a.disk_state(id) == .No && !loaded) || a.srcs.drafts.contains(id) { return .Some(.Preview) }
+    if a.full_state(id) == .No && a.srcs.full_bytes < a.srcs.full_budget * 9 / 10 { return .Some(.Full) }
+    .None
+}
+
+/// The nearest photo in the filmstrip without a cache file.
+priv fn App.warm_next(mut a: App) -> Option<(catalog.PhotoId, SrcKind)> needs { AppSys } {
+    let i = a.index_of.lookup(a.srcs.current)?
+    for d in 0..WARM_RANGE + 1 {
+        for k in [i + d, if d <= i { i - d } else { a.ids.len() }] {
+            if k >= a.ids.len() { continue }
+            let id = a.ids[k]
+            if a.cache_file_missing(id) is .Some(kind) { return .Some((id, kind)) }
+        }
+    }
+    .None
+}
+
+/// The next photo of the catalog without a cache file. Scripts look at their own photos only.
+priv fn App.fill_next(mut a: App) -> Option<(catalog.PhotoId, SrcKind)> needs { AppSys } {
+    if a.headless && !env_on("GHEST_FILL") { return .None }
+    let n = a.cat.photos.len()
+    let end = std.num.min(a.srcs.filled + FILL_STEP, n)
+    while a.srcs.filled < end {
+        // Full caches keep the files of the photos that the user looks at.
+        if a.srcs.preview_bytes + PREVIEW_BYTES > catalog.PREVIEW_CACHE_BYTES * 9 / 10 {
+            a.srcs.filled = n
+            return .None
+        }
+        let id = a.cat.photos[a.srcs.filled].id
+        if a.cache_file_missing(id) is .Some(kind) { return .Some((id, kind)) }
+        a.srcs.filled += 1
+    }
+    if end < n { a.wake_in(0.02) }
+    .None
+}
+
+/// Writes the cache file of a warm decode on an io worker.
+priv fn App.warm_on_decode(mut a: App, move r: decode.Decoded) needs { AppSys } {
+    let id = a.srcs.warm_photo
+    a.srcs.warm_job = NO_DECODE
+    a.srcs.warm_photo = catalog.NO_PHOTO
+    let .Some(p) = a.cat.photo(id) else { return }
+    if a.srcs.warm_kind == .Full {
+        let useless = r.error == .Some(.Unsupported)
+        if !useless && !decode.full_cacheable(r) {
+            a.srcs.disk_full.insert(id, .Never)
+            return
+        }
+        a.srcs.disk_full.insert(id, .Writing)
+        Io.submit(.WriteFull { id, path: a.cat.full_path(p), data: decode.full_data(move r) })
+        return
+    }
+    let path = a.cat.preview_path(p)
+    let edge = a.preview_edge(p)
+    let known = p.has_meta
+    let _ = a.srcs.drafts.remove(id)
+    a.srcs.best.insert(id)
+    if r.error.is_some() || !decode.preview_cacheable(r.image) {
+        // Not cacheable (or failed): do not try again this session.
+        if a.disk_state(id) == .No { a.srcs.disk.insert(id, .Never) }
+        return
+    }
+    if !known { a.photo_set_metadata(id, r.metadata.clone(), .Unread) }
+    a.srcs.disk.insert(id, .Writing)
+    Io.submit(.WritePreview { id, path, edge, photo: move r })
+}
+
+pub fn App.sources_on_warm(mut a: App, id: catalog.PhotoId, wrote: bool, dropped: bool) {
+    a.srcs.disk.insert(id, if dropped { .No } else if wrote { .Yes } else { .Never })
+    if wrote { a.srcs.preview_bytes += PREVIEW_BYTES }
+}
+
+/// Once per frame: finished uploads, schedule, budget.
+pub fn App.sources_update(mut a: App) needs { AppSys } {
+    for i in 0..a.srcs.list.len() { for kind in SrcKind.values() { a.slot_poll(i, kind) } }
+    for i in 0..a.srcs.list.len() {
+        let id = a.srcs.list[i].photo
+        if a.srcs.list[i].pending_raw.is_some() && (id == a.srcs.current || a.group_full(id)) { a.upload_pending_raw(i) }
+    }
+    a.sources_schedule()
+    a.sources_evict()
+    a.sources_rest()
+}
+
+/// Takes the end of the uploads of a source.
+priv fn App.slot_poll(mut a: App, i: u64, kind: SrcKind) needs { AppSys } {
+    let s = a.srcs.list[i].slot(kind)
+    if !s.ready_cmd.is_none() {
+        if s.ready_cmd.is_done() {
+            s.ready_cmd.release()
+            s.ready_cmd = mtl.CommandBuffer.none()
+            a.redraw()
+        } else {
+            a.wake_in(0.008)
+        }
+    }
+    if !s.cmd.is_none() {
+        match s.cmd.status() {
+            .Done => {
+                core.Trace.gpu(.Photo, "Upload", s.cmd.gpu_start(), s.cmd.gpu_end(), core.NO_FRAME)
+                a.timing_note(a.srcs.list[i].photo, "upload ${one_digit(s.cmd.gpu_ms())} ms gpu")
+                s.cmd.release()
+                s.cmd = mtl.CommandBuffer.none()
+                a.redraw()
+            }
+            .Failed => {
+                a.slot_release(s)
+                s = SrcSlot {}
+            }
+            _ => a.wake_in(0.008)
+        }
+    }
+    a.srcs.list[i].set_slot(kind, s)
+}
+
+/// Full resolution is on screen: it does all that the preview did, and a step back to this photo
+/// shows it too. The preview comes back from its file when the full source goes.
+pub fn App.sources_full_shown(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    let .Some(i) = a.srcs.find(id) else { return }
+    let p = a.srcs.list[i].preview
+    let f = a.srcs.list[i].full
+    if !p.is_settled() || f.src.is_none() || (p.has_analysis && !f.has_analysis) || !a.has_preview_file(id) { return }
+    a.slot_drop(i, .Preview)
+}
+
+/// See SOURCES_REST.
+priv fn App.sources_rest(mut a: App) needs { AppSys } {
+    if a.srcs.rested || a.srcs.list.is_empty() || !a.group_ids().is_empty() { return }
+    let left = a.srcs.changed_at.max(a.srcs.next[0].since).max(a.srcs.next[1].since) + SOURCES_REST - a.ui.input.time
+    if left > 0.0 {
+        a.wake_in(left)
+        return
+    }
+    // Loads for the photo on screen come first; their end draws a frame.
+    if !a.srcs.jobs.is_empty() { return }
+    a.srcs.rested = true
+    let near = a.prefetch_window()
+    for n in a.srcs.next { near.push(n.id) }
+    let drop: Vec<catalog.PhotoId> = []
+    for i in 0..a.srcs.list.len() {
+        let id = a.srcs.list[i].photo
+        if id == a.srcs.current { continue }
+        if !near.contains(id) { drop.push(id) } else if !a.srcs.list[i].full.src.is_none() && a.has_preview_file(id) { a.slot_drop(i, .Full) }
+    }
+    for id in drop { a.sources_forget(id) }
+    a.dev.drop_spare()
+    // The neighbors get their previews.
+    a.redraw()
+}
+
+/// The current photo still loads something it will show.
+pub fn App.sources_loading(a: App) -> bool {
+    let .Some(e) = a.srcs.entry(a.srcs.current) else { return false }
+    let there = a.cat.photo(a.srcs.current) is .Some(p) && !p.missing
+    if !there { return false }
+    if e.is_loading() { return true }
+    if e.preview.src.is_none() && e.full.src.is_none() && !e.loads[0].failed { return true }
+    // Develop loads full resolution after the settle time.
+    a.module is .Develop && e.full.src.is_none() && !e.loads[1].failed && !a.preview_complete(e)
+}
+
+priv fn source_bytes(w: u64, h: u64) -> u64 {
+    let scale = (std.num.max(w, h).to_f32() / develop.MAX_TEXTURE_SIZE.to_f32()).max(1.0)
+    // RGBA16Float with mips.
+    (w.to_f32() / scale).to_u64() * (h.to_f32() / scale).to_u64() * 8 * 4 / 3
+}
+
+/// Frees sources over the GPU budget: full resolution of other photos first, then photos outside
+/// the prefetch window, least recently used first.
+priv fn App.sources_evict(mut a: App) needs { AppSys } {
+    let total: u64 = 0
+    for e in a.srcs.list { total += e.preview.bytes + e.full.bytes }
+    let count = a.srcs.list.len()
+    if total <= a.srcs.budget && count <= MAX_ENTRIES { return }
+
+    let keep = a.prefetch_window()
+    keep.push(a.srcs.current)
+    for n in a.srcs.next { keep.push(n.id) }
+    for id in a.group_ids() { keep.push(id) }
+    let order = [(e.used, e.photo) for e in a.srcs.list]
+    order.sort_by { x, y => x.0.cmp(y.0) }
+    for (_, id) in order {
+        if total <= a.srcs.budget { break }
+        let .Some(i) = a.srcs.find(id) else { continue }
+        if id == a.srcs.current || a.srcs.list[i].full.src.is_none() { continue }
+        total -= a.srcs.list[i].full.bytes
+        a.slot_drop(i, .Full)
+    }
+    for (_, id) in order {
+        if total <= a.srcs.budget && count <= MAX_ENTRIES { break }
+        if keep.contains(id) { continue }
+        if a.srcs.entry(id) is .Some(e) { total -= e.preview.bytes + e.full.bytes }
+        count -= 1
+        a.sources_forget(id)
+    }
+}
+
+/// Takes the photo when a source asked for it.
+pub fn App.sources_on_decode(mut a: App, move r: decode.Decoded) -> Option<decode.Decoded> needs { AppSys } {
+    if !is_no_decode(r.id) && r.id == a.srcs.warm_job {
+        a.warm_on_decode(move r)
+        return .None
+    }
+    if !is_no_decode(r.id) && r.id == a.srcs.analysis_job {
+        a.srcs.analysis_job = NO_DECODE
+        return .None
+    }
+    let .Some(id) = a.srcs.jobs.remove(r.id) else { return .Some(move r) }
+    let .Some(i) = a.srcs.find(id) else { return .None }
+    let kind: SrcKind = if a.srcs.list[i].loads[0].job == r.id { .Preview } else if a.srcs.list[i].loads[1].job == r.id { .Full } else { return .None }
+    let k = kind.index()
+    a.srcs.list[i].loads[k].job = NO_DECODE
+    a.timing_note(id, "${kind.label()} decode ${round_text(r.decode_ms)} ms (queued ${round_text(r.wait_ms)}) ${r.image.width}x${r.image.height}${if r.cache == .Hit { " file" } else if r.cache == .Full { " full file" } else { "" }}")
+    if r.error.is_some() {
+        a.srcs.list[i].loads[k].failed = true
+        a.srcs.list[i].loads[k].failed_at = core.now()
+        let _ = a.cat.mark_missing_if_gone(id)
+        if a.cat.photo(id) is .Some(p) && p.missing { a.srcs.list[i].loads[k].missing = true }
+        return .None
+    }
+    if !a.srcs.list[i].slot(kind).src.is_none() || (kind == .Preview && !a.srcs.list[i].full.src.is_none()) { return .None }
+    if kind == .Full && r.gpu_raw {
+        a.srcs.list[i].pending_raw = .Some(move r)
+        a.upload_pending_raw(i)
+        return .None
+    }
+    if kind == .Preview && r.cache == .Hit && !a.srcs.best.contains(id) && a.cat.photo(id) is .Some(p) {
+        let m = r.metadata
+        if r.draft || m.full_width > 0 && [r.image.width, r.image.height] != decode.preview_size([m.full_width, m.full_height], a.preview_edge(p)) { a.srcs.drafts.insert(id) }
+    }
+    let analysis = a.srcs.list[i].loads[k].analysis
+    let _ = a.source_upload(i, kind, move r, analysis)
+    .None
+}
+
+priv fn round_text(v: f32) -> str { decimal(v, 0) }
+
+/// The Preview source holds the analysis (scene, noise, film input, person matte) that a GPU raw
+/// Full source uses too. The upload waits until the texture of the Preview is ready, so that the
+/// matte is copied in the same command buffer.
+priv fn App.upload_pending_raw(mut a: App, i: u64) needs { AppSys } {
+    let ready = a.srcs.list[i].preview.is_settled()
+    let l = a.srcs.list[i].loads[0]
+    if !ready && !(is_no_decode(l.job) && l.failed) { return }
+    let .Some(r) = a.srcs.list[i].pending_raw.take() else { return }
+    if !a.source_upload_raw(i, move r, ready) {
+        a.srcs.gpu_raw_off = true
+        a.redraw()
+    }
+}
+
+/// What a decode tells of the photo: metadata that the catalog does not have, the full size.
+priv fn App.source_note_metadata(mut a: App, i: u64, r: decode.Decoded) needs { AppSys } {
+    let id = a.srcs.list[i].photo
+    let known = if a.cat.photo(id) is .Some(p) { p.has_meta } else { true }
+    if !known {
+        // Preview files carry no EXIF; read it from the original.
+        if r.has_exif() {
+            a.photo_set_metadata(id, r.metadata.clone(), .Unread)
+        } else if id == a.srcs.current && a.cat.photo(id) is .Some(p) {
+            Io.submit(.Metadata { id, path: p.path.clone(), viewer: true })
+        }
+    }
+    if r.metadata.full_width > 0 { a.srcs.list[i].full_size = [r.metadata.full_width, r.metadata.full_height] }
+}
+
+priv fn App.source_meta(a: App, id: catalog.PhotoId, r: decode.Decoded) -> core.PhotoMetadata {
+    if a.cat.photo(id) is .Some(p) { source_metadata(p, r) } else { r.metadata.clone() }
+}
+
+/// False: the GPU could not take it.
+priv fn App.source_upload_raw(mut a: App, i: u64, move r: decode.Decoded, copy_preview: bool) -> bool needs { AppSys } {
+    let id = a.srcs.list[i].photo
+    a.source_note_metadata(i, r)
+    let meta = a.source_meta(id, r)
+    let cmd = a.aux_queue.commands()
+    let src = a.dev.set_raw_source(cmd, r.raw, r.image.scale_ev, meta, a.aux_queue)
+    if src.is_none() {
+        cmd.release()
+        return false
+    }
+    let _ = a.cat.brush_ensure(id)
+    let preview = a.srcs.list[i].preview
+    if copy_preview { a.dev.copy_source_analysis(src, preview.src, cmd) }
+    a.dcp_attach(src, r.path)
+    cmd.commit()
+    let size = [r.raw.width, r.raw.height]
+    a.srcs.list[i].full = SrcSlot {
+        src, cmd, raw: true, has_analysis: copy_preview && preview.has_analysis, orientation: r.metadata.orientation, as_shot_temp: meta.as_shot_temp,
+        size, bytes: source_bytes(size[0], size[1]),
+    }
+    let _ = a.apply_look(src, id)
+    let _ = a.ai_cached_depth(src, id)
+    // The task keeps the Bayer values until the GPU raw pass has finished.
+    cmd.retain()
+    let full = a.claim_full_write(id, r)
+    Io.submit(.Sample(SampleTask { id, kind: .Full, photo: move r, cmd, full }))
+    a.wake_in(0.008)
+    true
+}
+
+/// Gives the photo back when the GPU could not take it.
+priv fn App.source_upload(mut a: App, i: u64, kind: SrcKind, move r: decode.Decoded, has_analysis: bool) -> Option<decode.Decoded> needs { AppSys } {
+    let id = a.srcs.list[i].photo
+    a.source_note_metadata(i, r)
+    let meta = a.source_meta(id, r)
+    // The preview of the photo on screen uploads in the frame command buffer, so this frame shows
+    // it; other uploads run on the aux queue.
+    let in_frame = kind == .Preview && id == a.srcs.current && !a.cmd.is_none()
+    let cmd = if in_frame { a.cmd } else { a.aux_queue.commands() }
+    // The colors of the auto brush come with the sample, unless a stroke needs them now.
+    let strokes = a.cat.brush_ensure(id)
+    let brush_now = a.cat.brushes.values_view()[strokes].strokes.any({ s => s.auto })
+    let queue: Option<mtl.Queue> = if in_frame { .None } else { .Some(a.aux_queue) }
+    let src = a.dev.set_source(cmd, r.image, meta, .{ queue, brush_colors: brush_now })
+    a.dcp_attach(src, r.path)
+    // The slot keeps one reference: the own one, or a new one of the frame command buffer.
+    if in_frame { cmd.retain() } else { cmd.commit() }
+    if src.is_none() {
+        cmd.release()
+        return .Some(move r)
+    }
+    let size = [r.image.width, r.image.height]
+    let none = mtl.CommandBuffer.none()
+    a.srcs.list[i].set_slot(kind, SrcSlot {
+        src, cmd: if in_frame { none } else { cmd }, ready_cmd: if in_frame { cmd } else { none }, raw: r.image.is_raw, has_analysis,
+        orientation: r.metadata.orientation, as_shot_temp: meta.as_shot_temp, size, bytes: source_bytes(size[0], size[1]),
+    })
+    let _ = a.apply_look(src, id)
+    let _ = a.ai_cached_depth(src, id)
+    if kind == .Preview { a.srcs.list[i].sampling = true }
+    if !brush_now { a.srcs.list[i].loads[kind.index()].brush_wait = true }
+    let edge = if a.cat.photo(id) is .Some(p) { a.preview_edge(p) } else { 0 }
+    let write = if kind == .Preview && (r.cache == .Miss || r.cache == .Full) { a.claim_preview_write(id, r) } else { "" }
+    let full = if kind == .Full { a.claim_full_write(id, r) } else { "" }
+    // The worker keeps a small copy for the eyedropper, writes the preview file and frees the
+    // photo after the upload.
+    cmd.retain()
+    Io.submit(.Sample(SampleTask {
+        id, kind, photo: move r, cmd, preview: write, full, edge, brush_colors: !brush_now, full_size: [meta.full_width, meta.full_height],
+    }))
+    a.wake_in(0.008)
+    .None
+}
+
+pub fn App.sources_on_meta(mut a: App, move r: MetadataResult) needs { AppSys } {
+    let MetadataResult { id, meta, xmp, .. } = move r
+    let known = if a.cat.photo(id) is .Some(p) { p.has_meta } else { true }
+    if !known && meta is .Some(m) {
+        a.photo_set_metadata(id, move m, move xmp)
+        // Capture time sort.
+        a.thumbs.meta_changed = true
+    }
+    a.redraw()
+}
+
+/// The auto brush needs the colors of the photo; they come a moment after the photo.
+pub fn App.sources_brush_waits(a: App, id: catalog.PhotoId, src: develop.SourceId) -> bool {
+    a.srcs.entry(id) is .Some(e) && (e.loads[0].brush_wait || e.loads[1].brush_wait) && !a.has_brush_photo(src)
+}
+
+priv fn App.has_brush_photo(a: App, src: develop.SourceId) -> bool { a.dev.source(src) is .Some(s) && !s.brush.photo.is_empty() }
+
+pub fn App.sources_on_sample(mut a: App, move r: SampleResult) needs { AppSys } {
+    let SampleResult { id, kind, sample, brush, wrote } = move r
+    if wrote { a.srcs.disk.insert(id, .Yes) }
+    let .Some(i) = a.srcs.find(id) else { return }
+    if kind == .Preview {
+        a.srcs.list[i].sampling = false
+        a.redraw()
+    }
+    let k = kind.index()
+    if a.srcs.list[i].loads[k].brush_wait {
+        a.srcs.list[i].loads[k].brush_wait = false
+        let full = a.srcs.list[i].full.src
+        if !brush.is_empty() {
+            // A GPU raw Full has no colors of its own: it uses those of the Preview.
+            if kind == .Preview && !full.is_none() && !a.srcs.list[i].loads[1].brush_wait && !a.has_brush_photo(full) { a.dev.set_brush_photo(full, brush.clone()) }
+            a.dev.set_brush_photo(a.srcs.list[i].slot(kind).src, move brush)
+        }
+    }
+    // The sample of the full resolution stays.
+    let better = a.srcs.list[i].sample.w == 0 || kind == .Full || a.srcs.list[i].sample.kind == .Preview
+    if better && sample is .Some(s) { a.srcs.list[i].sample = s }
+}

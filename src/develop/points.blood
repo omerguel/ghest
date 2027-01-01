@@ -1,0 +1,34 @@
+/// Point Color: up to core.MAX_POINT_SAMPLES sampled colors, each with hue,
+/// saturation and luminance shifts over a range in OkLab LCh. The weight of a
+/// sample at a pixel is the product of its hue, chroma and lightness windows.
+/// The windows are read from the source color of the pixel (before the edits),
+/// as color range masks are; the shifts apply to the tone-mapped color.
+/// Kernel: develop.metal point_colors / develop.hlsl point_colors.
+namespace develop
+
+/// OkLab of a linear Rec.2020 color (the picked scene color).
+pub fn point_lab_of(rec2020: [f32; 3]) -> [f32; 3] {
+    let c = from_rec2020(.SRGB).apply([rec2020[0].to_f64(), rec2020[1].to_f64(), rec2020[2].to_f64()])
+    let lab = oklab_from_srgb_linear(c)
+    [lab[0].to_f32(), lab[1].to_f32(), lab[2].to_f32()]
+}
+
+/// Records of the samples. Sample i uses pc_rec[3i] (OkLab), pc_rec[3i + 1] (shifts,
+/// -1..1) and pc_rec[3i + 2] (range widths, 0..1, and variance, 0..1).
+pub fn fill_points(mut u: DevelopUniforms, p: core.EditParams) {
+    let n = std.num.min(p.point_count, core.MAX_POINT_SAMPLES)
+    if n == 0 { return }
+    u.point_info[0] = n.to_f32()
+    for i in 0..n {
+        let s = p.points[i]
+        u.pc_rec[3 * i] = [s.lab[0], s.lab[1], s.lab[2], 0.0]
+        u.pc_rec[3 * i + 1] = [s.shift[0] / 100.0, s.shift[1] / 100.0, s.shift[2] / 100.0, 0.0]
+        u.pc_rec[3 * i + 2] = [s.range[0] / 100.0, s.range[1] / 100.0, s.range[2] / 100.0, s.variance / 100.0]
+    }
+    u.set(.PointColor, true)
+}
+
+/// A new point sample at the Rec.2020 color picked on the photo.
+pub fn point_sample(rec2020: [f32; 3]) -> core.PointSample {
+    core.PointSample { lab: point_lab_of(rec2020), range: [50.0, 50.0, 50.0], variance: 50.0 }
+}

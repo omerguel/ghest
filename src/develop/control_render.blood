@@ -1,0 +1,118 @@
+/// In-memory renders for the local agent control API. A render uses a copy of the edit and writes no files: it returns
+/// 16-bit RGBA pixels in a core.PixelBuffer. An area is rendered at native resolution when it fits max_size (longest
+/// edge), else both the frame and the area are scaled down together so the caches stay aligned.
+namespace develop
+
+/// Normalized point of the final cropped frame -> stored normalized mask point. Prompt coordinates
+/// come from the agent's final cropped preview.
+pub fn Develop.mask_from_frame_unit(d: Develop, id: SourceId, p: core.EditParams, unit: core.Vec2) -> core.Vec2 needs { lens.Profiles } {
+    let .Some(s) = d.source(id) else { return core.Vec2 {} }
+    let g = s.geometry(p, false)
+    stored_point(g, s.mask_frame(p), unit.mul(g.frame))
+}
+
+/// The inverse of mask_from_frame_unit. Outside 0..1 the crop cuts the point.
+pub fn Develop.mask_to_frame_unit(d: Develop, id: SourceId, p: core.EditParams, n: core.Vec2) -> core.Vec2 needs { lens.Profiles } {
+    let .Some(s) = d.source(id) else { return core.Vec2 {} }
+    let g = s.geometry(p, false)
+    if g.frame.x <= 0.0 || g.frame.y <= 0.0 { return core.Vec2 {} }
+    let q = g.lens.undistort(s.mask_frame(p).point_to_oriented(n))
+    g.oriented_from_frame.inverse().apply(q).div(g.frame)
+}
+
+/// Frame px -> stored normalized mask point.
+priv fn stored_point(g: Geometry, f: MaskFrame, px: core.Vec2) -> core.Vec2 { f.point_to_stored(g.lens.distort(g.oriented_from_frame.apply(px), 0.0)) }
+
+/// a, b and angle of a radial core.Mask.
+@derive(Copy, Eq)
+pub struct StoredRadial { pub a: [f32; 2], pub b: [f32; 2], pub angle: f32 }
+
+/// A radial component from the final cropped frame: center as a normalized frame point, radii as
+/// fractions of the frame (x of its width, y of its height) and the angle of the x radius in degrees.
+pub fn Develop.mask_radial_from_frame(d: Develop, id: SourceId, p: core.EditParams, center: core.Vec2, radii: core.Vec2, angle: f32) -> Option<StoredRadial> needs { lens.Profiles } {
+    let .Some(s) = d.source(id) else { return .None }
+    let g = s.geometry(p, false)
+    let f = s.mask_frame(p)
+    let (cos, sin) = cos_sin(angle * DEG)
+    let c_px = center.mul(g.frame)
+    let x_px = c_px.add(core.v2(cos, sin).scale(radii.x * g.frame.x))
+    let y_px = c_px.add(core.v2(-sin, cos).scale(radii.y * g.frame.y))
+    // Stored px of the three points: the radii keep their length on the photo.
+    let c = stored_point(g, f, c_px).mul(f.w)
+    let dx = stored_point(g, f, x_px).mul(f.w).sub(c)
+    let lx = dx.length()
+    let ly = stored_point(g, f, y_px).mul(f.w).sub(c).length()
+    if lx < 0.001 || ly < 0.001 || f.w.x <= 0.0 || f.w.y <= 0.0 { return .None }
+    .Some(StoredRadial { a: c.div(f.w).to_array(), b: [lx / f.w.x, ly / f.w.x], angle: std.f32.atan2(dx.y, dx.x) * 57.29577951308232 })
+}
+
+@derive(Copy)
+pub struct ControlExport {
+    /// Normalized x, y, w, h of the final cropped frame; None = all of it.
+    pub area: Option<[f32; 4]> = Option.None
+    /// The tint of the masking tool.
+    pub overlay: Overlay = Overlay {}
+    /// Tints clipped highlights red and crushed shadows blue.
+    pub clip: bool = false
+    pub space: core.Primaries = core.Primaries.SRGB
+}
+
+/// Renders the photo (or an area of it) into at most max_size pixels per edge. The base is
+/// never upscaled. Blocks until the GPU is done. No pixels when the source is gone or the area is empty.
+pub fn Develop.export_control(mut d: Develop, id: SourceId, p: core.EditParams, strokes: Option<view core.BrushStore>, max_size: u64, o: ControlExport) -> core.PixelBuffer needs { Host } {
+    let g = if d.source(id) is .Some(s) { s.geometry(p, false) } else { return core.PixelBuffer {} }
+    let .Some(w) = control_window(g.frame, max_size, o.area) else { return core.PixelBuffer {} }
+    let win = w
+    win.overlay = o.overlay
+    let e = d.export_window(id, g, p, strokes, win, ExportOptions { space: o.space })
+    if e.is_none() { return core.PixelBuffer {} }
+    let buf = e.take()
+    if o.clip && o.space == .SRGB { clip_overlay(mut buf.pixels) }
+    buf
+}
+
+/// The window of an area of a frame (px). None: the area is empty.
+pub fn control_window(frame: core.Vec2, max_size: u64, area: Option<[f32; 4]>) -> Option<ExportWindow> {
+    let size: [f32; 2] = [frame.x.max(1.0), frame.y.max(1.0)]
+    let limit = std.num.max(max_size, 1).to_i64()
+    let lo: [i64; 2] = [0; 2]
+    let n: [i64; 2] = [0; 2]
+    for i in 0..2 {
+        n[i] = std.num.max(size[i].round().to_i64(), 1)
+        if area is .Some(a) {
+            let at = a[i].clamp(0.0, 1.0)
+            let len = a[i + 2].clamp(0.0, 1.0 - at)
+            if !(len > 0.0) { return .None }
+            let whole = n[i]
+            lo[i] = std.num.clamp((at * whole.to_f32()).round().to_i64(), 0, whole - 1)
+            n[i] = std.num.clamp(((at + len) * whole.to_f32()).round().to_i64(), lo[i] + 1, whole) - lo[i]
+        }
+    }
+    let scale = (limit.to_f32() / n[0].to_f32()).min(limit.to_f32() / n[1].to_f32()).min(1.0)
+    let win = ExportWindow { scale }
+    for i in 0..2 {
+        let full = std.num.max((size[i] * scale).round().to_i64(), 1)
+        win.full_size[i] = full
+        win.size[i] = std.num.clamp((n[i].to_f32() * scale).round().to_i64(), 1, std.num.min(limit, full))
+        win.origin[i] = std.num.clamp((lo[i].to_f32() * scale).round().to_i64(), 0, std.num.max(full - win.size[i], 0))
+    }
+    .Some(win)
+}
+
+/// 16 bit sRGB code of a linear value.
+priv fn srgb_code(linear: f64) -> u16 { ((if linear <= 0.0031308 { 12.92 * linear } else { 1.055 * linear.pow(1.0 / 2.4) - 0.055 }) * 65535.0).round().to_u16() }
+
+/// Same thresholds and colors as the view clipping overlay (histogram kernel).
+priv fn clip_overlay(mut pixels: Vec<u16>) {
+    let hi = srgb_code(0.999)
+    let lo = srgb_code(1.0 / 2048.0)
+    let crushed = srgb_code(0.25)
+    let n = pixels.len() / 4 * 4
+    let px = pixels.items.slice_mut(0, n)
+    for k in 0..n / 4 {
+        let i = 4 * k
+        let m = std.num.max(px[i], std.num.max(px[i + 1], px[i + 2]))
+        let c: [u16; 3] = if m >= hi { [65535, 0, 0] } else if m <= lo { [0, crushed, 65535] } else { continue }
+        for j in 0..3 { px[i + j] = c[j] }
+    }
+}

@@ -1,0 +1,27 @@
+/// Files of the AI masks (package ai): downloaded models in <support>/models, and one R8 mask
+/// for each photo and model in <cache>/ai.
+namespace catalog
+
+/// Folder of the downloaded model files.
+pub fn Catalog.ai_models_dir(c: Catalog) -> str { core.join_path(c.dirs.support, "models") }
+
+/// Cache file of the mask of a photo for a model id (ai.model_id). The name changes with the
+/// size, mtime and path of the file, so a changed photo never reads an old mask. The bytes are
+/// the mask at the develop tile size (ai_content_size).
+///
+/// A photo with an EXIF orientation has "-up" in the name: its model ran on the upright image.
+/// The files without it are from versions that gave the model the stored rows (the photo on its
+/// side) and are not read again.
+pub fn Catalog.ai_mask_path(c: Catalog, p: Photo, model: str) -> str {
+    let up = if p.meta.orientation is .Normal { "" } else { "-up" }
+    "${c.dirs.ai}/${std.text.fmt_hex_u64(ai_photo_key(p), 16)}-$model$up.r8"
+}
+
+/// Cache file of a generative remove patch (key: core.retouch_remove_key) of a photo. The bytes
+/// are the header of develop.RemovePatch (rect, w, h as f32) and the texels (RGBA f32).
+pub fn Catalog.ai_remove_path(c: Catalog, p: Photo, key: u64) -> str {
+    "${c.dirs.ai}/${std.text.fmt_hex_u64(ai_photo_key(p), 16)}-remove-${std.text.fmt_hex_u64(key, 16)}.patch"
+}
+
+/// Changes with the size, mtime and path of the file.
+priv fn ai_photo_key(p: Photo) -> u64 { std.hash.fnv1a_from(hash_u64s([p.size.to_u64(), p.mtime.to_u64()]), p.path) }

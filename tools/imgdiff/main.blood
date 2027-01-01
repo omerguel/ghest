@@ -1,0 +1,164 @@
+/// Compares two PNG files of the same size pixel by pixel in CIEDE2000 (sRGB values, D65). Prints
+/// mean, median, 99th percentile and maximum of dE00, the share of pixels above 1 dE00, and the
+/// mean absolute and signed (A - B) difference per channel (0..255). Alpha is ignored. Of 16-bit
+/// files it compares the high 8 bits.
+namespace imgdiff
+
+/// Bins of 0.001 dE00; larger values go to the last one.
+priv const BINS: u64 = 40000
+
+priv const DEG: f64 = std.f64.PI / 180.0
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: imgdiff A.png B.png")
+        return 2
+    }
+    let .Some(a) = load(args[0]) else { return 1 }
+    let .Some(b) = load(args[1]) else { return 1 }
+    if a.w != b.w || a.h != b.h {
+        std.sys.Stdio.eprintln("size differs: ${a.w}x${a.h} vs ${b.w}x${b.h}")
+        return 1
+    }
+    std.sys.Stdio.write_out(compare(a.pixels, b.pixels).text(a.w, a.h))?
+    0
+}
+
+priv fn load(path: str) -> Option<image.Image> needs { std.sys.Fs, std.sys.Stdio } {
+    let r: Option<image.Image> = try { image.png_decode(std.sys.Fs.read(path)?, image.Caps { max_pixels: 1 << 30 }, .Libpng)? }
+    if r.is_none() { std.sys.Stdio.eprintln("cannot read $path") }
+    r
+}
+
+struct Difference {
+    bins: Vec<u64>
+    sum: f64 = 0.0
+    /// Pixels above 1 dE00.
+    over: u64 = 0
+    /// Per channel, 0..1.
+    absolute: [f64; 3] = [0.0; 3]
+    signed: [f64; 3] = [0.0; 3]
+}
+
+/// a and b are RGBA.
+fn compare(a: [u8], b: [u8]) -> Difference {
+    let d = Difference { bins: std.Vec.filled(BINS, 0) }
+    for i in 0..a.len() / 4 {
+        let p = a[i * 4..i * 4 + 3]
+        let q = b[i * 4..i * 4 + 3]
+        if p == q {
+            d.bins[0] += 1
+            continue
+        }
+        let x = [p[0].to_f64() / 255.0, p[1].to_f64() / 255.0, p[2].to_f64() / 255.0]
+        let y = [q[0].to_f64() / 255.0, q[1].to_f64() / 255.0, q[2].to_f64() / 255.0]
+        let e = de00(lab(x), lab(y))
+        d.sum += e
+        if e > 1.0 { d.over += 1 }
+        d.bins[std.num.min((e * 1000.0).to_u64(), BINS - 1)] += 1
+        for c in 0..3 {
+            d.absolute[c] += (x[c] - y[c]).abs()
+            d.signed[c] += x[c] - y[c]
+        }
+    }
+    d
+}
+
+/// The dE00 that a share of the pixels does not exceed.
+fn Difference.percentile(d: Difference, share: f64) -> f64 {
+    let total: u64 = 0
+    for n in d.bins { total += n }
+    let target = (total.to_f64() * share).ceil().to_u64()
+    let seen: u64 = 0
+    for i in 0..BINS {
+        seen += d.bins[i]
+        if seen >= target { return i.to_f64() / 1000.0 }
+    }
+    0.0
+}
+
+fn Difference.max(d: Difference) -> f64 {
+    let last: u64 = 0
+    for i in 0..BINS { if d.bins[i] > 0 { last = i } }
+    last.to_f64() / 1000.0
+}
+
+fn Difference.text(d: Difference, w: u32, h: u32) -> str {
+    let n = w.to_f64() * h.to_f64()
+    let r = "pixels $w x $h\n"
+    r.push("dE00 mean ${fixed(d.sum / n, 3)}  median ${fixed(d.percentile(0.5), 3)}")
+    r.push("  p99 ${fixed(d.percentile(0.99), 3)}  max ${fixed(d.max(), 3)}\n")
+    r.push("share above 1 dE00 ${fixed(d.over.to_f64() * 100.0 / n, 2)}%\n")
+    r.push("mean abs diff${channels(d.absolute, n)} (0..255)\n")
+    r.push("mean signed diff (A - B)${channels(d.signed, n)} (0..255)\n")
+    r
+}
+
+priv fn channels(sums: [f64; 3], n: f64) -> str {
+    let r = ""
+    for (name, sum) in [("R", sums[0]), ("G", sums[1]), ("B", sums[2])] { r.push("  $name ${fixed(sum * 255.0 / n, 2)}") }
+    r
+}
+
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+
+priv fn linear(c: f64) -> f64 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) } }
+
+priv fn lab_curve(t: f64) -> f64 { if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 } }
+
+/// CIE Lab (D65) of an sRGB color.
+fn lab(rgb: [f64; 3]) -> [f64; 3] {
+    let r = linear(rgb[0])
+    let g = linear(rgb[1])
+    let b = linear(rgb[2])
+    let x = lab_curve((0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047)
+    let y = lab_curve(0.2126729 * r + 0.7151522 * g + 0.0721750 * b)
+    let z = lab_curve((0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883)
+    [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+}
+
+/// The hue in degrees, 0..360. All hues get the 360 first, so they round in the same way and
+/// opposite ones stay exactly 180 degrees apart.
+priv fn hue(a: f64, b: f64) -> f64 {
+    let h = b.atan2(a) / DEG + 360.0
+    if h >= 360.0 { h - 360.0 } else { h }
+}
+
+/// CIEDE2000 with kL = kC = kH = 1 (Sharma et al. 2005).
+fn de00(p: [f64; 3], q: [f64; 3]) -> f64 {
+    let mean7 = (((p[1] * p[1] + p[2] * p[2]).sqrt() + (q[1] * q[1] + q[2] * q[2]).sqrt()) / 2.0).pow(7.0)
+    let g = 1.0 + 0.5 * (1.0 - (mean7 / (mean7 + 6103515625.0)).sqrt())
+    let a1 = g * p[1]
+    let a2 = g * q[1]
+    let c1 = (a1 * a1 + p[2] * p[2]).sqrt()
+    let c2 = (a2 * a2 + q[2] * q[2]).sqrt()
+    let h1 = if c1 == 0.0 { 0.0 } else { hue(a1, p[2]) }
+    let h2 = if c2 == 0.0 { 0.0 } else { hue(a2, q[2]) }
+
+    let turn = h2 - h1
+    let mean_hue = h1 + h2
+    if c1 * c2 == 0.0 {
+        turn = 0.0
+    } else {
+        if turn.abs() <= 180.0 {
+            mean_hue /= 2.0
+        } else {
+            mean_hue = if mean_hue < 360.0 { (mean_hue + 360.0) / 2.0 } else { (mean_hue - 360.0) / 2.0 }
+            turn = if turn > 180.0 { turn - 360.0 } else { turn + 360.0 }
+        }
+    }
+    let dh = 2.0 * (c1 * c2).sqrt() * (turn / 2.0 * DEG).sin()
+
+    let l = (p[0] + q[0]) / 2.0 - 50.0
+    let c = (c1 + c2) / 2.0
+    let t = 1.0 - 0.17 * ((mean_hue - 30.0) * DEG).cos() + 0.24 * (2.0 * mean_hue * DEG).cos()
+        + 0.32 * ((3.0 * mean_hue + 6.0) * DEG).cos() - 0.20 * ((4.0 * mean_hue - 63.0) * DEG).cos()
+    let blue = (mean_hue - 275.0) / 25.0
+    let c7 = c.pow(7.0)
+    let rotation = -(60.0 * (-blue * blue).exp() * DEG).sin() * 2.0 * (c7 / (c7 + 6103515625.0)).sqrt()
+    let x = (q[0] - p[0]) / (1.0 + 0.015 * l * l / (20.0 + l * l).sqrt())
+    let y = (c2 - c1) / (1.0 + 0.045 * c)
+    let z = dh / (1.0 + 0.015 * c * t)
+    (x * x + y * y + z * z + rotation * y * z).sqrt()
+}

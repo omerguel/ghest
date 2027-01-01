@@ -1,0 +1,1452 @@
+/// Evaluation of the node graph (core/graph.blood) in the renderer: grade nodes from the canvas
+/// (Source) or from another node image (display-referred SDR), keys, the mixers and the final pass.
+namespace develop
+
+/// A texture of the pool, kept between frames in the view target.
+priv struct PoolSlot {
+    pub size: [u64; 2] = [0; 2]
+    pub tex: mtl.Texture = mtl.Texture.none()
+    pub in_use: bool = false
+    /// Held by the node image cache: never acquired or written while true.
+    pub kept: bool = false
+}
+
+/// Images between nodes (linear Rec.2020, RGBA16Float) and the curve tables of node passes.
+pub struct ImagePool {
+    pub slots: Vec<PoolSlot> = []
+    pub tables: Vec<mtl.Buffer> = []
+    pub table_next: u64 = 0
+}
+
+/// One node image kept between frames of a drag.
+@derive(Copy)
+pub struct CachedImage {
+    pub tex: mtl.Texture = mtl.Texture.none()
+    pub key: u64 = 0
+    pub size: [u64; 2] = [0; 2]
+    /// Node slot; MAX_NODES = the neutral photo.
+    pub node: u64 = 0
+    /// Layer role image: graded color and key in alpha.
+    pub layer: bool = false
+    pub valid: bool = false
+}
+
+/// The images of the last view render: at most 4, kept in the pool, keyed by everything that
+/// changes their pixels.
+pub struct NodeImageCache {
+    pub entries: Vec<CachedImage> = []
+    pub prev_normal: [u64; 12] = [0; 12]
+    pub prev_layer: [u64; 12] = [0; 12]
+    pub prev_neutral: u64 = 0
+    pub prev_base: u64 = 0
+    pub prev_active: u64 = 0
+    pub prev_has: bool = false
+}
+
+/// Drops the kept entries; their textures become free pool textures again. prev keys stay.
+pub fn NodeImageCache.clear(mut c: NodeImageCache, mut pool: ImagePool) {
+    for i in 0..c.entries.len() { pool.unkeep(c.entries[i].tex) }
+    c.entries.clear()
+    c.prev_has = false
+    c.prev_base = 0
+    c.prev_active = 0
+    c.prev_normal = [0; 12]
+    c.prev_layer = [0; 12]
+    c.prev_neutral = 0
+}
+
+
+/// Drops the kept entries (photo change detected outside render_graph); prev state stays so the
+/// next render knows the photo changed and keeps nothing.
+pub fn NodeImageCache.drop(mut c: NodeImageCache, mut pool: ImagePool) {
+    for i in 0..c.entries.len() { pool.unkeep(c.entries[i].tex) }
+    c.entries.clear()
+}
+
+/// View close: the pool is released separately and owns the textures.
+pub fn NodeImageCache.release(mut c: NodeImageCache) {
+    c.entries.clear()
+    c.prev_has = false
+    c.prev_base = 0
+    c.prev_active = 0
+    c.prev_normal = [0; 12]
+    c.prev_layer = [0; 12]
+    c.prev_neutral = 0
+}
+
+pub fn ImagePool.release(mut p: ImagePool) needs { mtl.Gpu } {
+    for i in 0..p.slots.len() {
+        if !p.slots[i].tex.is_none() { p.slots[i].tex.release_large() }
+        p.slots[i].tex = mtl.Texture.none()
+        p.slots[i].in_use = false
+        p.slots[i].kept = false
+    }
+    p.slots.clear()
+    for i in 0..p.tables.len() { p.tables[i].release_large() }
+    p.tables.clear()
+    p.table_next = 0
+}
+
+/// Gives every allocated texture back to the free list (a finished render). Kept images stay kept.
+pub fn ImagePool.free_all(mut p: ImagePool) {
+    for i in 0..p.slots.len() { p.slots[i].in_use = false }
+}
+
+/// An image from the pool, or a new one of that size. A kept texture is never taken.
+pub fn ImagePool.acquire(mut p: ImagePool, size: [u64; 2]) -> mtl.Texture needs { mtl.Gpu } {
+    for i in 0..p.slots.len() {
+        if !p.slots[i].in_use && !p.slots[i].kept && p.slots[i].size == size && !p.slots[i].tex.is_none() {
+            p.slots[i].in_use = true
+            return p.slots[i].tex
+        }
+    }
+    let t = new_texture(size[0], size[1], .RGBA16Float)
+    p.slots.push(PoolSlot { size, tex: t, in_use: true })
+    t
+}
+
+/// Logical free of an image after its last reader.
+pub fn ImagePool.give(mut p: ImagePool, t: mtl.Texture) {
+    if t.is_none() { return }
+    for i in 0..p.slots.len() {
+        if p.slots[i].in_use && p.slots[i].tex == t { p.slots[i].in_use = false; return }
+    }
+}
+
+/// Marks a pool texture as kept by the cache (the render no longer owns it).
+pub fn ImagePool.keep(mut p: ImagePool, t: mtl.Texture) -> bool {
+    if t.is_none() { return false }
+    for i in 0..p.slots.len() {
+        if p.slots[i].tex == t {
+            if p.slots[i].kept { return true }
+            if !p.slots[i].in_use { return false }
+            p.slots[i].in_use = false
+            p.slots[i].kept = true
+            return true
+        }
+    }
+    false
+}
+
+/// Drops the kept mark: the texture may be acquired again.
+pub fn ImagePool.unkeep(mut p: ImagePool, t: mtl.Texture) {
+    if t.is_none() { return }
+    for i in 0..p.slots.len() {
+        if p.slots[i].kept && p.slots[i].tex == t { p.slots[i].kept = false; return }
+    }
+}
+
+/// The curve table of q in a pooled buffer, or none when the curves are the identity.
+pub fn ImagePool.table(mut p: ImagePool, mut x: Passes, q: core.EditParams) -> mtl.Buffer needs { mtl.Gpu } {
+    x.curves.update(q)
+    if x.curves.unused { return mtl.Buffer.none() }
+    let slot = p.table_next % 64
+    p.table_next += 1
+    while p.tables.len() <= slot { p.tables.push(mtl.Gpu.new_buffer(LUT_SIZE * 16 + COLOR_CURVE_BYTES, .Shared)) }
+    p.tables[slot].write_f32(0, x.curves.current().to_f32(0, LUT_SIZE * 4 + COLOR_CURVE_FLOATS))
+    p.tables[slot]
+}
+
+@derive(Copy)
+priv struct GImage {
+    pub tex: mtl.Texture = mtl.Texture.none()
+    pub owned: bool = false
+    pub valid: bool = false
+}
+
+@derive(Copy)
+pub struct GraphOptions {
+    pub pass: DevelopPass = DevelopPass {}
+    /// Final target texture (view output, pan cache, export tile, thumbnail).
+    pub dst: mtl.Texture = mtl.Texture.none()
+    pub space: core.Primaries = core.Primaries.DisplayP3
+    pub exporting: bool = false
+    pub film_reference: bool = false
+    pub view_film: bool = true
+    pub split: bool = false
+    pub heavy: bool = false
+    pub use_film: bool = false
+    /// Reuse and keep the input image of node active (view renders).
+    pub allow_cache: bool = false
+    /// EditParams.node before whole().
+    pub active: u64 = 0
+    /// Develop.view_gen.
+    pub view_gen: u64 = 0
+    /// Curve histogram: omit the curves of this node only.
+    pub omit_node: Option<u64> = Option.None
+}
+
+@derive(Copy)
+pub struct GraphResult {
+    pub white: f32 = 1.0
+    pub pending: bool = false
+}
+
+// Grade resolution without core changes.
+
+/// A grade with its bypassed stages neutral (the same fields as EditParams.resolve_bypass).
+pub fn resolve_grade(g: core.Grade) -> core.Grade {
+    let o = g
+    let off = g.bypass
+    o.bypass = std.Flags.empty()
+    if off.contains(.Basic) {
+        o.temperature = 0.0
+        o.tint = 0.0
+        o.exposure = 0.0
+        o.contrast = 0.0
+        o.highlights = 0.0
+        o.shadows = 0.0
+        o.whites = 0.0
+        o.blacks = 0.0
+        o.texture = 0.0
+        o.clarity = 0.0
+        o.dehaze = 0.0
+        o.vibrance = 0.0
+        o.saturation = 0.0
+        o.contrast_pivot = 0.0
+        o.density = 0.0
+        o.rolloff_highlights = 0.0
+        o.rolloff_shadows = 0.0
+    }
+    if off.contains(.Lut) { o.lut = core.LutRef {} }
+    if off.contains(.Curve) {
+        o.curve_rgb = core.CURVE_IDENTITY
+        o.curve_r = core.CURVE_IDENTITY
+        o.curve_g = core.CURVE_IDENTITY
+        o.curve_b = core.CURVE_IDENTITY
+    }
+    if off.contains(.Color) {
+        o.color_curves = [core.ToneCurve {}; 5]
+        o.hsl = [core.HslAdjust {}; 8]
+        o.points = [core.PointSample {}; 8]
+        o.point_count = 0
+        o.calib_shadow_tint = 0.0
+        o.calib_red_hue = 0.0
+        o.calib_red_sat = 0.0
+        o.calib_green_hue = 0.0
+        o.calib_green_sat = 0.0
+        o.calib_blue_hue = 0.0
+        o.calib_blue_sat = 0.0
+    }
+    if off.contains(.Wheels) {
+        o.grade_shadows = core.GradeWheel {}
+        o.grade_midtones = core.GradeWheel {}
+        o.grade_highlights = core.GradeWheel {}
+        o.grade_global = core.GradeWheel {}
+    }
+    if off.contains(.Effects) {
+        o.vignette_amount = 0.0
+        o.grain_amount = 0.0
+    }
+    o
+}
+
+/// The resolved grade of node k of p (after whole(): node 0 is in the fields of p).
+pub fn node_grade_resolved(p: core.EditParams, k: u64) -> core.Grade {
+    if k == 0 { return resolve_grade(p.grade()) }
+    resolve_grade(p.graph.nodes[k].grade)
+}
+
+/// The edit of one node pass: the photo-level fields of p and the grade of node k.
+pub fn node_edit(p: core.EditParams, k: u64) -> core.EditParams {
+    let q = p
+    if k == 0 { return q }
+    q.set_grade(node_grade_resolved(p, k))
+    q
+}
+
+/// The photo with a neutral grade: all grade fields default, photo-level fields kept.
+pub fn neutral_edit(p: core.EditParams) -> core.EditParams {
+    let q = p
+    q.set_grade(core.Grade {})
+    q
+}
+
+/// Bit mask of the mask groups that belong to node k (16 groups at most).
+pub fn group_bits(p: core.EditParams, k: u64) -> u32 {
+    let bits: u32 = 0
+    for i in 0..p.mask_count { if p.mask_groups[i].node == k { bits |= 1u32 << i.to_u32() } }
+    bits
+}
+
+pub struct KeyChain {
+    pub masks: [u32; 12] = [0; 12]
+    pub inv: [u32; 12] = [0; 12]
+    pub count: u32 = 0
+}
+
+/// Key chain of node k outer to inner. layer: own(k) uses the union of its groups even for slot 0.
+pub fn key_chain(p: core.EditParams, k: u64, layer: bool) -> KeyChain {
+    let out = KeyChain {}
+    let cur = k
+    let first = true
+    let n: u32 = 0
+    while n < 12 {
+        let bits = if cur == k && k == 0 && !layer && first { 0u32 } else { group_bits(p, cur) }
+        out.masks[n.to_u64()] = bits
+        let w = p.graph.nodes[cur].key
+        let has_next = w is .Node(_)
+        out.inv[n.to_u64()] = if has_next && p.graph.nodes[cur].key_invert { 1u32 } else { 0u32 }
+        n += 1
+        first = false
+        if w is .Node(next) && p.graph.has(next) && n < 12 { cur = next } else { break }
+    }
+    out.count = n
+    out
+}
+
+/// A wire with off nodes taken out: their first input goes through.
+pub fn resolve_wire(g: core.Graph, w: core.Wire) -> core.Wire {
+    let cur = w
+    let steps: u64 = 0
+    while cur is .Node(k) {
+        if !g.has(k) { return .None }
+        if !g.nodes[k].off { return cur }
+        cur = g.nodes[k].inputs[0]
+        steps += 1
+        if steps > core.MAX_NODES { return .None }
+    }
+    cur
+}
+
+priv fn is_source_wire(w: core.Wire) -> bool { w is .Source | .None }
+
+/// The image chain of an input wire along inputs[0], ending in the Source marker MAX_NODES.
+priv fn input_chain(g: core.Graph, w: core.Wire, mut out: Vec<u64>) {
+    let cur = w
+    let steps: u64 = 0
+    while cur is .Node(k) {
+        if !g.has(k) || steps > core.MAX_NODES { out.push(core.MAX_NODES); return }
+        if !g.nodes[k].off { out.push(k) }
+        cur = g.nodes[k].inputs[0]
+        steps += 1
+    }
+    out.push(core.MAX_NODES)
+}
+
+/// The nearest node (or Source = MAX_NODES) all connected input wires reach along inputs[0].
+priv fn common_base(g: core.Graph, wires: Vec<core.Wire>) -> u64 {
+    if wires.len() == 0 { return core.MAX_NODES }
+    let first: Vec<u64> = []
+    input_chain(g, wires[0], mut first)
+    for idx in 0..first.len() {
+        let id = first[idx]
+        let all = true
+        for x in 1..wires.len() {
+            let c: Vec<u64> = []
+            input_chain(g, wires[x], mut c)
+            if !c.contains(id) { all = false; break }
+        }
+        if all { return id }
+    }
+    core.MAX_NODES
+}
+
+priv fn connected_wires(g: core.Graph, k: u64) -> Vec<core.Wire> {
+    let out: Vec<core.Wire> = []
+    for i in 0..g.nodes[k].count {
+        let w = g.nodes[k].inputs[i]
+        if !(w is .None) { out.push(w) }
+    }
+    out
+}
+
+/// Connected inputs with their input index for a layer mixer.
+priv fn connected_indexed(g: core.Graph, k: u64) -> Vec<(u64, core.Wire)> {
+    let out: Vec<(u64, core.Wire)> = []
+    for i in 0..g.nodes[k].count {
+        let w = g.nodes[k].inputs[i]
+        if !(w is .None) { out.push((i, w)) }
+    }
+    out
+}
+
+// Film per Source pass.
+
+priv struct FilmRun {
+    pub film: mtl.Texture = mtl.Texture.none()
+    pub pending: bool = false
+}
+
+/// The film of a node or of the neutral photo. local: with the local adjustments, which act in node 0 only.
+priv fn run_film_for(mut x: Passes, cams: [CameraProfile], mut cmd: mtl.CommandBuffer, s: Source, node: core.EditParams, local: bool, g: Geometry, mut c: Canvas, r: Region, mut luts: film.Luts, mut fc: FilmCoarse, o: GraphOptions) -> FilmRun needs { Host } {
+    let q = node
+    if !local { q.mask_count = 0 }
+    x.curves.update(q)
+    let fo = FilmOptions {
+        view: o.view_film
+        exporting: o.exporting
+        reference: o.film_reference
+        headroom: o.pass.headroom
+        split: o.split
+        heavy: o.heavy
+    }
+    let res = x.encode_film(cams, mut cmd, s, q, g, mut c, r, mut luts, mut fc, fo)
+    FilmRun { film: res.film, pending: res.pending }
+}
+
+// One develop pass of a node (or a neutral pass) into dst.
+
+priv struct PassIo {
+    pub dst: mtl.Texture
+    pub input_tex: mtl.Texture = mtl.Texture.none()
+    pub film_out: mtl.Texture = mtl.Texture.none()
+    pub space: core.Primaries = core.Primaries.Rec2020
+    pub final: bool = false
+    pub film_headroom: f32 = 1.0
+}
+
+priv fn encode_graph_pass(mut x: Passes, cams: [CameraProfile], enc: mtl.ComputeEncoder, s: Source, photo: core.EditParams, q: core.EditParams, g: Geometry, mut c: Canvas, r: Region, t: Target, curves: mtl.Buffer, pass: DevelopPass, io: PassIo) -> f32 needs { mtl.Gpu, CubeFiles, film.Films } {
+    let d = x.fill_develop(cams, s, q, g, c, r, t)
+    if io.final && pass.lens_depth && !t.sdr_input { s.fill_lens_depth(mut d.u, photo) }
+    d.u.dst_offset = if io.final && r.anchored { [pass.win_lo[0].to_i32(), pass.win_lo[1].to_i32()] } else { [0; 2] }
+    if io.final {
+        d.u.overlay = pass.overlay.uniform()
+        d.u.point_info[1] = pass.point_view.to_f32()
+        if pass.proof.mode != .Off { d.u.set(.Proof, true) }
+        if pass.spot_view { d.u.set(.SpotView, true) }
+        if (pass.clip || pass.false_color) && std.os.target() is .Windows { d.u.set(if pass.false_color { .FalseColor } else { .Clip }, true) }
+    }
+    let off = x.film_off(cams, s, q, g, c, r, t, d.u, io.film_out)
+    let cam = if t.sdr_input { mtl.Buffer.none() } else { s.camera_buffer(cams, q) }
+    let io2 = DevelopIo {
+        dst: io.dst
+        film: io.film_out
+        curves: if curves.is_none() { x.proof } else { curves }
+        cam
+        cube: x.cubes.buffer(q)
+        win: if io.final && r.anchored { pass.win_size } else { [0; 2] }
+        space: io.space
+        node_input: io.input_tex
+    }
+    x.encode_develop(enc, s, mut c, d, off, q.film.amount, io2)
+    d.u.tone.t
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct NodeMixUniforms {
+    pub op: u32
+    pub blend: u32
+    pub use_alpha: u32
+    pub weight: f32
+    pub lms_from_rgb: [[f32; 4]; 3]
+    pub rgb_from_lms: [[f32; 4]; 3]
+}
+
+priv fn node_mix_uniforms(op: u32, blend: u32, use_alpha: bool, weight: f32) -> NodeMixUniforms {
+    NodeMixUniforms {
+        op
+        blend
+        use_alpha: if use_alpha { 1 } else { 0 }
+        weight
+        lms_from_rgb: OKLAB_M1.mul(from_rec2020(.SRGB)).rows()
+        rgb_from_lms: to_rec2020(.SRGB).mul(OKLAB_M1.inverse()).rows()
+    }
+}
+
+priv fn encode_node_mix(k: Kernels, enc: mtl.ComputeEncoder, a: mtl.Texture, b: mtl.Texture, base: mtl.Texture, dst: mtl.Texture, size: [u64; 2], u: NodeMixUniforms) needs { mtl.Gpu } {
+    enc.texture(a, 0)
+    enc.texture(b, 1)
+    enc.texture(base, 2)
+    enc.texture(dst, 3)
+    enc.value(u, 0)
+    k.dispatch(enc, .NodeMix, size[0], size[1])
+}
+
+priv struct NeutralOut {
+    pub tex: mtl.Texture = mtl.Texture.none()
+    pub pending: bool = false
+}
+
+/// The photo with a neutral grade as an intermediate image (linear Rec.2020, no output tail).
+priv fn render_neutral_photo(mut x: Passes, cams: [CameraProfile], mut cmd: mtl.CommandBuffer, s: Source, photo: core.EditParams, g: Geometry, mut c: Canvas, r: Region, mut luts: film.Luts, mut fc: FilmCoarse, o: GraphOptions, mut pool: ImagePool) -> NeutralOut needs { Host } {
+    let q = neutral_edit(photo)
+    let film_out = mtl.Texture.none()
+    if o.use_film && photo.film.enabled {
+        let fr = run_film_for(mut x, cams, mut cmd, s, q, false, g, mut c, r, mut luts, mut fc, o)
+        if fr.pending { return NeutralOut { pending: true } }
+        film_out = fr.film
+    }
+    let film = !film_out.is_none()
+    let t = Target {
+        image_size: o.pass.image_size
+        white: o.pass.headroom
+        space: .Rec2020
+        film: if film { .Post } else { .None }
+        film_white: if film { luts.output_white(photo.film, o.pass.headroom) } else { 1.0 }
+        node: true
+        local_masks: false
+        node_keys: 1
+        node_amount: 100.0
+        node_mode: 1
+        node_src: 0
+        node_last: false
+    }
+    let dst = pool.acquire(r.px())
+    let curves = pool.table(mut x, q)
+    let enc = cmd.compute()
+    let _ = encode_graph_pass(mut x, cams, enc, s, photo, q, g, mut c, r, t, curves, o.pass, PassIo { dst, film_out, space: .Rec2020, final: false })
+    enc.end()
+    NeutralOut { tex: dst }
+}
+
+/// Folds what every image of a render depends on: source, canvas stages, region, film and the
+/// photo-level fields.
+priv fn mix_image_base(mut key: u64, p: core.EditParams, s: Source, cubes_gen: u64, c: Canvas, r: Region, o: GraphOptions) {
+    core.hash_mix(mut key, s.id)
+    core.hash_mix(mut key, s.view_gen)
+    core.hash_mix(mut key, o.view_gen)
+    core.hash_mix(mut key, s.analysis.key)
+    core.hash_mix(mut key, c.resample_key)
+    core.hash_mix(mut key, c.detail_key)
+    core.hash_mix(mut key, c.texture_key)
+    core.hash_mix(mut key, c.local_key)
+    core.hash_mix(mut key, cubes_gen)
+    core.hash_mix(mut key, r)
+    for v in o.pass.image_size { core.hash_mix(mut key, v) }
+    mix_f32(mut key, [o.pass.headroom])
+    for on in [o.use_film, o.view_film, o.film_reference] { core.hash_mix(mut key, on) }
+    core.hash_mix(mut key, p.crop)
+    core.hash_mix(mut key, p.rotate_quarters % 4)
+    core.hash_mix(mut key, p.flip_h)
+    core.hash_mix(mut key, p.film)
+    core.hash_mix(mut key, p.profile_look)
+    core.hash_mix(mut key, p.profile_amount)
+    core.hash_mix(mut key, p.camera_profile_id)
+    mix_lens_blur(mut key, p)
+    mix_f32(mut key, [p.lens_distortion, p.lens_vignette, p.lens_vignette_midpoint, p.ca_red_cyan, p.ca_blue_yellow])
+    mix_defringe(mut key, p)
+    for on in [p.lens_profile_enable, p.lens_profile_ca, p.tf_constrain] { core.hash_mix(mut key, on) }
+    core.hash_mix(mut key, p.lens_profile_id)
+    mix_f32(mut key, [p.lens_profile_distortion, p.lens_profile_vignette])
+    mix_f32(mut key, [p.sharpen_amount, p.sharpen_radius, p.sharpen_detail, p.sharpen_masking, p.nr_luminance, p.nr_color])
+}
+
+/// Key of the neutral photo image.
+priv fn neutral_image_key(p: core.EditParams, s: Source, cubes_gen: u64, c: Canvas, r: Region, o: GraphOptions) -> u64 {
+    let key = core.HASH_SEED
+    mix_image_base(mut key, p, s, cubes_gen, c, r, o)
+    key
+}
+
+/// Key of the image of node m (normal or layer role): its own resolved edit, masks, brush, key
+/// chain, amount, off state, blend, all ancestors, photo, canvas, region and size.
+priv fn node_upstream_key(mut key: u64, p: core.EditParams, m: u64, layer: bool, omit: Option<u64>, s: Source, cubes_gen: u64, c: Canvas, r: Region, o: GraphOptions) {
+    mix_image_base(mut key, p, s, cubes_gen, c, r, o)
+    core.hash_mix(mut key, layer)
+    core.hash_mix(mut key, p.brush_rev)
+    core.hash_mix(mut key, s.brush.ai_rev)
+    core.hash_mix(mut key, p.mask_count)
+    for i in 0..p.mask_count {
+        if p.graph.depends(m, p.mask_groups[i].node) { core.hash_mix(mut key, p.mask_groups[i]) }
+    }
+    for j in 0..core.MAX_NODES {
+        if !p.graph.has(j) || !p.graph.depends(m, j) { continue }
+        let n = p.graph.nodes[j]
+        core.hash_mix(mut key, n.kind)
+        core.hash_mix(mut key, n.off)
+        for w in n.inputs { core.hash_mix(mut key, w) }
+        core.hash_mix(mut key, n.count)
+        for b in n.blend { core.hash_mix(mut key, b) }
+        core.hash_mix(mut key, n.key)
+        core.hash_mix(mut key, n.key_invert)
+        core.hash_mix(mut key, n.amount)
+        let omitted = omit is .Some(om) && om == j
+        core.hash_mix(mut key, omitted)
+        let gr = if j == 0 { resolve_grade(p.grade()) } else { resolve_grade(n.grade) }
+        mix_grade_without_curves(mut key, gr)
+        mix_grade_curves(mut key, gr)
+    }
+}
+
+pub fn node_image_key(p: core.EditParams, m: u64, layer: bool, omit: Option<u64>, s: Source, cubes_gen: u64, c: Canvas, r: Region, o: GraphOptions) -> u64 {
+    let key = core.HASH_SEED
+    node_upstream_key(mut key, p, m, layer, omit, s, cubes_gen, c, r, o)
+    key
+}
+
+/// At most 4 images to keep after this frame, in order.
+priv struct KeepSet {
+    pub normal: [bool; 12] = [false; 12]
+    pub layer: [bool; 12] = [false; 12]
+    pub neutral: bool = false
+    pub order: Vec<u64> = []
+}
+
+priv fn KeepSet.add_normal(mut k: KeepSet, n: u64) {
+    if n >= 12 || k.normal[n] || k.order.len() >= 4 { return }
+    k.normal[n] = true
+    k.order.push(n)
+}
+
+priv fn KeepSet.add_layer(mut k: KeepSet, n: u64) {
+    if n >= 12 || k.layer[n] || k.order.len() >= 4 { return }
+    k.layer[n] = true
+    k.order.push(12 + n)
+}
+
+priv fn KeepSet.add_neutral(mut k: KeepSet) {
+    if k.neutral || k.order.len() >= 4 { return }
+    k.neutral = true
+    k.order.push(24)
+}
+
+/// Adds the images a node x reads (as input, common base, layer image or neutral photo) that do
+/// not depend on a root node.
+priv fn add_reads_for(p: core.EditParams, graph: core.Graph, x: u64, role_normal: [bool; 12], role_layer: [bool; 12], dep_root: [bool; 12], mut keep: KeepSet) {
+    let n = graph.nodes[x]
+    if role_normal[x] {
+        if n.kind == .Grade {
+            let rw = resolve_wire(graph, n.inputs[0])
+            if rw is .Node(m) {
+                if !dep_root[m] { keep.add_normal(m) }
+            } else {
+                let kc = key_chain(p, x, false)
+                let const1 = n.amount >= 100.0 && kc.count == 1 && kc.masks[0] == 0
+                if !const1 { keep.add_neutral() }
+            }
+        } else if n.kind == .Parallel {
+            let ws = connected_wires(graph, x)
+            if ws.len() == 0 {
+                keep.add_neutral()
+            } else {
+                for w in ws {
+                    let rw = resolve_wire(graph, w)
+                    if rw is .Node(m) {
+                        if !dep_root[m] { keep.add_normal(m) }
+                    } else { keep.add_neutral() }
+                }
+                let base = common_base(graph, ws)
+                if base == core.MAX_NODES { keep.add_neutral() } else if !dep_root[base] { keep.add_normal(base) }
+            }
+        } else {
+            let list = connected_indexed(graph, x)
+            if list.len() == 0 {
+                keep.add_neutral()
+            } else {
+                for pidx in 0..list.len() {
+                    let (_, w) = list[pidx]
+                    let is_grade_layer = pidx > 0 && w is .Node(mm) && graph.has(mm) && !graph.nodes[mm].off && graph.nodes[mm].kind == .Grade
+                    if is_grade_layer {
+                        let .Node(mm) = w else { continue }
+                        if !dep_root[mm] { keep.add_layer(mm) }
+                    } else {
+                        let rw = resolve_wire(graph, w)
+                        if rw is .Node(m) {
+                            if !dep_root[m] { keep.add_normal(m) }
+                        } else { keep.add_neutral() }
+                    }
+                }
+            }
+        }
+    }
+    if role_layer[x] {
+        let rw = resolve_wire(graph, n.inputs[0])
+        if rw is .Node(m) && !dep_root[m] { keep.add_normal(m) }
+    }
+}
+
+/// The images of one render in progress, their readers left and the keep pins.
+priv struct EvalState {
+    pub normal: [GImage; 12] = [GImage {}; 12]
+    pub layer: [GImage; 12] = [GImage {}; 12]
+    pub use_normal: [u32; 12] = [0; 12]
+    pub use_layer: [u32; 12] = [0; 12]
+    pub use_neutral: u32 = 0
+    pub used_normal: [bool; 12] = [false; 12]
+    pub used_layer: [bool; 12] = [false; 12]
+    pub used_neutral: bool = false
+    pub pin_normal: [bool; 12] = [false; 12]
+    pub pin_layer: [bool; 12] = [false; 12]
+    pub pin_neutral: bool = false
+    pub neutral_tex: mtl.Texture = mtl.Texture.none()
+    pub neutral_valid: bool = false
+    pub neutral_owned: bool = false
+}
+
+priv fn EvalState.take_normal(mut s: EvalState, mut pool: ImagePool, m: u64) {
+    s.use_normal[m] -= 1
+    s.used_normal[m] = true
+    if s.use_normal[m] == 0 && s.normal[m].owned && !s.pin_normal[m] {
+        pool.give(s.normal[m].tex)
+        s.normal[m].owned = false
+        s.normal[m].valid = false
+    }
+}
+
+priv fn EvalState.take_layer(mut s: EvalState, mut pool: ImagePool, m: u64) {
+    s.use_layer[m] -= 1
+    s.used_layer[m] = true
+    if s.use_layer[m] == 0 && s.layer[m].owned && !s.pin_layer[m] {
+        pool.give(s.layer[m].tex)
+        s.layer[m].owned = false
+        s.layer[m].valid = false
+    }
+}
+
+priv fn EvalState.take_neutral(mut s: EvalState, mut pool: ImagePool) {
+    s.use_neutral -= 1
+    s.used_neutral = true
+    if s.use_neutral == 0 && s.neutral_owned && !s.pin_neutral {
+        pool.give(s.neutral_tex)
+        s.neutral_owned = false
+    }
+}
+
+priv fn EvalState.give_all(mut s: EvalState, mut pool: ImagePool) {
+    for i in 0..core.MAX_NODES {
+        if s.normal[i].valid && s.normal[i].owned { pool.give(s.normal[i].tex); s.normal[i].owned = false; s.normal[i].valid = false }
+        if s.layer[i].valid && s.layer[i].owned { pool.give(s.layer[i].tex); s.layer[i].owned = false; s.layer[i].valid = false }
+    }
+    if s.neutral_valid && s.neutral_owned && !s.neutral_tex.is_none() { pool.give(s.neutral_tex); s.neutral_owned = false }
+    pool.free_all()
+}
+
+priv fn cache_find(c: NodeImageCache, node: u64, layer: bool, key: u64, size: [u64; 2]) -> Option<mtl.Texture> {
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        if e.valid && e.node == node && e.layer == layer && e.key == key && e.size == size && !e.tex.is_none() { return .Some(e.tex) }
+    }
+    .None
+}
+
+priv fn cache_has_tex(c: NodeImageCache, t: mtl.Texture) -> bool {
+    for i in 0..c.entries.len() { if c.entries[i].tex == t { return true } }
+    false
+}
+
+priv fn entries_have_tex(es: Vec<CachedImage>, t: mtl.Texture) -> bool {
+    for i in 0..es.len() { if es[i].tex == t { return true } }
+    false
+}
+
+/// Evaluates the graph of p (whole(): node 0 fields) for region r, writing the last pass into o.dst.
+pub fn Passes.render_graph(mut x: Passes, cams: [CameraProfile], mut cmd: mtl.CommandBuffer, s: Source, p: core.EditParams, g: Geometry, mut c: Canvas, r: Region, mut luts: film.Luts, mut fc: FilmCoarse, o: GraphOptions, mut pool: ImagePool, mut cache: NodeImageCache) -> GraphResult needs { Host } {
+    let graph = p.graph
+    let out_raw = graph.out
+    let size = r.px()
+    let final_node: Option<u64> = if out_raw is .Node(k) && graph.has(k) && graph.nodes[k].kind == .Grade && !graph.nodes[k].off { .Some(k) } else { .None }
+    let out_w = if final_node is .Some(k) { core.Wire.Node(k) } else { resolve_wire(graph, out_raw) }
+    let order = graph.order()
+    let cubes_gen = x.cubes.gen
+    let update_cache = o.allow_cache && o.omit_node is .None
+
+    // Structural roles: normal images and layer images (graded color + key in alpha).
+    let role_normal: [bool; 12] = [false; 12]
+    let role_layer: [bool; 12] = [false; 12]
+    if final_node is .Some(k) { role_normal[k] = true } else if out_w is .Node(k) && graph.has(k) { role_normal[k] = true }
+    let changed_roles = true
+    while changed_roles {
+        changed_roles = false
+        for k in 0..core.MAX_NODES {
+            if !graph.has(k) || !(role_normal[k] || role_layer[k]) { continue }
+            let n = graph.nodes[k]
+            if n.kind == .Grade {
+                let rw = resolve_wire(graph, n.inputs[0])
+                if rw is .Node(m) && !role_normal[m] { role_normal[m] = true; changed_roles = true }
+            } else if n.kind == .Parallel {
+                for w in connected_wires(graph, k) {
+                    let rw = resolve_wire(graph, w)
+                    if rw is .Node(m) && !role_normal[m] { role_normal[m] = true; changed_roles = true }
+                }
+            } else {
+                let list = connected_indexed(graph, k)
+                for pidx in 0..list.len() {
+                    let (_, w) = list[pidx]
+                    if pidx == 0 {
+                        let rw = resolve_wire(graph, w)
+                        if rw is .Node(m) && !role_normal[m] { role_normal[m] = true; changed_roles = true }
+                    } else if w is .Node(m) && graph.has(m) && !graph.nodes[m].off && graph.nodes[m].kind == .Grade {
+                        if !role_layer[m] { role_layer[m] = true; changed_roles = true }
+                    } else {
+                        let rw = resolve_wire(graph, w)
+                        if rw is .Node(n2) && !role_normal[n2] { role_normal[n2] = true; changed_roles = true }
+                    }
+                }
+            }
+        }
+    }
+
+    // Keys of all images of this frame.
+    let keys_normal: [u64; 12] = [0; 12]
+    let keys_layer: [u64; 12] = [0; 12]
+    for k in 0..core.MAX_NODES {
+        if !graph.has(k) { continue }
+        if role_normal[k] { keys_normal[k] = node_image_key(p, k, false, o.omit_node, s, cubes_gen, c, r, o) }
+        if role_layer[k] { keys_layer[k] = node_image_key(p, k, true, o.omit_node, s, cubes_gen, c, r, o) }
+    }
+    let base_key = core.HASH_SEED
+    mix_image_base(mut base_key, p, s, cubes_gen, c, r, o)
+    let neutral_key = neutral_image_key(p, s, cubes_gen, c, r, o)
+
+    // Photo / canvas / region change: nothing kept this frame.
+    let photo_changed = update_cache && cache.prev_has && cache.prev_base != base_key
+    let keep_enabled = update_cache && !photo_changed
+    if photo_changed { cache.clear(mut pool) }
+
+    // Roots of the keep selection: a changed node of the same drag, or the active node when
+    // nothing is known yet.
+    let root_flag: [bool; 12] = [false; 12]
+    let keep = KeepSet {}
+    if keep_enabled {
+        let use_active = !cache.prev_has || cache.prev_active != o.active || cache.entries.len() == 0
+        if use_active {
+            if o.active < core.MAX_NODES && graph.has(o.active) { root_flag[o.active] = true }
+        } else {
+            let any_changed = false
+            for k in 0..core.MAX_NODES {
+                if !graph.has(k) { continue }
+                if (role_normal[k] && keys_normal[k] != cache.prev_normal[k]) || (role_layer[k] && keys_layer[k] != cache.prev_layer[k]) {
+                    root_flag[k] = true
+                    any_changed = true
+                }
+            }
+            if !any_changed {
+                if o.active < core.MAX_NODES && graph.has(o.active) { root_flag[o.active] = true }
+            }
+        }
+        let dep_root: [bool; 12] = [false; 12]
+        for xk in 0..core.MAX_NODES {
+            for rk in 0..core.MAX_NODES { if root_flag[rk] && graph.depends(xk, rk) { dep_root[xk] = true } }
+        }
+        for xk in 0..core.MAX_NODES {
+            if root_flag[xk] && graph.has(xk) && (role_normal[xk] || role_layer[xk]) { add_reads_for(p, graph, xk, role_normal, role_layer, dep_root, mut keep) }
+        }
+        for xk in 0..core.MAX_NODES {
+            if !root_flag[xk] && dep_root[xk] && graph.has(xk) && (role_normal[xk] || role_layer[xk]) { add_reads_for(p, graph, xk, role_normal, role_layer, dep_root, mut keep) }
+        }
+    }
+
+    // Demand from the output backwards; a cache hit stops the visit of its ancestors.
+    let need_normal: [bool; 12] = [false; 12]
+    let need_layer: [bool; 12] = [false; 12]
+    let hit_normal: [bool; 12] = [false; 12]
+    let hit_layer: [bool; 12] = [false; 12]
+    let hit_tex_normal: [mtl.Texture; 12] = [mtl.Texture.none(); 12]
+    let hit_tex_layer: [mtl.Texture; 12] = [mtl.Texture.none(); 12]
+    let render_normal: [bool; 12] = [false; 12]
+    let render_layer: [bool; 12] = [false; 12]
+    if final_node is .Some(fk) { need_normal[fk] = true } else if out_w is .Node(m) { need_normal[m] = true }
+    let idx = order.len()
+    while idx > 0 {
+        idx -= 1
+        let k = order[idx]
+        if !graph.has(k) { continue }
+        let n = graph.nodes[k]
+        if need_normal[k] && role_normal[k] {
+            let final = final_node is .Some(fk) && fk == k
+            let hit = false
+            if !final && o.allow_cache {
+                if cache_find(cache, k, false, keys_normal[k], size) is .Some(tex) {
+                    hit_normal[k] = true
+                    hit_tex_normal[k] = tex
+                    hit = true
+                }
+            }
+            if !hit {
+                render_normal[k] = true
+                if n.kind == .Grade {
+                    let rw = resolve_wire(graph, n.inputs[0])
+                    if rw is .Node(m) { need_normal[m] = true }
+                } else if n.kind == .Parallel {
+                    let ws = connected_wires(graph, k)
+                    for w in ws {
+                        let rw = resolve_wire(graph, w)
+                        if rw is .Node(m) { need_normal[m] = true }
+                    }
+                    if ws.len() > 0 {
+                        let base = common_base(graph, ws)
+                        if base != core.MAX_NODES { need_normal[base] = true }
+                    }
+                } else {
+                    let list = connected_indexed(graph, k)
+                    for pidx in 0..list.len() {
+                        let (_, w) = list[pidx]
+                        let is_grade_layer = pidx > 0 && w is .Node(mm) && graph.has(mm) && !graph.nodes[mm].off && graph.nodes[mm].kind == .Grade
+                        if is_grade_layer {
+                            let .Node(mm) = w else { continue }
+                            need_layer[mm] = true
+                        } else {
+                            let rw = resolve_wire(graph, w)
+                            if rw is .Node(m) { need_normal[m] = true }
+                        }
+                    }
+                }
+            }
+        }
+        if need_layer[k] && role_layer[k] && n.kind == .Grade {
+            let hit = false
+            if o.allow_cache {
+                if cache_find(cache, k, true, keys_layer[k], size) is .Some(tex) {
+                    hit_layer[k] = true
+                    hit_tex_layer[k] = tex
+                    hit = true
+                }
+            }
+            if !hit {
+                render_layer[k] = true
+                let rw = resolve_wire(graph, n.inputs[0])
+                if rw is .Node(m) { need_normal[m] = true }
+            }
+        }
+    }
+
+    let st = EvalState {}
+    for k in 0..core.MAX_NODES {
+        if hit_normal[k] { st.normal[k] = GImage { tex: hit_tex_normal[k], owned: false, valid: true } }
+        if hit_layer[k] { st.layer[k] = GImage { tex: hit_tex_layer[k], owned: false, valid: true } }
+    }
+    if keep_enabled {
+        for k in 0..core.MAX_NODES {
+            st.pin_normal[k] = keep.normal[k]
+            st.pin_layer[k] = keep.layer[k]
+        }
+        st.pin_neutral = keep.neutral
+    }
+
+    // Does any rendering pass read the neutral photo?
+    let need_neutral = false
+    for k in 0..core.MAX_NODES {
+        if !graph.has(k) || !render_normal[k] { continue }
+        let n = graph.nodes[k]
+        if n.kind == .Grade {
+            let rw = resolve_wire(graph, n.inputs[0])
+            if !(rw is .Node(_)) {
+                let kc = key_chain(p, k, false)
+                let const1 = n.amount >= 100.0 && kc.count == 1 && kc.masks[0] == 0
+                if !const1 { need_neutral = true }
+            }
+        } else if n.kind == .Parallel {
+            let ws = connected_wires(graph, k)
+            if ws.len() == 0 { need_neutral = true } else {
+                if common_base(graph, ws) == core.MAX_NODES { need_neutral = true }
+                for w in ws {
+                    let rw = resolve_wire(graph, w)
+                    if !(rw is .Node(_)) { need_neutral = true }
+                }
+            }
+        } else {
+            let list = connected_indexed(graph, k)
+            if list.len() == 0 { need_neutral = true } else {
+                for pidx in 0..list.len() {
+                    let (_, w) = list[pidx]
+                    let is_grade_layer = pidx > 0 && w is .Node(mm) && graph.has(mm) && !graph.nodes[mm].off && graph.nodes[mm].kind == .Grade
+                    if !is_grade_layer {
+                        let rw = resolve_wire(graph, w)
+                        if !(rw is .Node(_)) { need_neutral = true }
+                    }
+                }
+            }
+        }
+    }
+    if need_neutral {
+        let neutral_hit = false
+        if o.allow_cache {
+            if cache_find(cache, core.MAX_NODES, false, neutral_key, size) is .Some(tex) {
+                st.neutral_tex = tex
+                st.neutral_valid = true
+                st.neutral_owned = false
+                neutral_hit = true
+            }
+        }
+        if !neutral_hit {
+            let no = render_neutral_photo(mut x, cams, mut cmd, s, p, g, mut c, r, mut luts, mut fc, o, mut pool)
+            if no.pending { return GraphResult { pending: true } }
+            st.neutral_tex = no.tex
+            st.neutral_valid = true
+            st.neutral_owned = true
+        }
+    }
+
+    // Readers left, for the rendering passes and the final neutral pass only.
+    for k in 0..core.MAX_NODES {
+        if !graph.has(k) { continue }
+        let n = graph.nodes[k]
+        if render_normal[k] {
+            if n.kind == .Grade {
+                let rw = resolve_wire(graph, n.inputs[0])
+                if rw is .Node(m) { st.use_normal[m] += 1 } else {
+                    let kc = key_chain(p, k, false)
+                    let const1 = n.amount >= 100.0 && kc.count == 1 && kc.masks[0] == 0
+                    if !const1 { st.use_neutral += 1 }
+                }
+            } else if n.kind == .Parallel {
+                let ws = connected_wires(graph, k)
+                if ws.len() > 0 {
+                    let base = common_base(graph, ws)
+                    for w in ws {
+                        let rw = resolve_wire(graph, w)
+                        if rw is .Node(m) { st.use_normal[m] += 1 } else { st.use_neutral += 1 }
+                    }
+                    let nbase = if ws.len() > 1 { ws.len().to_u32() - 1 } else { 0 }
+                    if base == core.MAX_NODES { st.use_neutral += nbase } else { st.use_normal[base] += nbase }
+                }
+            } else {
+                let list = connected_indexed(graph, k)
+                if list.len() > 0 {
+                    for pidx in 0..list.len() {
+                        let (_, w) = list[pidx]
+                        let is_grade_layer = pidx > 0 && w is .Node(mm) && graph.has(mm) && !graph.nodes[mm].off && graph.nodes[mm].kind == .Grade
+                        if is_grade_layer {
+                            let .Node(mm) = w else { continue }
+                            st.use_layer[mm] += 1
+                        } else {
+                            let rw = resolve_wire(graph, w)
+                            if rw is .Node(m) { st.use_normal[m] += 1 } else { st.use_neutral += 1 }
+                        }
+                    }
+                }
+            }
+        }
+        if render_layer[k] {
+            let rw = resolve_wire(graph, n.inputs[0])
+            if rw is .Node(m) { st.use_normal[m] += 1 }
+        }
+    }
+    if final_node is .None && out_w is .Node(m) { st.use_normal[m] += 1 }
+
+    let final_white: f32 = 1.0
+    let final_done = false
+    for k in order {
+        if !graph.has(k) || !(role_normal[k] || role_layer[k]) { continue }
+        let n = graph.nodes[k]
+        if role_normal[k] && render_normal[k] {
+            if n.kind == .Grade {
+                let final = final_node is .Some(fk) && fk == k
+                let q = node_edit(p, k)
+                if o.omit_node is .Some(om) && om == k {
+                    q.curve_rgb = core.CURVE_IDENTITY
+                    q.curve_r = core.CURVE_IDENTITY
+                    q.curve_g = core.CURVE_IDENTITY
+                    q.curve_b = core.CURVE_IDENTITY
+                }
+                let rw = resolve_wire(graph, n.inputs[0])
+                let sdr = rw is .Node(_)
+                let kc = key_chain(p, k, false)
+                let cnt = kc.count
+                let const1 = n.amount >= 100.0 && cnt == 1 && kc.masks[0] == 0
+                let input_tex = mtl.Texture.none()
+                if sdr {
+                    let .Node(m) = rw else { return GraphResult {} }
+                    input_tex = st.normal[m].tex
+                } else if !const1 {
+                    input_tex = st.neutral_tex
+                }
+                let film_out = mtl.Texture.none()
+                if !sdr && o.use_film && p.film.enabled {
+                    let fr = run_film_for(mut x, cams, mut cmd, s, q, k == 0, g, mut c, r, mut luts, mut fc, o)
+                    if fr.pending { st.give_all(mut pool); return GraphResult { pending: true } }
+                    film_out = fr.film
+                }
+                let film = !film_out.is_none()
+                let t = Target {
+                    image_origin: if final { o.pass.image_origin } else { [0; 2] }
+                    image_size: o.pass.image_size
+                    white: o.pass.headroom
+                    space: if final { o.space } else { .Rec2020 }
+                    exporting: final && o.exporting
+                    film: if film { .Post } else { .None }
+                    film_white: if film { luts.output_white(p.film, o.pass.headroom) } else { 1.0 }
+                    node: true
+                    sdr_input: sdr
+                    wb_jpeg: sdr || k != 0
+                    local_masks: k == 0
+                    node_keys: cnt
+                    node_key_mask: kc.masks
+                    node_key_inv: kc.inv
+                    node_amount: n.amount
+                    node_mode: 1
+                    node_src: if sdr { 1 } else { 0 }
+                    node_last: final
+                }
+                let dst = if final { o.dst } else { pool.acquire(size) }
+                let curves = pool.table(mut x, q)
+                let enc = cmd.compute()
+                let w = encode_graph_pass(mut x, cams, enc, s, p, q, g, mut c, r, t, curves, o.pass, PassIo { dst, input_tex, film_out, space: if final { o.space } else { .Rec2020 }, final })
+                enc.end()
+                if sdr {
+                    let .Node(m) = rw else { return GraphResult {} }
+                    st.take_normal(mut pool, m)
+                } else if !const1 {
+                    st.take_neutral(mut pool)
+                }
+                if final {
+                    final_white = w
+                    final_done = true
+                } else {
+                    st.normal[k] = GImage { tex: dst, owned: true, valid: true }
+                }
+            } else if n.kind == .Parallel {
+                let ws = connected_wires(graph, k)
+                if ws.len() == 0 {
+                    st.normal[k] = GImage { tex: st.neutral_tex, owned: false, valid: true }
+                } else {
+                    let base = common_base(graph, ws)
+                    let base_tex = if base == core.MAX_NODES { st.neutral_tex } else { st.normal[base].tex }
+                    let acc = base_tex
+                    let acc_owned = false
+                    let enc = cmd.compute()
+                    let consumed: Vec<u64> = []
+                    let source_count: u32 = 0
+                    for idx in 0..ws.len() {
+                        let rw = resolve_wire(graph, ws[idx])
+                        let in_tex = mtl.Texture.none()
+                        if rw is .Node(m) {
+                            in_tex = st.normal[m].tex
+                            consumed.push(m)
+                        } else {
+                            in_tex = st.neutral_tex
+                            source_count += 1
+                        }
+                        let dst = pool.acquire(size)
+                        if idx == 0 {
+                            encode_node_mix(x.kernels, enc, in_tex, in_tex, in_tex, dst, size, node_mix_uniforms(2, 0, false, 1.0))
+                        } else {
+                            encode_node_mix(x.kernels, enc, acc, in_tex, base_tex, dst, size, node_mix_uniforms(0, 0, false, 1.0))
+                        }
+                        if acc_owned { pool.give(acc) }
+                        acc = dst
+                        acc_owned = true
+                    }
+                    enc.end()
+                    for cidx in 0..consumed.len() { st.take_normal(mut pool, consumed[cidx]) }
+                    for _ in 0..source_count { st.take_neutral(mut pool) }
+                    if ws.len() > 1 {
+                        let nbase = ws.len().to_u32() - 1
+                        if base == core.MAX_NODES {
+                            for _ in 0..nbase { st.take_neutral(mut pool) }
+                        } else {
+                            for _ in 0..nbase { st.take_normal(mut pool, base) }
+                        }
+                    }
+                    st.normal[k] = GImage { tex: acc, owned: acc_owned, valid: true }
+                }
+            } else {
+                let list = connected_indexed(graph, k)
+                if list.len() == 0 {
+                    st.normal[k] = GImage { tex: st.neutral_tex, owned: false, valid: true }
+                } else {
+                    let env = cmd.compute()
+                    let consumed: Vec<u64> = []
+                    let layer_consumed: Vec<u64> = []
+                    let src_neutral: u32 = 0
+                    let w0 = list[0].1
+                    let rw0 = resolve_wire(graph, w0)
+                    let in0 = if rw0 is .Node(m) { consumed.push(m); st.normal[m].tex } else { src_neutral += 1; st.neutral_tex }
+                    let acc0 = pool.acquire(size)
+                    encode_node_mix(x.kernels, env, in0, in0, in0, acc0, size, node_mix_uniforms(2, 0, false, 1.0))
+                    let acc = acc0
+                    let acc_owned = true
+                    for pidx in 1..list.len() {
+                        let (i, w) = list[pidx]
+                        let is_grade_layer = w is .Node(mm) && graph.has(mm) && !graph.nodes[mm].off && graph.nodes[mm].kind == .Grade
+                        let blend = graph.nodes[k].blend[i].index().to_u32()
+                        let layer_tex = if is_grade_layer {
+                            let .Node(mm) = w else { return GraphResult {} }
+                            layer_consumed.push(mm)
+                            st.layer[mm].tex
+                        } else {
+                            let rw = resolve_wire(graph, w)
+                            if rw is .Node(m) { consumed.push(m); st.normal[m].tex } else { src_neutral += 1; st.neutral_tex }
+                        }
+                        let dst = pool.acquire(size)
+                        encode_node_mix(x.kernels, env, acc, layer_tex, acc, dst, size, node_mix_uniforms(1, blend, is_grade_layer, 1.0))
+                        if acc_owned { pool.give(acc) }
+                        acc = dst
+                    }
+                    env.end()
+                    for cidx in 0..consumed.len() { st.take_normal(mut pool, consumed[cidx]) }
+                    for cidx in 0..layer_consumed.len() { st.take_layer(mut pool, layer_consumed[cidx]) }
+                    for _ in 0..src_neutral { st.take_neutral(mut pool) }
+                    st.normal[k] = GImage { tex: acc, owned: true, valid: true }
+                }
+            }
+        }
+        if role_layer[k] && render_layer[k] {
+            let q = node_edit(p, k)
+            if o.omit_node is .Some(om) && om == k {
+                q.curve_rgb = core.CURVE_IDENTITY
+                q.curve_r = core.CURVE_IDENTITY
+                q.curve_g = core.CURVE_IDENTITY
+                q.curve_b = core.CURVE_IDENTITY
+            }
+            let rw = resolve_wire(graph, n.inputs[0])
+            let sdr = rw is .Node(_)
+            let kc = key_chain(p, k, true)
+            let cnt = kc.count
+            let input_tex = if rw is .Node(m) { st.normal[m].tex } else { mtl.Texture.none() }
+            let film_out = mtl.Texture.none()
+            if !sdr && o.use_film && p.film.enabled {
+                let fr = run_film_for(mut x, cams, mut cmd, s, q, k == 0, g, mut c, r, mut luts, mut fc, o)
+                if fr.pending { st.give_all(mut pool); return GraphResult { pending: true } }
+                film_out = fr.film
+            }
+            let film = !film_out.is_none()
+            let t = Target {
+                image_size: o.pass.image_size
+                white: o.pass.headroom
+                space: .Rec2020
+                film: if film { .Post } else { .None }
+                film_white: if film { luts.output_white(p.film, o.pass.headroom) } else { 1.0 }
+                node: true
+                sdr_input: sdr
+                wb_jpeg: sdr || k != 0
+                local_masks: k == 0
+                node_keys: cnt
+                node_key_mask: kc.masks
+                node_key_inv: kc.inv
+                node_amount: n.amount
+                node_mode: 2
+                node_src: if sdr { 1 } else { 0 }
+                node_last: false
+            }
+            let dst = pool.acquire(size)
+            let curves = pool.table(mut x, q)
+            let enc = cmd.compute()
+            let _ = encode_graph_pass(mut x, cams, enc, s, p, q, g, mut c, r, t, curves, o.pass, PassIo { dst, input_tex, film_out, space: .Rec2020, final: false })
+            enc.end()
+            if rw is .Node(m) { st.take_normal(mut pool, m) }
+            st.layer[k] = GImage { tex: dst, owned: true, valid: true }
+        }
+    }
+
+    // Final neutral pass for a mixer, an off node, Source or None.
+    if !final_done {
+        if final_node is .None && out_w is .Node(m) {
+            let input = st.normal[m].tex
+            let q = neutral_edit(p)
+            let t = Target {
+                image_origin: o.pass.image_origin
+                image_size: o.pass.image_size
+                white: o.pass.headroom
+                space: o.space
+                exporting: o.exporting
+                node: true
+                sdr_input: true
+                wb_jpeg: true
+                local_masks: false
+                node_keys: 1
+                node_amount: 100.0
+                node_mode: 1
+                node_src: 1
+                node_last: true
+            }
+            let curves = pool.table(mut x, q)
+            let enc = cmd.compute()
+            final_white = encode_graph_pass(mut x, cams, enc, s, p, q, g, mut c, r, t, curves, o.pass, PassIo { dst: o.dst, input_tex: input, space: o.space, final: true })
+            enc.end()
+            st.take_normal(mut pool, m)
+        } else {
+            let q = neutral_edit(p)
+            let film_out = mtl.Texture.none()
+            if o.use_film && p.film.enabled {
+                let fr = run_film_for(mut x, cams, mut cmd, s, q, false, g, mut c, r, mut luts, mut fc, o)
+                if fr.pending { st.give_all(mut pool); return GraphResult { pending: true } }
+                film_out = fr.film
+            }
+            let film = !film_out.is_none()
+            let t = Target {
+                image_origin: o.pass.image_origin
+                image_size: o.pass.image_size
+                white: o.pass.headroom
+                space: o.space
+                exporting: o.exporting
+                film: if film { .Post } else { .None }
+                film_white: if film { luts.output_white(p.film, o.pass.headroom) } else { 1.0 }
+                node: true
+                local_masks: false
+                node_keys: 1
+                node_amount: 100.0
+                node_mode: 1
+                node_src: 0
+                node_last: true
+            }
+            let curves = pool.table(mut x, q)
+            let enc = cmd.compute()
+            final_white = encode_graph_pass(mut x, cams, enc, s, p, q, g, mut c, r, t, curves, o.pass, PassIo { dst: o.dst, film_out, space: o.space, final: true })
+            enc.end()
+        }
+    }
+
+    // Keep the selected images (at most 4), give the rest back to the pool.
+    if update_cache {
+        if keep_enabled {
+            let new_entries: Vec<CachedImage> = []
+            for oi in 0..keep.order.len() {
+                let slot = keep.order[oi]
+                if slot < 12 {
+                    let k = slot
+                    if !st.used_normal[k] || !st.normal[k].valid || st.normal[k].tex.is_none() { continue }
+                    let img = st.normal[k]
+                    if !img.owned && !cache_has_tex(cache, img.tex) { continue }
+                    if !pool.keep(img.tex) { continue }
+                    if img.owned { st.normal[k].owned = false; st.normal[k].valid = false }
+                    new_entries.push(CachedImage { tex: img.tex, key: keys_normal[k], size, node: k, layer: false, valid: true })
+                } else if slot < 24 {
+                    let k = slot - 12
+                    if !st.used_layer[k] || !st.layer[k].valid || st.layer[k].tex.is_none() { continue }
+                    let img = st.layer[k]
+                    if !img.owned && !cache_has_tex(cache, img.tex) { continue }
+                    if !pool.keep(img.tex) { continue }
+                    if img.owned { st.layer[k].owned = false; st.layer[k].valid = false }
+                    new_entries.push(CachedImage { tex: img.tex, key: keys_layer[k], size, node: k, layer: true, valid: true })
+                } else if slot == 24 {
+                    if !st.used_neutral || !st.neutral_valid || st.neutral_tex.is_none() { continue }
+                    let from_hit = !st.neutral_owned
+                    if from_hit && !cache_has_tex(cache, st.neutral_tex) { continue }
+                    if !pool.keep(st.neutral_tex) { continue }
+                    if st.neutral_owned { st.neutral_owned = false }
+                    new_entries.push(CachedImage { tex: st.neutral_tex, key: neutral_key, size, node: core.MAX_NODES, layer: false, valid: true })
+                }
+            }
+            for i in 0..cache.entries.len() {
+                let e = cache.entries[i]
+                if !entries_have_tex(new_entries, e.tex) { pool.unkeep(e.tex) }
+            }
+            cache.entries = move new_entries
+        } else {
+            for i in 0..cache.entries.len() { pool.unkeep(cache.entries[i].tex) }
+            cache.entries.clear()
+        }
+        for k in 0..core.MAX_NODES {
+            cache.prev_normal[k] = if role_normal[k] { keys_normal[k] } else { 0 }
+            cache.prev_layer[k] = if role_layer[k] { keys_layer[k] } else { 0 }
+        }
+        cache.prev_neutral = neutral_key
+        cache.prev_base = base_key
+        cache.prev_active = o.active
+        cache.prev_has = true
+    }
+    st.give_all(mut pool)
+    GraphResult { white: final_white }
+}
+
+/// Fit view / render_step of the graph: the same region, output texture, histogram and curve
+/// reference as render_step, with the nodes evaluated into the target.
+pub fn Develop.render_step_graph(mut d: Develop, mut cmd: mtl.CommandBuffer, id: SourceId, p: core.EditParams, strokes: Option<view core.BrushStore>, view: View, split: bool, active: u64) -> StepResult needs { Host } {
+    let .Some(at) = d.sources.index_of_opt(id) else { return StepResult {} }
+    d.target.source = id
+    d.collect_staging()
+    let v = View { size: [std.num.max(view.size[0], 1), std.num.max(view.size[1], 1)], ..view }
+    if v.proof.mode != .Off { d.prepare_proof(v.proof) }
+    let list = d.sources.values_view_mut()
+
+    let g = list[at].geometry(p, v.show_full_for_crop)
+    let l = compute_layout(g, v)
+    let lo = l.visible[0]
+    let hi = l.visible[1]
+    let shown = [hi[0] - lo[0], hi[1] - lo[1]]
+    let use_film = d.passes.film_active(p, false)
+    let r = Region { scale: l.scale, size: l.size }
+    if shown != l.size {
+        let m = d.passes.anchored_margin(p, g, l.scale, use_film)
+        r = anchored_region(l.scale, [lo[0] - m, lo[1] - m], [hi[0] + m, hi[1] + m])
+    }
+
+    if !v.curve_histogram && !d.target.curve_ref.is_none() {
+        release_texture(mut d.target.curve_ref)
+        d.target.curve_key = 0
+        d.curve_hist.forget()
+    }
+    ensure_texture(mut d.target.output, v.size[0], v.size[1], .RGBA16Float)
+    let output = d.target.output
+
+    list[at].brush_prepare(p, strokes)
+    if graph_uses_analysis(p) { list[at].ensure_analysis(d.passes.kernels, cmd, p) }
+    cmd = StageHook.stage_end(cmd, .Analysis)
+    let keys = [d.target.canvas.resample_key, d.target.canvas.detail_key, d.target.canvas.texture_key]
+    d.target.canvas.encode(d.passes.kernels, cmd, list[at], p, g, r, v.show_full_for_crop)
+    cmd = StageHook.stage_end(cmd, .Canvas)
+    let heavy = keys != [d.target.canvas.resample_key, d.target.canvas.detail_key, d.target.canvas.texture_key]
+
+    let base = d.target.canvas.detail_key
+    core.hash_mix(mut base, id)
+    core.hash_mix(mut base, list[at].analysis.key)
+    mix_edit_no_curves_of(mut base, p, active)
+    core.hash_mix(mut base, l)
+    core.hash_mix(mut base, d.target.canvas.film_key)
+    core.hash_mix(mut base, d.passes.cubes.gen)
+    let key = base
+    mix_curves(mut key, p)
+    core.hash_mix(mut key, v)
+    core.hash_mix(mut key, output)
+    core.hash_mix(mut key, use_film)
+    if key == d.target.output_key { return StepResult { tex: output } }
+
+    let pass = DevelopPass {
+        image_origin: l.origin
+        image_size: l.size
+        win_size: [v.size[0].to_i64(), v.size[1].to_i64()]
+        headroom: v.hdr_headroom
+        clip: v.show_clipping
+        false_color: v.false_color
+        overlay: v.overlay
+        point_view: v.point_view
+        proof: v.proof
+        spot_view: v.spot_view
+        lens_depth: v.lens_depth
+    }
+    let opts = GraphOptions {
+        pass
+        dst: output
+        space: .DisplayP3
+        exporting: false
+        film_reference: false
+        view_film: true
+        split
+        heavy
+        use_film
+        allow_cache: true
+        active
+        view_gen: d.view_gen
+        omit_node: .None
+    }
+    let coarse = std.mem.replace(mut list[at].film, FilmCoarse {})
+    let res = d.passes.render_graph(d.cams, mut cmd, list[at], p, g, mut d.target.canvas, r, mut d.luts, mut coarse, opts, mut d.target.pool, mut d.target.node_cache)
+    if res.pending { list[at].film = move coarse; return StepResult { tex: output, done: false } }
+    d.target.output_key = key
+
+    let origin = [l.origin[0] + lo[0], l.origin[1] + lo[1]]
+    let enc = cmd.compute()
+    d.hist.encode(d.passes.kernels, enc, cmd, output, origin, shown, res.white, v)
+    enc.end()
+    if v.curve_histogram {
+        core.hash_mix(mut base, v.hdr_headroom)
+        let missing = d.target.curve_ref.is_none()
+        if missing || (base != d.target.curve_key && !v.curve_histogram_hold) {
+            d.target.curve_key = base
+            ensure_texture(mut d.target.curve_ref, v.size[0], v.size[1], .RGBA16Float)
+            let dst = d.target.curve_ref
+            let pass_c = DevelopPass {
+                image_origin: l.origin
+                image_size: l.size
+                win_size: [v.size[0].to_i64(), v.size[1].to_i64()]
+                headroom: v.hdr_headroom
+            }
+            let optsc = GraphOptions {
+                pass: pass_c
+                dst
+                space: .DisplayP3
+                exporting: false
+                film_reference: false
+                view_film: true
+                split: false
+                heavy: false
+                use_film
+                allow_cache: true
+                active
+                view_gen: d.view_gen
+                omit_node: .Some(active)
+            }
+            let rc = d.passes.render_graph(d.cams, mut cmd, list[at], p, g, mut d.target.canvas, r, mut d.luts, mut coarse, optsc, mut d.target.pool, mut d.target.node_cache)
+            if rc.pending { list[at].film = move coarse; return StepResult { tex: output, done: false } }
+            let enc2 = cmd.compute()
+            d.curve_hist.encode(d.passes.kernels, enc2, cmd, dst, origin, shown, rc.white, View {})
+            enc2.end()
+        }
+    }
+    list[at].film = move coarse
+    cmd = StageHook.stage_end(cmd, .Develop)
+    StepResult { tex: output }
+}

@@ -1,0 +1,383 @@
+/// HDR merge. Each photo is aligned on a preview decode (translation only), its exposure comes
+/// from the metadata (or from the pixel ratios when the metadata is missing), ghosts are found on
+/// a coarse grid, and the full resolution frames are averaged in linear light. The result is a
+/// linear TIFF with the EV offset in its description (see decode.linear_tiff_description).
+namespace merge
+
+pub const HDR_MIN: u64 = 2
+pub const HDR_MAX: u64 = 9
+/// Long edge of the preview decodes used for alignment and ghosts.
+const ANALYSIS_SIZE: u64 = 4096
+/// Analysis pixels per ghost grid cell.
+const GHOST_CELL: u64 = 4
+/// In radiance units of the reference frame; keeps shadows from looking like ghosts.
+const NOISE_FLOOR: f32 = 0.01
+/// Every in-frame pixel keeps this much weight.
+const MIN_WEIGHT: f32 = 1.0e-4
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Deghost { None, Low, Medium, High }
+
+/// The defaults are those of the dialog.
+@derive(Copy, Eq)
+pub struct HdrOptions {
+    pub deghost: Deghost = Deghost.Low
+    pub auto_align: bool = true
+}
+
+/// Analysis data of one input photo.
+priv struct HdrSample {
+    /// Analysis size.
+    w: u64
+    h: u64
+    /// w * h, luminance codes.
+    gray: Vec<u8>
+    /// Ghost grid size.
+    gw: u64
+    gh: u64
+    /// gw * gh * 3: linear light * gain, cell means.
+    rad: Vec<f32>
+    /// gw * gh: true when no channel of the cell clips.
+    valid: Vec<bool>
+    /// base(x) ~ frame(x + shift), analysis pixels.
+    shift: (i64, i64)
+    /// Exposure relative to the reference frame.
+    rel: f32
+    /// Exposure value from the metadata, 0 when unknown.
+    ev: f32
+}
+
+/// Merges 2 to 9 exposures of one scene to the new file `out`. tick gets the steps that are ready
+/// and all steps of each stage, at its start and after each step; false stops the merge.
+pub fn hdr(paths: [str], out: str, o: HdrOptions, tick: (Stage, u64, u64) -> bool) needs { decode.Load, decode.Hooks } fails { Error } {
+    let n = paths.len()
+    if n < HDR_MIN || n > HDR_MAX { fail .Count }
+
+    // Pass 1: preview decodes -> luminance and grid radiance.
+    step(.Load, 0, n, tick)?
+    let samples: Vec<HdrSample> = []
+    let lut: Vec<f32> = []
+    let transfer = core.Transfer.Linear
+    let primaries = core.Primaries.SRGB
+    for i in 0..n {
+        let d = decode.load_sync(paths[i], .Preview, ANALYSIS_SIZE, false)
+        if d.error.is_some() || d.image.pixels.is_empty() { fail .LoadFailed }
+        if i == 0 {
+            transfer = d.image.transfer
+            primaries = d.image.primaries
+            lut = linear_lut(transfer)?
+        } else if d.image.transfer != transfer || d.image.primaries != primaries || d.image.width != samples[0].w || d.image.height != samples[0].h {
+            fail .MixedFormat
+        }
+        samples.push(hdr_sample(d.image, lut, exposure_value(d.metadata)))
+        // A local of a loop lives until the next round has its new value: free the photo now.
+        d.image = core.PixelBuffer {}
+        step(.Load, i + 1, n, tick)?
+    }
+
+    // The reference is the middle exposure. Its exposure is 1.
+    let base = hdr_reference(samples)
+
+    // Pass 2: alignment, exposure and ghost weights on the grids.
+    step(.Align, 0, n, tick)?
+    if o.auto_align { hdr_align(mut samples, base, tick)? } else { step(.Align, n, n, tick)? }
+    // Only the alignment needs the gray pixels.
+    for s in mut samples { s.gray = [] }
+    hdr_exposures(mut samples, base)
+    let ghosts = hdr_ghosts(samples, base, o.deghost)
+
+    // Pass 3: full resolution frames, reference first to size the sums.
+    step(.Merge, 0, n, tick)?
+    let weight = hdr_weight_lut()
+    // RGB radiance sums and the weight sum, 4 per pixel.
+    let acc: Vec<f32> = []
+    let w: u64 = 0
+    let h: u64 = 0
+    let orientation = core.Orientation.Normal
+    for k in 0..n {
+        let i = if k == 0 { base } else if k <= base { k - 1 } else { k }
+        let d = decode.load_sync(paths[i], .Full, 0, false)
+        if d.error.is_some() || d.image.pixels.is_empty() { fail .LoadFailed }
+        if k == 0 {
+            w = d.image.width
+            h = d.image.height
+            orientation = d.metadata.orientation
+            acc = Vec.filled(w * h * 4, 0.0)
+        }
+        if d.image.width != w || d.image.height != h || d.image.transfer != transfer || d.image.primaries != primaries || d.metadata.orientation != orientation {
+            fail .MixedFormat
+        }
+        hdr_add(HdrFrame {
+            src: d.image.pixels, lut, weight, ghost: ghosts[i], gw: samples[i].gw, gh: samples[i].gh, w, h
+            // Analysis offset scaled to full size, in whole pixels.
+            dx: (samples[i].shift.0.to_f32() * w.to_f32() / samples[i].w.to_f32()).round().to_i64()
+            dy: (samples[i].shift.1.to_f32() * h.to_f32() / samples[i].h.to_f32()).round().to_i64()
+            gain: pow2(d.image.scale_ev) / samples[i].rel
+        }, mut acc)
+        d.image = core.PixelBuffer {}
+        step(.Merge, k + 1, n, tick)?
+    }
+
+    // Reference radiance, scaled so that the brightest pixel fits.
+    hdr_normalize(mut acc)
+    let coded = encode(acc, 4, w, RectPx { w, h })
+    acc = []
+    step(.Write, 0, 1, tick)?
+    write_linear_tiff(out, w, h, coded.px, coded.ev, primaries, orientation)?
+    let _ = tick(.Write, 1, 1)
+}
+
+/// Frame with the middle exposure: by EV from the metadata when every frame has shutter and
+/// aperture, else by brightness. Clipped cells count in the brightness, so they keep the order of
+/// the exposures.
+priv fn hdr_reference(s: [HdrSample]) -> u64 {
+    let have_ev = s.all { x => x.ev > 0.0 }
+    let order: Vec<(f32, u64)> = []
+    for i in 0..s.len() {
+        let key = s[i].ev
+        if !have_ev {
+            let sum: f32 = 0.0
+            for c in 0..s[i].gw * s[i].gh { sum += s[i].rad[c * 3] + s[i].rad[c * 3 + 1] + s[i].rad[c * 3 + 2] }
+            key = sum / (s[i].gw * s[i].gh).to_f32()
+        }
+        order.push((key, i))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    order[order.len() / 2].1
+}
+
+/// Finds the shift of every frame.
+priv fn hdr_align(mut s: Vec<HdrSample>, base: u64, tick: (Stage, u64, u64) -> bool) fails { Error } {
+    let pyramid = mtb_pyramid(s[base].gray, s[base].w, s[base].h)
+    for i in 0..s.len() {
+        if i != base { s[i].shift = mtb_align(pyramid, s[i].gray, s[i].w, s[i].h) }
+        step(.Align, i + 1, s.len(), tick)?
+    }
+}
+
+/// Fills rel for every frame: from the metadata when all have shutter and aperture, otherwise from
+/// the median ratio of the grid radiance.
+priv fn hdr_exposures(mut s: Vec<HdrSample>, base: u64) {
+    if s.view_of().all({ x => x.ev > 0.0 }) {
+        let ev = s[base].ev
+        for x in mut s { x.rel = x.ev / ev }
+        return
+    }
+    for i in 0..s.len() {
+        let ratios: Vec<f32> = []
+        if i != base {
+            let b = s[base]
+            for gy in 0..b.gh {
+                for gx in 0..b.gw {
+                    let at = gy * b.gw + gx
+                    let .Some(cell) = grid_cell(s[i], gx, gy) else { continue }
+                    if !b.valid[at] || !s[i].valid[cell] { continue }
+                    let want = (b.rad[at * 3] + b.rad[at * 3 + 1] + b.rad[at * 3 + 2]) / 3.0
+                    let got = (s[i].rad[cell * 3] + s[i].rad[cell * 3 + 1] + s[i].rad[cell * 3 + 2]) / 3.0
+                    if want > 0.02 && got > 0.0 { ratios.push(got / want) }
+                }
+            }
+        }
+        ratios.sort_unstable()
+        s[i].rel = if ratios.is_empty() { 1.0 } else { ratios[ratios.len() / 2] }
+    }
+}
+
+/// Relative exposure of a photo: shutter * ISO / aperture^2. 0 when the metadata lacks shutter or
+/// aperture.
+priv fn exposure_value(m: core.PhotoMetadata) -> f32 {
+    if m.shutter_s <= 0.0 || m.aperture <= 0.0 { return 0.0 }
+    let iso = if m.iso > 0.0 { m.iso } else { 100.0 }
+    m.shutter_s * iso / 100.0 / (m.aperture * m.aperture)
+}
+
+/// Grid cell of a frame that matches cell (gx, gy) of the reference. None outside.
+priv fn grid_cell(s: HdrSample, gx: u64, gy: u64) -> Option<u64> {
+    let x = gx.to_i64() + (s.shift.0.to_f32() / GHOST_CELL.to_f32()).round().to_i64()
+    let y = gy.to_i64() + (s.shift.1.to_f32() / GHOST_CELL.to_f32()).round().to_i64()
+    if x < 0 || y < 0 || x >= s.gw.to_i64() || y >= s.gh.to_i64() { return .None }
+    .Some(y.to_u64() * s.gw + x.to_u64())
+}
+
+/// Weight loss 0..1 per frame and cell of the reference grid. A cell needs three valid frames to
+/// find an outlier: the median of the valid frames is the consensus.
+priv fn hdr_ghosts(s: [HdrSample], base: u64, deghost: Deghost) -> Vec<Vec<f32>> {
+    let n = s.len()
+    let gw = s[base].gw
+    let gh = s[base].gh
+    let dev: Vec<Vec<f32>> = [Vec.filled(gw * gh, 0.0) for _ in 0..n]
+    let (lo, hi): (f32, f32) = match deghost {
+        .None => return dev
+        .Low => (0.35, 0.7)
+        .Medium => (0.2, 0.45)
+        .High => (0.1, 0.25)
+    }
+    if n < 3 { return dev }
+    for gy in 0..gh {
+        for gx in 0..gw {
+            // Radiance and number of the frames that see the cell.
+            let vals: [[f32; 3]; 9] = [[0.0; 3]; 9]
+            let ids: [u64; 9] = [0; 9]
+            let k: u64 = 0
+            for i in 0..n {
+                let .Some(c) = grid_cell(s[i], gx, gy) else { continue }
+                if !s[i].valid[c] { continue }
+                for ch in 0u64..3 { vals[k][ch] = s[i].rad[c * 3 + ch] / s[i].rel }
+                ids[k] = i
+                k += 1
+            }
+            if k < 3 { continue }
+            let med: [f32; 3] = [median(vals, k, 0), median(vals, k, 1), median(vals, k, 2)]
+            let scale = (med[0] + med[1] + med[2]) / 3.0 + NOISE_FLOOR
+            for j in 0..k {
+                let e = (vals[j][0] - med[0]).abs() + (vals[j][1] - med[1]).abs() + (vals[j][2] - med[2]).abs()
+                dev[ids[j]][gy * gw + gx] = smoothstep(lo, hi, e / (3.0 * scale))
+            }
+        }
+    }
+    [spread(d, gw, gh) for d in dev]
+}
+
+/// The upper median of one channel of the first k values.
+priv fn median(vals: [[f32; 3]; 9], k: u64, ch: u64) -> f32 {
+    let col: [f32; 9] = [0.0; 9]
+    for j in 0..k {
+        let at = j
+        while at > 0 && col[at - 1] > vals[j][ch] {
+            col[at] = col[at - 1]
+            at -= 1
+        }
+        col[at] = vals[j][ch]
+    }
+    col[k / 2]
+}
+
+/// Mean of the 3x3 neighborhood: spreads the weight over the edges of a moving object.
+priv fn spread(dev: [f32], gw: u64, gh: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(gw * gh)
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let sum: f32 = 0.0
+            let count: f32 = 0.0
+            for y in std.num.max(gy, 1) - 1..std.num.min(gy + 2, gh) {
+                for x in std.num.max(gx, 1) - 1..std.num.min(gx + 2, gw) {
+                    sum += dev[y * gw + x]
+                    count += 1.0
+                }
+            }
+            out.push(sum / count)
+        }
+    }
+    out
+}
+
+/// Reads the analysis pixels of one frame into the sample (gray and grid).
+priv fn hdr_sample(img: core.PixelBuffer, lut: [f32], ev: f32) -> HdrSample {
+    let w = img.width
+    let h = img.height
+    let gw = std.num.max(w / GHOST_CELL, 1)
+    let gh = std.num.max(h / GHOST_CELL, 1)
+    let gain = pow2(img.scale_ev)
+    let rad: Vec<f32> = Vec.with_capacity(gw * gh * 3)
+    let valid: Vec<bool> = Vec.with_capacity(gw * gh)
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let x0 = gx * GHOST_CELL
+            let y0 = gy * GHOST_CELL
+            let x1 = std.num.min(x0 + GHOST_CELL, w)
+            let y1 = std.num.min(y0 + GHOST_CELL, h)
+            let sum: [f32; 3] = [0.0; 3]
+            let top: u16 = 0
+            for y in y0..y1 {
+                let row = img.pixels.view_of()[(y * w + x0) * 4..(y * w + x1) * 4]
+                for x in 0..x1 - x0 {
+                    for c in 0u64..3 {
+                        let v = row[x * 4 + c]
+                        sum[c] += lut[v]
+                        if v > top { top = v }
+                    }
+                }
+            }
+            let count = ((x1 - x0) * (y1 - y0)).to_f32()
+            for c in 0u64..3 { rad.push(sum[c] / count * gain) }
+            valid.push(top < 62000)
+        }
+    }
+    HdrSample { w, h, gray: luma8(img.pixels, w * h), gw, gh, rad: move rad, valid: move valid, shift: (0, 0), rel: 1.0, ev }
+}
+
+/// Weight of each 16-bit code: 0 in noise and at clipping, 1 in between.
+priv fn hdr_weight_lut() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(CODES)
+    for i in 0..CODES {
+        let v = i.to_f32() / 65535.0
+        out.push(smoothstep(0.02, 0.1, v) * (1.0 - smoothstep(0.9, 0.97, v)))
+    }
+    out
+}
+
+/// A full resolution frame on its way into the sums.
+priv struct HdrFrame {
+    src: [u16]
+    lut: [f32]
+    weight: [f32]
+    /// Weight loss on a gw x gh grid.
+    ghost: [f32]
+    gw: u64
+    gh: u64
+    w: u64
+    h: u64
+    dx: i64
+    dy: i64
+    /// Exposure correction of the frame.
+    gain: f32
+}
+
+/// Adds the frame to the sums.
+priv fn hdr_add(j: HdrFrame, mut acc: Vec<f32>) needs { std.tasks.Tasks } {
+    let n = j.w * 4
+    std.tasks.par_for_chunks_mut(mut acc.items.slice_mut(0, n * j.h), BAND * n) { k, mut band =>
+        for i in 0..band.len() / n { hdr_merge_row(j, k * BAND + i, mut band[i * n..(i + 1) * n]) }
+    }
+}
+
+@overflow(wrap)
+priv fn hdr_merge_row(j: HdrFrame, y: u64, mut acc: [f32]) {
+    let sy = y.to_i64() + j.dy
+    if sy < 0 || sy >= j.h.to_i64() { return }
+    let src = j.src[sy.to_u64() * j.w * 4..(sy.to_u64() + 1) * j.w * 4]
+    let gy = std.num.min(y * j.gh / j.h, j.gh - 1)
+    let ghost = j.ghost[gy * j.gw..(gy + 1) * j.gw]
+    let lut = j.lut
+    let weight = j.weight
+    assert lut.len() == CODES && weight.len() == CODES && acc.len() == src.len()
+    let first = std.num.max(0, -j.dx).to_u64()
+    let end = std.num.clamp(j.w.to_i64() - j.dx, 0, j.w.to_i64()).to_u64()
+    for x in first..end {
+        let s = (x.to_i64() + j.dx).to_u64() * 4
+        let r = src[s]
+        let g = src[s + 1]
+        let b = src[s + 2]
+        let wt = least(least(weight[r], weight[g]), weight[b])
+        wt *= 1.0 - ghost[std.num.min(x * j.gw / j.w, j.gw - 1)]
+        if wt < MIN_WEIGHT { wt = MIN_WEIGHT }
+        acc[x * 4] += wt * lut[r] * j.gain
+        acc[x * 4 + 1] += wt * lut[g] * j.gain
+        acc[x * 4 + 2] += wt * lut[b] * j.gain
+        acc[x * 4 + 3] += wt
+    }
+}
+
+@inline
+priv fn least(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+/// The sums become means. A pixel that no frame sees gets 0.
+priv fn hdr_normalize(mut acc: Vec<f32>) needs { std.tasks.Tasks } {
+    let n = acc.len()
+    std.tasks.par_for_chunks_mut(mut acc.items.slice_mut(0, n), 1 << 18) { _, mut band =>
+        for i in 0..band.len() / 4 {
+            let sum = band[i * 4 + 3]
+            for c in 0u64..3 { band[i * 4 + c] = if sum > 0.0 { band[i * 4 + c] / sum } else { 0.0 } }
+        }
+    }
+}

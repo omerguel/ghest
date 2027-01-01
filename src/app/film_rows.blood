@@ -1,0 +1,412 @@
+/// The rows of the Film band after the stock and the print. The last argument of a row dims it: it
+/// has no effect on this path.
+namespace app
+
+priv const FORMAT_NAMES: [str; 12] = ["135", "Half", "645", "6×6", "6×7", "6×9", "4×5", "8×10", "Super 8", "16", "Super 16", "Cine 35"]
+
+/// Red, green and blue layer of the film, from the track color.
+priv const LAYER_COLORS: [core.Color; 3] = [
+    core.Color { r: 0.86, g: 0.38, b: 0.34, a: 1.0 }, core.Color { r: 0.42, g: 0.76, b: 0.44, a: 1.0 }, core.Color { r: 0.38, g: 0.56, b: 0.92, a: 1.0 },
+]
+/// Cyan, magenta and yellow, each from its complement.
+priv const CMY_TRACKS: [[core.Color; 2]; 3] = [
+    [core.Color { r: 0.85, g: 0.30, b: 0.28, a: 1.0 }, core.Color { r: 0.30, g: 0.80, b: 0.90, a: 1.0 }],
+    [core.Color { r: 0.35, g: 0.80, b: 0.40, a: 1.0 }, core.Color { r: 0.90, g: 0.35, b: 0.75, a: 1.0 }],
+    [core.Color { r: 0.30, g: 0.45, b: 0.90, a: 1.0 }, core.Color { r: 0.92, g: 0.85, b: 0.30, a: 1.0 }],
+]
+
+/// Swatches that fit on a row.
+priv const SWATCH_CELLS: f32 = 8.0
+/// Lens filters of a black and white negative.
+priv const FILTER_SWATCHES: [(core.Color, str); 8] = [
+    (core.CLEAR, "None")
+    (core.Color { r: 0.96, g: 0.86, b: 0.32, a: 1.0 }, "8")
+    (core.Color { r: 0.97, g: 0.70, b: 0.20, a: 1.0 }, "15")
+    (core.Color { r: 0.95, g: 0.52, b: 0.18, a: 1.0 }, "21")
+    (core.Color { r: 0.84, g: 0.21, b: 0.19, a: 1.0 }, "25")
+    (core.Color { r: 0.66, g: 0.82, b: 0.30, a: 1.0 }, "11")
+    (core.Color { r: 0.27, g: 0.66, b: 0.36, a: 1.0 }, "58")
+    (core.Color { r: 0.27, g: 0.40, b: 0.88, a: 1.0 }, "47")
+]
+/// Toners of a black and white print.
+priv const TONER_SWATCHES: [(core.Color, str); 4] = [
+    (core.CLEAR, "None")
+    (core.Color { r: 0.45, g: 0.32, b: 0.38, a: 1.0 }, "Selenium")
+    (core.Color { r: 0.62, g: 0.43, b: 0.26, a: 1.0 }, "Sepia")
+    (core.Color { r: 0.36, g: 0.42, b: 0.52, a: 1.0 }, "Gold")
+]
+
+fn film_amount_slider(mut u: ui.Ui, mut f: core.FilmParams) needs { ui.Host } { let _ = film_pct(mut u, "Film Amount", mut f.amount, 0.0, 100.0, 1.0, false) }
+
+/// The rows that always show.
+fn film_main_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host } {
+    let d = core.FilmParams {}
+    let off = !p.on
+    film_style_row(mut u, mut f, p)
+    film_menu(mut u, "Format", FORMAT_NAMES, mut f.format, d.format, off)
+    film_pct(mut u, "Look", mut f.character, 0.0, 200.0, d.character, off || p.bw || !p.look)
+    film_pct(mut u, "Film Grain", mut f.grain, 0.0, 300.0, d.grain, off)
+    let _ = film_pct(mut u, "Halation", mut f.halation, 0.0, 400.0, d.halation, off)
+}
+
+/// The style of the print, of the scanner or of the light table.
+priv fn film_style_row(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host } {
+    let d = core.FilmParams {}
+    if p.slide {
+        film_menu(mut u, "Style", ["Viewing", "Absolute"], mut f.display, d.display, !p.on)
+    } else if p.scan {
+        film_menu(mut u, "Style", ["Neutral", "Frontier", "Noritsu", "Flextight"], mut f.scanner, d.scanner, !p.on)
+    } else {
+        // Telecine and Legacy are systems. Legacy is there only for an edit that has it.
+        let names = ["Full", "Standard", "Extended", "Custom", "Telecine", "Legacy"]
+        let shown = if f.print_system == .CinemaLegacy { 6 } else { 5u64 }
+        let i = match f.print_system {
+            .Cinema => f.print_style.index()
+            .TelecineCurve => 4
+            .CinemaLegacy => 5
+        }
+        if !u.dropdown_row("Style", names[..shown], mut i, default: d.print_style.index(), dim: !p.on) { return }
+        if core.PrintStyle.at(i) is .Some(style) {
+            f.print_system = .Cinema
+            f.print_style = style
+        } else if i == 4 {
+            f.print_system = .TelecineCurve
+        }
+    }
+}
+
+/// The rows of a part of FILM_PARTS.
+fn film_part_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath, part: u64) needs { ui.Host, std.sys.Random } {
+    match part {
+        0 => film_grain_rows(mut u, mut f, p)
+        1 => film_halation_rows(mut u, mut f, p)
+        2 => film_lens_rows(mut u, mut f, p)
+        3 => film_sharpness_rows(mut u, mut f, p)
+        4 => film_negative_rows(mut u, mut f, p)
+        5 => film_darkroom_rows(mut u, mut f, p)
+        6 => film_timing_rows(mut u, mut f, p)
+        7 => film_lab_rows(mut u, mut f, p)
+        _ => film_output_rows(mut u, mut f, p)
+    }
+}
+
+priv fn film_grain_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host, std.sys.Random } {
+    let d = core.FilmParams {}
+    let off = !p.on
+    film_pct(mut u, "Crystal Size", mut f.grain_size, 50.0, 200.0, d.grain_size, off)
+    film_pct(mut u, "Softness", mut f.grain_softness, 0.0, 200.0, d.grain_softness, off)
+    film_pct(mut u, "Clumping", mut f.grain_roughness, -100.0, 100.0, d.grain_roughness, off)
+    film_pct(mut u, "Grain Color", mut f.grain_color, 0.0, 100.0, d.grain_color, off || p.bw)
+    film_layers(mut u, "Layers", mut f.grain_rgb, off)
+    film_pct(mut u, "Grain Lows", mut f.grain_bands[0], -100.0, 100.0, 0.0, off)
+    film_pct(mut u, "Grain Mids", mut f.grain_bands[1], -100.0, 100.0, 0.0, off)
+    film_pct(mut u, "Grain Highs", mut f.grain_bands[2], -100.0, 100.0, 0.0, off)
+    film_pct(mut u, "Bright Tail", mut f.grain_gran_bright, -100.0, 100.0, 0.0, off)
+    film_pct(mut u, "Dark Tail", mut f.grain_gran_dark, -100.0, 100.0, 0.0, off)
+    grain_seed_row(mut u, mut f.grain_seed, off)
+}
+
+priv fn film_halation_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host } {
+    let d = core.FilmParams {}
+    let off = !p.on
+    film_pct(mut u, "Spread", mut f.halation_radius, 50.0, 300.0, d.halation_radius, off)
+    film_layers(mut u, "Halo Color", mut f.halation_color, off || p.bw)
+    film_pct(mut u, "Halo Sat", mut f.halation_saturation, 0.0, 200.0, d.halation_saturation, off || p.bw)
+    film_tabs(mut u, "Halo Shape", ["Ring", "Soft"], mut f.halation_profile, d.halation_profile, off)
+    film_tabs(mut u, "Antihalation", ["Stock", "None"], mut f.antihalation, d.antihalation, off)
+    u.slider("Boost", mut f.highlight_boost, 0.0, 6.0, decimals: 1, default: d.highlight_boost, dim: off)
+    u.toggle("Glow", mut f.aura_enabled, default: .Some(d.aura_enabled), dim: off)
+    let no_glow = off || !f.aura_enabled
+    film_pct(mut u, "Glow Size", mut f.aura_radius, -100.0, 100.0, 0.0, no_glow)
+    film_pct(mut u, "Glow Amount", mut f.aura_strength, -100.0, 100.0, 0.0, no_glow)
+    let _ = film_pct(mut u, "Glow Hue", mut f.aura_green, -100.0, 100.0, 0.0, no_glow)
+}
+
+priv fn film_lens_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host } {
+    let d = core.FilmParams {}
+    let off = !p.on
+    let was = f.bloom
+    if u.slider("Bloom", mut f.bloom, 0.0, 2.0, decimals: 2, default: d.bloom, dim: off) && was == 0.0 && f.bloom_filter == .None { f.bloom_filter = .ProMist }
+    film_menu(mut u, "Diffusion", ["None", "Pro-Mist", "Glimmer", "Black Satin", "CineBloom"], mut f.bloom_filter, d.bloom_filter, off || f.bloom <= 0.0)
+    u.slider("Film Vignette", mut f.vignette, -100.0, 100.0, default: d.vignette, dim: off)
+    film_swatches(mut u, "Lens Filter", FILTER_SWATCHES, mut f.bw_filter, off || !p.bw)
+}
+
+priv fn film_sharpness_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host } {
+    let d = core.FilmParams {}
+    let off = !p.on
+    film_pct(mut u, "Film Sharpness", mut f.sharpness, 0.0, 200.0, d.sharpness, off)
+    film_pct(mut u, "Scatter", mut f.scatter, 0.0, 300.0, d.scatter, off)
+    film_pct(mut u, "Acutance", mut f.acutance, 0.0, 200.0, d.acutance, off || !p.bw)
+    let _ = film_pct(mut u, "Acutance Size", mut f.acutance_radius, 25.0, 500.0, d.acutance_radius, off || !p.bw)
+}
+
+priv fn film_negative_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host } {
+    let d = core.FilmParams {}
+    let off = !p.on
+    u.slider("Film Exposure", mut f.exposure, -5.0, 5.0, decimals: 2, fine: 0.05, default: d.exposure, dim: off)
+    u.slider("Push", mut f.push, -2.0, 3.0, decimals: 1, fine: 0.1, default: d.push, dim: off)
+    film_pct(mut u, "Film Contrast", mut f.contrast, 50.0, 150.0, d.contrast, off)
+    film_tabs(mut u, "Scene Light", ["As Shot", "Film"], mut f.balance, d.balance, off)
+    film_pct(mut u, "Color Depth", mut f.interlayer, 0.0, 200.0, d.interlayer, off || p.bw)
+    film_pct(mut u, "Depth Size", mut f.inhibitor_radius, 25.0, 500.0, d.inhibitor_radius, off || p.bw)
+    u.toggle("Reciprocity", mut f.reciprocity, default: .Some(d.reciprocity), dim: off)
+    film_pct(mut u, "Bleach Bypass", mut f.bleach_bypass, 0.0, 100.0, 0.0, off)
+    film_tabs(mut u, "Bleach Target", ["Negative", "Print"], mut f.bleach_target, d.bleach_target, off || p.slide || f.bleach_bypass <= 0.0)
+}
+
+priv fn film_darkroom_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host } {
+    let d = core.FilmParams {}
+    let off = !p.on
+    let no_print = off || !p.printed
+    let no_grade = off || !p.bw_paper
+    u.slider("Print Exposure", mut f.print_exposure, -3.0, 3.0, decimals: 2, fine: 0.05, default: d.print_exposure, dim: no_print)
+    film_pct(mut u, "Print Contrast", mut f.print_contrast, 50.0, 150.0, d.print_contrast, no_print || p.bw_paper)
+    u.slider("Grade", mut f.bw_grade, 0.0, 5.0, default: d.bw_grade, decimals: 1, dim: no_grade)
+    film_swatches(mut u, "Toning", TONER_SWATCHES, mut f.toning, no_grade)
+    film_pct(mut u, "Tone Amount", mut f.toning_amount, 0.0, 100.0, d.toning_amount, no_grade || f.toning == .None)
+    film_pct(mut u, "Auto Color", mut f.auto_balance, 0.0, 100.0, d.auto_balance, off || p.slide)
+    film_pct(mut u, "Dodge", mut f.dodge, 0.0, 200.0, d.dodge, off)
+    film_pct(mut u, "Paper Black", mut f.paper_black, 50.0, 100.0, d.paper_black, off || p.scan)
+    let preflash = f.preflash * 100.0
+    if u.slider("Preflash", mut preflash, 0.0, 5.0, decimals: 1, default: d.preflash * 100.0, dim: no_print) { f.preflash = preflash / 100.0 }
+    film_tabs(mut u, "Paper White", ["Relative", "Absolute"], mut f.paper_white, d.paper_white, off || p.scan)
+    // One row each, for the field of the style in use.
+    let custom = p.printed && f.print_system == .Cinema && f.print_style == .Custom
+    if f.print_system == .TelecineCurve {
+        film_pct(mut u, "Print Curve", mut f.telecine_rolloff, 0.0, 100.0, d.telecine_rolloff, no_print)
+        film_pct(mut u, "Print Color", mut f.telecine_printlike, 0.0, 100.0, d.telecine_printlike, no_print)
+    } else {
+        film_pct(mut u, "Print Curve", mut f.print_tone_blend, -100.0, 100.0, d.print_tone_blend, off || !custom)
+        film_pct(mut u, "Print Color", mut f.print_color_blend, -100.0, 100.0, d.print_color_blend, off || !custom)
+    }
+    let _ = film_pct(mut u, "Print Neutral", mut f.print_neutral_balance, 0.0, 100.0, d.print_neutral_balance, off || !custom)
+}
+
+/// The color rows also stay live on a black and white negative while they have a value: there they
+/// only wait for the reset.
+priv fn film_timing_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host } {
+    let d = core.FilmParams {}
+    let off = !p.on
+    let none: [f32; 3] = [0.0; 3]
+    printer_lights_row(mut u, mut f.printer_lights, off || !p.printed || p.bw_paper)
+    let now = f
+    film_pct(mut u, "Cyan", mut f.wb_density[0], -50.0, 50.0, 0.0, p.no_timing(now.wb_density[0] == 0.0))
+    film_pct(mut u, "Magenta", mut f.wb_density[1], -50.0, 50.0, 0.0, p.no_timing(now.wb_density[1] == 0.0))
+    film_pct(mut u, "Yellow", mut f.wb_density[2], -50.0, 50.0, 0.0, p.no_timing(now.wb_density[2] == 0.0))
+    film_menu(mut u, "Apply To", ["All", "Hold Ends", "Mids", "Highs", "Shadows"], mut f.wb_weight, d.wb_weight, p.no_timing(now.wb_weight == d.wb_weight))
+    film_cmy(mut u, "Shadow Color", mut f.region_shadows, p.no_timing(now.region_shadows == none))
+    film_cmy(mut u, "Mid Color", mut f.region_mids, p.no_timing(now.region_mids == none))
+    film_cmy(mut u, "High Color", mut f.region_highs, p.no_timing(now.region_highs == none))
+    film_pct(mut u, "Region Size", mut f.region_range, 25.0, 200.0, d.region_range, p.no_timing(now.region_range == d.region_range))
+    u.slider("Auto Limit", mut f.balance_bound, 0.0, 0.3, decimals: 2, default: d.balance_bound, dim: p.no_timing(now.balance_bound == d.balance_bound))
+
+    let (amount, mode) = f.neutralize_in_effect()
+    let color_print = p.printed && !p.bw && !p.bw_paper
+    let strength = amount
+    let range = mode
+    film_pct(mut u, "Neutralize", mut strength, 0.0, 100.0, 0.0, off || (!color_print && amount == 0.0))
+    film_tabs(mut u, "Neutral Range", ["Highlights", "All"], mut range, .Highlights, off || amount <= 0.0)
+    if strength != amount || range != mode {
+        f.neutralize = false
+        f.neutralize_amount = strength
+        f.neutralize_mode = range
+    }
+}
+
+/// at_rest: the row has no value.
+priv fn FilmPath.no_timing(p: FilmPath, at_rest: bool) -> bool { !p.on || p.slide || (p.bw && at_rest) }
+
+priv fn film_lab_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host } {
+    let d = core.FilmParams {}
+    let off = !p.on
+    u.toggle("Lab", mut f.lab_enabled, default: .Some(d.lab_enabled), dim: off)
+    let no_lab = off || !f.lab_enabled
+    film_pct(mut u, "Richness", mut f.lab_richness, -100.0, 100.0, 0.0, no_lab || p.bw)
+    film_pct(mut u, "Dense Color", mut f.lab_hisat, 0.0, 200.0, d.lab_hisat, no_lab || p.bw)
+    film_pct(mut u, "High Contrast", mut f.lab_contrast, -100.0, 100.0, 0.0, no_lab)
+    film_pct(mut u, "De-Fog", mut f.lab_de_fog, 0.0, 100.0, 0.0, no_lab)
+    let was = f.split_intensity
+    if film_pct(mut u, "Split", mut f.split_intensity, 0.0, 100.0, 0.0, no_lab) && was == 0.0 && f.split_high == 0.0 && f.split_shadow == 0.0 {
+        f.split_high = 1.0
+        f.split_shadow = 1.0
+    }
+    let no_split = no_lab || f.split_intensity <= 0.0
+    let track = [ui.hsv_to_rgb(h, 0.65, 0.85) for h in [0.0f32, 60.0, 120.0, 180.0, 240.0, 300.0, 360.0]]
+    let hue = f.split_hue * 100.0
+    if u.slider("Split Hue", mut hue, 0.0, 100.0, default: d.split_hue * 100.0, gradient: .Some(track), dim: no_split) { f.split_hue = hue / 100.0 }
+    film_pct(mut u, "Split Highs", mut f.split_high, -100.0, 100.0, 0.0, no_lab)
+    film_pct(mut u, "Split Lows", mut f.split_shadow, -100.0, 100.0, 0.0, no_lab)
+    film_pct(mut u, "Split Pivot", mut f.split_pivot, -100.0, 100.0, 0.0, no_split)
+    let _ = film_pct(mut u, "Dead Zone", mut f.split_dead_zone, 0.0, 100.0, 0.0, no_split)
+}
+
+priv fn film_output_rows(mut u: ui.Ui, mut f: core.FilmParams, p: FilmPath) needs { ui.Host } {
+    let d = core.FilmParams {}
+    let off = !p.on
+    film_pct(mut u, "Flare", mut f.flare, 0.0, 400.0, d.flare, off || p.scan)
+    film_menu(mut u, "Viewing", ["Stock", "D50", "D65", "Projector", "Light Table"], mut f.viewing_light, d.viewing_light, off || p.scan)
+    film_tabs(mut u, "Display", ["Viewing", "Absolute"], mut f.display, d.display, off || !p.projected)
+    let negative = f.mode == .NegativeOnly
+    if u.toggle("Negative Only", mut negative, default: .Some(false), dim: off || p.slide) { f.mode = if negative { .NegativeOnly } else { .Full } }
+    film_menu(mut u, "Border", ["None", "135", "120", "Notch", "Filed"], mut f.border, d.border, off)
+    let _ = u.toggle("Edge Print", mut f.edge_print, default: .Some(d.edge_print), dim: off || f.border == .None)
+}
+
+/// Rows of older edits, only in Search and Changed.
+fn film_legacy_rows(mut u: ui.Ui, mut f: core.FilmParams) needs { ui.Host } {
+    let d = core.FilmParams {}
+    let off = !f.enabled
+    film_menu(mut u, "WB Filter", ["Neutral", "Add", "Subtract"], mut f.wb_mode, d.wb_mode, off)
+    film_pct(mut u, "Halo Sharp", mut f.halation_mtf, -100.0, 100.0, 0.0, off)
+    film_pct(mut u, "Lab Vibrance", mut f.lab_vibrance, -100.0, 100.0, 0.0, off)
+    film_pct(mut u, "Print Black", mut f.print_black_point, 0.0, 100.0, d.print_black_point, off)
+    film_pct(mut u, "Telecine Black", mut f.telecine_black_point, 0.0, 100.0, 0.0, off)
+    film_menu(mut u, "Render", ["Stock", "Dramatic", "Clean", "Auto"], mut f.render_mode, d.render_mode, off)
+}
+
+// Row types
+
+/// The label cell of a row with a control of its own. The control takes the next cell.
+fn labeled_row(mut u: ui.Ui, label: str, changed: bool, dim: bool) needs { ui.Host } {
+    u.row(u.theme.row_h, [.Fixed(u.theme.slider_label_w + 1.0), .Fill])
+    label_cell(mut u, label, changed, dim)
+}
+
+priv fn label_cell(mut u: ui.Ui, label: str, changed: bool, dim: bool) needs { ui.Host } {
+    let cell = u.next_rect()
+    u.draw_text_rect(label, cell, u.row_label_color(changed, dim, 0.0))
+}
+
+/// Slider in percent for a factor. The default is a factor too.
+priv fn film_pct(mut u: ui.Ui, label: str, mut v: f32, lo: f32, hi: f32, default: f32, dim: bool) -> bool needs { ui.Host } {
+    let x = v * 100.0
+    if !u.slider(label, mut x, lo, hi, default: default * 100.0, dim: dim) { return false }
+    v = x / 100.0
+    true
+}
+
+/// Place of a case in its enum.
+priv fn case_index<E: std.Variants + std.Eq>(v: E) -> u64 {
+    let i = 0u64
+    while std.Variants.at<E>(i) is .Some(e) && e != v { i += 1 }
+    i
+}
+
+priv fn film_menu<E: std.Variants + std.Eq + std.Copy>(mut u: ui.Ui, label: str, names: [str], mut v: E, default: E, dim: bool) needs { ui.Host } {
+    let i = case_index(v)
+    if u.dropdown_row(label, names, mut i, default: case_index(default), dim: dim) { v = std.Variants.at<E>(i) ?? v }
+}
+
+priv fn film_tabs<E: std.Variants + std.Eq + std.Copy>(mut u: ui.Ui, label: str, names: [str], mut v: E, default: E, dim: bool) needs { ui.Host } {
+    let i = case_index(v)
+    if u.tabs_row(label, names, mut i, default: case_index(default), dim: dim) { v = std.Variants.at<E>(i) ?? v }
+}
+
+/// Red, green and blue on one row, 0 to 200 percent.
+priv fn film_layers(mut u: ui.Ui, label: str, mut v: [f32; 3], dim: bool) needs { ui.Host } {
+    let track = u.theme.track
+    film_triple(mut u, label, mut v, 0.0, 200.0, 1.0, [[track, c] for c in LAYER_COLORS], dim)
+}
+
+/// Cyan, magenta and yellow on one row, -50 to 50 percent.
+priv fn film_cmy(mut u: ui.Ui, label: str, mut v: [f32; 3], dim: bool) needs { ui.Host } { film_triple(mut u, label, mut v, -50.0, 50.0, 0.0, CMY_TRACKS, dim) }
+
+/// Three small sliders on one row, in percent.
+priv fn film_triple(mut u: ui.Ui, label: str, mut v: [f32; 3], lo: f32, hi: f32, default: f32, tracks: [[core.Color; 2]], dim: bool) needs { ui.Host } {
+    let rest = [default; 3]
+    let changed = v != rest
+    if !u.row_gate(label, changed) { return }
+    u.row(u.theme.row_h, [.Fixed(u.theme.slider_label_w), .Fill, .Fill, .Fill])
+    label_cell(mut u, label, changed, dim)
+    u.push_id(label)
+    if u.revert(u.id("revert"), changed, dim) { v = rest }
+    for i in 0..3u64 {
+        u.push_id(i)
+        let x = v[i] * 100.0
+        if u.slider("part", mut x, lo, hi, default: default * 100.0, bare: true, gradient: .Some(tracks[i]), dim: dim) { v[i] = x / 100.0 }
+        u.pop_id()
+    }
+    u.pop_id()
+}
+
+/// One swatch per case. The first case is none.
+priv fn film_swatches<E: std.Variants + std.Eq + std.Copy>(mut u: ui.Ui, label: str, swatches: [(core.Color, str)], mut v: E, dim: bool) needs { ui.Host } {
+    let changed = case_index(v) != 0
+    if !u.row_gate(label, changed) { return }
+    labeled_row(mut u, label, changed, dim)
+    u.push_id(label)
+    if u.revert(u.id("revert"), changed, dim) { v = std.Variants.at<E>(0) ?? v }
+    let th = u.theme
+    let r = u.next_rect()
+    let cell = core.rect(r.x, r.y, r.w / SWATCH_CELLS, r.h)
+    let radius = cell.w.min(cell.h) * 0.28
+    for i in 0..swatches.len() {
+        let (color, name) = swatches[i]
+        let id = u.id(i)
+        let ia = if dim { ui.Interaction {} } else { u.interact(id, cell) }
+        if ia.clicked { v = std.Variants.at<E>(i) ?? v }
+        let h = u.hover_fade(id, ia.hovered)
+        let c = cell.center()
+        if case_index(v) == i { u.draw_circle(c, radius + 3.0, core.CLEAR, border: 1.5, border_color: if dim { th.text_faint } else { th.text }) }
+        if i == 0 {
+            u.draw_circle(c, radius, core.CLEAR, border: 1.0, border_color: th.text_faint.lerp(th.text_dim, h))
+        } else {
+            u.draw_circle(c, radius, if dim { color.fade(0.25) } else { color.fade(0.8).lerp(color, h) })
+        }
+        if !dim { u.tooltip(name) }
+        cell.x += cell.w
+    }
+    u.pop_id()
+}
+
+/// The seed of the grain, 0 = from the photo.
+priv fn grain_seed_row(mut u: ui.Ui, mut seed: u32, dim: bool) needs { ui.Host, std.sys.Random } {
+    if !u.row_gate("Seed", seed != 0) { return }
+    let th = u.theme
+    u.row(th.row_h, [.Fixed(th.slider_label_w), .Fill, .Fixed(th.row_h)])
+    let label = u.next_rect()
+    if !dim && u.interact(u.id("seed"), label).double_clicked { seed = 0 }
+    u.draw_text_rect("Seed", label, u.row_label_color(seed != 0, dim, 0.0))
+    let r = u.next_rect()
+    u.draw_rect(r, th.inset, radius: th.radius_sm)
+    let (text, color) = if seed == 0 { ("Auto", th.text_dim) } else { ("$seed", th.text) }
+    u.draw_text_rect(text, ui.inset(r, th.spacing * 2.0, 0.0), color, align: .Right, size: th.font_size_small)
+    if dim { let _ = u.next_rect() } else if icon_button(mut u, "new seed", .Dice, false) { seed = new_seed() }
+    if u.revert(u.id("seed revert"), seed != 0, dim) { seed = 0 }
+}
+
+priv fn new_seed() -> u32 needs { std.sys.Random } {
+    let n: u32 = 0
+    for b in std.sys.Random.bytes(4) ?? [] { n = n << 8 | b.to_u32() }
+    std.num.max(n, 1)
+}
+
+/// The printer lights red, green and blue, and a density that moves all three. A double click on a
+/// value resets it.
+priv fn printer_lights_row(mut u: ui.Ui, mut lights: [f32; 3], dim: bool) needs { ui.Host } {
+    let rest = core.FilmParams {}.printer_lights
+    let changed = lights != rest
+    if !u.row_gate("Lights", changed) { return }
+    let th = u.theme
+    u.row(th.row_h, [.Fixed(th.slider_label_w), .Fill, .Fill, .Fill, .Fill])
+    label_cell(mut u, "Lights", changed, dim)
+    if u.revert(u.id("lights revert"), changed, dim) { lights = rest }
+    if dim {
+        // Without a print: the values only.
+        for text in ["${lights[0].to_i64()}", "${lights[1].to_i64()}", "${lights[2].to_i64()}", "0"] {
+            let cell = u.next_rect()
+            u.draw_text_rect(text, cell, th.text_disabled, align: .Center, size: th.font_size_small)
+        }
+        return
+    }
+    let labels = ["R##light", "G##light", "B##light"]
+    for i in 0..3u64 {
+        u.stepper(labels[i], mut lights[i], 1.0, 50.0, default: rest[i], color: LAYER_COLORS[i])
+        let r = u.last_item.rect
+        u.draw_rect(core.rect(r.x + r.w / 2.0 - 5.0, r.y + r.h - 3.0, 10.0, 1.5), LAYER_COLORS[i].fade(0.7), radius: 0.75)
+    }
+    let density = ((lights[0] + lights[1] + lights[2]) / 3.0 - 25.0).round()
+    let to = density
+    if u.stepper("D##light", mut to, -24.0, 25.0, signed: true) { for i in 0..3u64 { lights[i] = (lights[i] + to - density).max(1.0).min(50.0) } }
+}

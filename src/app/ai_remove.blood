@@ -1,0 +1,298 @@
+/// Generative remove (the Remove spots of the retouch tool). LaMa (package ai) fills a square crop of the photo around
+/// the stroke. The crop is read back from the source texture on the main thread; the model and the blend run as a job.
+/// The fill gets the tone and the grain of the photo (ai_remove_fill.blood). The patch is cached per photo and stroke
+/// (catalog.ai_remove_path), given to the develop source (Develop.set_remove) and blended in by the retouch pass. One
+/// job runs at a time, and only while no spot is dragged.
+namespace app
+
+/// Texels, the least crop side: the model's own size, so the crop is not resampled.
+priv const REMOVE_CROP_MIN: u64 = ai.LAMA_SIZE
+/// Texels, the largest crop side.
+priv const REMOVE_CROP_MAX: f32 = 1024.0
+/// Texels of photo around the hole, at the least.
+priv const REMOVE_CONTEXT: f32 = 32.0
+/// Photo around the hole when the crop has room, as a part of the hole size: the model fills from what it sees.
+priv const REMOVE_CONTEXT_PART: f32 = 0.75
+/// Texels the hole grows beyond the stroke.
+priv const REMOVE_DILATE: f32 = 4.0
+/// Texels of the blend at the hole edge.
+priv const REMOVE_FEATHER: u64 = 3
+/// Values (f32) before the texels of a cache file: rect, w, h, version.
+priv const REMOVE_HEADER: u64 = 7
+/// Of the patch data: a cache file of another version is made again.
+priv const REMOVE_VERSION: f32 = 2.0
+/// Largest gain on a dark crop for the model.
+priv const REMOVE_GAIN_MAX: f32 = 16.0
+
+/// The stroke whose patch is made now.
+@derive(Copy)
+struct RemoveTarget { photo: catalog.PhotoId, src: develop.SourceId, key: u64 }
+
+/// The patch of a stroke: from its cache file, or from the model on a crop of the photo.
+pub struct RemoveJob {
+    spot: core.RetouchSpot
+    /// RetouchSpot.remove_key of the spot.
+    key: u64
+    cache: str
+    /// Size of the source, texels.
+    tex: [u64; 2]
+    /// The square crop, texels.
+    origin: [u64; 2]
+    side: u64
+    /// The crop, linear Rec.2020, 3 floats per texel. None: the patch is in the cache.
+    rgb: Option<Vec<f32>> = .None
+}
+
+/// No patch: the model did not run.
+pub struct RemoveDone { patch: Option<develop.RemovePatch> }
+
+pub fn RemoveJob.run(move j: RemoveJob, id: JobId) -> RemoveDone needs { Jobs, JobSys } {
+    let span = core.Trace.begin(.Ai, .Ai, "Remove", "", 0)
+    defer core.Trace.end(span)
+    RemoveDone { patch: j.patch() }
+}
+
+/// The patch from the cache file, or from the model (the cache file is written then).
+priv fn RemoveJob.patch(j: RemoveJob) -> Option<develop.RemovePatch> needs { JobSys } {
+    if j.read_cache() is .Some(p) { return .Some(move p) }
+    let .Some(rgb) = j.rgb else { return .None }
+    let pix = j.fill(rgb)?
+    let x = j.origin[0].to_f32()
+    let y = j.origin[1].to_f32()
+    let side = j.side.to_f32()
+    let tex = [j.tex[0].to_f32(), j.tex[1].to_f32()]
+    let p = develop.RemovePatch { rect: [x / tex[0], y / tex[1], (x + side) / tex[0], (y + side) / tex[1]], w: j.side, h: j.side, pix: move pix }
+    j.write_cache(p)
+    .Some(move p)
+}
+
+/// Bytes of the cache file.
+priv fn RemoveJob.cache_size(j: RemoveJob) -> u64 { (REMOVE_HEADER + j.side * j.side * 4) * 4 }
+
+/// True when the cache has a patch file of the job's crop size. A file of another size is of an older version or another
+/// crop: the patch is made again.
+priv fn RemoveJob.has_cache(j: RemoveJob) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(j.cache)) is .Ok(st) && st.len == j.cache_size() }
+
+priv fn RemoveJob.read_cache(j: RemoveJob) -> Option<develop.RemovePatch> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read(j.cache)).ok()?
+    if bytes.len() != j.cache_size() { return .None }
+    let xs: Vec<f32> = [std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i)) for i in 0..bytes.len() / 4]
+    let side = j.side.to_f32()
+    if xs[4] != side || xs[5] != side || xs[6] != REMOVE_VERSION { return .None }
+    .Some(develop.RemovePatch { rect: [xs[0], xs[1], xs[2], xs[3]], w: j.side, h: j.side, pix: xs[REMOVE_HEADER..xs.len()].to_vec() })
+}
+
+/// A failed write only costs a rerun.
+priv fn RemoveJob.write_cache(j: RemoveJob, p: develop.RemovePatch) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = Vec.with_capacity(j.cache_size())
+    for v in p.rect { bytes.push_u32_le(v.to_bits()) }
+    for v in [p.w.to_f32(), p.h.to_f32(), REMOVE_VERSION] { bytes.push_u32_le(v.to_bits()) }
+    for v in p.pix { bytes.push_u32_le(v.to_bits()) }
+    let _ = try std.sys.Fs.write_atomic(j.cache, bytes)
+}
+
+/// The points of a stroke in source texels. A circle is one point.
+priv fn stroke_texels(spot: core.RetouchSpot, tex: [u64; 2]) -> Vec<core.Vec2> {
+    let size = core.v2(tex[0].to_f32(), tex[1].to_f32())
+    if spot.path_n < 2 { return [core.v2(spot.center[0], spot.center[1]).mul(size)] }
+    [core.v2(p[0], p[1]).mul(size) for p in spot.path[0..spot.path_n]]
+}
+
+/// Radius of a stroke in source texels.
+priv fn stroke_radius(spot: core.RetouchSpot, tex: [u64; 2]) -> f32 { spot.radius * std.num.max(tex[0], tex[1]).to_f32() }
+
+/// Origin and side of the square crop of a stroke in source texels: the hole (the stroke's box with its radius, the hole
+/// growth and the feather) and the photo around it, clamped to the texture. None when the hole with the least context is
+/// larger than REMOVE_CROP_MAX.
+priv fn remove_crop(spot: core.RetouchSpot, tex: [u64; 2]) -> Option<([u64; 2], u64)> {
+    let pts = stroke_texels(spot, tex)
+    let lo = pts[0]
+    let hi = pts[0]
+    for p in pts {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let hole = (hi.x - lo.x).max(hi.y - lo.y) + 2.0 * (stroke_radius(spot, tex) + (REMOVE_DILATE + REMOVE_FEATHER.to_f32()))
+    if hole + 2.0 * REMOVE_CONTEXT > REMOVE_CROP_MAX { return .None }
+    // A hole that is most of the crop gets a poor fill: the crop grows with the hole while it has room. The model then
+    // sees the crop at a smaller scale.
+    let span = (hole * (1.0 + 2.0 * REMOVE_CONTEXT_PART)).clamp(hole + 2.0 * REMOVE_CONTEXT, REMOVE_CROP_MAX)
+    let side = std.num.min(std.num.max(span.ceil().to_u64(), REMOVE_CROP_MIN), std.num.min(tex[0], tex[1]))
+    // The cast stops at 0.
+    let first = lo.add(hi).scale(0.5).sub(core.v2(side.to_f32() / 2.0, side.to_f32() / 2.0))
+    .Some(([std.num.min(first.x.round().to_u64(), tex[0] - side), std.num.min(first.y.round().to_u64(), tex[1] - side)], side))
+}
+
+/// 1 for the texels of the crop within reach of the stroke, else 0.
+priv fn RemoveJob.hole(j: RemoveJob) -> Vec<f32> {
+    let origin = core.v2(j.origin[0].to_f32(), j.origin[1].to_f32())
+    let pts = [p.sub(origin) for p in stroke_texels(j.spot, j.tex)]
+    let reach = stroke_radius(j.spot, j.tex) + REMOVE_DILATE
+    let hole: Vec<f32> = Vec.with_capacity(j.side * j.side)
+    for y in 0..j.side {
+        for x in 0..j.side {
+            let at = core.v2(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let inside = segment_distance2(at, pts[0], pts[0]) <= reach * reach
+            for i in 1..pts.len() { inside = inside || segment_distance2(at, pts[i - 1], pts[i]) <= reach * reach }
+            hole.push(if inside { 1.0 } else { 0.0 })
+        }
+    }
+    hole
+}
+
+/// Squared distance from p to the segment a-b.
+priv fn segment_distance2(p: core.Vec2, a: core.Vec2, b: core.Vec2) -> f32 {
+    let ab = b.sub(a)
+    let len2 = ab.dot(ab)
+    let t = if len2 > 1.0e-9 { (p.sub(a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 }
+    let d = p.sub(a.add(ab.scale(t)))
+    d.dot(d)
+}
+
+/// The gain that shows a crop of the photo (linear, 3 floats per texel) to the model at a normal brightness: the median
+/// of the photo outside the hole goes up to mid gray. The model saw photos as they are shown; a raw file is dark before
+/// its tone curve, and a shadow has little for the model to see. A crop that is brighter than mid gray keeps its level.
+/// The gain stays under the level that would cut the highlights (the top 0.5 %).
+priv fn remove_gain(rgb: [f32], hole: [f32]) -> f32 {
+    let luma: Vec<f32> = []
+    let peak: Vec<f32> = []
+    for i in 0..hole.len() {
+        if i % 5 != 0 || hole[i] > 0.0 { continue }
+        luma.push(0.2627 * rgb[3 * i] + 0.678 * rgb[3 * i + 1] + 0.0593 * rgb[3 * i + 2])
+        peak.push(rgb[3 * i].max(rgb[3 * i + 1]).max(rgb[3 * i + 2]))
+    }
+    if luma.len() < 16 { return 1.0 }
+    std.slice.sort_f32(mut luma)
+    std.slice.sort_f32(mut peak)
+    let median = luma[luma.len() / 2]
+    let high = peak[peak.len() * 995 / 1000]
+    (0.18 / median.max(1.0e-4)).max(1.0).min(1.0 / high.max(1.0e-4)).clamp(1.0 / REMOVE_GAIN_MAX, REMOVE_GAIN_MAX)
+}
+
+/// The model on the crop, RGBA: the hole is the stroke grown by REMOVE_DILATE, the blend is the hole feathered by
+/// REMOVE_FEATHER. Outside the blend the patch keeps the photo's own values.
+priv fn RemoveJob.fill(j: RemoveJob, rgb: [f32]) -> Option<Vec<f32>> needs { ai.Models } {
+    let hole = j.hole()
+    let soft = remove_blur(hole, j.side, 1, REMOVE_FEATHER)
+    let gain = remove_gain(rgb, hole)
+    let shown: Vec<f32> = [srgb_curve((v * gain).clamp(0.0, 1.0)) for v in rgb]
+    let fill = (try ai.inpaint(shown, hole, j.side, j.side)).ok()?
+    remove_tone(shown, mut fill, hole, j.side)
+    let grain = remove_grain(shown, mut fill, hole, soft, j.side, j.key)
+    let pix: Vec<f32> = Vec.with_capacity(hole.len() * 4)
+    for i in 0..hole.len() {
+        let k = soft[i].clamp(0.0, 1.0)
+        // The photo keeps (1 - k) of its own grain: this part of the new grain brings the grain of the blend back to its
+        // full level.
+        let w = (k * (2.0 - k)).sqrt()
+        for c in 3 * i..3 * i + 3 {
+            if k <= 0.0 {
+                pix.push(rgb[c])
+                continue
+            }
+            let shade = fill[c].clamp(0.0, 1.0)
+            let v = rgb[c] + (srgb_to_linear(shade) / gain - rgb[c]) * k
+            // Grain is small: it goes to linear values by the slope of the curve.
+            if grain is .Some(g) { v += g[c] * srgb_slope(shade) / gain * w }
+            pix.push(v.max(0.0))
+        }
+        pix.push(1.0)
+    }
+    .Some(pix)
+}
+
+/// Linear to display value (sRGB).
+priv fn srgb_curve(v: f32) -> f32 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 } }
+
+/// Slope of srgb_to_linear at v: a small change of a display value as a linear value.
+priv fn srgb_slope(v: f32) -> f32 { if v <= 0.04045 { 1.0 / 12.92 } else { 2.4 / 1.055 * ((v + 0.055) / 1.055).pow(1.4) } }
+
+/// The job for a stroke of source src. None when the stroke is too large for the crop: the photo has no patch for it then.
+priv fn App.remove_job(mut a: App, t: RemoveTarget, spot: core.RetouchSpot) -> Option<RemoveJob> needs { AppSys } {
+    let tex = a.dev.texel_size(t.src)
+    let cache = if a.cat.photo(t.photo) is .Some(p) { a.cat.ai_remove_path(p, t.key) } else { "" }
+    if cache.is_empty() || tex[0] == 0 { return .None }
+    let .Some((origin, side)) = remove_crop(spot, tex) else {
+        a.ui.toast("Remove area too large")
+        let _ = a.ai.remove_failed.insert((t.photo, t.key))
+        return .None
+    }
+    .Some(RemoveJob { spot, key: t.key, cache: move cache, tex, origin, side })
+}
+
+/// The full resolution source of the photo on screen, no source until it decodes. A patch made from the preview is
+/// softer, and the cache keeps it.
+priv fn App.remove_source(a: App) -> develop.SourceId {
+    let .Some(e) = a.srcs.entry(a.edit.photo) else { return develop.SourceId {} }
+    if e.full.src.is_none() && a.preview_complete(e) { e.preview.src } else { e.full.src }
+}
+
+/// Starts the patch of the first remove spot of the photo on screen that has none. Runs in the frame update. Nothing
+/// starts while a spot is dragged, or before the source upload has completed (a read then gives black).
+pub fn App.remove_sync(mut a: App) needs { AppSys } {
+    if a.edit.photo.is_none() || a.retouch.dragging || a.ai.removing.is_some() { return }
+    for i in 0..a.edit.params.spot_count {
+        if a.edit.params.spots[i].kind != .Remove { continue }
+        let spot = a.edit.params.spots[i]
+        let t = RemoveTarget { photo: a.edit.photo, src: a.remove_source(), key: spot.remove_key() }
+        if t.src.is_none() || !ai.Models.available() { return }
+        if a.dev.has_remove(t.src, t.key) || a.ai.remove_failed.contains((t.photo, t.key)) { continue }
+        if a.dev.source_ready(t.src) { a.remove_start(t, spot) } else { a.redraw() }
+        return
+    }
+}
+
+/// Starts the job of a stroke: from the cache file, or with the model on a crop read back from the photo. A missing model
+/// starts its download instead.
+priv fn App.remove_start(mut a: App, t: RemoveTarget, spot: core.RetouchSpot) needs { AppSys } {
+    let .Some(j) = a.remove_job(t, spot) else { return }
+    if !j.has_cache() {
+        if !a.ai_ensure_model(.Inpaint) { return }
+        j.rgb = a.dev.read_region(t.src, j.origin, [j.side, j.side])
+        if j.rgb.is_none() { return }
+    }
+    a.ai.removing = .Some(t)
+    let _ = Jobs.start(.Remove(move j))
+}
+
+/// Gives the patch to the develop source.
+pub fn App.remove_on_done(mut a: App, id: JobId, move r: RemoveDone) needs { AppSys } {
+    let .Some(t) = a.ai.removing else { return }
+    a.ai.removing = .None
+    match move r.patch {
+        .Some(p) => { let _ = a.dev.set_remove(t.src, t.key, move p) }
+        .None => {
+            let _ = a.ai.remove_failed.insert((t.photo, t.key))
+            a.ai.error = "remove: the model did not run"
+            a.ui.toast(a.ai.error)
+        }
+    }
+    a.redraw()
+}
+
+/// True while a remove job of the photo on screen runs (the tool tab shows dots).
+pub fn App.remove_busy(a: App) -> bool { a.ai.removing is .Some(t) && t.photo == a.edit.photo }
+
+/// Gives an export source the patches of its remove spots, from the cache. On macOS a patch that is not in the cache is
+/// made here, when the model is in place: the export waits for the upload of the source and for the model. On Windows it
+/// is not: a long stop of the main thread between the upload and the export gave a black image there. Opening the photo
+/// in Develop makes the patch (remove_sync).
+pub fn App.ai_export_remove(mut a: App, src: develop.SourceId, id: catalog.PhotoId, params: core.EditParams) needs { AppSys } {
+    let missing = false
+    for i in 0..params.spot_count {
+        let t = RemoveTarget { photo: id, src, key: params.spots[i].remove_key() }
+        if params.spots[i].kind != .Remove || a.dev.has_remove(src, t.key) { continue }
+        let .Some(j) = a.remove_job(t, params.spots[i]) else { continue }
+        if !(std.os.target() is .Windows) && !j.has_cache() && ai.Models.available() && ai.Models.present(.Inpaint) {
+            // A read before the upload has completed gives black texels.
+            a.dev.source_wait(src)
+            j.rgb = a.dev.read_region(src, j.origin, [j.side, j.side])
+        }
+        let done = match j.patch() {
+            .Some(p) => a.dev.set_remove(src, t.key, move p)
+            .None => false
+        }
+        missing = missing || !done
+    }
+    if missing { a.ui.toast("Remove: open the photo in Develop first") }
+}

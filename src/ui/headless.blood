@@ -1,0 +1,62 @@
+namespace ui
+
+// Layers for a run without a window: tests, and the app before it has a font.
+
+/// No text engine: a line of text has a height, and draws nothing.
+pub layer Font.None: Font {
+    fn measure(font: core.FontId, size: f32, text: str) -> core.Vec2 { core.v2(0.0, size * 1.2) }
+    fn layout(font: core.FontId, size: f32, text: str, pos: core.Vec2, mut out: Vec<core.GlyphQuad>) {}
+    fn atlas() -> core.TextureId { core.NO_TEXTURE }
+    fn generation() -> u64 { 0 }
+}
+
+priv fn fixed_advance(font: core.FontId, size: f32) -> f32 { size * (if font == .Medium { 0.57 } else { 0.54 }) }
+
+/// All characters have one width. A quad keeps its character in uv.x, see drawn_text.
+pub layer Font.Fixed: Font {
+    fn measure(font: core.FontId, size: f32, text: str) -> core.Vec2 {
+        core.v2(text.char_count().to_f32() * fixed_advance(font, size), size * 1.25)
+    }
+    fn layout(font: core.FontId, size: f32, text: str, pos: core.Vec2, mut out: Vec<core.GlyphQuad>) {
+        let adv = fixed_advance(font, size)
+        let x = pos.x
+        for c in text.chars() {
+            let r = core.rect(x, pos.y + size * 0.2, adv * 0.8, size * 0.85)
+            if c != ' ' { out.push(core.GlyphQuad { rect: r, uv: core.rect(c.to_f32(), 0.0, 0.01, 0.01) }) }
+            x += adv
+        }
+    }
+    fn atlas() -> core.TextureId { core.TextureId { id: 99 } }
+    fn generation() -> u64 { 0 }
+}
+
+/// The texts of a frame that Font.Fixed drew, without their spaces.
+pub fn drawn_text(dl: core.DrawList) -> Vec<str> {
+    let out: Vec<str> = []
+    for cmd in dl.cmds {
+        if cmd is .Glyphs(g) {
+            let s = ""
+            let at = g.first.to_u64()
+            for q in dl.glyphs[at..at + g.count.to_u64()] { s.push_scalar(q.uv.x.to_u32()) }
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// No clipboard: Copy, Cut and Paste do nothing.
+pub layer Clipboard.None: Clipboard {
+    fn get() -> Option<str> { .None }
+    fn set(text: str) -> bool { false }
+}
+
+/// A clipboard of its own, for tests.
+pub layer Clipboard.Memory: Clipboard {
+    let slot: Shared<Mutex<str>> = Shared.new_mutex("")
+    fn get() -> Option<str> { .Some(slot.with_mutex({ s => s.clone() })) }
+    fn set(text: str) -> bool {
+        let kept = text.clone()
+        slot.with_mutex({ mut s => s = kept })
+        true
+    }
+}

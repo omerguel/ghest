@@ -1,0 +1,224 @@
+/// The Win32 part of the window.
+namespace platform
+
+@derive(Copy)
+@repr(C)
+priv struct WinRect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+/// WINDOWPLACEMENT
+@derive(Copy)
+@repr(C)
+priv struct Placement {
+    length: u32 = 44
+    flags: u32 = 0
+    show: u32 = 0
+    minimized: SdlPoint = SdlPoint {}
+    maximized: SdlPoint = SdlPoint {}
+    normal: WinRect = WinRect {}
+}
+
+/// MARGINS of the Desktop Window Manager.
+@derive(Copy)
+@repr(C)
+priv struct Margins { left: i32 = 0, right: i32 = 0, top: i32 = 0, bottom: i32 = 0 }
+
+@target(os: "windows")
+priv shareable extern service Win {
+    fn set_frame_value(w: u64, which: u32, mut v: i32, size: u32) = "DwmSetWindowAttribute"
+    fn extend_frame(w: u64, m: Margins) = "DwmExtendFrameIntoClientArea"
+    @c_symbol("ghest_hit_test") fn hit_test_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+
+    fn placement(w: u64, mut p: Placement) -> i32 = "GetWindowPlacement"
+    fn set_placement(w: u64, p: Placement) = "SetWindowPlacement"
+    fn monitor_of(r: WinRect, flags: u32) -> u64 = "MonitorFromRect"
+
+    fn new_mutex(attributes: u64, owner: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn last_error() -> u32 = "GetLastError"
+    fn process_id() -> u32 = "GetCurrentProcessId"
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn close_handle(h: u64) = "CloseHandle"
+    fn process_exe(h: u64, flags: u32, @ptr mut name: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn each_window(f: std.ffi.CFn<fn(u64, u64) -> i32>, user: u64) = "EnumWindows"
+    @c_symbol("ghest_collect_window") fn collect_window_fn() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    fn window_process(w: u64, mut pid: u32) = "GetWindowThreadProcessId"
+    fn is_visible(w: u64) -> i32 = "IsWindowVisible"
+    fn is_minimized(w: u64) -> i32 = "IsIconic"
+    fn show_window(w: u64, how: i32) = "ShowWindow"
+    fn set_foreground(w: u64) = "SetForegroundWindow"
+
+    fn on_console_event(f: std.ffi.CFn<fn(u32) -> i32>, add: i32) = "SetConsoleCtrlHandler"
+    @c_symbol("ghest_console_event") fn console_event_fn() -> std.ffi.CFn<fn(u32) -> i32>
+    fn exit_now(code: u32) = "ExitProcess"
+    fn sleep(ms: u32) = "Sleep"
+}
+
+/// Size, place, frame and hit test of the borderless window.
+priv fn windows_window_created(mut p: Platform, width: f32, height: f32) -> bool needs { Native } {
+    p.surface = Sdl.pointer_property(Sdl.properties(p.window), c"SDL.window.win32.hwnd", 0)
+    if p.surface == 0 { return false }
+
+    // SDL window coordinates are pixels on Windows; the sizes are points. The window keeps
+    // its size at any interface scale.
+    let k = native_coord_scale(p.window)
+    let limit = work_size(p.window)
+    Sdl.set_size(p.window, std.num.min((width * k).to_i32(), limit.0), std.num.min((height * k).to_i32(), limit.1))
+    Sdl.set_position(p.window, CENTERED, CENTERED)
+
+    // Dark system frame color, rounded corners and the drop shadow of a normal window:
+    // DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND.
+    let dark: i32 = 1
+    Win.set_frame_value(p.surface, 20, mut dark, 4)
+    let corner: i32 = 2
+    Win.set_frame_value(p.surface, 33, mut corner, 4)
+    Win.extend_frame(p.surface, Margins { top: 1 })
+    Sdl.set_hit_test(p.window, Win.hit_test_fn(), p.shared_at)
+    true
+}
+
+/// SDL_HitTest: runs inside WM_NCHITTEST on the main thread. area is an SDL_Point in window
+/// coordinates (pixels).
+@target(os: "windows")
+@c_fn("ghest_hit_test")
+priv fn hit_test(window: u64, area: u64, user: u64) -> i32 {
+    provide { Sdl } {
+        let flags = Sdl.flags(window)
+        if flags & FULLSCREEN != 0 { return 0 }
+        let s = load_shared(user)
+        let k = native_coord_scale(window) * s.ui_scale
+        let at = SdlPoint {}
+        Sdl.load_point(mut at, area, 8)
+        let p = points(at.x.to_f32(), at.y.to_f32(), k)
+        let (w, h) = window_size(window)
+        let size = points(w.to_f32(), h.to_f32(), k)
+        // Sent for every mouse move, also over the drag area where SDL gets no motion. So a
+        // change asks for the frame that shows it.
+        let hover = button_at(s, p, size.x, flags)
+        if hover != s.hover {
+            s.hover = hover
+            store_shared(user, s)
+            let e = RawEvent { kind: WAKE_EVENT }
+            Sdl.push(mut e)
+        }
+        hit(s, p, size, flags)
+    }
+}
+
+/// "" when there is no folder for it.
+priv fn window_frame_path(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? std.sys.Env.var_non_empty("APPDATA") ?? return ""
+    let dir = "$base\\Ghest"
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return "" }
+    "$dir\\$name.window"
+}
+
+/// The file text of a window frame: left, top, right, bottom and whether it is maximized.
+priv fn frame_text(r: WinRect, maximized: bool) -> str { "${r.left} ${r.top} ${r.right} ${r.bottom} ${if maximized { "1" } else { "0" }}\n" }
+
+/// .None for a bad text and for a frame that is too small.
+priv fn parse_frame(text: str) -> Option<(WinRect, bool)> {
+    let v: Vec<i32> = []
+    for word in std.text.split_whitespace(text) {
+        let n: Option<i64> = try std.text.parse_i64(word)
+        let i = n ?? return .None
+        if i < std.i32.MIN.to_i64() || i > std.i32.MAX.to_i64() { return .None }
+        v.push(i.to_i32())
+    }
+    if v.len() != 5 { return .None }
+    let r = WinRect { left: v[0], top: v[1], right: v[2], bottom: v[3] }
+    if r.right.to_i64() - r.left.to_i64() < 100 || r.bottom.to_i64() - r.top.to_i64() < 100 { return .None }
+    .Some((r, v[4] != 0))
+}
+
+/// Restores the window frame saved under name; shutdown saves it again.
+priv fn restore_window_frame(mut p: Platform, name: str) needs { Native, std.sys.Fs, std.sys.Env } {
+    p.frame_name = name.clone()
+    let path = window_frame_path(name)
+    if path == "" { return }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some((r, maximized)) = parse_frame(text ?? return) else { return }
+    // The display it was on may be gone.
+    if Win.monitor_of(r, 0) == 0 { return }
+    let place = Placement {}
+    if Win.placement(p.surface, mut place) == 0 { return }
+    place.normal = r
+    // SW_HIDE
+    place.show = 0
+    Win.set_placement(p.surface, place)
+    p.start_maximized = maximized
+}
+
+priv fn save_window_frame(p: Platform) needs { Native, std.sys.Fs, std.sys.Env } {
+    if p.frame_name == "" { return }
+    let place = Placement {}
+    if Win.placement(p.surface, mut place) == 0 { return }
+    let flags = Sdl.flags(p.window)
+    // WPF_RESTORETOMAXIMIZED
+    let maximized = flags & MAXIMIZED != 0 || (place.flags & 2 != 0 && flags & MINIMIZED != 0)
+    let path = window_frame_path(p.frame_name)
+    if path == "" { return }
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(frame_text(place.normal, maximized)))
+}
+
+priv const MAX_PATH_UNITS: u64 = 32767
+
+/// The path of the executable of a process, in UTF-16. Empty when it is not known.
+priv fn exe_of(pid: u32) -> Vec<u16> needs { Win } {
+    // PROCESS_QUERY_LIMITED_INFORMATION
+    let h = Win.open_process(0x1000, 0, pid)
+    if h == 0 { return [] }
+    let path: Vec<u16> = Vec.filled(MAX_PATH_UNITS, 0)
+    let n = MAX_PATH_UNITS.to_u32()
+    let ok = Win.process_exe(h, 0, mut path, mut n) != 0
+    Win.close_handle(h)
+    path.truncate(if ok { n.to_u64() } else { 0 })
+    path
+}
+
+/// The same path; the case of ASCII letters does not matter.
+priv fn same_path(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower(a[i]) != lower(b[i]) { return false } }
+    true
+}
+
+priv fn lower(c: u16) -> u16 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv const MAX_WINDOWS: u64 = 8192
+
+/// EnumWindows gives each top-level window. user is a count and MAX_WINDOWS handles.
+@target(os: "windows")
+@c_fn("ghest_collect_window")
+priv fn collect_window(window: u64, user: u64) -> i32 {
+    provide { Sdl } {
+        let n = read_address(user)
+        if n >= MAX_WINDOWS { return 0 }
+        write_address(user + 8 + n * 8, window)
+        write_address(user, n + 1)
+    }
+    1
+}
+
+priv fn windows_activate_running_instance() -> bool needs { Native } {
+    // The mutex stays open for the life of the process; the system closes it at exit.
+    let name = std.sys.utf8_to_utf16_nul("Local\\dev.ghest.Ghest")
+    if Win.new_mutex(0, 0, name) == 0 { return false }
+    // ERROR_ALREADY_EXISTS
+    if Win.last_error() != 183 { return false }
+    let me = Win.process_id()
+    let exe = exe_of(me)
+    if exe.is_empty() { return false }
+    let list = Sdl.calloc(MAX_WINDOWS + 1, 8)
+    defer Sdl.free(list)
+    Win.each_window(Win.collect_window_fn(), list)
+    for i in 0..read_address(list) {
+        let w = read_address(list + 8 + i * 8)
+        let pid: u32 = 0
+        Win.window_process(w, mut pid)
+        if pid == me || Win.is_visible(w) == 0 || !same_path(exe_of(pid), exe) { continue }
+        // SW_RESTORE
+        if Win.is_minimized(w) != 0 { Win.show_window(w, 9) }
+        Win.set_foreground(w)
+        return true
+    }
+    false
+}

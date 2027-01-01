@@ -1,0 +1,176 @@
+/// The panels Wheels, Curve and Mixer. They fill the room they get.
+namespace app
+
+/// Luminance track and label under a wheel.
+const WHEEL_FOOT_H: f32 = 34.0
+priv const WHEEL_GAP: f32 = 18.0
+priv const WHEEL_LINE_GAP: f32 = 8.0
+/// Between the columns of the mixer.
+priv const MIXER_GAP: f32 = 16.0
+/// The mixer has three columns from this width.
+priv const MIXER_WIDE: f32 = 560.0
+
+fn App.wheels_panel(mut a: App, r: core.Rect) needs { AppSys } {
+    if a.panel_local() is .Some(i) {
+        local_panel(mut a.ui, mut a.edit.params.mask_groups[i].adjust, r)
+    } else {
+        grade_panel(mut a.ui, mut a.edit.params, r)
+    }
+}
+
+/// The four grading wheels and their sliders.
+priv fn grade_panel(mut u: ui.Ui, mut p: core.EditParams, r: core.Rect) needs { ui.Host } {
+    let th = u.theme
+    let area = ui.inset(r, th.pad, 10.0)
+    let wide = area.w >= 480.0
+    let foot = ui.cut_bottom(mut area, if wide { 2.0 * th.row_h + th.spacing } else { 4.0 * th.row_h + 3.0 * th.spacing })
+    let _ = ui.cut_bottom(mut area, 6.0)
+
+    // The grid that gives the largest wheels.
+    let cols: u64 = 1
+    let d: f32 = 0.0
+    for c in [4u64, 2, 1] {
+        let lines = (4 / c).to_f32()
+        let w = (area.w - WHEEL_GAP * (c - 1).to_f32()) / c.to_f32()
+        let h = (area.h - WHEEL_LINE_GAP * (lines - 1.0)) / lines - WHEEL_FOOT_H
+        if w.min(h) > d {
+            cols = c
+            d = w.min(h)
+        }
+    }
+    d = d.max(56.0).min(260.0)
+    let lines = (4 / cols).to_f32()
+    let cell_w = area.w / cols.to_f32()
+    let line_h = d + WHEEL_FOOT_H + WHEEL_LINE_GAP
+    let top = area.y + ((area.h - lines * line_h + WHEEL_LINE_GAP) / 2.0).max(0.0)
+    u.layout_push(area)
+    // The revert corner of a wheel needs a gutter.
+    u.layout.gutter = th.revert_w
+    for i in 0..4u64 {
+        let x = area.x + (i % cols).to_f32() * cell_w + (cell_w - d) / 2.0
+        u.set_next_rect(core.rect(x, top + (i / cols).to_f32() * line_h, d, d + WHEEL_FOOT_H))
+        match i {
+            0 => u.color_wheel("Shadows", mut p.grade_shadows)
+            1 => u.color_wheel("Midtones", mut p.grade_midtones)
+            2 => u.color_wheel("Highlights", mut p.grade_highlights)
+            _ => u.color_wheel("Global", mut p.grade_global)
+        };
+    }
+    let _ = u.layout_pop()
+
+    // Side by side in a wide panel, else one below the other.
+    let half = if wide { (foot.w - 2.0 * th.revert_w - 24.0) / 2.0 } else { foot.w - th.revert_w }
+    u.layout_push(core.rect(foot.x, foot.y, half, foot.h))
+    u.layout.gutter = th.revert_w
+    u.slider("Blending", mut p.grade_blending, 0.0, 100.0, default: 50.0)
+    if wide {
+        u.layout.rect.x += half + th.revert_w + 24.0
+        u.layout.y = foot.y
+    }
+    signed_slider(mut u, "Balance", mut p.grade_balance)
+    if wide {
+        u.layout.rect.x = foot.x
+        u.layout.y = foot.y + th.row_h + th.spacing
+    }
+    u.slider("Highlight Fade", mut p.rolloff_highlights, 0.0, 100.0)
+    if wide {
+        u.layout.rect.x = foot.x + half + th.revert_w + 24.0
+        u.layout.y = foot.y + th.row_h + th.spacing
+    }
+    u.slider("Shadow Fade", mut p.rolloff_shadows, 0.0, 100.0)
+    let _ = u.layout_pop()
+}
+
+/// A local node has one wheel (its color and exposure) and its sliders.
+priv fn local_panel(mut u: ui.Ui, mut adjust: core.LocalAdjust, r: core.Rect) needs { ui.Host } {
+    let th = u.theme
+    let area = ui.inset(r, th.pad, 10.0)
+    let beside = area.w >= 460.0
+    let d = if beside { (area.h - WHEEL_FOOT_H).min(area.w * 0.4).max(56.0).min(260.0) } else { (area.w.min(area.h * 0.5) - 20.0).max(56.0).min(220.0) }
+    let at = if beside { ui.cut_left(mut area, d + 28.0) } else { ui.cut_top(mut area, d + WHEEL_FOOT_H + 10.0) }
+    u.layout_push(at)
+    u.layout.gutter = th.revert_w
+    if beside { at.y += ((at.h - d - WHEEL_FOOT_H) / 2.0).max(0.0) } else { at.x += (at.w - d) / 2.0 }
+    u.set_next_rect(core.rect(at.x, at.y, d, d + WHEEL_FOOT_H))
+    let hue = core.Local.ColorHue.index()
+    let sat = core.Local.ColorSat.index()
+    let ev = core.Local.Exposure.index()
+    let w = core.GradeWheel { hue: adjust.v[hue], saturation: adjust.v[sat], luminance: (adjust.v[ev] * 20.0).max(-100.0).min(100.0) }
+    if u.color_wheel("Color##local", mut w) {
+        adjust.v[hue] = w.hue
+        adjust.v[sat] = w.saturation
+        adjust.v[ev] = w.luminance / 20.0
+    }
+    let _ = u.layout_pop()
+
+    u.scroll_begin("local rows", area)
+    u.columns_begin([2.0, 6.0, 3.0, 5.0], min_w: 220.0, gutter: th.revert_w)
+    for i in 0..MASK_LOCAL_SLIDERS.len() {
+        let s = MASK_LOCAL_SLIDERS[i]
+        if s.local is .ColorHue | .ColorSat { continue }
+        if i == 2 || i == 8 || i == 11 { u.group_rule() }
+        u.slider(s.label, mut adjust.v[s.local.index()], s.lo, s.hi, default: s.default, decimals: s.decimals, fine: 0.05)
+    }
+    u.columns_end()
+    u.space(8.0)
+    u.scroll_end()
+}
+
+fn App.curve_panel(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let area = ui.inset(r, th.pad, 6.0)
+    let rows_h = if a.panel_local().is_some() || area.w >= ui.CURVE_CHANNELS_W { 20.0 } else { 40.0 }
+    let h = (area.h - rows_h - th.row_h - 2.0 * th.spacing).max(60.0)
+    a.ui.layout_push(area)
+    // The channel row keeps its revert icon inside the panel.
+    a.ui.keep_gutter(th.revert_w)
+    if a.panel_local() is .Some(i) {
+        let c = a.edit.params.mask_groups[i].curve
+        if c.count < 2 { c = core.CURVE_IDENTITY }
+        if a.ui.curve_editor_one("local curve", mut c, max_h: h) {
+            a.edit.params.mask_groups[i].curve = if c == core.CURVE_IDENTITY { core.ToneCurve {} } else { c }
+        }
+    } else {
+        a.curve_editor(h)
+    }
+    let _ = a.ui.layout_pop()
+}
+
+/// All eight colors at once: three columns in a wide panel, else one part.
+fn App.mixer_panel(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let wide = r.w >= MIXER_WIDE
+    a.ui.theme.slider_label_w = 58.0
+    // All eight rows show without a scroll when the panel is a little short.
+    let room = r.h - 16.0 - (if wide { 18.0 } else { th.button_h + 6.0 })
+    a.ui.theme.row_h = (room / 8.0 - th.spacing).max(th.row_h * 0.8).min(th.row_h)
+    a.ui.scroll_begin("rows", r, core.v2(th.pad, 8.0))
+    if wide {
+        let full = a.ui.layout.rect
+        let top = a.ui.layout.y
+        let w = (full.w - 2.0 * MIXER_GAP) / 3.0 - th.revert_w
+        a.ui.layout.gutter = th.revert_w
+        a.ui.layout.rect.w = w
+        for part in MixerPart.values() {
+            a.ui.layout.rect.x = full.x + part.index().to_f32() * (w + th.revert_w + MIXER_GAP)
+            a.ui.layout.y = top
+            let title = a.ui.next_rect(18.0)
+            a.ui.draw_text_rect(part.title(), title, th.text_dim, font: .Medium, size: th.font_size_small)
+            mixer_part_rows(mut a.ui, mut a.edit.params, part)
+        }
+        a.ui.layout.rect = full
+    } else {
+        let at = a.rows.mixer_part.index()
+        if a.ui.tabs("part", [p.title() for p in MixerPart.values()], mut at) { a.rows.mixer_part = MixerPart.at(at) ?? .Hue }
+        a.ui.space(4.0)
+        a.ui.keep_gutter(th.revert_w)
+        mixer_part_rows(mut a.ui, mut a.edit.params, a.rows.mixer_part)
+    }
+    a.ui.space(8.0)
+    a.ui.scroll_end()
+    a.ui.theme = th
+}
+
+priv fn mixer_part_rows(mut u: ui.Ui, mut p: core.EditParams, part: MixerPart) needs { ui.Host } {
+    for b in core.HslBand.values() { mixer_slider(mut u, "${hsl_band_name(b)}##${part.index()}", mut p, b, part) }
+}

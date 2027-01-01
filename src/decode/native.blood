@@ -1,0 +1,308 @@
+/// The C side: native.c (LibRaw, system calls, FFmpeg on Windows), imageio.c (macOS) and libjpeg-turbo.
+namespace decode
+
+/// Cancel flag and priority of a job. All holders see a change at once, also LibRaw inside a
+/// call. It is also the identity of the job for the disk turns. Free it when the job is done.
+@derive(Copy, Eq)
+@repr(transparent)
+priv struct Flags { raw: u64 }
+
+priv shareable extern service Plat {
+    /// Before other threads run: it sets environment variables for OpenMP (LibRaw).
+    fn init() = "ghd_init"
+    /// Physical cores (no hyperthreads).
+    fn cores() -> i32 = "ghd_cores"
+    fn uncache(path: [u8]) = "ghd_uncache"
+    fn flags_new(priority: i32) -> Flags = "ghd_flags_new"
+    fn flags_free(f: Flags) = "ghd_flags_free"
+    fn canceled(f: Flags) -> i32 = "ghd_flags_canceled"
+    fn cancel(f: Flags) = "ghd_flags_cancel"
+    fn priority(f: Flags) -> i32 = "ghd_flags_priority"
+    fn set_priority(f: Flags, priority: i32) = "ghd_flags_set_priority"
+    fn copy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    /// Fills dst from byte `at` of a file. 1: all values are there.
+    fn file_read(path: [u8], at: u64, mut dst: [u16]) -> i32 = "ghd_file_read"
+    /// Makes a file from both parts. 1: it is complete.
+    fn file_write(path: [u8], head: [u8], values: [u16]) -> i32 = "ghd_file_write"
+    /// Bytes that are free on the disk of a folder, 0 = not known.
+    fn disk_free(path: [u8]) -> u64 = "ghd_disk_free"
+}
+
+/// A LibRaw instance.
+@derive(Copy, Eq)
+@repr(transparent)
+priv struct RawHandle { raw: u64 }
+
+const LIBRAW_SUCCESS: i32 = 0
+const LIBRAW_OUTPUT_RAW: i32 = 0
+const LIBRAW_OUTPUT_PROPHOTO: i32 = 4
+
+/// The fields of libraw_data_t that we read, see native.c.
+@derive(Copy)
+@repr(C)
+priv struct RawInfo {
+    time: i64 = 0
+    raw_width: i32 = 0
+    raw_height: i32 = 0
+    width: i32 = 0
+    height: i32 = 0
+    left: i32 = 0
+    top: i32 = 0
+    iwidth: i32 = 0
+    iheight: i32 = 0
+    raw_pitch: i32 = 0
+    flip: i32 = 0
+    dng_version: u32 = 0
+    is_foveon: u32 = 0
+    filters: u32 = 0
+    colors: i32 = 0
+    iso: f32 = 0.0
+    shutter: f32 = 0.0
+    aperture: f32 = 0.0
+    focal: f32 = 0.0
+    cam_mul: [f32; 4] = [0.0; 4]
+    pre_mul: [f32; 4] = [0.0; 4]
+    rgb_cam: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    cam_xyz: [[f32; 3]; 4] = [[0.0; 3]; 4]
+    baseline_exposure: f32 = 0.0
+    adjust_maximum_thr: f32 = 0.0
+    black: u32 = 0
+    maximum: u32 = 0
+    cblack: [u32; 10] = [0; 10]
+    as_shot_wb_applied: i32 = 0
+    has_white: i32 = 0
+    has_raw: i32 = 0
+    has_image: i32 = 0
+    make: [u8; 64] = [0; 64]
+    model: [u8; 64] = [0; 64]
+    normalized_make: [u8; 64] = [0; 64]
+    lens: [u8; 128] = [0; 128]
+}
+
+priv shareable extern service Raw {
+    fn new() -> RawHandle = "ghd_raw_new"
+    fn close(h: RawHandle) = "ghd_raw_close"
+    fn recycle(h: RawHandle) = "ghd_raw_recycle"
+    /// LibRaw keeps the pointer to data: keep the buffer as it is until after unpack.
+    fn open(h: RawHandle, data: [u8]) -> i32 = "ghd_raw_open"
+    fn open_path(h: RawHandle, path: [u8]) -> i32 = "ghd_raw_open_path"
+    fn info(h: RawHandle, mut o: RawInfo) = "ghd_raw_info"
+    fn decoder(h: RawHandle, mut name: [u8]) -> i32 = "ghd_raw_decoder"
+    /// team: threads that LibRaw may use, also in process.
+    fn unpack(h: RawHandle, f: Flags, team: i32) -> i32 = "ghd_raw_unpack"
+    fn unpack_no_tiles(h: RawHandle, mut file: [u8], at: u64) -> i32 = "ghd_raw_unpack_no_tiles"
+    fn unpack_no_rows(h: RawHandle) -> i32 = "ghd_raw_unpack_no_rows"
+    fn curve(h: RawHandle, mut dst: [u16]) = "ghd_raw_curve"
+    /// Raw values from and to the frame, at: raw_pitch / 2 * row + column.
+    fn load(h: RawHandle, at: u64, mut dst: [u16]) = "ghd_raw_load"
+    fn store(h: RawHandle, at: u64, src: [u16]) = "ghd_raw_store"
+    fn params(h: RawHandle, color: i32, highlight: i32, half: i32, no_interpolation: i32) = "ghd_raw_params"
+    fn process(h: RawHandle, f: Flags, team: i32) -> i32 = "ghd_raw_process"
+    /// Pixels (4 values) of the processed image from pixel at on.
+    fn image(h: RawHandle, at: u64, mut dst: [u16]) = "ghd_raw_image"
+    fn image_opaque(h: RawHandle, at: u64, mut dst: [u16]) = "ghd_raw_image_opaque"
+}
+
+/// A libjpeg-turbo instance.
+@derive(Copy, Eq)
+@repr(transparent)
+priv struct TurboHandle { raw: u64 }
+
+const TJINIT_COMPRESS: i32 = 0
+const TJINIT_DECOMPRESS: i32 = 1
+const TJINIT_TRANSFORM: i32 = 2
+
+const TJPARAM_STOPONWARNING: i32 = 0
+const TJPARAM_QUALITY: i32 = 3
+const TJPARAM_SUBSAMP: i32 = 4
+const TJPARAM_JPEGWIDTH: i32 = 5
+const TJPARAM_JPEGHEIGHT: i32 = 6
+const TJPARAM_PRECISION: i32 = 7
+const TJPARAM_COLORSPACE: i32 = 8
+const TJPARAM_FASTUPSAMPLE: i32 = 9
+const TJPARAM_FASTDCT: i32 = 10
+const TJPARAM_OPTIMIZE: i32 = 11
+const TJPARAM_PROGRESSIVE: i32 = 12
+const TJPARAM_LOSSLESS: i32 = 15
+
+const TJPF_RGB: i32 = 0
+const TJPF_RGBA: i32 = 7
+
+const TJSAMP_444: i32 = 0
+
+const TJCS_RGB: i32 = 0
+const TJCS_CMYK: i32 = 3
+const TJCS_YCCK: i32 = 4
+
+/// tjscalingfactor
+@derive(Copy, Eq)
+@repr(C)
+priv struct Scale { num: i32 = 1, denom: i32 = 1 }
+
+/// tjregion
+@derive(Copy)
+@repr(C)
+priv struct Region { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 }
+
+const TJXOPT_CROP: i32 = 4
+const TJXOPT_COPYNONE: i32 = 64
+
+/// tjtransform
+@derive(Copy)
+@repr(C)
+priv struct Transform { part: Region, op: i32 = 0, options: i32 = 0, data: u64 = 0, filter: u64 = 0 }
+
+priv shareable extern service Turbo {
+    fn new(kind: i32) -> TurboHandle = "tj3Init"
+    fn destroy(h: TurboHandle) = "tj3Destroy"
+    fn error_code(h: TurboHandle) -> i32 = "tj3GetErrorCode"
+    fn set(h: TurboHandle, param: i32, value: i32) -> i32 = "tj3Set"
+    fn get(h: TurboHandle, param: i32) -> i32 = "tj3Get"
+    fn header(h: TurboHandle, jpeg: [u8]) -> i32 = "tj3DecompressHeader"
+    fn set_scale(h: TurboHandle, move s: Scale) -> i32 = "tj3SetScalingFactor"
+    fn set_crop(h: TurboHandle, move r: Region) -> i32 = "tj3SetCroppingRegion"
+    fn decompress8(h: TurboHandle, jpeg: [u8], @ptr mut dst: [u8], pitch: i32, format: i32) -> i32 = "tj3Decompress8"
+    /// The bytes go into the memory of dst.
+    fn decompress8_into(h: TurboHandle, jpeg: [u8], @ptr mut dst: [u16], pitch: i32, format: i32) -> i32 = "tj3Decompress8"
+    fn decompress12(h: TurboHandle, jpeg: [u8], @ptr mut dst: [u16], pitch: i32, format: i32) -> i32 = "tj3Decompress12"
+    /// out: address of the file, free it with free. size: its bytes.
+    fn compress8(h: TurboHandle, @ptr src: [u8], w: i32, pitch: i32, height: i32, format: i32, mut out: u64, mut size: u64) -> i32 = "tj3Compress8"
+    fn compress12(h: TurboHandle, @ptr src: [i16], w: i32, pitch: i32, height: i32, format: i32, mut out: u64, mut size: u64) -> i32 = "tj3Compress12"
+    /// Lossless parts of a JPEG: a file for each transform, see compress8. n: their number.
+    fn transform(h: TurboHandle, jpeg: [u8], n: i32, @ptr mut out: [u64], @ptr mut sizes: [u64], @ptr parts: [Transform]) -> i32 = "tj3Transform"
+    fn set_icc(h: TurboHandle, icc: [u8]) -> i32 = "tj3SetICCProfile"
+    fn free(p: u64) = "tj3Free"
+}
+
+/// An open image file of ImageIO (macOS).
+@derive(Copy, Eq)
+@repr(transparent)
+priv struct PicHandle { raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct PicInfo {
+    width: i32 = 0
+    height: i32 = 0
+    /// Of a value: 8 or 16.
+    bits: i32 = 0
+    /// Bytes of the color profile.
+    icc: i32 = 0
+    /// See primaries_from_code and transfer_from_code.
+    primaries: i32 = 0
+    transfer: i32 = 0
+}
+
+@target(os: "macos")
+priv shareable extern service Pic {
+    /// 0 when macOS does not read the file as an image.
+    fn open(path: [u8]) -> PicHandle = "ghd_pic_open"
+    fn close(h: PicHandle) = "ghd_pic_close"
+    /// thumb above 0: only the thumbnail in the file, when it has at least this long edge. 0 when there is no image.
+    fn load(h: PicHandle, thumb: i32, mut o: PicInfo) -> i32 = "ghd_pic_load"
+    /// dst: as many bytes as PicInfo.icc says.
+    fn icc(h: PicHandle, mut dst: [u8]) = "ghd_pic_icc"
+    /// RGBA with this number of bits. bytes: size of dst, which has all pixels.
+    fn read8(h: PicHandle, bits: i32, @ptr mut dst: [u8], bytes: u64) -> i32 = "ghd_pic_read"
+    fn read16(h: PicHandle, bits: i32, @ptr mut dst: [u16], bytes: u64) -> i32 = "ghd_pic_read"
+}
+
+/// An open file of FFmpeg (Windows) with one decoder, one packet and one frame.
+@derive(Copy, Eq)
+@repr(transparent)
+priv struct AvHandle { raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct AvStream { video: i32 = 0, is_default: i32 = 0, width: i32 = 0, height: i32 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct AvGroup {
+    id: i64 = 0
+    /// 0: not a tile grid.
+    tiles: i32 = 0
+    streams: i32 = 0
+    width: i32 = 0
+    height: i32 = 0
+    x: i32 = 0
+    y: i32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct AvTile { stream: i32 = 0, x: i32 = 0, y: i32 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct AvFrame { width: i32 = 0, height: i32 = 0, primaries: i32 = 0, transfer: i32 = 0, icc: i32 = 0 }
+
+@target(os: "windows")
+priv shareable extern service Av {
+    /// 0 when the file does not open.
+    fn open(path: [u8]) -> AvHandle = "ghd_av_open"
+    fn close(h: AvHandle) = "ghd_av_close"
+    fn stream_count(h: AvHandle) -> i32 = "ghd_av_stream_count"
+    fn stream(h: AvHandle, i: i32, mut o: AvStream) = "ghd_av_stream"
+    fn group_count(h: AvHandle) -> i32 = "ghd_av_group_count"
+    fn group(h: AvHandle, i: i32, mut o: AvGroup) = "ghd_av_group"
+    /// Index in the file of stream i of a group.
+    fn group_stream(h: AvHandle, group: i32, i: i32) -> i32 = "ghd_av_group_stream"
+    fn tile(h: AvHandle, group: i32, i: i32, mut o: AvTile) = "ghd_av_tile"
+    fn keep(h: AvHandle, stream: i32, on: i32) = "ghd_av_keep"
+    /// 0 when there is no decoder.
+    fn decoder(h: AvHandle, stream: i32, threads: i32, fast: i32) -> i32 = "ghd_av_decoder"
+    /// Stream of the next packet, -1 at the end. Then send or drop it.
+    fn read(h: AvHandle) -> i32 = "ghd_av_read"
+    fn send(h: AvHandle) = "ghd_av_send"
+    fn drop(h: AvHandle) = "ghd_av_drop"
+    /// No more packets: the decoder gives the frames that it holds.
+    fn flush(h: AvHandle) = "ghd_av_flush"
+    /// 0 when there is no frame now.
+    fn receive(h: AvHandle, mut o: AvFrame) -> i32 = "ghd_av_receive"
+    /// dst: as many bytes as AvFrame.icc says.
+    fn icc(h: AvHandle, mut dst: [u8]) = "ghd_av_icc"
+    fn frame_done(h: AvHandle) = "ghd_av_frame_done"
+    fn convert(h: AvHandle, src_w: i32, src_h: i32, mut dst: [u16], dst_w: i32, dst_h: i32, stride: i32) -> i32 = "ghd_av_convert"
+}
+
+/// Pic is there on macOS only, Av on Windows only.
+pub bundle Native = { Plat, Raw, Turbo, Pic, Av }
+
+test "structs of native.c" {
+    assert std.mem.size_of<RawInfo>() == 600
+    assert std.mem.size_of<PicInfo>() == 24
+    assert std.mem.size_of<AvStream>() == 16
+    assert std.mem.size_of<AvGroup>() == 32
+    assert std.mem.size_of<AvTile>() == 12
+    assert std.mem.size_of<AvFrame>() == 20
+    assert std.mem.size_of<Transform>() == 40
+}
+
+test "a job flag" {
+    provide { Plat } {
+        let f = Plat.flags_new(7)
+        assert Plat.canceled(f) == 0 && Plat.priority(f) == 7
+        Plat.set_priority(f, 95)
+        Plat.cancel(f)
+        assert Plat.canceled(f) == 1 && Plat.priority(f) == 95
+        Plat.flags_free(f)
+        assert Plat.cores() >= 1
+    }
+}
+
+test "libraries" {
+    provide { Native } {
+        Plat.init()
+        let r = Raw.new()
+        assert r.raw != 0
+        let info = RawInfo {}
+        Raw.info(r, mut info)
+        assert info.adjust_maximum_thr == 0.75
+        Raw.close(r)
+        let t = Turbo.new(TJINIT_DECOMPRESS)
+        assert t.raw != 0
+        assert Turbo.header(t, b"no jpeg at all") != 0
+        Turbo.destroy(t)
+    }
+}

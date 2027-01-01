@@ -1,0 +1,192 @@
+/// The dialog of a smart collection: rules that all or any photo must match.
+namespace app
+
+pub const MODAL_SMART: str = "smart collection"
+
+struct SmartRow {
+    field: catalog.SmartField = catalog.SmartField.Rating
+    /// Rating 1..5, flag, label 1..5, entry of TYPE_NAMES, edited 1 / 0.
+    value: u64 = 1
+    /// Keyword, camera, lens or file name.
+    text: str = ""
+    /// ISO min or date from.
+    lo: str = ""
+    /// ISO max or date to.
+    hi: str = ""
+}
+
+pub struct SmartEdit {
+    /// Index of the saved smart collection, None = a new one.
+    priv index: Option<u64> = .None
+    /// 0 = all rules, 1 = any rule.
+    priv any: u64 = 0
+    priv name: str = ""
+    priv rows: Vec<SmartRow> = []
+}
+
+priv const SMART_FIELD_NAMES: [str; 11] = ["Rating", "Flag", "Label", "Keyword", "File Type", "Camera", "Lens", "ISO", "Date", "Edited", "File Name"]
+priv const SMART_FLAGS: [catalog.Flag; 3] = [catalog.Flag.Pick, catalog.Flag.Reject, catalog.Flag.None]
+
+/// Opens the dialog for a new smart collection or to edit one.
+pub fn App.smart_open(mut a: App, index: Option<u64>) {
+    let e = SmartEdit { rows: [SmartRow {}] }
+    if index is .Some(i) && a.cat.smart.get_view(i) is .Some(d) {
+        e = SmartEdit { index, any: if d.any { 1 } else { 0 }, name: d.name.clone(), rows: [SmartRow.from_rule(r) for r in d.rules] }
+    }
+    a.lib.smart = move e
+    a.request_modal(MODAL_SMART)
+}
+
+priv fn default_value(f: catalog.SmartField) -> u64 {
+    match f {
+        .Rating | .Label | .FileType | .Edited => 1
+        .Flag => catalog.Flag.Pick.index()
+        _ => 0
+    }
+}
+
+priv fn SmartRow.from_rule(r: catalog.SmartRule) -> SmartRow {
+    let row = SmartRow { field: r.field, value: std.num.max(r.value, 0).to_u64(), text: r.text.clone() }
+    match r.field {
+        .FileType => { for i in 1..TYPE_NAMES.len() { if type_filter(i) == r.types { row.value = i } } }
+        .ISO => {
+            if r.lo > 0.0 { row.lo = std.text.fmt_f64_fixed_ties_even(r.lo, 0) }
+            if r.hi > 0.0 { row.hi = std.text.fmt_f64_fixed_ties_even(r.hi, 0) }
+        }
+        .Date => {
+            if r.lo > 0.0 { row.lo = date_text(r.lo.to_i64()) }
+            if r.hi > 0.0 { row.hi = date_text(r.hi.to_i64()) }
+        }
+        _ => {}
+    }
+    row
+}
+
+priv fn SmartRow.rule(row: SmartRow) -> catalog.SmartRule {
+    let r = catalog.SmartRule { field: row.field, value: row.value.to_i64() }
+    match row.field {
+        .FileType => r.types = type_filter(row.value)
+        .Keyword | .Camera | .Lens | .FileName => r.text = row.text.trim()
+        .ISO => {
+            r.lo = (try std.num.parse_f64(row.lo.trim())).unwrap_or(0.0)
+            r.hi = (try std.num.parse_f64(row.hi.trim())).unwrap_or(0.0)
+        }
+        .Date => {
+            r.lo = day_start(row.lo)
+            let last = day_start(row.hi)
+            if last != 0.0 { r.hi = last + 86399.0 }
+        }
+        _ => {}
+    }
+    r
+}
+
+/// "YYYY-MM-DD" as unix seconds, 0 = open end.
+priv fn day_start(s: str) -> f64 {
+    let d = numbers(s, "-")
+    if d.len() != 3 { return 0.0 }
+    (unix_time(d[0], d[1], d[2], 0) ?? 0).to_f64()
+}
+
+/// The numbers between separators; empty when one is not a number.
+pub fn numbers(s: str, sep: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for part in std.text.split(s.trim(), sep) {
+        let v: Option<i64> = try std.num.parse_i64(part)
+        if v is .Some(n) { out.push(n) } else { return [] }
+    }
+    out
+}
+
+/// Unix seconds of a date and the seconds of its day (UTC).
+pub fn unix_time(year: i64, month: i64, day: i64, seconds: i64) -> Option<i64> {
+    if year < -9999 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let d = try std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))
+    if d is .Ok(date) { .Some(std.time.days_from_civil(date) * 86400 + seconds) } else { .None }
+}
+
+/// Saves the rules and shows the collection.
+priv fn App.smart_save(mut a: App) {
+    let def = catalog.SmartDef { name: a.lib.smart.name.trim(), any: a.lib.smart.any == 1, rules: [r.rule() for r in a.lib.smart.rows] }
+    let i = if a.lib.smart.index is .Some(k) && k < a.cat.smart.len() {
+        a.cat.smart_update(k, def)
+        k
+    } else { a.cat.smart_add(def) }
+    a.show_collection(.Smart(i))
+}
+
+pub fn App.smart_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_SMART, core.v2(340.0, 0.0)) { return }
+    if a.focus_field {
+        a.ui.set_focus("name##smart")
+        a.focus_field = false
+    }
+    let res = a.ui.text_field("name##smart", mut a.lib.smart.name, "Name")
+    a.ui.space(6.0)
+    let _ = a.ui.dropdown("match##smart", ["Match all rules", "Match any rule"], mut a.lib.smart.any)
+    a.ui.space(6.0)
+    let gone: Option<u64> = .None
+    for i in 0..a.lib.smart.rows.len() {
+        if smart_rule_row(mut a.ui, i, mut a.lib.smart.rows[i]) { gone = .Some(i) }
+        a.ui.space(4.0)
+    }
+    if gone is .Some(i) { let _ = a.lib.smart.rows.try_remove(i) }
+    if a.ui.button("Add Rule") { a.lib.smart.rows.push(SmartRow {}) }
+    let hit = a.dialog_buttons("Save")
+    if hit == .Cancel || res.cancelled || a.ui.key_pressed(.Escape) { a.ui.modal_close() }
+    if hit == .Ok && a.lib.smart.name.trim() != "" {
+        a.smart_save()
+        a.ui.modal_close()
+    }
+    a.ui.modal_end()
+}
+
+/// One rule. True when its remove button was pressed.
+priv fn smart_rule_row(mut u: ui.Ui, i: u64, mut row: SmartRow) -> bool needs { ui.Host, ui.Font } {
+    let h = u.theme.button_h
+    u.push_id(i)
+    let ranged = row.field is .ISO | .Date
+    if ranged { u.row(h, [.Fixed(118.0), .Fill, .Fill, .Fixed(h)]) } else { u.row(h, [.Fixed(118.0), .Fill, .Fixed(h)]) }
+    let field = row.field.index()
+    if u.dropdown("field##smart", SMART_FIELD_NAMES, mut field) {
+        row.field = catalog.SmartField.at(field) ?? .Rating
+        row.value = default_value(row.field)
+    }
+    if ranged {
+        let date = row.field == .Date
+        let _ = u.text_field("from##smart", mut row.lo, if date { "YYYY-MM-DD" } else { "Min" })
+        let _ = u.text_field("to##smart", mut row.hi, if date { "YYYY-MM-DD" } else { "Max" })
+    } else {
+        smart_value(mut u, mut row)
+    }
+    let gone = icon_button(mut u, "remove rule", .Close, false)
+    u.pop_id()
+    gone
+}
+
+priv fn smart_value(mut u: ui.Ui, mut row: SmartRow) needs { ui.Host, ui.Font } {
+    match row.field {
+        .Keyword => { let _ = u.text_field("text##smart", mut row.text, "Keyword") }
+        .Camera => { let _ = u.text_field("text##smart", mut row.text, "Camera") }
+        .Lens => { let _ = u.text_field("text##smart", mut row.text, "Lens") }
+        .FileName => { let _ = u.text_field("text##smart", mut row.text, "File name") }
+        .ISO | .Date => {}
+        .Rating => smart_choice(mut u, ["1+", "2+", "3+", "4+", "5"], mut row.value)
+        .Label => smart_choice(mut u, ["Red", "Yellow", "Green", "Blue", "Purple"], mut row.value)
+        .FileType => smart_choice(mut u, TYPE_NAMES[1..], mut row.value)
+        .Flag => {
+            let i = std.slice.find_index(SMART_FLAGS, { f => f.index() == row.value }) ?? 0
+            if u.dropdown("value##smart", ["Picks", "Rejects", "Unflagged"], mut i) { row.value = SMART_FLAGS[i].index() }
+        }
+        .Edited => {
+            let i: u64 = if row.value == 1 { 0 } else { 1 }
+            if u.dropdown("value##smart", ["Edited", "Not edited"], mut i) { row.value = 1 - i }
+        }
+    }
+}
+
+/// A list whose first entry is the value 1.
+priv fn smart_choice(mut u: ui.Ui, items: [str], mut value: u64) needs { ui.Font } {
+    let i = std.num.max(value, 1) - 1
+    if u.dropdown("value##smart", items, mut i) { value = i + 1 }
+}

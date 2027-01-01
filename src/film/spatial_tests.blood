@@ -1,0 +1,779 @@
+/// The spatial film effects with the numbers of the Odin version as limits, the sizes of the
+/// uniforms, and the rules of the coarse field.
+namespace film
+
+/// A stock like Portra 400 with made-up but plausible data: granularity rows per layer, an
+/// MTF with the adjacency bump, an acetate base with AHU.
+priv fn test_portra() -> Stock {
+    Stock {
+        id: "synthetic_portra_400"
+        name: "Portra 400"
+        maker: "Kodak"
+        iso: 400.0
+        base: Base { thickness_um: 130.0, refractive_index: 1.48, antihalation: "ahu", ah_density: 1.0 }
+        granularity: Granularity {
+            rms48_density: [0.2, 0.5, 1.0, 1.5, 2.0, 2.5]
+            rms48: [[4.0, 6.0, 8.0, 9.0, 9.5, 10.0], [3.0, 4.5, 6.0, 7.0, 7.5, 8.0], [3.0, 4.0, 5.5, 6.5, 7.0, 7.5]]
+        }
+        mtf: MTF {
+            freq_cpmm: [2.0, 5.0, 10.0, 20.0, 30.0, 40.0, 60.0, 80.0]
+            response: [
+                [100.0, 102.0, 104.0, 96.0, 82.0, 68.0, 46.0, 32.0], [100.0, 103.0, 108.0, 103.0, 90.0, 77.0, 55.0, 40.0],
+                [100.0, 102.0, 104.0, 92.0, 76.0, 61.0, 39.0, 26.0],
+            ]
+        }
+        ref: core.stock_ref("synthetic_portra_400")
+    }
+}
+
+/// A silver stock like Tri-X: one rms value with the sqrt(D) shape of Nutting.
+priv fn test_trix() -> Stock {
+    Stock {
+        id: "synthetic_trix_400"
+        name: "Tri-X 400"
+        maker: "Kodak"
+        kind: .BWNegative
+        iso: 400.0
+        base: Base { thickness_um: 110.0, refractive_index: 1.48, antihalation: "gray", ah_density: 0.4 }
+        granularity: Granularity { rms48_at_1: 17.0 }
+        ref: core.stock_ref("synthetic_trix_400")
+    }
+}
+
+priv fn test_params() -> core.FilmParams { core.FilmParams { enabled: true, grain: 1.0 } }
+
+/// A frame of the shape of the format.
+priv fn test_frame(f: core.FilmFormat, long: f32) -> [f32; 2] {
+    let s = format_size_um(f)
+    [long, (long * s[1] / s[0]).round()]
+}
+
+/// The passes with a queue: each call waits for the GPU.
+priv struct Rig { s: Spatial, queue: mtl.Queue }
+
+priv fn Rig.new() -> Rig needs { mtl.Gpu } fails { mtl.GpuError } {
+    let lib = mtl.Gpu.new_library("spatial")?
+    let s = Spatial.new(lib)?
+    lib.release()
+    Rig { s: move s, queue: mtl.Gpu.new_queue() }
+}
+
+priv fn Rig.release(mut r: Rig) needs { mtl.Gpu } {
+    r.s.release()
+    r.queue.release()
+}
+
+/// A texture with the RGBA values of data.
+priv fn test_texture(w: u64, h: u64, data: [f32]) -> mtl.Texture needs { mtl.Gpu } {
+    let t = mtl.Gpu.new_texture(mtl.TextureDesc { format: .RGBA32Float, width: w, height: h, storage: .Shared, write: true })
+    t.write_f32(mtl.Region { w, h }, 0, data, w * 16)
+    t
+}
+
+/// The RGBA values of a 32 bit float texture.
+priv fn Rig.read(r: Rig, t: mtl.Texture) -> Vec<f32> needs { mtl.Gpu } {
+    let i = t.info()
+    let buf = mtl.Gpu.new_buffer(i.width * i.height * 16, .Shared)
+    let cmd = r.queue.commands()
+    let b = cmd.blit()
+    b.to_buffer(t, mtl.Region { w: i.width, h: i.height }, buf, 0, i.width * 16)
+    b.end()
+    cmd.commit()
+    cmd.wait()
+    let out = buf.to_f32(0, i.width * i.height * 4)
+    buf.release_large()
+    out
+}
+
+priv fn Rig.coarse(mut r: Rig, tex: mtl.Texture, stock: Stock, p: core.FilmParams, key: u64) -> CoarseField needs { mtl.Gpu } {
+    let cmd = r.queue.commands()
+    let f = r.s.prepare_coarse(cmd, tex, stock, p, key, false)
+    cmd.commit()
+    cmd.wait()
+    f
+}
+
+priv enum TestPass { Exposure, Density }
+
+/// data after the pass, in place.
+priv fn Rig.run(mut r: Rig, pass: TestPass, w: u64, h: u64, data: [f32], coarse: CoarseField, stock: Stock, p: core.FilmParams, g: FilmGeometry) -> Vec<f32> needs { mtl.Gpu } {
+    let t = test_texture(w, h, data)
+    let cmd = r.queue.commands()
+    match pass {
+        .Exposure => r.s.exposure(cmd, t, coarse, stock, p, g)
+        .Density => r.s.density(cmd, t, mtl.Texture.none(), stock, p, g)
+    }
+    cmd.commit()
+    cmd.wait()
+    let out = r.read(t)
+    t.release_large()
+    out
+}
+
+/// An n x n patch of density d after stage 7 and 8.
+priv fn Rig.flat(mut r: Rig, stock: Stock, p: core.FilmParams, um: f32, n: u64, d: f32, origin: [f32; 2]) -> Vec<f32> needs { mtl.Gpu } {
+    let g = FilmGeometry { um_per_px: um, origin_px: origin, scale: 1.0, frame_px: [n.to_f32(), n.to_f32()], seed: 1234 }
+    let data: Vec<f32> = Vec.filled(n * n * 4, d)
+    r.run(.Density, n, n, data, CoarseField {}, stock, p, g)
+}
+
+test "spatial uniforms have the size of the shader structs" {
+    assert std.mem.size_of<SpBlurUniforms>() == 16
+    assert std.mem.size_of<SpLowUniforms>() == 32
+    assert std.mem.size_of<SpPrepUniforms>() == 16
+    assert std.mem.size_of<SpOpticsUniforms>() == 144
+    assert std.mem.size_of<SpHalUniforms>() == 32
+    assert std.mem.size_of<SpHalMixUniforms>() == 16
+    assert std.mem.size_of<SpScatterUniforms>() == 16
+    assert std.mem.size_of<SpExposureUniforms>() == 128
+    assert std.mem.size_of<SpAcutUniforms>() == 32
+    assert std.mem.size_of<SpGrainUniforms>() == 208
+    assert std.mem.size_of<SpBoolUniforms>() == 80
+    assert std.mem.size_of<SpBorderUniforms>() == 144
+    assert sp_table_bytes(GrainModel {}.table).len() == 3072
+}
+
+test "Gaussians replace an exponential" {
+    for fit in [EXP_FIT2, EXP_FIT3] {
+        let sum = fit.c[0].to_f64() + fit.c[1].to_f64() + fit.c[2].to_f64()
+        assert (sum - 1.0).abs() < 1.0e-6
+        let worst: f64 = 0.0
+        for i in 0..200u64 {
+            let f = i.to_f64() / 50.0
+            let x = 2.0 * std.f64.PI * f
+            let m: f64 = 0.0
+            for j in 0..3 { m += fit.c[j].to_f64() * gauss_mtf(fit.s[j].to_f64(), f) }
+            worst = worst.max((m - (1.0 + x * x).pow(-1.5)).abs())
+        }
+        assert worst < 0.05
+    }
+    assert EXP_FIT2.c[2] == 0.0 && EXP_FIT3.c[2] > 0.0
+}
+
+test "taps keep the energy and the width of a Gaussian" {
+    for sigma in [0.05f32, 0.4, 0.9, 1.7, 2.0, 5.5, 15.0] {
+        let r = taps_radius(sigma)
+        assert r <= FINE_RADIUS_MAX
+        let t = gauss_taps(sigma, r)
+        let sum = t[0].to_f64()
+        let moment: f64 = 0.0
+        for i in 1..=r {
+            sum += 2.0 * t[i].to_f64()
+            moment += 2.0 * (i * i).to_f64() * t[i].to_f64()
+        }
+        assert (sum - 1.0).abs() < 1.0e-6
+        // Where the radius holds three sigma. Below 2 px it is always 3.
+        if sigma >= 0.9 && r.to_f32() >= 3.0 * sigma { assert (moment.sqrt() / sigma.to_f64() - 1.0).abs() < 0.03 }
+    }
+    assert taps_radius(40.0) == FINE_RADIUS_MAX
+}
+
+test "an acetate base is thinner on 120 film and sheets are polyester" {
+    let s = test_portra()
+    let b = HalBase.new(s, test_params())
+    assert b.thickness == 130.0 && b.n == 1.48 && b.ah == .AHU && b.ah_density == 1.0
+    // 2 t tan(asin(1 / n))
+    assert (b.ring_radius() - 238.3).abs() < 0.1
+    let p = test_params()
+    p.format = .F6x7
+    assert (HalBase.new(s, p).thickness - 110.0).abs() < 1.0e-4
+    p.format = .F4x5
+    let sheet = HalBase.new(s, p)
+    assert sheet.thickness == 190.0 && sheet.n == 1.65
+    p.antihalation = .None
+    p.halation_radius = 2.0
+    let open = HalBase.new(s, p)
+    assert open.thickness == 380.0 && open.ah == .None && open.ah_density == 0.0
+    // The aura is two times as wide, three times at +1.
+    p.aura_radius = 1.0
+    assert (HalBase.aura(s, p).thickness / open.thickness - 3.0).abs() < 1.0e-6
+    // No data: the defaults.
+    let none = HalBase.new(Stock {}, test_params())
+    assert none == HalBase { ah_density: 1.0 }
+}
+
+test "the film gets the light that halation takes" {
+    let s = Spatial {}
+    let stock = test_portra()
+    let p = test_params()
+    let ah = s.halation_amount(stock, p)
+    p.antihalation = .None
+    let open = s.halation_amount(stock, p)
+    // Without the antihalation layer the halo is far stronger; red gets the most.
+    assert open[2] > 20.0 * ah[2] && open[2] > open[1] && open[1] > open[0] && open[0] > 0.0
+    p.halation = 0.0
+    assert s.halation_amount(stock, p) == [0.0; 3]
+    p.halation = 2.0
+    let twice = s.halation_amount(stock, p)
+    assert (twice[2] / open[2] - 2.0).abs() < 1.0e-6
+    assert s.aura_amount(stock, p) == [0.0; 3]
+    p.aura_enabled = true
+    p.aura_strength = 1.0
+    let aura = s.aura_amount(stock, p)
+    assert (aura[2] / twice[2] - 1.0).abs() < 1.0e-6
+}
+
+test "a few separable terms hold the halation kernel" {
+    let b = HalBase.new(test_portra(), core.FilmParams { antihalation: .None })
+    for profile in core.HalationProfile.values() {
+        let k = HalKernel.new(b, profile, 30.0, false)
+        assert k.rank <= HAL_RANK_MAX && k.radius <= HAL_RADIUS_MAX && k.error < 0.02
+        let n = 2 * k.radius + 1
+        assert k.v.len() == k.rank * n && k.lv.len() == k.rank * n
+        let sum: f64 = 0.0
+        for q in 0..k.rank {
+            let a: f64 = 0.0
+            let c: f64 = 0.0
+            for i in 0..n {
+                a += k.v[q * n + i].to_f64()
+                c += k.lv[q * n + i].to_f64()
+            }
+            sum += a * c
+        }
+        assert (sum - 1.0).abs() < 0.03
+    }
+}
+
+test "grain follows the data of the stock" {
+    let portra = test_portra()
+    let (rms, source) = grain_rms48(portra, 1, 1.0)
+    assert (rms - 0.006).abs() < 1.0e-6 && source == .Curves
+    let (silver, single) = grain_rms48(test_trix(), 0, 1.0)
+    assert (silver - 0.017).abs() < 1.0e-6 && single == .Single
+    assert grain_rms48(Stock {}, 0, 1.0).1 == .Estimate
+    let pgi = Stock { granularity: Granularity { pgi: 37.0 }, ref: core.stock_ref("pgi") }
+    let (v, index) = grain_rms48(pgi, 2, 1.0)
+    assert (v - 0.0045).abs() < 1.0e-6 && index == .PGI
+    // The first density of a negative is the fast sub-layer, of a slide the slow one.
+    let toe = grain_shares(portra, 0, 0.1)
+    assert toe[0] > 0.9 && (toe[0] + toe[1] + toe[2] - 1.0).abs() < 1.0e-5
+    let slide = Stock { kind: .Reversal, ref: core.stock_ref("slide") }
+    assert grain_shares(slide, 0, 0.1)[2] > 0.9
+}
+
+test "granule tails keep the mean and the variance" {
+    assert grain_tail(test_params()) == [0.0; 4]
+    let p = test_params()
+    p.grain_gran_bright = 0.75
+    p.grain_gran_dark = -0.5
+    let t = grain_tail(p)
+    // Integrate the map of the shader over a unit Gaussian.
+    let mean: f64 = 0.0
+    let square: f64 = 0.0
+    for i in 0..20000u64 {
+        let z = (i.to_f64() + 0.5) / 1000.0 - 10.0
+        let w = (-0.5 * z * z).exp() / (2.0 * std.f64.PI).sqrt() / 1000.0
+        let m = if z >= 0.0 { z.pow(t[0].to_f64()) } else { -(-z).pow(t[1].to_f64()) }
+        let v = (m - t[2].to_f64()) * t[3].to_f64()
+        mean += w * v
+        square += w * v * v
+    }
+    assert mean.abs() < 1.0e-4 && (square - 1.0).abs() < 1.0e-3
+    assert (gamma(0.5) - std.f64.PI.sqrt()).abs() < 1.0e-14 && gamma(5.0) == 24.0 && gamma(2.0) == 1.0
+}
+
+test "the models of a stock are kept" {
+    let s = Spatial {}
+    let stock = test_portra()
+    let p = test_params()
+    let a = s.mtf_fit(stock)
+    assert s.fits.len() == 1 && s.mtf_fit(stock) == a && MtfFit.new(stock) == a
+    let other = Spatial {}
+    other.add_fits(mtf_fits([stock.clone(), test_trix()]))
+    assert other.fits.len() == 2 && other.mtf_fit(stock) == a
+    let (t, rho) = s.grain_sigma_table(stock, p, 6.0)
+    let (again, rho2) = s.grain_sigma_table(stock, p, 6.0)
+    assert t == again && rho == rho2 && s.sigmas.keys.len() == 1 && rho == 0.0
+    // A new value drives the oldest of the four out.
+    for um in [1.0f32, 2.0, 3.0, 4.0] { let _ = s.grain_sigma_table(stock, p, um) }
+    assert s.sigmas.keys.len() == 4
+    assert s.grain_sigma_table(stock, p, 6.0).0 == t
+}
+
+/// The distance of two positive numbers in steps of f64.
+priv fn ulps(a: f64, b: f64) -> u64 {
+    let (x, y) = (a.to_bits(), b.to_bits())
+    std.num.max(x, y) - std.num.min(x, y)
+}
+
+test "two exponentials at a time are within 1 ulp of one by one" {
+    for i in 0..3000u64 {
+        let x = i.to_f64() * -0.2331
+        let y = i.to_f64() * i.to_f64() * -1.7e-5
+        let v = sp_exp_pair(std.simd.f64x2.from_array([x, y]))
+        assert ulps(v.lane(0), x.exp()) <= 1 && ulps(v.lane(1), y.exp()) <= 1
+    }
+    assert sp_exp_pair(std.simd.f64x2.splat(-5.0e4)).lane(1) < 1.0e-300
+}
+
+test "the border goes around the frame in film sizes" {
+    let p = test_params()
+    let frame: [f32; 2] = [6000.0, 4000.0]
+    assert border_extent(p, frame) == ([0.0, 0.0], frame)
+    // 135: 6 µm per px, the strip is 35 mm wide, 1 mm more along it.
+    p.border = .Rebate135
+    let (lo, hi) = border_extent(p, frame)
+    assert (lo[0] + 1000.0 / 6.0).abs() < 0.01 && (lo[1] - (2000.0 - 18100.0 / 6.0)).abs() < 0.01
+    assert (hi[0] - 6000.0 + lo[0]).abs() < 0.01 && (hi[1] - 4000.0 + lo[1]).abs() < 0.01
+    // The strip follows the frame when the picture is upright.
+    let (lo_v, _) = border_extent(p, [4000.0, 6000.0])
+    assert (lo_v[0] - lo[1]).abs() < 0.01 && (lo_v[1] - lo[0]).abs() < 0.01
+    let b = BorderLayout.new(p, frame, 5)
+    assert b.pitch == 4750.0 && b.sides == 2.0 && !b.vertical && b.phase > 0.0 && b.phase < b.pitch
+    p.border = .SheetNotch
+    p.format = .F4x5
+    p.stock = core.stock_ref("kodak_portra_400")
+    let sheet = BorderLayout.new(p, [5000.0, 4000.0], 0)
+    // The first two notches are always there.
+    assert sheet.notch_code & 3 != 0 && sheet.notch_code >> 2 & 3 != 0 && sheet.film_half == [63500.0, 50800.0]
+}
+
+test "the edge print names the film" {
+    assert print_name(Stock {}) == "FILM"
+    let s = test_portra()
+    assert print_name(s) == "KODAK PORTRA 400"
+    s.name = "Kodak Portra 400"
+    assert print_name(s) == "KODAK PORTRA 400"
+    let p = test_params()
+    p.border = .Rebate135
+    let c = sp_edge_print(BorderLayout.new(p, [6000.0, 4000.0], 0), s, 12)
+    assert c.w == 6334 && c.h == 670 && c.pixels.len() == c.w * c.h
+    let ink: u64 = 0
+    for x in c.pixels { if x > 127 { ink += 1 } }
+    assert ink > 50000 && ink < 400000
+    // A print of a sheet is longer than a texture can be at full resolution.
+    p.format = .F8x10
+    let wide = sp_edge_print(BorderLayout.new(p, [5000.0, 4000.0], 0), s, 1)
+    assert wide.w <= 16384 && wide.w > 15000
+}
+
+@target(os: "macos")
+test "a point of light gets a ring at the critical angle" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let pool = mtl.Gpu.pool_push()
+        defer mtl.Gpu.pool_pop(pool)
+        let r = Rig.new()?
+        let stock = test_portra()
+        // Format, antihalation, profile; the red share, rank and error of the Odin tool.
+        let cases: Vec<(core.FilmFormat, core.Antihalation, core.HalationProfile, f64, u64, f32)> = [
+            (.F135, .None, .Ring, 0.200, 3, 0.018), (.F135, .Stock, .Ring, 1.37e-4, 2, 0.014), (.F6x7, .None, .Ring, 0.200, 3, 0.018),
+            (.F4x5, .None, .Ring, 0.242, 3, 0.013), (.F135, .None, .Soft, 0.199, 1, 0.006),
+        ]
+        for (format, ah, profile, share, rank, err) in cases {
+            let p = test_params()
+            p.format = format
+            p.antihalation = ah
+            p.halation_profile = profile
+            let size = spatial_coarse_size(stock, p, test_frame(format, 6000.0))
+            let data: Vec<f32> = Vec.filled(size[0] * size[1] * 4, 0.0)
+            let at = [size[0] / 2, size[1] / 2]
+            let light: f32 = 1.0e4
+            for k in 0..3 { data[(at[1] * size[0] + at[0]) * 4 + k] = light }
+            let tex = test_texture(size[0], size[1], data)
+            let f = r.coarse(tex, stock, p, 0)
+            tex.release_large()
+            assert f.optics.is_none() && r.s.field_alive(f)
+            let hal = r.read(f.halation)
+            let w = f.halation.width()
+            let s = size[0].to_f32() / w.to_f32()
+            let sum: [f64; 3] = [0.0; 3]
+            for i in 0..hal.len() / 4 { for k in 0..3 { sum[k] += hal[i * 4 + k].to_f64() } }
+            for k in 0..3 { sum[k] *= (s * s / light).to_f64() }
+            let a = r.s.halation_amount(stock, p)
+            assert f.amount == a
+            for k in 0..3 { assert (sum[k] / a[k].to_f64() - 1.0).abs() < 0.02 }
+            assert (sum[2] / share - 1.0).abs() < 0.01
+            let k = HalKernel.new(HalBase.new(stock, p), profile, f.um_per_px * s, false)
+            assert k.rank == rank && (k.error - err).abs() < 0.0006
+            if ah == .None && profile == .Ring && format == .F135 {
+                // Brightest at about 171 µm along the row of the light.
+                let y = ((at[1].to_f32() + 0.5) / s).to_u64()
+                let x0 = ((at[0].to_f32() + 0.5) / s).to_u64()
+                let best: u64 = 0
+                for d in 0..20u64 { if hal[(y * w + x0 + d) * 4 + 2] > hal[(y * w + x0 + best) * 4 + 2] { best = d } }
+                let radius = best.to_f32() * f.um_per_px * s
+                assert radius > 110.0 && radius < 240.0
+            }
+        }
+        r.release()
+    }
+}
+
+/// The largest difference of the MTF of an edge through stage 4 and 7 and the data of the
+/// stock, in points per layer.
+priv fn Rig.mtf_error(mut r: Rig, stock: Stock, um: f32) -> [f64; 3] needs { mtl.Gpu } {
+    let p = test_params()
+    p.halation = 0.0
+    p.grain = 0.0
+    let w: u64 = if um < 2.0 { 4096 } else { 1024 }
+    let h: u64 = 4
+    let data: Vec<f32> = Vec.filled(w * h * 4, 1.0)
+    for y in 0..h { for x in w / 2..w { for k in 0..3 { data[(y * w + x) * 4 + k] = 1.1 } } }
+    let g = FilmGeometry { um_per_px: um, scale: 1.0, frame_px: [w.to_f32(), h.to_f32()] }
+    let exposed = r.run(.Exposure, w, h, data, CoarseField {}, stock, p, g)
+    let out = r.run(.Density, w, h, exposed, CoarseField {}, stock, p, g)
+    let worst: [f64; 3] = [0.0; 3]
+    let row = h / 2 * w
+    for k in 0..3 {
+        let line: Vec<f64> = [(out[(row + x + 1) * 4 + k] - out[(row + x) * 4 + k]).to_f64() for x in 0..w - 1]
+        let dc: f64 = 0.0
+        for v in line { dc += v }
+        for i in 0..stock.mtf.freq_cpmm.len() {
+            let f = stock.mtf.freq_cpmm[i].to_f64() / 1000.0 * um.to_f64()
+            if f > 0.5 { continue }
+            let re: f64 = 0.0
+            let im: f64 = 0.0
+            for x in 0..line.len() {
+                if line[x] == 0.0 { continue }
+                let (s, c) = (2.0 * std.f64.PI * f * x.to_f64()).sin_cos()
+                re += line[x] * c
+                im -= line[x] * s
+            }
+            worst[k] = worst[k].max(((re * re + im * im).sqrt() / dc * 100.0 - stock.mtf.response[k][i].to_f64()).abs())
+        }
+    }
+    worst
+}
+
+@target(os: "macos")
+test "the picture has the MTF of the stock" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let pool = mtl.Gpu.pool_push()
+        defer mtl.Gpu.pool_pop(pool)
+        let r = Rig.new()?
+        let stock = test_portra()
+        for x in r.s.mtf_fit(stock).rms { assert x < 0.0055 }
+        // µm per px, the errors of the Odin tool.
+        let cases: [(f32, [f64; 3]); 3] = [(1.0, [1.0, 1.3, 1.3]), (6.0, [1.5, 2.3, 1.1]), (14.06, [3.5, 1.7, 0.6])]
+        for (um, limit) in cases {
+            let e = r.mtf_error(stock, um)
+            for k in 0..3 { assert e[k] < limit[k] + 0.06 }
+        }
+        // Stage 7 from the tile kernel in place of the pyramid.
+        r.s.options.acut_pyramid_px = SPATIAL_WIDE_PX
+        let e = r.mtf_error(stock, 14.06)
+        assert e[0] < 3.26 && e[1] < 1.16 && e[2] < 0.66
+        // The two-pass kernels give the same picture, but for the half floats between them.
+        let g = FilmGeometry { um_per_px: 6.0, scale: 1.0, frame_px: [90.0, 70.0] }
+        let data: Vec<f32> = [((i * 37) % 101).to_f32() / 64.0 for i in 0..90 * 70 * 4u64]
+        let tile = r.run(.Exposure, 90, 70, data, CoarseField {}, stock, test_params(), g)
+        r.s.options.no_tiles = true
+        let two = r.run(.Exposure, 90, 70, data, CoarseField {}, stock, test_params(), g)
+        for i in 0..two.len() { assert (two[i] - tile[i]).abs() < 0.003 }
+        r.release()
+    }
+}
+
+/// Standard deviation of the mean over a circular aperture, as a microdensitometer reads it.
+priv fn aperture_sigma(img: [f32], n: u64, layer: u64, um: f32, diameter: f32) -> f64 {
+    let r = diameter / 2.0 / um
+    let step = std.num.max((diameter / um).ceil().to_u64(), 1)
+    // Coverage of the aperture on the pixels, centred on a pixel corner.
+    let half = r.ceil().to_u64() + 1
+    let side = 2 * half
+    let weights: Vec<f64> = []
+    let total: f64 = 0.0
+    for y in 0..side {
+        for x in 0..side {
+            let c: f64 = 0.0
+            for sy in 0..4u64 {
+                for sx in 0..4u64 {
+                    let dx = x.to_f32() - half.to_f32() + (sx.to_f32() + 0.5) / 4.0
+                    let dy = y.to_f32() - half.to_f32() + (sy.to_f32() + 0.5) / 4.0
+                    if dx * dx + dy * dy <= r * r { c += 1.0 / 16.0 }
+                }
+            }
+            weights.push(c)
+            total += c
+        }
+    }
+    let vals: Vec<f64> = []
+    let cy = half
+    while cy + half <= n {
+        let cx = half
+        while cx + half <= n {
+            let acc: f64 = 0.0
+            for y in 0..side {
+                let row = ((cy - half + y) * n + cx - half) * 4 + layer
+                for x in 0..side { acc += weights[y * side + x] * img[row + x * 4].to_f64() }
+            }
+            vals.push(acc / total)
+            cx += step
+        }
+        cy += step
+    }
+    deviation(vals)
+}
+
+/// One layer of RGBA values.
+priv fn layer_of(img: [f32], k: u64) -> Vec<f64> { [img[i * 4 + k].to_f64() for i in 0..img.len() / 4] }
+
+priv fn deviation(vals: [f64]) -> f64 {
+    let mean: f64 = 0.0
+    for v in vals { mean += v / vals.len().to_f64() }
+    let sum: f64 = 0.0
+    for v in vals { sum += (v - mean) * (v - mean) }
+    (sum / (vals.len() - 1).to_f64()).sqrt()
+}
+
+@target(os: "macos")
+test "grain has the granularity of the datasheet" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let pool = mtl.Gpu.pool_push()
+        defer mtl.Gpu.pool_pop(pool)
+        let r = Rig.new()?
+        let stock = test_portra()
+        let p = test_params()
+        p.acutance = 0.0
+        // µm per px, pixels, density. Odin: 0.98 to 1.0 of the data, 0.88 with pixels of a
+        // third of the aperture.
+        let cases: [(f32, u64, f32, f64, f64); 4] = [(1.0, 2048, 2.0, 0.94, 1.05), (3.1, 2048, 0.5, 0.95, 1.03), (6.0, 1333, 1.0, 0.95, 1.03), (14.06, 569, 1.0, 0.84, 0.93)]
+        for (um, n, d, low, high) in cases {
+            let img = r.flat(stock, p, um, n, d, [0.0, 0.0])
+            for k in 0..3 {
+                let ratio = aperture_sigma(img, n, k, um, 48.0) / grain_rms48(stock, k, d).0.to_f64()
+                assert ratio > low && ratio < high
+            }
+        }
+        // The table that corrects the mean of the output has the same sigma per pixel.
+        let um: f32 = 6.0
+        let img = r.flat(stock, p, um, 512, 1.0, [0.0, 0.0])
+        let (table, _) = r.s.grain_sigma_table(stock, p, um)
+        let at = (1.0f32 / GRAIN_D_MAX * 63.0).round().to_u64()
+        for k in 0..3 {
+            let s = deviation(layer_of(img, k))
+            assert (s / table[at][k].to_f64() - 1.0).abs() < 0.05
+        }
+        r.release()
+    }
+}
+
+/// A pattern of the frame at the pixel (x, y).
+priv fn test_pattern(x: u64, y: u64) -> [f32; 3] {
+    let d = 1.0 + 0.4 * (x.to_f32() / 37.0).sin() * (y.to_f32() / 53.0).cos()
+    if (x / 150 + y / 110) % 2 == 0 { d += 0.3 }
+    [d * 0.9, d, d * 1.1]
+}
+
+@target(os: "macos")
+test "tiles are parts of the whole picture bit for bit" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let pool = mtl.Gpu.pool_push()
+        defer mtl.Gpu.pool_pop(pool)
+        let r = Rig.new()?
+        let stock = test_portra()
+        let p = test_params()
+        p.bloom = 1.0
+        p.bloom_filter = .ProMist
+        p.antihalation = .None
+        // 135 at 100 MP, 3.1 µm per px.
+        let frame = test_frame(.F135, 11608.0)
+        let size = spatial_coarse_size(stock, p, frame)
+        let coarse: Vec<f32> = Vec.with_capacity(size[0] * size[1] * 4)
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                for v in test_pattern(x * 11608 / size[0], y * frame[1].to_u64() / size[1]) { coarse.push((v - 1.0) * 3.0 + 1.5) }
+                coarse.push(1.0)
+            }
+        }
+        let tex = test_texture(size[0], size[1], coarse)
+        let field = r.coarse(tex, stock, p, 1)
+        assert !field.optics.is_none() && !field.halation.is_none()
+        let g = FilmGeometry { um_per_px: um_per_source_px(.F135, frame), scale: 1.0, frame_px: frame, seed: 77 }
+        let m = r.s.margin_px(stock, p, g)
+        assert m == 58
+        let (rx, ry, rw, rh) = (5000u64, 3000u64, 480u64, 320u64)
+        for pass in [TestPass.Exposure, .Density] {
+            let ww = rw + 2 * m
+            let input: Vec<f32> = Vec.with_capacity(ww * (rh + 2 * m) * 4)
+            for y in 0..rh + 2 * m {
+                for x in 0..ww {
+                    for v in test_pattern(rx - m + x, ry - m + y) { input.push(v) }
+                    input.push(0.0)
+                }
+            }
+            g.origin_px = [(rx - m).to_f32(), (ry - m).to_f32()]
+            let whole = r.run(pass, ww, rh + 2 * m, input, field, stock, p, g)
+            for (nx, ny) in [(2u64, 2u64), (3, 1)] {
+                let (tw, th) = (rw / nx, rh / ny)
+                let (sw, sh) = (tw + 2 * m, th + 2 * m)
+                for t in 0..nx * ny {
+                    let (x0, y0) = (t % nx * tw, t / nx * th)
+                    let part: Vec<f32> = Vec.with_capacity(sw * sh * 4)
+                    for y in 0..sh {
+                        let row = ((y0 + y) * ww + x0) * 4
+                        for x in 0..sw * 4 { part.push(input[row + x]) }
+                    }
+                    g.origin_px = [(rx - m + x0).to_f32(), (ry - m + y0).to_f32()]
+                    let tile = r.run(pass, sw, sh, part, field, stock, p, g)
+                    let differ: u64 = 0
+                    for y in 0..th {
+                        for x in 0..tw {
+                            for k in 0..3 {
+                                if tile[((y + m) * sw + x + m) * 4 + k].to_bits() != whole[((y0 + y + m) * ww + x0 + x + m) * 4 + k].to_bits() { differ += 1 }
+                            }
+                        }
+                    }
+                    assert differ == 0
+                }
+            }
+        }
+        r.release()
+    }
+}
+
+@target(os: "macos")
+test "grain keeps its strength when the zoom changes" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let pool = mtl.Gpu.pool_push()
+        defer mtl.Gpu.pool_pop(pool)
+        let r = Rig.new()?
+        let stock = test_portra()
+        let p = test_params()
+        // The same area of film at 1:1, made four times smaller, and at a quarter scale.
+        // Odin: the variances agree to 2 %, at 1 µm per px to 15 %.
+        let zooms: [(f32, f64); 3] = [(1.0, 0.19), (6.0, 0.05), (14.06, 0.06)]
+        for (um, limit) in zooms {
+            let fine = r.flat(stock, p, um, 1024, 1.0, [4000.0, 4000.0])
+            let small = r.flat(stock, p, 4.0 * um, 256, 1.0, [1000.0, 1000.0])
+            for k in 0..3 {
+                let down: Vec<f64> = Vec.with_capacity(65536)
+                for y in 0..256 {
+                    for x in 0..256 {
+                        let acc: f64 = 0.0
+                        for yy in 0..4 { for xx in 0..4 { acc += fine[((y * 4 + yy) * 1024 + x * 4 + xx) * 4 + k].to_f64() } }
+                        down.push(acc / 16.0)
+                    }
+                }
+                let a = deviation(down)
+                let b = deviation(layer_of(small, k))
+                assert (b * b / (a * a) - 1.0).abs() < limit
+            }
+        }
+        // Per pixel: sigma x width goes to the root of the Wiener spectrum at 0. The numbers
+        // of the Odin tool are for grain 0.7.
+        let pixels: [(f32, f64); 4] = [(2.0, 0.0439), (6.0, 0.0973), (14.06, 0.1448), (47.3, 0.1812)]
+        for (um, want) in pixels {
+            let img = r.flat(stock, p, um, 512, 1.0, [0.0, 0.0])
+            let s = deviation(layer_of(img, 1)) * um.to_f64()
+            assert (s * 0.7 / want - 1.0).abs() < 0.03
+        }
+        r.release()
+    }
+}
+
+@target(os: "macos")
+test "the coarse field stays in its slot while it is used" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let pool = mtl.Gpu.pool_push()
+        defer mtl.Gpu.pool_pop(pool)
+        let r = Rig.new()?
+        let stock = test_portra()
+        let p = test_params()
+        p.bloom = 1.0
+        p.bloom_filter = .Glimmer
+        let data: Vec<f32> = Vec.filled(64 * 48 * 4, 0.5)
+        let tex = test_texture(64, 48, data)
+        let cmd = r.queue.commands()
+        assert !r.s.field_alive(CoarseField {})
+        let a = r.s.prepare_coarse(cmd, tex, stock, p, 7, false)
+        // The same content and settings: no new field.
+        assert r.s.prepare_coarse(cmd, tex, stock, p, 7, false).gen == a.gen
+        // An export has its own slot, also for the same content.
+        let e = r.s.prepare_coarse(cmd, tex, stock, p, 7, true)
+        assert e.gen != a.gen && e.key == a.key && e.optics != a.optics
+        p.halation = 1.5
+        let b = r.s.prepare_coarse(cmd, tex, stock, p, 7, false)
+        let c = r.s.prepare_coarse(cmd, tex, stock, p, 8, false)
+        assert b.gen != a.gen && c.gen != b.gen && b.key != a.key
+        assert r.s.field_alive(a) && r.s.field_alive(b) && r.s.field_alive(c) && r.s.field_alive(e)
+        // The least used view slot goes first, never the export slot. Key 0 is always new.
+        assert r.s.prepare_coarse(cmd, tex, stock, p, 7, false).gen == b.gen
+        let d = r.s.prepare_coarse(cmd, tex, stock, p, 0, false)
+        assert !r.s.field_alive(a) && r.s.field_alive(b) && r.s.field_alive(d) && r.s.field_alive(e)
+        assert d.key == 0 && r.s.prepare_coarse(cmd, tex, stock, p, 0, false).gen != d.gen
+        cmd.commit()
+        cmd.wait()
+        assert cmd.status() == .Done
+        tex.release()
+        r.release()
+        assert !r.s.field_alive(b)
+    }
+}
+
+@target(os: "macos")
+test "a pass without work copies the picture" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let pool = mtl.Gpu.pool_push()
+        defer mtl.Gpu.pool_pop(pool)
+        let r = Rig.new()?
+        let stock = test_portra()
+        let p = test_params()
+        p.grain = 0.0
+        p.acutance = 0.0
+        p.halation = 0.0
+        let g = FilmGeometry { um_per_px: 5.0, scale: 1.0, frame_px: [40.0, 30.0], seed: 3 }
+        let data: Vec<f32> = [((i * 37) % 101).to_f32() / 64.0 for i in 0..40 * 30 * 4u64]
+        assert r.run(.Density, 40, 30, data, CoarseField {}, stock, p, g) == data
+        let src = test_texture(40, 30, data)
+        let other: Vec<f32> = Vec.filled(4800, 9.0)
+        let dst = test_texture(40, 30, other)
+        let cmd = r.queue.commands()
+        r.s.density_into(cmd, src, dst, mtl.Texture.none(), stock, p, g)
+        cmd.commit()
+        cmd.wait()
+        assert r.read(dst) == data
+        r.s.options.mtf_off = true
+        let out = r.run(.Exposure, 40, 30, data, CoarseField {}, stock, p, g)
+        for i in 0..1200 { for k in 0..3 { assert (out[i * 4 + k] - data[i * 4 + k]).abs() < 1.0e-6 } }
+        src.release()
+        dst.release()
+        r.release()
+    }
+}
+
+@target(os: "macos")
+test "the border mask has film, frame, holes and print" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let pool = mtl.Gpu.pool_push()
+        defer mtl.Gpu.pool_pop(pool)
+        let r = Rig.new()?
+        let stock = test_portra()
+        for (border, format) in [(core.FilmBorder.Rebate135, core.FilmFormat.F135), (.Rebate120, .F6x7), (.SheetNotch, .F4x5), (.FiledCarrier, .F6x7), (.Rebate135, .Super16)] {
+            let p = test_params()
+            p.border = border
+            p.format = format
+            p.edge_print = true
+            p.stock = stock.ref
+            let frame = test_frame(format, 1500.0)
+            let (lo, hi) = border_extent(p, frame)
+            let scale = 900.0 / (hi[0] - lo[0])
+            let (w, h) = (900u64, ((hi[1] - lo[1]) * scale).ceil().to_u64())
+            let g = FilmGeometry.new(format, frame, [lo[0] * scale, lo[1] * scale], scale, 23)
+            let t = mtl.Gpu.new_texture(mtl.TextureDesc { format: .RGBA32Float, width: w, height: h, write: true })
+            let cmd = r.queue.commands()
+            r.s.border_mask(cmd, t, stock, p, g)
+            cmd.commit()
+            cmd.wait()
+            let m = r.read(t)
+            t.release()
+            let mean: [f64; 4] = [0.0; 4]
+            for i in 0..w * h {
+                for k in 0..4 {
+                    assert m[i * 4 + k] >= 0.0 && m[i * 4 + k] <= 1.0
+                    mean[k] += m[i * 4 + k].to_f64() / (w * h).to_f64()
+                }
+            }
+            // The middle of the frame is exposed film without a print.
+            let c = (h / 2 * w + w / 2) * 4
+            assert m[c] == 1.0 && m[c + 1] == 1.0 && m[c + 2] == 0.0 && m[c + 3] == 0.0
+            // The exposed part is the frame.
+            let area = (frame[0] * frame[1] / ((hi[0] - lo[0]) * (hi[1] - lo[1]))).to_f64()
+            assert (mean[1] / area - 1.0).abs() < 0.03
+            let printed = border is .Rebate135 | .Rebate120
+            assert (mean[2] > 0.0005) == printed && (mean[3] > 0.01) == (border == .FiledCarrier)
+            if border != .FiledCarrier { assert mean[0] < 0.999 }
+        }
+        r.release()
+    }
+}

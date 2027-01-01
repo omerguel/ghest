@@ -1,0 +1,63 @@
+{
+  "stock_id": "kodak_2383",
+  "name": "Kodak VISION Color Print Film 2383 / 3383",
+  "maker": "Kodak",
+  "documents": [
+    {
+      "title": "H-1-2383 KODAK VISION Color Print Film 2383 / 3383 technical data",
+      "url": "https://www.kodak.com/content/products-brochures/motion-picture/KODAK-VISION-Color-Print-Film-2383-3383-technical-information.pdf",
+      "revision": "2026-08 (Revised 8-26)",
+      "pages": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "title": "H-61B LAD for KODAK VISION Color Print Film",
+      "url": "https://www.kodak.com/content/products-brochures/Film/LAD-for-KODAK-VISION-Color-Print-Film-H-61b.pdf",
+      "revision": "PDF dated 2001-12, artwork (c) 1992",
+      "pages": [
+        1
+      ]
+    }
+  ],
+  "method": "raster: the H-1-2383 plots are embedded bitmaps (curves 490x496 px, MTF 525x488, RMS 412x402, sensitivity 428x397, dye 577x593). Axes from tick/grid pixel positions; curves traced by column tracking (sensitometric, dye) or by hand-placed waypoints snapped to the line centre (sensitivity, MTF, RMS). curves_end.csv: vector paths from H-61B.",
+  "log_h_axis": "log lux-seconds (printed 'LOG EXPOSURE (lux-seconds)')",
+  "log_h_ref": null,
+  "densitometry": "Status A",
+  "facts": {
+    "process": "ECP-2D (plots); text says Process ECP-2E",
+    "base_thickness_um": 120,
+    "base": "ESTAR (polyester) 120 um (0.0047 in), no rem-jet, antistatic layer, scratch-resistant backing",
+    "antihalation": "AH layer with solid particle dyes coated under the emulsion (decolorized in processing)",
+    "layer_order_top_to_bottom": [
+      "SOC",
+      "green-sensitive / magenta",
+      "interlayer",
+      "red-sensitive / cyan",
+      "interlayer",
+      "blue-sensitive / yellow",
+      "antihalation layer",
+      "ESTAR base"
+    ],
+    "lad_status_a": {
+      "R": 1.09,
+      "G": 1.06,
+      "B": 1.03
+    },
+    "lad_visual_density": 1.0,
+    "printer_point_log_h": 0.025,
+    "printer_point_density_at_lad": 0.07,
+    "dmax_status_a_read": 4.11,
+    "curves_exposure": "1/500 s tungsten plus KODAK Heat Absorbing Glass No. 2043 (plus Series 1700 filter)",
+    "sensitivity_exposure": "tungsten, 1/50 s",
+    "sensitivity_density_ref": 1.0,
+    "mtf_conditions": "tungsten 3200 K, ECP-2D, Status A, 35% modulation target",
+    "reciprocity": [],
+    "other": "Printing exposure times 1/10 s to about 1/3000 s with little or no change in tone scale. Latent image: a long delay between printing and processing is compensated by a neutral increase of 1 to 2 printer points (TRIMS). One printer light of TRIM = 0.025 log exposure gives about 0.07 density change near LAD (H-61B). Use a UV-absorbing filter (Wratten 2B) in the printer. LAD point positions on the H-61B E.N.D. curves (log_h, END): {\"B\": [0.872, 1.007], \"G\": [1.407, 1.007], \"R\": [1.911, 1.007]}."
+  },
+  "rms_x": "log_h (log lux-s). rms.csv = diffuse RMS granularity x1000 read from the right sigma-D axis; rms_curves.csv = the density curves drawn on the RMS plot (left axis) to map log_h to density. The sheet says these use 'modified measuring techniques'; aperture not printed.",
+  "notes": "Pages: structure p2, LAD/reciprocity p3, sensitometric curves + MTF + RMS p4, sensitivity + dye p5. Sensitometric: the B toe is drawn to -1.0, the G and R toes start at -0.72; at the top B and G merge into the shared 4.1 plateau (B cut at log_h 1.93, G at 2.08), only R is drawn to 2.6. Toe values below D 0.06 sit 2-3 px above the x axis line and are less sure (+-0.01). Dye plot: dyes are NOT peak-normalized on the plot (Y 0.81, M 0.88, C 1.09 peaks) although the text says 'peak-normalized'; the plot title says 'Normalized dyes to form a visual neutral density of 1.0 for a xenon-arc viewing illuminant', process CP-2D; midscale = the 'Visual Neutral' curve. Y and M touch at 350-356 nm and their tails above 620 nm are below 0.02 and merge with each other and the axis. Magenta has a short-wave lobe (0.30 at 390 nm). Sensitivity: log sensitivity at D=1.0 (curves cut at -3.0 at the plot bottom). The G curve has a vertical part on the 450 nm grid line from -3.0 up to -1.75 (not traced; G starts at 452 nm); the G peak sits on the 550 nm grid line, read peak -0.20 (apex of the drawn line about -0.15). Two short UV pieces (start together at 368 nm, -0.75, end at -3.0 near 389 and 399 nm) are not identified by the sheet; they are in sensitivity_uv_pieces.csv, not in sensitivity.csv. MTF: G, R, B are within 2-3 px (about 5%) of each other below 10 c/mm and overlap there. RMS plot: R and G granularity curves run 3-4 px apart and touch twice; R taken as the upper one throughout (labels at the right end). The density curves on the RMS plot: G and R nearly coincide above D 1.5; +-0.04 D. curves_end.csv: H-61B 'Typical Characteristic Curves' in Equivalent Neutral Density vs log lux-s (exposure conditions not printed); the footnote says 'Yellow and cyan curves have been adjusted for clarity. The yellow curve was shifted -.05; the cyan curve was shifted +.05' (axis of the shift not stated); values are as drawn, not corrected."
+}

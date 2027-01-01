@@ -1,0 +1,281 @@
+/// Retouch spots (core retouch) on the canvas. The resample writes the
+/// photo to the raw canvas texture; the retouch pass then writes the canvas, so the
+/// detail, local and develop passes see the retouched image. Heal and clone read
+/// the source texture at a fixed offset (the same maps as the resample, so
+/// zoomed regions agree). Heal adds a smooth correction: the difference between
+/// the destination and the source on the ring of the spot (retouch_fit, one thread
+/// per spot, into the ring buffer), interpolated inside the spot by a normalized
+/// Gaussian (heal_correction in the apply). The fit reads the same mip as the apply.
+/// Spot coordinates are stored normalized, so the fit does not depend on the region.
+///
+/// Heal strokes (core.RetouchSpot.path): the spot is the path's capsule chain,
+/// the fit runs over a band beside the path, and the box bounds the pixels that
+/// test the path (texels).
+///
+/// Remove spots (kind 3) take their color from the inpainted patch of the spot
+/// (remove.blood): the box is the patch rect, fit[0] the patch's first texel in
+/// the patch buffer (t4 / buffer 4) and its size.
+///
+/// Shaders: develop.metal and develop.hlsl (retouch, retouch_fit). SpotGpu and
+/// RetouchUniforms must match them. The ring buffer (RETOUCH_RING_FLOATS4 float4
+/// per spot slot): retouch_fit writes, retouch reads it.
+namespace develop
+
+/// A spot for the shader, 128 bytes.
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct SpotGpu {
+    /// Center x, y (stored normalized), radius (fraction of the long edge), feather 0..1.
+    pub geom: [f32; 4] = [0.0; 4]
+    /// Source offset x, y (stored normalized), opacity 0..1, kind (0 heal, 1 clone, 2 red eye, 3 remove).
+    pub src: [f32; 4] = [0.0; 4]
+    /// Heal: fit[0][3] the ring sample count; remove: fit[0] the patch (texel, width, height).
+    pub fit: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    /// Red eye: correction radius (fraction of the radius), darken 0..1.
+    pub red: [f32; 4] = [0.0; 4]
+    /// Stroke: min x, min y, max x, max y (texels, radius included).
+    pub bounds: [f32; 4] = [0.0; 4]
+    /// Stroke: point count (0 or 1 = circle), first index in the points buffer.
+    pub path: [f32; 4] = [0.0; 4]
+}
+
+/// Heal ring samples per spot (RETOUCH_RING_SAMPLES of the shader), two float4 each.
+priv const RETOUCH_RING_SAMPLES: u64 = 128
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct RetouchUniforms {
+    /// Source texture size in texels.
+    src_size: [f32; 2]
+    count: u32
+    /// Mip of the canvas (the heal fit samples the same mip as the apply).
+    lod: f32
+}
+
+/// Spot idx for the shader; size is the source texture in texels. A stroke of two or more
+/// points also needs its path in the points buffer, STROKE_POINTS per spot.
+pub fn SpotGpu.of(s: core.RetouchSpot, idx: u64, size: core.Vec2) -> SpotGpu {
+    let g = SpotGpu {
+        geom: [s.center[0], s.center[1], s.radius, s.feather / 100.0]
+        src: [s.source[0], s.source[1], s.opacity / 100.0, s.kind.index().to_f32()]
+        red: [(s.pupil / 100.0).max(0.05), s.darken / 100.0, 0.0, 0.0]
+    }
+    if s.path_n < 2 {
+        if s.kind != .Remove {
+            let c = core.v2(s.center[0] * size.x, s.center[1] * size.y)
+            let R = s.radius * size.x.max(size.y) + 2.0
+            g.bounds = [c.x - R, c.y - R, c.x + R, c.y + R]
+        }
+        return g
+    }
+    // Box of the path with the radius, in texels (the radius is a fraction of the long edge).
+    let r = s.radius * size.x.max(size.y) * 1.6
+    let lo = core.v2(std.f32.MAX, std.f32.MAX)
+    let hi = lo.neg()
+    for j in 0..s.path_n {
+        let q = core.v2(s.path[j][0] * size.x, s.path[j][1] * size.y)
+        lo = lo.min(q)
+        hi = hi.max(q)
+    }
+    g.bounds = [lo.x - r, lo.y - r, hi.x + r, hi.y + r]
+    g.path = [s.path_n.to_f32(), (idx * core.STROKE_POINTS).to_f32(), 0.0, 0.0]
+    g
+}
+
+/// Applies the spots to raw (the resample of s at u) into lin.
+pub fn Source.encode_retouch(s: Source, k: Kernels, cmd: mtl.CommandBuffer, p: core.EditParams, u: ResampleUniforms, raw: mtl.Texture, lin: mtl.Texture) needs { mtl.Gpu } {
+    let n = std.num.min(p.spot_count, core.MAX_SPOTS)
+    let size = core.v2(s.tex_w.to_f32(), s.tex_h.to_f32())
+    let spots: Vec<SpotGpu> = []
+    let points: Vec<f32> = Vec.filled(2 * core.MAX_SPOTS * core.STROKE_POINTS, 0.0)
+    let patches: Vec<f32> = []
+    for i in 0..n {
+        let g = SpotGpu.of(p.spots[i], i, size)
+        if p.spots[i].path_n >= 2 {
+            for j in 0..p.spots[i].path_n { for c in 0..2 { points[2 * (i * core.STROKE_POINTS + j) + c] = p.spots[i].path[j][c] } }
+        }
+        if p.spots[i].kind == .Remove { s.add_patch(p.spots[i], mut g, mut patches, size) }
+        spots.push(g)
+    }
+    if patches.is_empty() { patches = Vec.filled(4, 0.0) }
+    let buf = mtl.new_buffer_of(spots)
+    let ring = mtl.Gpu.new_buffer(core.MAX_SPOTS * 2 * RETOUCH_RING_SAMPLES * 16, .Shared)
+    let pbuf = mtl.new_buffer_f32(points)
+    let ppbuf = mtl.new_buffer_f32(patches)
+    let ru = RetouchUniforms { src_size: size.to_array(), count: n.to_u32(), lod: u.lod }
+
+    let enc = cmd.compute()
+    enc.texture(s.tex, 0)
+    enc.buffer(buf, 0)
+    enc.sampler(k.sampler, 0)
+    enc.value(ru, 1)
+    enc.buffer(pbuf, 2)
+    enc.buffer(ring, 3)
+    k.dispatch(enc, .RetouchFit, n, 1)
+    enc.end()
+
+    enc = cmd.compute()
+    enc.texture(raw, 0)
+    enc.texture(s.tex, 1)
+    enc.texture(lin, 2)
+    enc.sampler(k.sampler, 0)
+    enc.value(u, 0)
+    enc.value(ru, 1)
+    enc.buffer(buf, 2)
+    enc.buffer(pbuf, 3)
+    enc.buffer(ppbuf, 4)
+    enc.buffer(ring, 5)
+    k.dispatch(enc, .Retouch, lin.width(), lin.height())
+    enc.end()
+
+    buf.release()
+    ring.release()
+    pbuf.release()
+    ppbuf.release()
+}
+
+/// A remove spot: its box is the rect of its patch (texels), fit[0] the first
+/// texel of the patch in the patch buffer and the patch size. Without a patch
+/// the spot does nothing (opacity 0).
+priv fn Source.add_patch(s: Source, sp: core.RetouchSpot, mut g: SpotGpu, mut patches: Vec<f32>, size: core.Vec2) {
+    let .Some(patch) = s.removes.get_view(sp.remove_key()) else {
+        g.src[2] = 0.0
+        return
+    }
+    g.bounds = [patch.rect[0] * size.x, patch.rect[1] * size.y, patch.rect[2] * size.x, patch.rect[3] * size.y]
+    g.fit[0] = [(patches.len() / 4).to_f32(), patch.w.to_f32(), patch.h.to_f32(), 0.0]
+    patches.append_copy(patch.pix)
+}
+
+/// Folds the spots in use into a cache key (the resample key covers them: a spot change
+/// redoes the canvas).
+pub fn hash_spots(mut key: u64, p: core.EditParams) {
+    core.hash_mix(mut key, p.spot_count)
+    for i in 0..p.spot_count { core.hash_mix(mut key, p.spots[i]) }
+}
+
+/// Box of a spot on the source in texels (min x, min y, max x, max y), padded by a texel.
+/// None when the spot changes nothing (a remove spot without a patch).
+fn Source.spot_source_box(s: Source, sp: core.RetouchSpot, size: core.Vec2) -> Option<[f32; 4]> {
+    if sp.kind == .Remove {
+        let .Some(patch) = s.removes.get_view(sp.remove_key()) else { return .None }
+        let x0 = patch.rect[0] * size.x
+        let y0 = patch.rect[1] * size.y
+        let x1 = patch.rect[2] * size.x
+        let y1 = patch.rect[3] * size.y
+        return .Some([x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0])
+    }
+    let long = size.x.max(size.y)
+    if sp.path_n >= 2 {
+        let r = sp.radius * long * 1.6 + 2.0
+        let lo = core.v2(std.f32.MAX, std.f32.MAX)
+        let hi = lo.neg()
+        for j in 0..sp.path_n {
+            let q = core.v2(sp.path[j][0] * size.x, sp.path[j][1] * size.y)
+            lo = lo.min(q)
+            hi = hi.max(q)
+        }
+        return .Some([lo.x - r, lo.y - r, hi.x + r, hi.y + r])
+    }
+    let c = core.v2(sp.center[0] * size.x, sp.center[1] * size.y)
+    let r = sp.radius * long + 2.0
+    .Some([c.x - r, c.y - r, c.x + r, c.y + r])
+}
+
+/// Box of a spot in the layout frame px of a render (min x, min y, max x, max y).
+pub fn Source.spot_frame_box(s: Source, g: Geometry, scale: f32, sp: core.RetouchSpot) -> [i64; 4] {
+    let size = core.v2(s.tex_w.to_f32(), s.tex_h.to_f32())
+    let .Some(b) = s.spot_source_box(sp, size) else { return [0, 0, 0, 0] }
+    let src_inv = g.src_from_oriented.inverse()
+    let frame_inv = g.oriented_from_frame.inverse()
+    let scale_v = core.v2(scale, scale)
+    let lo = core.v2(std.f32.MAX, std.f32.MAX)
+    let hi = lo.neg()
+    for iy in 0..9 {
+        for ix in 0..9 {
+            let q = core.v2(b[0] + (b[2] - b[0]) * ix.to_f32() / 8.0, b[1] + (b[3] - b[1]) * iy.to_f32() / 8.0)
+            let oriented = g.lens.undistort(src_inv.apply(q))
+            let p = frame_inv.apply(oriented).mul(scale_v)
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+    }
+    // Room for the curvature of the box edges under lens distortion.
+    let pad = (hi.x - lo.x).max(hi.y - lo.y) * 0.01 + 3.0
+    [(lo.x - pad).floor().to_i64(), (lo.y - pad).floor().to_i64(), (hi.x + pad).ceil().to_i64(), (hi.y + pad).ceil().to_i64()]
+}
+
+/// True when the spots in old[..old_n] are the spots of p.
+pub fn spots_same(old: [core.RetouchSpot], old_n: u64, p: core.EditParams) -> bool {
+    if old_n != p.spot_count { return false }
+    for i in 0..old_n { if old[i] != p.spots[i] { return false } }
+    true
+}
+
+/// Union of the old and new boxes of the changed spots, in layout frame px (empty when no
+/// spot changed: false).
+pub fn spots_dirty_box(s: Source, g: Geometry, scale: f32, old: [core.RetouchSpot], old_n: u64, p: core.EditParams) -> ([i64; 4], bool) {
+    let lo = [std.i64.MAX, std.i64.MAX]
+    let hi = [std.i64.MIN, std.i64.MIN]
+    let n = std.num.max(old_n, p.spot_count)
+    for i in 0..n {
+        let had = i < old_n
+        let has = i < p.spot_count
+        if had && has && old[i] == p.spots[i] { continue }
+        if had {
+            let b = s.spot_frame_box(g, scale, old[i])
+            if b[2] > b[0] && b[3] > b[1] {
+                lo[0] = std.num.min(lo[0], b[0])
+                lo[1] = std.num.min(lo[1], b[1])
+                hi[0] = std.num.max(hi[0], b[2])
+                hi[1] = std.num.max(hi[1], b[3])
+            }
+        }
+        if has {
+            let b = s.spot_frame_box(g, scale, p.spots[i])
+            if b[2] > b[0] && b[3] > b[1] {
+                lo[0] = std.num.min(lo[0], b[0])
+                lo[1] = std.num.min(lo[1], b[1])
+                hi[0] = std.num.max(hi[0], b[2])
+                hi[1] = std.num.max(hi[1], b[3])
+            }
+        }
+    }
+    ([lo[0], lo[1], hi[0], hi[1]], hi[0] > lo[0] && hi[1] > lo[1])
+}
+
+/// Source proxy for the heal source search: the ingested photo (linear
+/// Rec.2020, the space of the spot coordinates) at most max_edge px on its
+/// long edge. pix holds rgb, three floats per px, row by row.
+pub struct Proxy { pub w: u64 = 0, pub h: u64 = 0, pub pix: Vec<f32> = [] }
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct ProxyUniforms { size: [u32; 2], lod: f32, pad: u32 = 0 }
+
+/// Reads the source proxy back (blocks until the GPU is done).
+pub fn Source.read_proxy(s: Source, k: Kernels, q: mtl.Queue, max_edge: u64) -> Proxy needs { mtl.Gpu } {
+    let scale = (max_edge.to_f32() / std.num.max(s.tex_w, s.tex_h).to_f32()).min(1.0)
+    let w = std.num.max((s.tex_w.to_f32() * scale).round().to_u64(), 1)
+    let h = std.num.max((s.tex_h.to_f32() * scale).round().to_u64(), 1)
+    let out = mtl.Gpu.new_buffer(w * h * 16, .Shared)
+    out.defer_readback()
+    let cmd = q.commands()
+    let enc = cmd.compute()
+    enc.texture(s.tex, 0)
+    enc.buffer(out, 0)
+    enc.sampler(k.sampler, 0)
+    // Texels of the proxy cover 1 / scale texels of the source: sample that mip.
+    enc.value(ProxyUniforms { size: [w.to_u32(), h.to_u32()], lod: if scale < 1.0 { -scale.log2() } else { 0.0 } }, 1)
+    k.dispatch(enc, .ProxyRead, w, h)
+    enc.end()
+    cmd.fetch(out)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    let px = out.to_f32(0, w * h * 4)
+    out.release_large()
+    let pix: Vec<f32> = Vec.with_capacity(w * h * 3)
+    for i in 0..w * h { for c in 0..3 { pix.push(px[4 * i + c]) } }
+    Proxy { w, h, pix: move pix }
+}

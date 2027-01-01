@@ -1,0 +1,333 @@
+/// Metadata of exported files: an EXIF block rebuilt from the original's tags and a small XMP
+/// packet.
+namespace catalog
+
+/// The original of an export. Never written to.
+pub struct ExportSource {
+    pub path: str
+    pub meta: core.PhotoMetadata = core.PhotoMetadata {}
+    pub rating: u8 = 0
+    /// Capture time, catalog value first (capture_time).
+    pub capture: i64 = 0
+    /// Latitude, longitude when has_gps.
+    pub gps: [f64; 2] = [0.0; 2]
+    pub has_gps: bool = false
+}
+
+/// APP1 payload limit minus the "Exif\0\0" header.
+priv const EXIF_MAX: u64 = 65533 - 2 - 6
+
+/// IFD0 tags kept from the original.
+priv const EXIF_MAIN_KEEP: [u16; 9] = [
+    0x010E, // ImageDescription
+    0x010F, // Make
+    0x0110, // Model
+    0x011A, // XResolution
+    0x011B, // YResolution
+    0x0128, // ResolutionUnit
+    0x0132, // DateTime
+    0x013B, // Artist
+    0x8298, // Copyright
+]
+
+/// Exif tags that TIFF/EP files (some raws) keep in IFD0.
+priv const EXIF_FROM_MAIN: [u16; 14] = [
+    0x829A, 0x829D, 0x8822, 0x8827, 0x9003, 0x9004, 0x9201, 0x9202, 0x9204, 0x9205, 0x9207, 0x9208, 0x9209, 0x920A,
+]
+
+/// Exif sub-IFD tags that describe the old file, not the export.
+priv const EXIF_DROP: [u16; 11] = [
+    0x9101, // ComponentsConfiguration
+    0x9102, // CompressedBitsPerPixel
+    0x9214, // SubjectArea (pixel coordinates of the original)
+    0x927C, // MakerNote (offsets into the original file)
+    0xA001, // ColorSpace
+    0xA002, // PixelXDimension
+    0xA003, // PixelYDimension
+    0xA005, // Interoperability IFD
+    0xA500, // Gamma
+    0xEA1C, // Padding
+    0xEA1D, // OffsetSchema
+]
+
+/// Make, model, serial numbers and lens tags: dropped by "All except camera & GPS".
+priv const EXIF_CAMERA: [u16; 7] = [
+    0x010F, // Make
+    0x0110, // Model
+    0xA431, // BodySerialNumber
+    0xA432, // LensSpecification
+    0xA433, // LensMake
+    0xA434, // LensModel
+    0xA435, // LensSerialNumber
+]
+
+/// Resolution in dots per inch written to the file (72 when not set).
+pub fn resolution(s: ExportSettings) -> u32 { if s.ppi > 0 { std.num.min(s.ppi, 65535).to_u32() } else { 72 } }
+
+priv fn one_of(tags: [u16], tag: u16) -> bool { tags.any { t => t == tag } }
+
+/// Whether an original EXIF tag survives the metadata option.
+priv fn exif_keep(mode: ExportMetadata, tag: u16) -> bool {
+    match mode {
+        .All => true
+        .AllExceptCameraGPS => !one_of(EXIF_CAMERA, tag)
+        // Copyright, Artist
+        .CopyrightOnly => tag == 0x8298 || tag == 0x013B
+        .None => false
+    }
+}
+
+/// EXIF APP1 payload ("Exif\0\0" + TIFF) for an export of w x h pixels. Pixels are already
+/// oriented, so Orientation is 1.
+pub fn build_exif(tags: [decode.ExifTag], src: ExportSource, w: u64, h: u64, s: ExportSettings) -> Vec<u8> needs { std.sys.Clock } {
+    let main: Vec<decode.ExifTag> = []
+    let exif: Vec<decode.ExifTag> = []
+    let gps: Vec<decode.ExifTag> = []
+    for t in tags {
+        match t.ifd {
+            .Main => {
+                if one_of(EXIF_MAIN_KEEP, t.tag) && exif_keep(s.metadata, t.tag) { exif_put(mut main, t.clone()) }
+                // The Exif IFD comes later and wins.
+                if one_of(EXIF_FROM_MAIN, t.tag) && exif_keep(s.metadata, t.tag) { exif_put(mut exif, t.clone()) }
+            }
+            .Exif => {
+                if t.tag >= 0x8000 && !one_of(EXIF_DROP, t.tag) && exif_keep(s.metadata, t.tag) { exif_put(mut exif, t.clone()) }
+            }
+            // A location set in the catalog replaces it.
+            .Gps => if s.metadata == .All && !src.has_gps { exif_put(mut gps, t.clone()) }
+        }
+    }
+
+    // Values the original lacks but the decoder knows (raws without TIFF EXIF).
+    let m = src.meta
+    let camera = s.metadata == .All
+    let exposure = s.metadata == .All || s.metadata == .AllExceptCameraGPS
+    if camera && !exif_has(main, 0x010F) && !m.camera_make.is_empty() { exif_put(mut main, exif_ascii(0x010F, m.camera_make)) }
+    if camera && !exif_has(main, 0x0110) && !m.camera_model.is_empty() { exif_put(mut main, exif_ascii(0x0110, m.camera_model)) }
+    if camera && !exif_has(exif, 0xA434) && !m.lens.is_empty() { exif_put(mut exif, exif_ascii(0xA434, m.lens)) }
+    if exposure && !exif_has(exif, 0x829A) && m.shutter_s > 0.0 { exif_put(mut exif, exif_rational(0x829A, m.shutter_s.to_f64())) }
+    if exposure && !exif_has(exif, 0x829D) && m.aperture > 0.0 { exif_put(mut exif, exif_rational(0x829D, m.aperture.to_f64())) }
+    if exposure && !exif_has(exif, 0x920A) && m.focal_mm > 0.0 { exif_put(mut exif, exif_rational(0x920A, m.focal_mm.to_f64())) }
+    if exposure && !exif_has(exif, 0x8827) && m.iso > 0.0 { exif_put(mut exif, exif_short(0x8827, m.iso.min(65535.0).to_u16())) }
+    // Location and capture time set in the catalog replace the file's.
+    if s.metadata == .All && src.has_gps { gps_put(mut gps, src.gps) }
+    if exposure && src.capture != 0 && (!exif_has(exif, 0x9003) || src.capture != m.capture_time) {
+        // LibRaw timestamps are local wall time through mktime.
+        if local_time(src.capture) is .Some(lt) {
+            let day = "${pad_int(lt.year, 4)}:${pad_int(lt.month, 2)}:${pad_int(lt.day, 2)}"
+            exif_put(mut exif, exif_ascii(0x9003, "$day ${pad_int(lt.hour, 2)}:${pad_int(lt.minute, 2)}:${pad_int(lt.second, 2)}"))
+        }
+    }
+
+    exif_put(mut main, exif_short(0x0112, 1))
+    exif_put(mut main, exif_ascii(0x0131, "Ghest"))
+    let dpi = resolution(s).to_f64()
+    if s.ppi > 0 || !exif_has(main, 0x011A) { exif_put(mut main, exif_rational(0x011A, dpi)) }
+    if s.ppi > 0 || !exif_has(main, 0x011B) { exif_put(mut main, exif_rational(0x011B, dpi)) }
+    if s.ppi > 0 || !exif_has(main, 0x0128) { exif_put(mut main, exif_short(0x0128, 2)) }
+    if !exif_has(exif, 0x9000) { exif_put(mut exif, exif_tag(0x9000, 7, 4, b"0232")) }
+    // Only sRGB is tagged as such; the other spaces are "uncalibrated" in EXIF and the ICC
+    // profile says what they are.
+    exif_put(mut exif, exif_short(0xA001, if s.color_space == .SRGB { 1 } else { 0xFFFF }))
+    exif_put(mut exif, exif_long(0xA002, w.to_u32()))
+    exif_put(mut exif, exif_long(0xA003, h.to_u32()))
+
+    // Drop the largest copied values until the block fits one segment.
+    while exif_size(main, exif, gps) > EXIF_MAX {
+        let big: u64 = 0
+        let at: Option<u64> = .None
+        for i in 0..exif.len() {
+            let t = exif[i].tag
+            if exif[i].value.len() > big && t != 0xA002 && t != 0xA003 {
+                big = exif[i].value.len()
+                at = .Some(i)
+            }
+        }
+        let .Some(i) = at else { break }
+        let _ = try exif.remove(i)
+    }
+
+    let off_exif = 8 + ifd_size(main, if gps.len() > 0 { 2 } else { 1 })
+    let off_gps = off_exif + ifd_size(exif, 0)
+    exif_put(mut main, exif_long(0x8769, off_exif.to_u32()))
+    if gps.len() > 0 { exif_put(mut main, exif_long(0x8825, off_gps.to_u32())) }
+
+    let out = std.bytes.Bytes.with_capacity(6 + off_gps + ifd_size(gps, 0))
+    out.push_bytes(b"Exif\x00\x00")
+    out.push_bytes(b"II*\x00")
+    out.push_u32_le(8)
+    write_ifd(mut out, 6, main)
+    write_ifd(mut out, 6, exif)
+    if gps.len() > 0 { write_ifd(mut out, 6, gps) }
+    out.into_vec()
+}
+
+/// XMP APP1 payload with the creator tool, capture date and rating. No ModifyDate: readers
+/// derive it from the EXIF DateTime.
+pub fn build_xmp(tags: [decode.ExifTag], src: ExportSource) -> Vec<u8> needs { std.sys.Clock } {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_bytes(b"http://ns.adobe.com/xap/1.0/\x00")
+    b.push_bytes(b"<?xpacket begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n")
+    b.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n")
+    b.push_str("  <rdf:Description rdf:about=\"\"\n    xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n    xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"\n")
+    b.push_str("    xmp:CreatorTool=\"Ghest\"")
+    let date = xmp_capture_date(tags)
+    if date.len() > 0 {
+        b.push_str("\n    xmp:CreateDate=\"")
+        b.push_bytes(date)
+        b.push_str("\"\n    photoshop:DateCreated=\"")
+        b.push_bytes(date)
+        b.push_str("\"")
+    }
+    b.push_str("\n    xmp:MetadataDate=\"")
+    // RFC 3339 without the fraction of the second.
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    b.push_str(now[..19])
+    b.push_str("Z\"")
+    if src.rating > 0 { b.push_str("\n    xmp:Rating=\"${src.rating}\"") }
+    b.push_str("/>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>")
+    b.into_vec()
+}
+
+/// GPS tags of a location: latitude and longitude in degrees, minutes and seconds.
+priv fn gps_put(mut gps: Vec<decode.ExifTag>, loc: [f64; 2]) {
+    exif_put(mut gps, exif_ascii(0x0001, if loc[0] < 0.0 { "S" } else { "N" }))
+    exif_put(mut gps, gps_dms(0x0002, loc[0].abs()))
+    exif_put(mut gps, exif_ascii(0x0003, if loc[1] < 0.0 { "W" } else { "E" }))
+    exif_put(mut gps, gps_dms(0x0004, loc[1].abs()))
+}
+
+priv fn gps_dms(tag: u16, deg: f64) -> decode.ExifTag {
+    let d = deg.floor()
+    let minutes = (deg - d) * 60.0
+    let m = minutes.floor()
+    let sec = (minutes - m) * 60.0
+    let v = std.bytes.Bytes.with_capacity(24)
+    v.push_u32_le(d.to_u32())
+    v.push_u32_le(1)
+    v.push_u32_le(m.to_u32())
+    v.push_u32_le(1)
+    v.push_u32_le((sec * 10000.0 + 0.5).to_u32())
+    v.push_u32_le(10000)
+    exif_tag(tag, 5, 3, v.into_vec())
+}
+
+/// The text of an ASCII tag, without the NULs and spaces at its end.
+priv fn exif_text(t: decode.ExifTag) -> [u8] from { t } {
+    let n = t.value.len()
+    while n > 0 && t.value[n - 1] is 0 | ' ' { n -= 1 }
+    t.value.view_of()[..n]
+}
+
+/// DateTimeOriginal (+ OffsetTimeOriginal) as an XMP date, or nothing. Bytes: a file can hold
+/// any text there.
+priv fn xmp_capture_date(tags: [decode.ExifTag]) -> Vec<u8> {
+    let date: Vec<u8> = []
+    let offset: Vec<u8> = []
+    for t in tags {
+        if t.kind != 2 { continue }
+        if t.tag == 0x9003 { date = exif_text(t).to_vec() }
+        if t.tag == 0x9011 { offset = exif_text(t).to_vec() }
+    }
+    if date.len() < 19 || date[4] != ':' || date[7] != ':' { return [] }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_bytes(date[0..4])
+    out.push_byte('-')
+    out.push_bytes(date[5..7])
+    out.push_byte('-')
+    out.push_bytes(date[8..10])
+    out.push_byte('T')
+    out.push_bytes(date[11..19])
+    if offset.len() == 6 && offset[0] is '+' | '-' { out.push_bytes(offset) }
+    out.into_vec()
+}
+
+priv fn exif_has(list: [decode.ExifTag], tag: u16) -> bool { list.any { t => t.tag == tag } }
+
+/// Adds or replaces a tag, keeping the list sorted (TIFF requires it).
+priv fn exif_put(mut list: Vec<decode.ExifTag>, move t: decode.ExifTag) {
+    for i in 0..list.len() {
+        if list[i].tag == t.tag {
+            list[i] = move t
+            return
+        }
+        if list[i].tag > t.tag {
+            let _ = try list.insert(i, move t)
+            return
+        }
+    }
+    list.push(move t)
+}
+
+priv fn exif_tag(tag: u16, kind: u16, count: u32, move value: Vec<u8>) -> decode.ExifTag {
+    decode.ExifTag { ifd: .Main, tag, kind, count, value: move value }
+}
+
+priv fn exif_ascii(tag: u16, s: str) -> decode.ExifTag {
+    let v = std.bytes.of_str(s)
+    v.push(0)
+    let n = v.len().to_u32()
+    exif_tag(tag, 2, n, move v)
+}
+
+priv fn exif_short(tag: u16, x: u16) -> decode.ExifTag { exif_tag(tag, 3, 1, [x.to_u8(), (x >> 8).to_u8()]) }
+
+priv fn exif_long(tag: u16, x: u32) -> decode.ExifTag {
+    let v = std.bytes.Bytes.with_capacity(4)
+    v.push_u32_le(x)
+    exif_tag(tag, 4, 1, v.into_vec())
+}
+
+priv fn exif_rational(tag: u16, x: f64) -> decode.ExifTag {
+    let num: u32 = 0
+    let den: u32 = 1
+    if x > 0.0 && x < 1.0 {
+        // Exposure times as 1/n.
+        num = 1
+        den = (1.0 / x + 0.5).to_u32()
+    } else if x > 0.0 {
+        num = (x * 100.0 + 0.5).to_u32()
+        den = 100
+    }
+    let v = std.bytes.Bytes.with_capacity(8)
+    v.push_u32_le(num)
+    v.push_u32_le(den)
+    exif_tag(tag, 5, 1, v.into_vec())
+}
+
+priv fn even(n: u64) -> u64 { (n + 1) & ~1 }
+
+priv fn ifd_size(list: [decode.ExifTag], extra_entries: u64) -> u64 {
+    let n = 2 + (list.len() + extra_entries) * 12 + 4
+    for t in list { if t.value.len() > 4 { n += even(t.value.len()) } }
+    n
+}
+
+priv fn exif_size(main: [decode.ExifTag], exif: [decode.ExifTag], gps: [decode.ExifTag]) -> u64 {
+    8 + ifd_size(main, 2) + ifd_size(exif, 0) + (if gps.len() > 0 { ifd_size(gps, 0) } else { 0 })
+}
+
+/// Writes an IFD and its out-of-line values at the end of out. base is the index of the TIFF
+/// header in out; offsets are relative to it.
+priv fn write_ifd(mut out: std.bytes.Bytes, base: u64, list: [decode.ExifTag]) {
+    let data = out.len() - base + 2 + list.len() * 12 + 4
+    out.push_u16_le(list.len().to_u16())
+    for t in list {
+        out.push_u16_le(t.tag)
+        out.push_u16_le(t.kind)
+        out.push_u32_le(t.count)
+        if t.value.len() <= 4 {
+            out.push_bytes(t.value)
+            for _ in t.value.len()..4 { out.push_byte(0) }
+        } else {
+            out.push_u32_le(data.to_u32())
+            data += even(t.value.len())
+        }
+    }
+    out.push_u32_le(0)
+    for t in list {
+        if t.value.len() <= 4 { continue }
+        out.push_bytes(t.value)
+        if t.value.len() % 2 != 0 { out.push_byte(0) }
+    }
+}

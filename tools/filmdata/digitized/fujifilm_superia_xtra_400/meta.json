@@ -1,0 +1,79 @@
+{
+  "stock_id": "fujifilm_superia_xtra_400",
+  "name": "Fujicolor Superia X-TRA 400 [CH]",
+  "maker": "Fujifilm",
+  "documents": [
+    {
+      "title": "AF3-0217E",
+      "url": "https://asset.fujifilm.com/www/uk/files/2019-09/af234c58ab3d3b67b41cde22b1155309/films_superia-xtra400_datasheet_01.pdf",
+      "revision": "2018-08 (PDF date; Ref. AF3-0217E, KAMIQ-06.10-FP)",
+      "pages": [
+        1,
+        2,
+        5,
+        6
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF; labels are outlined glyphs, so axes were set from grid lines with values read off a render (tools/filmdata/digitize_color.py)",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": null,
+  "facts": {
+    "iso": 400,
+    "iso_filtered": [
+      {
+        "light": "tungsten 3200 K",
+        "filter": "Wratten 80A (or LBB-12)",
+        "iso": 100
+      }
+    ],
+    "base_type": "cellulose triacetate",
+    "base_thickness_um": {
+      "135": 122
+    },
+    "antihalation": "antihalation layer between the lowest interlayer and the base (film structure diagram, p5)",
+    "process": "C-41 / CN-16",
+    "densitometry": "Status M",
+    "rms_granularity": 4,
+    "rms48_at_1": 4,
+    "rms_note": "diffuse RMS granularity 4, 48 um aperture, density 1.0 above D-min, Fujifilm measurement; not comparable with reversal film values",
+    "resolving_power_lpmm": {
+      "1.6:1": 50,
+      "1000:1": 125
+    },
+    "reciprocity": [
+      {
+        "t_s": 0.00025,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 2,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 4,
+        "stops": 0.333,
+        "filter": ""
+      },
+      {
+        "t_s": 16,
+        "stops": 0.667,
+        "filter": ""
+      },
+      {
+        "t_s": 64,
+        "stops": 1.0,
+        "filter": ""
+      }
+    ],
+    "layers": "three colour layers (no 4th layer in the structure diagram of this [CH] sheet)",
+    "pgi": null,
+    "gray_card_density": null
+  },
+  "rms_x": null,
+  "mtf_note": "mtf.csv has ONE curve (column S): Fujifilm prints a single MTF curve without layer/colour labels",
+  "sensitivity_note": "RELATIVE log sensitivity: the plot has no absolute y scale, only a bar marked 1.0 (one log unit). y = 0 is put at the lower end of that bar (arbitrary zero). Only shapes and relative offsets between layers are valid.",
+  "notes": "p1: ISO, base (production number H74 and above); p2: reciprocity table; p5: structure, RMS 4, resolving power; p6: plots. Characteristic curves: daylight 1/125 s, CN-16, Status M; no Log H Ref printed; x axis -4.0 .. +0.5. Spectral sensitivity density 1.0 above D-min, relative scale (see sensitivity_note). MTF: daylight, CN-16, single curve. p5 notes the new [CH] emulsion has a 'slight reddish tint' in the processed masking colour vs the previous X-TRA 400."
+}

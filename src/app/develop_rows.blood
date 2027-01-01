@@ -1,0 +1,392 @@
+/// The rows of the bands Basic, Effects, Detail, Optics and Geometry. A body runs in three ways:
+/// it draws, it lists its rows (rows.blood), or it draws the rows that a filter lets through.
+namespace app
+
+/// The parts of these bands always show. Search knows them by these names.
+const EFFECTS_PARTS: [str; 3] = ["Vignette", "Grain", "Blur"]
+const OPTICS_PARTS: [str; 3] = ["Profile", "Manual", "Fringe"]
+priv const LENS_SHAPES: [str; 3] = ["Circle", "Bubble", "Blades"]
+priv const BLUR_FOCUS: [str; 3] = ["Depth", "Round", "Band"]
+priv const UPRIGHT_LABEL_W: f32 = 380.0
+
+// Raw files use kelvin and a tint offset; rendered files use relative values.
+priv const WB_RAW_NAMES: [str; 9] = ["As Shot", "Auto", "Daylight", "Cloudy", "Shade", "Tungsten", "Fluorescent", "Flash", "Custom"]
+priv const WB_RGB_NAMES: [str; 3] = ["As Shot", "Auto", "Custom"]
+/// Temperature and tint of the names from Daylight to Flash.
+priv const WB_RAW_VALUES: [(f32, f32); 6] = [(5500.0, 10.0), (6500.0, 10.0), (7500.0, 10.0), (2850.0, 0.0), (3800.0, 21.0), (5500.0, 0.0)]
+
+priv const GRAD_TEMP: [core.Color; 3] = [
+    core.Color { r: 0.30, g: 0.50, b: 0.92, a: 1.0 }, core.Color { r: 0.78, g: 0.80, b: 0.82, a: 1.0 }, core.Color { r: 0.94, g: 0.78, b: 0.30, a: 1.0 },
+]
+const GRAD_TINT: [core.Color; 3] = [
+    core.Color { r: 0.34, g: 0.74, b: 0.38, a: 1.0 }, core.Color { r: 0.78, g: 0.80, b: 0.80, a: 1.0 }, core.Color { r: 0.84, g: 0.36, b: 0.80, a: 1.0 },
+]
+const GRAD_SAT: [core.Color; 2] = [core.Color { r: 0.50, g: 0.50, b: 0.50, a: 1.0 }, core.Color { r: 0.78, g: 0.62, b: 0.48, a: 1.0 }]
+/// The hues of a fringe, each 0..100 over 120 degrees of OkLab (fringe_window in develop): purple from 240 degrees, green
+/// from 60 degrees.
+priv const GRAD_PURPLE: [core.Color; 6] = [
+    core.Color { r: 0.15, g: 0.66, b: 0.95, a: 1.0 }, core.Color { r: 0.43, g: 0.61, b: 0.98, a: 1.0 }, core.Color { r: 0.61, g: 0.55, b: 0.96, a: 1.0 },
+    core.Color { r: 0.74, g: 0.50, b: 0.88, a: 1.0 }, core.Color { r: 0.84, g: 0.47, b: 0.76, a: 1.0 }, core.Color { r: 0.91, g: 0.45, b: 0.61, a: 1.0 },
+]
+priv const GRAD_GREEN: [core.Color; 6] = [
+    core.Color { r: 0.88, g: 0.52, b: 0.16, a: 1.0 }, core.Color { r: 0.79, g: 0.58, b: 0.00, a: 1.0 }, core.Color { r: 0.66, g: 0.64, b: 0.02, a: 1.0 },
+    core.Color { r: 0.48, g: 0.69, b: 0.28, a: 1.0 }, core.Color { r: 0.21, g: 0.73, b: 0.46, a: 1.0 }, core.Color { r: 0.00, g: 0.74, b: 0.63, a: 1.0 },
+]
+
+/// A slider from -100 to 100.
+fn signed_slider(mut u: ui.Ui, label: str, mut v: f32) needs { ui.Host } { let _ = u.slider(label, mut v, -100.0, 100.0) }
+
+/// Label cell of a custom row. Takes the next cell.
+pub fn App.row_label(mut a: App, label: str, changed: bool = false, dim: bool = false) needs { AppSys } {
+    let cell = a.ui.next_rect()
+    a.ui.draw_text_rect(label, cell, a.ui.row_label_color(changed, dim, 0.0))
+}
+
+// Basic
+
+fn App.basic_body(mut a: App) needs { AppSys } {
+    a.ui.push_id("basic")
+    // The head draws it in the normal list.
+    if a.ui.row_mode != .Draw {
+        let d = a.edit_defaults()
+        let p: view core.EditParams = a.edit.params
+        if a.ui.row_gate("Profile", p.profile_look != d.profile_look || p.camera_profile_id != d.camera_profile_id) {
+            let th = a.ui.theme
+            a.ui.row(th.row_h, [.Fixed(th.slider_label_w + 1.0), .Fill])
+            a.row_label("Profile", true)
+            a.profile_dropdown()
+        }
+    }
+    a.wb_rows()
+    tone_rows(mut a.ui, mut a.edit.params)
+    a.ui.pop_id()
+}
+
+priv fn tone_rows(mut u: ui.Ui, mut p: core.EditParams) needs { ui.Host } {
+    u.group_rule()
+    u.slider("Exposure", mut p.exposure, -5.0, 5.0, decimals: 2, fine: 0.05)
+    signed_slider(mut u, "Contrast", mut p.contrast)
+    let no_contrast = p.contrast == 0.0
+    u.slider("Pivot", mut p.contrast_pivot, -100.0, 100.0, dim: no_contrast)
+    signed_slider(mut u, "Highlights", mut p.highlights)
+    signed_slider(mut u, "Shadows", mut p.shadows)
+    signed_slider(mut u, "Whites", mut p.whites)
+    signed_slider(mut u, "Blacks", mut p.blacks)
+
+    u.group_rule()
+    signed_slider(mut u, "Texture", mut p.texture)
+    signed_slider(mut u, "Clarity", mut p.clarity)
+    signed_slider(mut u, "Dehaze", mut p.dehaze)
+
+    u.group_rule()
+    u.slider("Vibrance", mut p.vibrance, -100.0, 100.0, gradient: .Some(GRAD_SAT))
+    u.slider("Saturation", mut p.saturation, -100.0, 100.0, gradient: .Some(GRAD_SAT))
+    u.slider("Density", mut p.density, -100.0, 100.0, gradient: .Some(GRAD_SAT))
+    if p.profile_look != .Standard { let _ = u.slider("Profile Amount", mut p.profile_amount, 0.0, 200.0, default: 100.0) }
+}
+
+/// The Profile dropdown: the looks, then the camera profiles that fit the photo. A Camera pick
+/// stores its profile id; 0 (default) shows the first one. Browse... is the last item on a Camera
+/// look.
+fn App.profile_dropdown(mut a: App) needs { AppSys } {
+    let look = a.edit.params.profile_look
+    let picks: Vec<ProfilePick> = [
+        ProfilePick { look: .Standard, name: "Standard" }, ProfilePick { look: .Neutral, name: "Neutral" }, ProfilePick { look: .Vivid, name: "Vivid" },
+        ProfilePick { look: .Landscape, name: "Landscape" }, ProfilePick { look: .Portrait, name: "Portrait" },
+        ProfilePick { look: .Monochrome, name: "Monochrome" },
+    ]
+    let looks = picks.len()
+    for p in move a.dcp_picks() { picks.push(move p) }
+    if picks.len() == looks { picks.push(ProfilePick { look: .Camera, name: "Camera Profile" }) }
+    let names = [p.name.clone() for p in picks]
+    if look == .Camera { names.push("Browse...") }
+
+    let id = a.edit.params.camera_profile_id
+    if id == 0 { id = picks[looks].id }
+    let at = picks.find_index({ p => p.look == look && (look != .Camera || p.id == id) }) ?? picks.find_index({ p => p.look == look }) ?? 0
+    if !a.ui.dropdown("profile", names, mut at) { return }
+    if at == picks.len() {
+        a.dcp_browse()
+        return
+    }
+    let p = a.edit.params
+    p.profile_look = picks[at].look
+    p.camera_profile_id = picks[at].id
+    a.edit_set(p, "Profile")
+}
+
+/// Balanced tone from the sample of the source, through the model of develop. Only the six tone
+/// sliders change.
+fn App.auto_tone(mut a: App) needs { AppSys } {
+    let .Some(s) = a.viewer_sample() else { return }
+    let .Some(src) = a.dev.source(a.viewer.src) else { return }
+    let .Some(t) = src.auto_tone(s.pixels, s.transfer, s.primaries, s.is_raw) else { return }
+    let p = a.edit.params
+    p.exposure = t.exposure
+    p.contrast = t.contrast
+    p.highlights = t.highlights
+    p.shadows = t.shadows
+    p.whites = t.whites
+    p.blacks = t.blacks
+    a.edit_set(p, "Auto")
+}
+
+// White balance
+
+/// Only the first node of a raw photo has the white balance in Kelvin. The others have the
+/// relative -100..100 values.
+pub fn App.wb_kelvin(a: App) -> bool needs { AppSys } { a.edit.is_raw && a.edit.params.node == 0 }
+
+/// The presets of the WB row. The last one is Custom.
+pub fn App.wb_names(a: App) -> Vec<str> needs { AppSys } { if a.wb_kelvin() { WB_RAW_NAMES.to_vec() } else { WB_RGB_NAMES.to_vec() } }
+
+pub fn App.as_shot_kelvin(a: App) -> f32 needs { AppSys } {
+    if a.viewer.src_raw && a.viewer.as_shot_temp > 0.0 { return a.viewer.as_shot_temp }
+    if a.cat.photo(a.current) is .Some(p) && p.meta.as_shot_temp > 0.0 { p.meta.as_shot_temp } else { 5500.0 }
+}
+
+priv fn App.wb_rows(mut a: App) needs { AppSys } {
+    let th = a.ui.theme
+    let names = a.wb_names()
+    let custom = names.len() - 1
+    let changed = a.edit.params.temperature != 0.0 || a.edit.params.tint != 0.0
+    if a.ui.row_gate("WB", false, note: changed) {
+        a.ui.row(th.row_h, [.Fixed(th.slider_label_w + 1.0), .Fill, .Fixed(th.button_h)])
+        a.row_label("WB", changed)
+        let i = std.num.min(a.edit.wb_index, custom)
+        if a.ui.dropdown("wb", names, mut i) {
+            a.edit.wb_index = i
+            a.wb_preset(i, names[i])
+        }
+        if icon_button(mut a.ui, "eyedropper", .Eyedropper, a.edit.eyedropper) { a.edit.eyedropper = !a.edit.eyedropper }
+        a.ui.tooltip("White Balance  W")
+        let id = a.ui.id("wb revert")
+        if a.ui.revert(id, changed) { a.wb_set(0.0, 0.0, 0, "Reset White Balance") }
+    }
+
+    let tint_max: f32 = 100.0
+    let moved = false
+    if a.wb_kelvin() {
+        tint_max = 150.0
+        let as_shot = a.as_shot_kelvin()
+        let temp = if a.edit.params.temperature != 0.0 { a.edit.params.temperature } else { as_shot }
+        moved = a.ui.slider("Temp", mut temp, 2000.0, 12000.0, default: as_shot, gradient: .Some(GRAD_TEMP), fine: 0.05, exact: true)
+        if moved { a.edit.params.temperature = if (temp - as_shot).abs() < 0.5 { 0.0 } else { temp } }
+    } else {
+        moved = a.ui.slider("Temp", mut a.edit.params.temperature, -100.0, 100.0, gradient: .Some(GRAD_TEMP))
+    }
+    if a.ui.slider("Tint", mut a.edit.params.tint, -tint_max, tint_max, gradient: .Some(GRAD_TINT)) { moved = true }
+    if moved { a.edit.wb_index = custom }
+    let as_shot = a.edit.params.temperature == 0.0 && a.edit.params.tint == 0.0
+    if a.ui.row_mode == .Draw && as_shot && a.edit.wb_index == custom { a.edit.wb_index = 0 }
+}
+
+priv fn App.wb_set(mut a: App, temperature: f32, tint: f32, index: u64, name: str) needs { AppSys } {
+    let p = a.edit.params
+    p.temperature = temperature
+    p.tint = tint
+    a.edit.wb_index = index
+    a.edit_set(p, name)
+}
+
+/// A name of the WB row. Custom keeps the values.
+priv fn App.wb_preset(mut a: App, i: u64, name: str) needs { AppSys } {
+    let step = "WB: $name"
+    if i == 0 {
+        a.wb_set(0.0, 0.0, i, step)
+    } else if i == 1 {
+        let .Some(rgb) = a.viewer_sample_average() else { return }
+        let (t, n) = a.neutral_wb(rgb, a.edit.params)
+        a.wb_set(t, n, i, step)
+    } else if a.wb_kelvin() && i - 2 < WB_RAW_VALUES.len() {
+        let (t, n) = WB_RAW_VALUES[i - 2]
+        a.wb_set(t, n, i, step)
+    }
+}
+
+/// The dropper: this color becomes neutral.
+fn App.wb_neutral(mut a: App, rgb: [f32; 3]) needs { AppSys } {
+    let (t, n) = a.neutral_wb(rgb, a.edit.params)
+    let custom = a.wb_names().len() - 1
+    a.wb_set(t, n, custom, "White Balance")
+}
+
+// Effects
+
+fn App.effects_body(mut a: App) needs { AppSys } {
+    a.ui.push_id("effects")
+    a.ui.row_part = 0
+    vignette_rows(mut a.ui, mut a.edit.params)
+    a.ui.group_rule()
+    a.ui.row_part = 1
+    grain_rows(mut a.ui, mut a.edit.params)
+    a.ui.group_rule()
+    a.ui.row_part = 2
+    a.blur_rows()
+    a.part_end()
+    a.ui.pop_id()
+}
+
+priv fn vignette_rows(mut u: ui.Ui, mut p: core.EditParams) needs { ui.Host } {
+    u.slider("Vignette", mut p.vignette_amount, -100.0, 100.0, lead: true)
+    let off = p.vignette_amount == 0.0
+    u.slider("Midpoint", mut p.vignette_midpoint, 0.0, 100.0, default: 50.0, dim: off)
+    u.slider("Feather", mut p.vignette_feather, 0.0, 100.0, default: 50.0, dim: off)
+    u.slider("Roundness", mut p.vignette_roundness, -100.0, 100.0, dim: off)
+    let _ = u.slider("Keep Lights", mut p.vignette_highlights, 0.0, 100.0, default: 50.0, dim: off)
+}
+
+/// The film has its own grain.
+priv fn grain_rows(mut u: ui.Ui, mut p: core.EditParams) needs { ui.Host } {
+    let film_on = p.film.enabled
+    u.slider("Grain", mut p.grain_amount, 0.0, 100.0, dim: film_on, lead: true)
+    let off = film_on || p.grain_amount == 0.0
+    u.slider("Size", mut p.grain_size, 0.0, 100.0, default: 25.0, dim: off, long: "Grain Size")
+    let _ = u.slider("Roughness", mut p.grain_roughness, 0.0, 100.0, default: 50.0, dim: off)
+}
+
+priv fn App.blur_rows(mut a: App) needs { AppSys } {
+    a.ui.push_id("blur")
+    a.ui.slider("Lens Blur", mut a.edit.params.lens_blur_amount, 0.0, 100.0, lead: true)
+    a.blur_focus_row()
+    let off = a.edit.params.lens_blur_amount == 0.0
+    let shape = (a.edit.params.lens_blur_shape + 0.5).to_u64()
+    if a.ui.tabs_row("Shape", LENS_SHAPES, mut shape, default: 0, dim: off, long: "Blur Shape") { a.edit.params.lens_blur_shape = shape.to_f32() }
+    if a.edit.params.blur_focus() == .Depth {
+        a.ui.slider("Near", mut a.edit.params.lens_blur_near, 0.0, 100.0, default: 30.0, dim: off, long: "Blur Near")
+        a.ui.slider("Far", mut a.edit.params.lens_blur_far, 0.0, 100.0, default: 30.0, dim: off, long: "Blur Far")
+    } else {
+        a.ui.slider("Feather", mut a.edit.params.lens_blur_feather, 0.0, 100.0, default: 70.0, dim: off, long: "Blur Feather")
+    }
+    a.ui.pop_id()
+}
+
+/// The focus, and what shows it on the photo: the depth, or the handles of the sharp part. A choice also starts the blur, so
+/// the row does not dim.
+priv fn App.blur_focus_row(mut a: App) needs { AppSys } {
+    let focus = a.edit.params.blur_focus()
+    if !a.ui.row_gate("Blur Focus", focus != .Depth) { return }
+    let th = a.ui.theme
+    a.ui.row(th.row_h, [.Fixed(th.slider_label_w + 1.0), .Fill, .Fixed(th.button_h)])
+    a.row_label(if a.ui.row_mode == .Draw { "Focus" } else { "Blur Focus" }, focus != .Depth)
+    let i = focus.index()
+    if a.ui.tabs("focus", BLUR_FOCUS, mut i) { a.blur_focus_set(core.BlurFocus.at(i) ?? .Depth) }
+    if focus == .Depth {
+        if icon_button(mut a.ui, "depth", .Eye, a.lens_depth) { a.lens_depth = !a.lens_depth }
+        a.ui.tooltip("Show Depth")
+    } else {
+        if icon_button(mut a.ui, "handles", .Crosshair, a.blur_shown()) {
+            a.blur.active = !a.blur_shown()
+            if a.blur.active {
+                a.masks.active = false
+                a.retouch.active = false
+            }
+        }
+        a.ui.tooltip("Edit on Photo")
+    }
+    let id = a.ui.id("focus revert")
+    if a.ui.revert(id, focus != .Depth) { a.blur_focus_set(.Depth) }
+}
+
+// Detail
+
+fn App.detail_body(mut a: App) needs { AppSys } {
+    let d = a.edit_defaults()
+    a.ui.push_id("detail")
+    detail_rows(mut a.ui, mut a.edit.params, d)
+    a.ui.pop_id()
+}
+
+priv fn detail_rows(mut u: ui.Ui, mut p: core.EditParams, d: core.EditParams) needs { ui.Host } {
+    u.slider("Sharpen", mut p.sharpen_amount, 0.0, 150.0, default: d.sharpen_amount, lead: true)
+    let off = p.sharpen_amount == 0.0
+    u.slider("Radius", mut p.sharpen_radius, 0.5, 3.0, default: d.sharpen_radius, decimals: 1, dim: off)
+    u.slider("Edge Detail", mut p.sharpen_detail, 0.0, 100.0, default: d.sharpen_detail, dim: off)
+    u.slider("Edge Mask", mut p.sharpen_masking, 0.0, 100.0, dim: off)
+    u.group_rule()
+    u.slider("Denoise", mut p.nr_luminance, 0.0, 100.0, lead: true)
+    let _ = u.slider("Color Denoise", mut p.nr_color, 0.0, 100.0, default: d.nr_color)
+}
+
+// Optics
+
+fn App.optics_body(mut a: App) needs { AppSys } {
+    let d = a.edit_defaults()
+    a.ui.push_id("lens")
+    a.ui.row_part = 0
+    a.lens_profile_rows(d)
+    a.ui.group_rule()
+    a.ui.row_part = 1
+    lens_rows(mut a.ui, mut a.edit.params, d)
+    a.ui.group_rule()
+    a.ui.row_part = 2
+    fringe_rows(mut a.ui, mut a.edit.params, d)
+    a.part_end()
+    a.ui.pop_id()
+}
+
+priv fn lens_rows(mut u: ui.Ui, mut p: core.EditParams, d: core.EditParams) needs { ui.Host } {
+    signed_slider(mut u, "Distortion", mut p.lens_distortion)
+    signed_slider(mut u, "Falloff", mut p.lens_vignette)
+    let no_falloff = p.lens_vignette == 0.0
+    let _ = u.slider("Falloff Mid", mut p.lens_vignette_midpoint, 0.0, 100.0, default: d.lens_vignette_midpoint, dim: no_falloff)
+}
+
+/// Remove CA has its own amounts, in the same ranges of hue.
+priv fn fringe_rows(mut u: ui.Ui, mut p: core.EditParams, d: core.EditParams) needs { ui.Host } {
+    u.toggle("Remove CA", mut p.lens_profile_ca, default: .Some(d.lens_profile_ca))
+    signed_slider(mut u, "Red/Cyan", mut p.ca_red_cyan)
+    signed_slider(mut u, "Blue/Yellow", mut p.ca_blue_yellow)
+    let no_purple = p.defringe_purple_amount <= 0.0 && !p.lens_profile_ca
+    let no_green = p.defringe_green_amount <= 0.0 && !p.lens_profile_ca
+    u.slider("Purple Fringe", mut p.defringe_purple_amount, 0.0, 20.0, default: d.defringe_purple_amount)
+    u.range_slider("Purple Range", mut p.defringe_purple_hue, 0.0, 100.0, default: d.defringe_purple_hue, gradient: .Some(GRAD_PURPLE), dim: no_purple)
+    u.slider("Green Fringe", mut p.defringe_green_amount, 0.0, 20.0, default: d.defringe_green_amount)
+    let _ = u.range_slider("Green Range", mut p.defringe_green_hue, 0.0, 100.0, default: d.defringe_green_hue, gradient: .Some(GRAD_GREEN), dim: no_green)
+}
+
+// Geometry
+
+/// Rotate and Vertical from the lines of the photo.
+pub fn App.upright_apply(mut a: App, mode: develop.UprightMode) needs { AppSys } {
+    a.upright_guided_close()
+    if a.viewer.src.is_none() { return }
+    let p = a.edit.params
+    if a.dev.upright_solve(a.viewer.src, mut p, mode) { a.edit_set(p, "Upright") } else { a.ui.toast("No lines found") }
+}
+
+fn App.geometry_body(mut a: App) needs { AppSys } {
+    let d = a.edit_defaults()
+    a.ui.push_id("transform")
+    if a.ui.row_gate("Upright", false) { a.upright_row() }
+    transform_rows(mut a.ui, mut a.edit.params, d)
+    a.ui.pop_id()
+}
+
+/// The label shows when the five words keep their room.
+priv fn App.upright_row(mut a: App) needs { AppSys } {
+    let th = a.ui.theme
+    if a.ui.layout_width() >= UPRIGHT_LABEL_W {
+        a.ui.row(th.row_h, [.Fixed(th.slider_label_w + 1.0), .Fill, .Fill, .Fill, .Fill, .Fill])
+        a.row_label("Upright")
+    } else {
+        a.ui.row(th.row_h, [.Fill, .Fill, .Fill, .Fill, .Fill])
+    }
+    if a.ui.button("Auto") { a.upright_apply(.Auto) }
+    if a.ui.button("Level") { a.upright_apply(.Level) }
+    if a.ui.button("Vert") { a.upright_apply(.Vertical) }
+    if a.ui.button("Full") { a.upright_apply(.Full) }
+    if a.ui.button("Guided", primary: a.upright.active) { a.upright_guided_toggle() }
+}
+
+priv fn transform_rows(mut u: ui.Ui, mut p: core.EditParams, d: core.EditParams) needs { ui.Host } {
+    signed_slider(mut u, "Vertical", mut p.tf_vertical)
+    signed_slider(mut u, "Horizontal", mut p.tf_horizontal)
+    u.slider("Rotate", mut p.tf_rotate, -10.0, 10.0, decimals: 1)
+    signed_slider(mut u, "Aspect", mut p.tf_aspect)
+    u.group_rule()
+    u.slider("Scale", mut p.tf_scale, 50.0, 150.0, default: d.tf_scale)
+    signed_slider(mut u, "Offset X", mut p.tf_offset_x)
+    signed_slider(mut u, "Offset Y", mut p.tf_offset_y)
+    let _ = u.toggle("Constrain", mut p.tf_constrain, default: .Some(d.tf_constrain))
+}

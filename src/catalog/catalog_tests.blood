@@ -1,0 +1,235 @@
+/// Scan, save, load, tags, queries and thumbnails.
+namespace catalog
+
+/// What a library needs in tests, with core.Assets.Dir("build/assets").
+priv bundle LibraryHost = {
+    std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
+    std.tasks.PoolTasks, core.Trace.Live, lens.Profiles.Live, Native, Writer.Live, Scanner.Live,
+}
+
+/// Runs checks with the two workers of the app. root is an empty folder that goes at the end.
+/// Its links are resolved, as in the path of a source (macOS: /var is /private/var).
+@inline
+priv fn with_workers(checks: str -> std.Result<(), std.sys.IoError>) needs { core.Sys, Writer, Scanner, Native } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move dir)
+    let root = absolute_path(dir.path()) ?? fail std.sys.IoError { kind: .NotFound, path: dir.path() }
+    let done = scope {
+        let w = fork { writer_worker() }
+        let s = fork { scan_worker() }
+        let r = checks(root)
+        Writer.stop()
+        Scanner.stop()
+        std.tasks.Task.join_ok(move w)
+        std.tasks.Task.join_ok(move s)
+        r
+    }
+    done?
+}
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+/// A library with one source, the folder root/photos with the named files.
+priv fn library_at(root: str, names: [str]) -> Catalog needs { core.Sys, Writer, Scanner, Native } fails { std.sys.IoError } {
+    let c = Catalog.open(root)?
+    std.sys.Fs.make_dir_all("$root/photos")?
+    for name in names { put_file("$root/photos/$name", "not a real photo")? }
+    c.add_source("$root/photos", false)
+    c.wait_scans()
+    assert c.photos.len() == names.len()
+    c
+}
+
+/// Saves the library and opens it again.
+priv fn reopen(move c: Catalog, root: str) -> Catalog needs { core.Sys, Writer, Scanner, Native } fails { std.sys.IoError } {
+    c.close()
+    let d = Catalog.open(root)?
+    d.wait_scans()
+    d
+}
+
+/// The id of the photo at a path with '/', which can be the other separator in the library.
+fn id_of(path: str) -> PhotoId { photo_id_from_path(native_path(path)) }
+
+priv fn id_at(root: str, name: str) -> PhotoId { id_of("$root/photos/$name") }
+
+/// The photo, which must be in the library.
+priv fn photo_of(c: Catalog, id: PhotoId) -> view Photo {
+    let i = c.at(id) ?? c.photos.len()
+    c.photos[i]
+}
+
+priv fn flow_checks(root: str) needs { core.Sys, Writer, Scanner, Native, lens.Profiles } fails { std.sys.IoError } {
+    let c = Catalog.open(root)?
+    let total: u64 = 1000
+    for d in 0..total / 200 {
+        let dir = "$root/synthetic/day$d"
+        std.sys.Fs.make_dir_all(dir)?
+        for i in d * 200..(d + 1) * 200 {
+            let name = "IMG_"
+            std.text.push_u64_pad_start(mut name, i, 5, std.text.Char('0'))
+            put_file("$dir/$name.HEIC", "")?
+        }
+        put_file("$dir/notes.txt", "")?
+        put_file("$dir/.hidden.jpg", "")?
+    }
+    c.add_source("$root/synthetic", true)
+    c.wait_scans()
+    assert c.photos.len() == total && c.last_scan_count == total && !c.scan_status().busy
+
+    // Metadata, ratings and flags, so sort and filter have data.
+    for i in 0..total {
+        let id = c.photos[i].id
+        let meta = core.PhotoMetadata { capture_time: c.photos[i].mtime / 1_000_000_000 - (i % 997).to_i64() * 3600 }
+        meta.camera_make = if i % 50 == 0 { "Phase One" } else { "Apple" }
+        meta.camera_model = if i % 50 == 0 { "IQ3 100MP" } else { "iPhone 14 Pro" }
+        c.set_metadata(id, meta, .Unread)
+        c.set_rating(id, (i % 6).to_i64())
+        if i % 7 == 0 { c.set_flag(id, .Pick) }
+    }
+    assert c.flush() && !c.dirty
+    c.save_async()
+    Writer.wait()
+    let first = c.photos[0].id
+    let second = c.photos[1].id
+    let rating = c.photos[0].rating
+    c.add_tag([first, second], "Street")
+    c.add_tag([first], " street ")
+    c.add_tag([first], "Night")
+    assert c.photo_tags(first) is .Some(t) && t.len() == 2 && c.photo_tags(second) is .Some(u) && u[0] == "Street"
+
+    c = reopen(move c, root)?
+    assert c.photos.len() == total && !c.damaged
+    let p = photo_of(c, first)
+    assert p.rating == rating && p.has_meta && !p.meta.camera_model.is_empty()
+    assert c.photo_tags(first) is .Some(t) && t.len() == 2 && c.has_tag(first, "night")
+    assert c.count(Filter { tag: "Street" }) == 2 && c.count(Filter { text: "nigh" }) >= 1
+    assert c.count(Filter { camera: "Phase One IQ3 100MP" }) == (total + 49) / 50
+    let g = c.group_counts()
+    assert g.cameras.len() == 2 && g.lenses.is_empty() && g.tags.len() == 2
+    c.remove_tag([first, second], "street")
+    assert c.count(Filter { tag: "Street" }) == 0 && c.photo_tags(second).is_none()
+
+    // Only a folder with a new, removed or renamed file is read again.
+    assert c.rescan_if_changed() == 0
+    put_file("$root/synthetic/day1/new.png", "")?
+    std.sys.Fs.remove("$root/synthetic/day0/IMG_00000.HEIC")?
+    assert c.rescan_if_changed() == 1
+    c.wait_scans()
+    assert c.photos.len() == total + 1 && c.count(Filter {}) == total
+    assert c.photo(id_of("$root/synthetic/day0/IMG_00000.HEIC")) is .Some(p) && p.missing
+    query_checks(mut c)
+    c.close()
+}
+
+priv fn query_checks(mut c: Catalog) {
+    let by_name = c.query(Filter {}, Sort { key: .FileName })
+    for i in 1..by_name.len() { assert compare_natural(photo_of(c, by_name[i - 1]).name(), photo_of(c, by_name[i]).name()) == .Less }
+    let down = c.query(Filter {}, Sort { key: .FileName, descending: true })
+    assert down.len() == by_name.len() && down[0] == by_name[by_name.len() - 1]
+
+    let by_rating = c.query(Filter { min_rating: 3 }, Sort { key: .Rating })
+    assert !by_rating.is_empty() && photo_of(c, by_rating[0]).rating >= 3
+    for i in 1..by_rating.len() { assert photo_of(c, by_rating[i - 1]).rating <= photo_of(c, by_rating[i]).rating }
+
+    let shown = c.photos.filter({ p => !p.missing })
+    assert c.count(Filter { min_rating: 3 }) == shown.count({ p => p.rating >= 3 }) && by_rating.len() == c.count(Filter { min_rating: 3 })
+    assert c.count(Filter { collection: .Builtin(.Picks) }) == shown.count({ p => p.flag == .Pick })
+    assert c.count(Filter { collection: .Builtin(.LastImport) }) == 1
+    assert c.count(Filter { types: std.Flags.of(FileType.HEIF) }) == shown.len() - 1
+    assert c.count(Filter { text: "phase" }) == shown.count({ p => p.meta.camera_make == "Phase One" })
+    assert c.count(Filter { text: "img_1" }) == 0 && c.count(Filter { text: "img_001" }) == 100
+
+    let ci = c.add_collection("Portfolio")
+    let all = c.query(Filter {}, Sort {})
+    c.collection_add(ci, all[..10])
+    c.collection_add(ci, all[..5])
+    assert c.query(Filter { collection: .User(ci) }, Sort {}).len() == 10
+}
+
+test "catalog: scan, save, load and queries" {
+    provide { LibraryHost, core.Assets.Dir("build/assets") } { with_workers({ root => try flow_checks(root) })? }
+}
+
+/// The photos of the library as "name size", in the order of the names.
+priv fn found_files(mut c: Catalog) -> Vec<str> { [{ let p = photo_of(c, id); "${p.name()} ${p.size}" } for id in c.query(Filter {}, Sort { key: .FileName })] }
+
+priv fn folder_checks(root: str) needs { core.Sys, Writer, Scanner, Native } fails { std.sys.IoError } {
+    let c = library_at(root, ["a.jpg"])?
+    for dir in ["sub", "d.jpg", "Lib.photoslibrary", ".hidden"] {
+        std.sys.Fs.make_dir_all("$root/photos/$dir")?
+        put_file("$root/photos/$dir/in_$dir.DNG", "12345")?
+    }
+    // A link to a photo counts as the photo. A link to a folder or to nothing does not.
+    put_file("$root/real.png", "123")?
+    std.sys.Fs.symlink("$root/real.png", "$root/photos/link.png")?
+    std.sys.Fs.symlink("$root/none.png", "$root/photos/broken.png")?
+    std.sys.Fs.symlink("$root/photos", "$root/photos/loop.jpg")?
+    assert c.rescan_if_changed() == 1
+    c.wait_scans()
+    assert found_files(mut c) == ["a.jpg 16", "link.png 3"]
+    c.add_source("$root/photos", true)
+    c.wait_scans()
+    assert found_files(mut c) == ["a.jpg 16", "in_d.jpg.DNG 5", "in_sub.DNG 5", "link.png 3"]
+    // The same in a folder with many entries.
+    for i in 0..OPEN_FOLDER_ENTRIES { put_file("$root/photos/note$i.txt", "")? }
+    put_file("$root/real.png", "1234")?
+    assert c.rescan_if_changed() == 1
+    c.wait_scans()
+    assert found_files(mut c) == ["a.jpg 16", "in_d.jpg.DNG 5", "in_sub.DNG 5", "link.png 4"]
+    c.close()
+}
+
+test "catalog: links and folders in a scan" {
+    provide { LibraryHost, core.Assets.Dir("build/assets") } { with_workers({ root => try folder_checks(root) })? }
+}
+
+test "catalog: thumbnails" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, core.Assets.Dir("build/assets"), lens.Profiles.Live, Writer.Live, decode.Native } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = Catalog { dirs: Dirs { edits: dir.path(), thumbs: dir.path() } }
+        let id = photo_id_from_path("/lib/a.jpg")
+        insert_photo(mut c, Photo { id, path: "/lib/a.jpg", size: 5, mtime: 7 })
+        let w: u64 = 1344
+        let h: u64 = 1008
+        let px: Vec<u16> = Vec.with_capacity(w * h * 4)
+        for y in 0..h { for x in 0..w { for v in [x * 65535 / w, y * 65535 / h, 20000, 65535] { px.push(v.to_u16()) } } }
+        assert !c.thumb_valid(id) && c.read_thumb(id).is_none()
+        assert c.write_thumb(id, px, w, h) && c.thumb_valid(id)
+        assert c.read_thumb(id) is .Some(t) && t.width == 512 && t.height == 384 && t.px.len() == 512 * 384 * 4
+
+        // An edit makes the thumbnail old. Without the edit the file is right again.
+        let e = core.EditParams.defaults(false)
+        e.exposure = 1.0
+        let before = thumb_key(c.photos[0])
+        c.save_edit(id, e)
+        assert !c.thumb_valid(id) && c.read_thumb(id).is_none()
+        // A render that started before the edit ends after it.
+        assert c.set_thumb_written(id, before) && !c.thumb_valid(id)
+        c.save_edit(id, core.EditParams.defaults(false))
+        assert c.thumb_valid(id)
+        c.thumb_drop(id)
+        assert !c.thumb_valid(id)
+    }
+}
+
+test "catalog: no call waits after the stop of the workers" {
+    provide { LibraryHost, core.Assets.Dir("build/assets") } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        Writer.stop()
+        Scanner.stop()
+        std.sys.Fs.make_dir_all("$root/photos")?
+        put_file("$root/photos/a.jpg", "not a real photo")?
+        let c = Catalog.open(root)?
+        c.add_source("$root/photos", false)
+        c.wait_scans()
+        assert c.photos.is_empty() && !c.scan_status().busy
+        // The write goes to the disk at once.
+        c.save_async()
+        assert path_exists(c.catalog_path())
+        c.close()
+    }
+}

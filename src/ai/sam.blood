@@ -1,0 +1,125 @@
+/// Objects: Segment Anything (MobileSAM, Apache-2.0) with box and/or point prompts. The
+/// encoder reads the photo as HWC pixels 0..255 (its graph normalizes and pads); the
+/// decoder gives the mask logits at the photo size. Both run under one lock.
+namespace ai
+
+/// The encoder's long edge (the decoder points are in this frame).
+pub const SAM_SIZE: u64 = 1024
+/// Values of the encoder output.
+priv const SAM_EMBED: u64 = 256 * 64 * 64
+
+/// The encoder output of the last photo. The encoder is the slow step and its result does
+/// not depend on the prompt: a second box or point on the same photo runs only the decoder.
+priv struct SamCache {
+    /// Hash of the pixels.
+    key: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    /// SAM_EMBED values; empty: no photo.
+    embedding: Vec<f32> = []
+}
+
+/// Prompt tokens in the 1024 frame: box corners have label 2 (top left) and 3 (bottom
+/// right), then points (1 positive, 0 negative).
+pub struct SamPrompt {
+    /// x y pairs
+    pub coords: Vec<f32> = []
+    pub labels: Vec<f32> = []
+}
+
+/// A click on the photo, in px.
+@derive(Copy, Eq)
+pub struct SamPoint { pub at: core.Vec2, pub positive: bool = true }
+
+/// The mask of the box (x0, y0, x1, y1 in px of the w x h RGB floats 0..1), R8.
+pub fn sam_mask(rgb: [f32], w: u64, h: u64, box: [f32; 4]) -> Vec<u8> needs { Models } fails { AiError } {
+    sam_mask_prompt(rgb, w, h, [], .Some(box))?
+}
+
+/// The mask of one positive point (px of the w x h RGB image), R8.
+pub fn sam_mask_point(rgb: [f32], w: u64, h: u64, point: core.Vec2) -> Vec<u8> needs { Models } fails { AiError } {
+    sam_mask_prompt(rgb, w, h, [SamPoint { at: point }], .None)?
+}
+
+/// The mask of a prompt: points and/or a box in px (x0, y0, x1, y1). At least one positive
+/// point or a box is needed. R8 at w x h, guided-refined.
+pub fn sam_mask_prompt(rgb: [f32], w: u64, h: u64, points: [SamPoint], box: Option<[f32; 4]>) -> Vec<u8> needs { Models } fails { AiError } {
+    if !Models.available() { fail .NoRuntime }
+    if w < 2 || h < 2 || rgb.len() != w * h * 3 { fail .BadInput }
+    if box.is_none() && !points.any({ p => p.positive }) { fail .BadInput }
+    let values = Models.sam(rgb, w, h, sam_prompt(points, box, SAM_SIZE.to_f32() / std.num.max(w, h).to_f32()))?
+    if values.len() < w * h { fail .Failed }
+    values.truncate(w * h)
+    for v in mut values { v = 1.0 / (1.0 + (-v).exp()) }
+    refine(rgb, mut values, w, h, 1.0e-4)
+}
+
+/// The tokens of a prompt; scale: photo pixels to the 1024 frame.
+priv fn sam_prompt(points: [SamPoint], box: Option<[f32; 4]>, scale: f32) -> SamPrompt {
+    let p = SamPrompt {}
+    if box is .Some(b) {
+        for v in b { p.coords.push(v * scale) }
+        p.labels.push(2.0)
+        p.labels.push(3.0)
+    }
+    for pt in points {
+        p.coords.push(pt.at.x * scale)
+        p.coords.push(pt.at.y * scale)
+        p.labels.push(if pt.positive { 1.0 } else { 0.0 })
+    }
+    // The decoder takes at least two prompt tokens (a single point is sent twice: the same
+    // positive point twice keeps one region).
+    if p.labels.len() == 1 {
+        let x = p.coords[0]
+        let y = p.coords[1]
+        p.coords.push(x)
+        p.coords.push(y)
+        p.labels.push(1.0)
+    }
+    p
+}
+
+/// A hash of the pixels, for the cache of one run.
+@overflow(wrap)
+priv fn pixel_key(rgb: [f32]) -> u64 {
+    let k: u64 = 0x9e37_79b9_7f4a_7c15
+    let pairs = rgb.len() / 2
+    for i in 0..pairs {
+        let v = rgb[i * 2].to_bits().to_u64() | (rgb[i * 2 + 1].to_bits().to_u64() << 32)
+        k = std.hash.mix64(k ^ v)
+    }
+    if rgb.len() % 2 == 1 { k = std.hash.mix64(k ^ rgb[rgb.len() - 1].to_bits().to_u64()) }
+    k
+}
+
+/// The mask logits (w x h) of a prompt. net runs one of the two networks on its inputs, in
+/// model order, and gives the first output.
+priv fn sam_logits(mut cache: SamCache, rgb: [f32], w: u64, h: u64, prompt: SamPrompt, net: (Kind, [Input]) -> Option<Vec<f32>>) -> Vec<f32> fails { AiError } {
+    let key = pixel_key(rgb)
+    if cache.embedding.is_empty() || cache.key != key || cache.w != w || cache.h != h {
+        let pixels: Vec<f32> = std.Vec.filled(rgb.len(), 0.0)
+        for i in 0..rgb.len() { pixels[i] = rgb[i] * 255.0 }
+        let .Some(out) = net(.SamEncoder, [Input { data: pixels, shape: [h.to_i64(), w.to_i64(), 3] }]) else { fail .Failed }
+        if out.len() != SAM_EMBED { fail .Failed }
+        cache = SamCache { key, w, h, embedding: move out }
+    }
+    let no_mask: Vec<f32> = std.Vec.filled(256 * 256, 0.0)
+    let size: [f32; 2] = [h.to_f32(), w.to_f32()]
+    let tokens = prompt.labels.len()
+    loop {
+        let n = tokens.to_i64()
+        let logits = net(.SamDecoder, [
+            Input { data: cache.embedding, shape: [1, 256, 64, 64] },
+            Input { data: prompt.coords.view_of()[0..2 * tokens], shape: [1, n, 2] },
+            Input { data: prompt.labels.view_of()[0..tokens], shape: [1, n] },
+            Input { data: no_mask, shape: [1, 1, 256, 256] },
+            Input { data: [0.0], shape: [1] },
+            Input { data: size, shape: [2] },
+        ])
+        if logits is .Some(v) { if v.len() >= w * h { return v } }
+        // A decoder with a fixed token count: drop the extra points and try the box (or the
+        // first point) alone.
+        if tokens <= 2 { fail .Failed }
+        tokens = 2
+    }
+}

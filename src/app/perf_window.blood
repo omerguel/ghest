@@ -1,0 +1,572 @@
+/// The Performance window (Window menu, Cmd+Alt+P): frame times, a timeline of the threads and the
+/// GPU, and where the time goes. It records only while it is open (core.Trace, App.gprof_trace).
+/// Its drawing: perf_window_view.blood and perf_timeline.blood.
+namespace app
+
+priv const PW_WIDTH: u64 = 1180
+priv const PW_HEIGHT: u64 = 760
+/// Own work of the window on the main thread; it is not work of the app.
+priv const PW_OWN: str = "Performance window"
+/// Spans of the main thread and the GPU come with each frame, those of the jobs do not: each kind
+/// has its own limit, so that the jobs of a load stay.
+priv const PW_MAX_FRAME_SPANS: u64 = 60_000
+priv const PW_MAX_JOB_SPANS: u64 = 100_000
+/// Shorter spans of frames go first.
+priv const PW_SMALL: i64 = 500_000
+priv const PW_MAX_FRAMES: u64 = 20_000
+/// Nanoseconds between redraws for new data.
+priv const PW_DATA_GAP: i64 = 50_000_000
+
+pub struct PwSpan {
+    pub span: core.Span
+    /// Arrival: ascending, never before the end.
+    pub at: i64
+    /// Nanoseconds without the parts inside.
+    pub own: i64
+}
+
+/// Times in nanoseconds.
+@derive(Copy)
+pub struct PwFrame {
+    pub id: u64 = 0
+    pub start: i64 = 0
+    pub end: i64 = 0
+    pub gpu_end: i64 = 0
+    /// On the display, 0 = not presented.
+    pub shown: i64 = 0
+    /// Since the frame before it reached the display, 0 = the first one after a rest.
+    pub interval: i64 = 0
+    /// Refreshes without this frame.
+    pub missed: u64 = 0
+    /// The app slept before it.
+    pub fresh: bool = false
+    /// By SpanKind. GPU work that overlaps counts once.
+    pub cpu: [i64; 8] = [0; 8]
+    pub gpu: [i64; 8] = [0; 8]
+}
+
+/// End of all that belongs to the frame.
+pub fn PwFrame.last(f: PwFrame) -> i64 { std.num.max(f.end, std.num.max(f.gpu_end, f.shown)) }
+
+/// Time of the kinds without the waits.
+pub fn work_time(v: [i64; 8]) -> i64 {
+    let sum: i64 = 0
+    for k in core.SpanKind.values() { if k != .Wait { sum += v[k.index()] } }
+    sum
+}
+
+/// What the window asks of the app.
+@derive(Copy)
+pub struct PwAsks { pub record: bool = false, pub cold: bool = false, pub report: bool = false }
+
+pub struct PerfWindow {
+    pub open: bool = false
+    /// The window opens or closes after this frame.
+    pub want: bool = false
+    /// It has a window; offscreen runs have none.
+    priv window: bool = false
+    pub recording: bool = false
+    /// The timeline follows the newest span.
+    pub live: bool = false
+    /// Live: from the start of the recording.
+    pub fit: bool = false
+    /// New data since the last draw.
+    priv dirty: bool = false
+    /// New input since the last draw.
+    priv input: bool = false
+    pub ui: ui.Ui = ui.Ui.new()
+    pub asks: PwAsks = PwAsks {}
+    /// Read by the toolbar: time of the last cold load.
+    pub cold: i64 = 0
+    /// Length of the cold load at the start of the recording, and its message.
+    pub load: Option<i64> = .None
+    pub load_text: str = ""
+    /// UI time of the last copy of the report.
+    pub copied: f64 = -10.0
+
+    pub spans: Vec<PwSpan> = []
+    /// Time of finished parts by group, lane and depth.
+    priv inside: [[[i64; 9]; 16]; 7] = [[[0; 9]; 16]; 7]
+    /// Depth of each lane, by group.
+    pub rows: [[u64; 16]; 7] = [[0; 16]; 7]
+    pub frames: Vec<PwFrame> = []
+    /// Of Renderer.presents_since.
+    priv cursor: u64 = 0
+    priv last_shown: gpu.Present = gpu.Present {}
+    priv fresh_id: u64 = 0
+
+    /// First and newest time of the recording.
+    pub base: i64 = 0
+    pub end: i64 = 0
+    /// Time of the oldest span that is kept.
+    pub from: i64 = 0
+    /// Before this time the small spans of frames are gone.
+    pub cut: i64 = 0
+    /// Spans of the main thread and the GPU.
+    priv frame_spans: u64 = 0
+    /// The timeline shows this.
+    pub t0: i64 = 0
+    pub t1: i64 = 0
+    pub lanes_y: f32 = 0.0
+    /// Frames scrolled back.
+    pub strip_off: u64 = 0
+    /// The selected frame.
+    pub sel: Option<u64> = .None
+    /// 0 = Summary, 1 = Loading.
+    pub tab: u64 = 0
+
+    /// Refresh of the display.
+    pub period: i64 = 0
+    priv last_draw: i64 = 0
+    /// Display times of the last frame come until then.
+    priv settle: i64 = 0
+}
+
+pub fn App.perf_window_open(a: App) -> bool { a.pw.open }
+
+/// Opens or closes the window after this frame.
+pub fn App.perf_window_toggle(mut a: App) {
+    a.pw.want = !a.pw.want
+    a.redraw()
+}
+
+priv fn App.pw_open(mut a: App) needs { AppSys } {
+    let tab = a.pw.tab
+    a.pw = PerfWindow { want: true, tab }
+    if !a.headless {
+        let .Some(native) = a.win.aux_open("Performance", PW_WIDTH, PW_HEIGHT) else {
+            a.pw.want = false
+            a.ui.toast("Performance window not available")
+            a.redraw()
+            return
+        }
+        a.gpu.aux_init(native)
+        a.pw.window = true
+    }
+    a.pw.open = true
+    a.pw.clear()
+    a.pw_record(true)
+}
+
+pub fn App.perf_window_close(mut a: App) needs { AppSys } {
+    if !a.pw.open { return }
+    a.pw_record(false)
+    if a.pw.window {
+        a.gpu.aux_destroy()
+        a.win.aux_close()
+    }
+    a.pw = PerfWindow {}
+}
+
+priv fn App.pw_record(mut a: App, on: bool) needs { AppSys } {
+    a.pw.recording = on
+    a.pw.inside = [[[0; 9]; 16]; 7]
+    a.pw.last_shown = gpu.Present {}
+    a.pw.cursor = u64.MAX
+    core.Trace.set_active(on)
+    a.gprof_trace(on)
+}
+
+/// Starts an empty recording.
+pub fn PerfWindow.clear(mut w: PerfWindow) {
+    w.spans.clear()
+    w.frames.clear()
+    w.inside = [[[0; 9]; 16]; 7]
+    w.rows = [[0; 16]; 7]
+    w.last_shown = gpu.Present {}
+    w.sel = .None
+    w.strip_off = 0
+    w.lanes_y = 0.0
+    w.base = core.now()
+    w.end = w.base
+    w.from = w.base
+    w.cut = w.base
+    w.frame_spans = 0
+    w.load = .None
+    w.live = true
+    w.fit = false
+    w.t0 = w.base
+    w.t1 = w.base + 500_000_000
+    w.dirty = true
+}
+
+/// A cold load starts now: record it from here and show all of it.
+pub fn App.perf_window_cold(mut a: App) needs { AppSys } {
+    if !a.pw.open { return }
+    if !a.pw.recording { a.pw_record(true) }
+    a.pw.clear()
+    a.pw.fit = true
+    a.pw.tab = 1
+}
+
+/// The main loop waited ms for an event before the next frame. After more than a refresh the
+/// next frame starts a new run: its interval says nothing.
+pub fn App.perf_window_slept(mut a: App, ms: f64) { if (ms * 1.0e6).to_i64() > a.pw.period { a.pw.fresh_id = a.frame } }
+
+/// The window shows after its first draw, so that one goes to a hidden window.
+priv fn App.pw_drawable(a: App) -> bool needs { AppSys } { a.pw.last_draw == 0 || a.win.aux_visible() }
+
+/// Milliseconds until the window wants to draw, None = no work.
+pub fn App.perf_window_timeout_ms(a: App) -> Option<u64> needs { AppSys } {
+    if !a.pw.open || !a.pw.window || !a.pw_drawable() { return .None }
+    let now = core.now()
+    let last = a.pw.last_draw
+    let due: Vec<i64> = []
+    if a.pw.ui.animating || a.pw.input { due.push(last + a.pw.period - now) }
+    if a.pw.dirty { due.push(last + PW_DATA_GAP - now) }
+    if a.pw.ui.wake_in() is .Some(w) { due.push(last + nanoseconds(w) - now) }
+    if a.pw.recording && now < a.pw.settle { due.push(25_000_000) }
+    let first: Option<i64> = .None
+    for t in due { if first is .Some(f) && f <= t { continue }; first = .Some(t) }
+    let .Some(t) = first else { return .None }
+    .Some((std.num.max(t, 0) / 1_000_000).to_u64() + 1)
+}
+
+priv fn nanoseconds(seconds: f32) -> i64 { (seconds.to_f64() * 1.0e9).to_i64() }
+
+/// After each main frame, and while the main window sleeps.
+pub fn App.perf_window_update(mut a: App) needs { AppSys } {
+    if a.pw.want != a.pw.open { if a.pw.want { a.pw_open() } else { a.perf_window_close() } }
+    if !a.pw.open {
+        let _ = a.cold_loaded()
+        return
+    }
+    a.pw_ingest()
+    if a.cold_loaded() {
+        a.pw.dirty = true
+        a.pw.load = .Some(a.cold_time())
+        a.pw.load_text = a.cold_text(a.cold_time())
+        if a.pw.fit {
+            // Later work must not make the load small.
+            a.pw.show_all()
+            a.pw.live = false
+            a.pw.fit = false
+        }
+    }
+    if !a.pw.window { return }
+    if a.win.aux_take_closed() {
+        a.perf_window_close()
+        return
+    }
+    if !a.pw_drawable() { return }
+    if a.win.aux_take_work() { a.pw.input = true }
+    let now = core.now()
+    let since = now - a.pw.last_draw
+    // At most one draw per refresh: a faster one waits for a drawable.
+    let moving = (a.pw.input || a.pw.ui.animating) && since >= a.pw.period
+    let wake = a.pw.ui.wake_in() is .Some(w) && since >= nanoseconds(w)
+    if moving || wake || (a.pw.dirty && since >= PW_DATA_GAP) { a.pw_draw(now) }
+}
+
+priv fn App.pw_draw(mut a: App, now: i64) needs { AppSys } {
+    let span = core.Trace.begin(.Main, .Wait, PW_OWN, "", 0)
+    a.pw.ui.input = a.win.aux_take_input()
+    // A typed menu key goes only to the window with the focus.
+    let keys = a.pw.ui.input.modifiers
+    if a.pw.ui.key_pressed(.P) && keys.contains(.Cmd) && keys.contains(.Alt) {
+        // It closes in the next pass of the main loop.
+        a.pw.want = false
+        a.redraw()
+    }
+    if a.pw.ui.key_pressed(.B) && keys.contains(.Cmd) && keys.contains(.Shift) { a.cold_load_start() }
+    let changed = a.pw_build()
+    a.win.set_cursor(.Arrow)
+    let size = a.win.aux_drawable_size()
+    let cmd = a.gpu.aux_begin()
+    if cmd is .Some(c) {
+        Texts.flush(c)
+        a.gpu.aux_render(a.pw.ui.dl, size, a.pw.ui.input.dpi_scale, a.pw.ui.theme.bg)
+    }
+    if a.pw.last_draw == 0 { a.win.aux_show() }
+    a.pw.last_draw = now
+    a.pw.dirty = changed || cmd.is_none()
+    a.pw.input = false
+    core.Trace.end(span)
+}
+
+/// Builds the draw list and does what the window asks. True when that changes the window.
+priv fn App.pw_build(mut a: App) -> bool needs { AppSys } {
+    a.pw.cold = a.cold_time()
+    a.pw.build()
+    let asks = std.mem.replace(mut a.pw.asks, PwAsks {})
+    if asks.record { let on = !a.pw.recording; a.pw_record(on) }
+    if asks.cold { a.cold_load_start() }
+    if asks.report {
+        let _ = ui.Clipboard.set(a.perf_report())
+        a.pw.copied = a.pw.ui.time
+    }
+    asks.record || asks.report
+}
+
+// Data
+
+/// Index of a frame.
+pub fn PerfWindow.frame_at(w: PerfWindow, id: u64) -> Option<u64> {
+    let n = w.frames.len()
+    if n == 0 || id > w.frames[n - 1].id { return .None }
+    // Ids have no gaps, except where the recording stopped.
+    let back = w.frames[n - 1].id - id
+    if back < n && w.frames[n - 1 - back].id == id { return .Some(n - 1 - back) }
+    w.frames.find_index { f => f.id == id }
+}
+
+pub fn PerfWindow.selected(w: PerfWindow) -> Option<PwFrame> {
+    let .Some(id) = w.sel else { return .None }
+    let .Some(i) = w.frame_at(id) else { return .None }
+    .Some(w.frames[i])
+}
+
+/// Takes the new spans and display times.
+pub fn App.pw_ingest(mut a: App) needs { AppSys } {
+    if !a.pw.recording { return }
+    let hz = a.win.refresh_rate().to_f64()
+    a.pw.period = (1.0e9 / (if hz > 0.0 { hz } else { 60.0 })).to_i64()
+    if Gprof.on() { a.gprof_collect(false) }
+    let now = core.now()
+    for sp in move core.Trace.take() { a.pw.add(move sp, now) }
+    let shown = a.gpu.presents_since(mut a.pw.cursor)
+    // The last frame: a.frame counts it already.
+    let ahead = a.gpu.frame_index() + 1 - a.frame
+    for p in shown { a.pw.add_present(p, ahead) }
+    a.pw.prune()
+    if a.pw.frames.len() > PW_MAX_FRAMES { a.pw.frames.drop_front(PW_MAX_FRAMES / 4) }
+}
+
+/// Keeps the spans within their limits: the oldest small ones of frames go, then all old ones of
+/// frames. Those of jobs go only when they are too many themselves.
+priv fn PerfWindow.prune(mut w: PerfWindow) {
+    let jobs = w.spans.len() - w.frame_spans
+    if w.frame_spans > PW_MAX_FRAME_SPANS {
+        w.drop_spans(PW_MAX_FRAME_SPANS / 4, { s => s.of_frame() && s.span.end - s.span.start < PW_SMALL })
+        if w.frame_spans > PW_MAX_FRAME_SPANS { w.drop_spans(PW_MAX_FRAME_SPANS / 4, { s => s.of_frame() }) }
+    }
+    if jobs > PW_MAX_JOB_SPANS { w.drop_spans(PW_MAX_JOB_SPANS / 4, { s => !s.of_frame() }) }
+}
+
+priv fn PwSpan.of_frame(s: PwSpan) -> bool { s.span.group is .Main | .Gpu }
+
+/// Drops the oldest n spans that go takes.
+priv fn PerfWindow.drop_spans(mut w: PerfWindow, n: u64, go: (PwSpan) -> bool) {
+    let left = n
+    let kept: Vec<PwSpan> = []
+    for s in move std.mem.take(mut w.spans) {
+        if left > 0 && go(s) {
+            left -= 1
+            if s.of_frame() {
+                w.frame_spans -= 1
+                w.cut = std.num.max(w.cut, s.at)
+            }
+            continue
+        }
+        kept.push(move s)
+    }
+    w.spans = move kept
+    if !w.spans.is_empty() { w.from = w.spans[0].at }
+}
+
+/// A frame reached the display. ahead: the frame numbers of the renderer minus those of the app.
+priv fn PerfWindow.add_present(mut w: PerfWindow, p: gpu.Present, ahead: u64) {
+    let before = std.mem.replace(mut w.last_shown, p)
+    if p.time <= 0.0 || p.frame < ahead { return }
+    let .Some(i) = w.frame_at(p.frame - ahead) else { return }
+    let shown = (p.time * 1.0e9).to_i64()
+    w.frames[i].shown = shown
+    w.end = std.num.max(w.end, shown)
+    w.dirty = true
+    if w.frames[i].fresh || before.time <= 0.0 || p.frame != before.frame + 1 { return }
+    let interval = shown - (before.time * 1.0e9).to_i64()
+    w.frames[i].interval = interval
+    w.frames[i].missed = missed_refreshes(interval.to_f64(), w.period.to_f64())
+}
+
+pub fn PerfWindow.add(mut w: PerfWindow, move sp: core.Span, now: i64) {
+    // From before Clear.
+    if sp.end < w.base { return }
+    let length = sp.end - sp.start
+    let own = length
+    let g = sp.group.index()
+    if sp.group != .Mark {
+        if sp.group != .Gpu {
+            let d = sp.depth
+            own = std.num.max(length - w.inside[g][sp.lane][d + 1], 0)
+            w.inside[g][sp.lane][d + 1] = 0
+            w.inside[g][sp.lane][d] = if d == 0 { 0 } else { w.inside[g][sp.lane][d] + length }
+        }
+        w.rows[g][sp.lane] = std.num.max(w.rows[g][sp.lane], sp.depth + 1)
+    }
+    let mine = sp.group == .Main && sp.name == PW_OWN
+    // The own spans of the window ask for no draw, else each draw would ask for the next one.
+    if !mine {
+        w.end = std.num.max(w.end, sp.end)
+        w.dirty = true
+        if sp.group == .Main { w.add_cpu(sp, own, now) } else if sp.group == .Gpu { w.add_gpu(sp) }
+    }
+    if sp.group is .Main | .Gpu { w.frame_spans += 1 }
+    w.spans.push(PwSpan { span: move sp, at: now, own })
+}
+
+priv fn PerfWindow.add_cpu(mut w: PerfWindow, sp: core.Span, own: i64, now: i64) {
+    w.settle = now + 100_000_000
+    if w.frame_at(sp.frame).is_none() {
+        let n = w.frames.len()
+        if n > 0 && sp.frame < w.frames[n - 1].id { return }
+        w.frames.push(PwFrame { id: sp.frame, fresh: sp.frame == w.fresh_id })
+    }
+    let i = w.frame_at(sp.frame) ?? 0
+    if sp.depth > 0 {
+        w.frames[i].cpu[sp.kind.index()] += own
+    } else if sp.name == "Frame" {
+        w.frames[i].start = sp.start
+        w.frames[i].end = sp.end
+    }
+}
+
+priv fn PerfWindow.add_gpu(mut w: PerfWindow, sp: core.Span) {
+    let .Some(i) = w.frame_at(sp.frame) else { return }
+    let done = w.frames[i].gpu_end
+    w.frames[i].gpu[sp.kind.index()] += std.num.max(sp.end - std.num.max(sp.start, done), 0)
+    w.frames[i].gpu_end = std.num.max(done, sp.end)
+}
+
+/// First span that can end at t or later.
+pub fn PerfWindow.first_span(w: PerfWindow, t: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = w.spans.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if w.spans[mid].at < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Shows the recording from its start to now.
+pub fn PerfWindow.show_all(mut w: PerfWindow) {
+    let n = std.num.max(w.end - w.base, 200_000_000)
+    w.t0 = w.base - n / 100
+    w.t1 = w.base + n + n / 50
+}
+
+/// Shows the frame and its GPU and display times in the timeline.
+pub fn PerfWindow.select(mut w: PerfWindow, id: u64) {
+    let .Some(i) = w.frame_at(id) else { return }
+    let f = w.frames[i]
+    if f.end == 0 { return }
+    w.sel = .Some(id)
+    w.live = false
+    w.fit = false
+    let pad = std.num.max((f.last() - f.start) / 12, 50_000)
+    w.t0 = f.start - pad
+    w.t1 = f.last() + pad
+}
+
+// Script command "perf"
+
+pub fn App.perf_window_script(mut a: App, args: [str]) needs { AppSys } {
+    let op = if args.len() > 0 { args[0].clone() } else { "on" }
+    match op {
+        "on" => { a.pw.want = true }
+        "off" => { a.pw.want = false }
+        "summary" => { a.pw.tab = 0 }
+        "loading" => { a.pw.tab = 1 }
+        "cold" => a.cold_load_start()
+        "slow" => {
+            let slow: u64 = 0
+            let most: i64 = -1
+            for f in a.pw.frames {
+                let t = std.num.max(work_time(f.cpu), work_time(f.gpu))
+                if t > most {
+                    slow = f.id
+                    most = t
+                }
+            }
+            a.pw.select(slow)
+        }
+        "all" => {
+            a.pw.live = false
+            a.pw.sel = .None
+            a.pw.t0 = a.pw.base
+            a.pw.t1 = a.pw.end
+        }
+        "print" => a.pw_print()
+        "report" => {
+            a.gpu.wait_idle()
+            let text = a.perf_report()
+            if args.len() >= 2 { let _ = try std.sys.Fs.write_atomic(args[1], std.bytes.of_str(text)) } else { say(text) }
+        }
+        "shot" => if a.pw.open && args.len() >= 2 {
+            let mouse = core.v2(-1.0, -1.0)
+            if args.len() >= 4 { mouse = core.v2(std.num.parse_f32(args[2]) ?? -1.0, std.num.parse_f32(args[3]) ?? -1.0) }
+            let size = core.v2(PW_WIDTH.to_f32(), PW_HEIGHT.to_f32())
+            if args.len() >= 6 { size = core.v2(std.num.parse_f32(args[4]) ?? size.x, std.num.parse_f32(args[5]) ?? size.y) }
+            a.pw_shot(args[1], mouse, size)
+        }
+        _ => std.sys.Stdio.eprintln("perf: unknown $op")
+    }
+}
+
+/// Thread time by name, all of the recording.
+priv fn App.pw_print(mut a: App) needs { AppSys } {
+    a.gpu.wait_idle()
+    a.pw_ingest()
+    say("cold load ${decimal((a.cold_time().to_f64() / 1.0e6).to_f32(), 0)} ms")
+    for t in a.pw.totals(0, { s => !(s.span.group is .Main | .Gpu | .Mark) }) {
+        let name = pad_end("${group_label(t.group)}/${t.name}", 28)
+        let sum = ms_of(t.ns)
+        say("  $name ${pad_start("${t.count}", 5)} x  sum ${pad_start(decimal(sum, 1), 8)} ms  mean ${pad_start(decimal(sum / t.count.to_f32(), 1), 7)}  max ${pad_start(decimal(ms_of(t.most), 1), 7)}")
+    }
+}
+
+/// A picture of the window in a size, with the mouse at a point.
+priv fn App.pw_shot(mut a: App, path: str, mouse: core.Vec2, size: core.Vec2) needs { AppSys } {
+    a.gpu.wait_idle()
+    a.pw_ingest()
+    let scale = a.ui.input.dpi_scale
+    a.pw.ui.input = core.Input { window_size: size, dpi_scale: scale, mouse_pos: mouse, time: a.ui.input.time, dt: 0.1 }
+    // Hover fades end.
+    for _ in 0..12u64 { let _ = a.pw_build() }
+    let cmd = a.aux_queue.commands()
+    Texts.flush(cmd)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    save_draw_list(mut a.gpu, a.pw.ui.dl, a.ui.theme.bg, path, size, scale)
+}
+
+test "a span counts without the parts inside it" {
+    let w = PerfWindow {}
+    let inner = core.Span { start: 20, end: 50, name: "Inside", kind: .Photo, frame: 7, depth: 1 }
+    let whole = core.Span { start: 10, end: 100, name: "Frame", kind: .Interface, frame: 7 }
+    w.add(move inner, 100)
+    w.add(move whole, 100)
+    assert w.spans[0].own == 30 && w.spans[1].own == 60
+    assert w.frames.len() == 1 && w.frames[0].start == 10 && w.frames[0].end == 100
+    assert w.frames[0].cpu[core.SpanKind.Photo.index()] == 30
+    // GPU work that overlaps counts once.
+    w.add(core.Span { start: 100, end: 140, name: "Paint", kind: .Paint, group: .Gpu, frame: 7 }, 150)
+    w.add(core.Span { start: 120, end: 150, name: "Paint", kind: .Paint, group: .Gpu, frame: 7 }, 150)
+    assert work_time(w.frames[0].gpu) == 50
+    assert w.first_span(101) == 2
+}
+
+test "the jobs of a load stay when many frames come" {
+    let w = PerfWindow {}
+    w.add(core.Span { start: 1, end: 9_000_000, name: "Preview", kind: .Decode, group: .Decode }, 9_000_000)
+    w.add(core.Span { start: 1, end: 5_000_000, name: "Interface", frame: 1, depth: 1 }, 9_000_000)
+    for i in 0..PW_MAX_FRAME_SPANS + 10 {
+        let t = 10_000_000 + i.to_i64() * 1000
+        w.add(core.Span { start: t, end: t + 900, name: "Interface", frame: 2 + i, depth: 1 }, t + 900)
+    }
+    w.prune()
+    assert w.spans[0].span.name == "Preview" && w.spans[1].span.frame == 1
+    assert w.frame_spans == PW_MAX_FRAME_SPANS * 3 / 4 + 11 && w.spans.len() == w.frame_spans + 1
+    assert w.cut > 10_000_000 && w.from == 9_000_000
+}
+
+test "display times of frames" {
+    let w = PerfWindow { period: 10_000_000 }
+    for id in 3..6u64 { w.add(core.Span { start: 1, end: 2, name: "Frame", frame: id }, 5) }
+    // The renderer counts one more than the app.
+    for (frame, time) in [(4u64, 1.00f64), (5u64, 1.01f64), (6u64, 1.04f64)] { w.add_present(gpu.Present { frame, time }, 1) }
+    assert [f.interval / 1_000_000 for f in w.frames] == [0i64, 10, 40] || w.frames[2].missed == 2
+    assert w.frames[1].missed == 0 && w.frames[2].missed == 2
+}

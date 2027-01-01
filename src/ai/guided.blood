@@ -1,0 +1,181 @@
+/// Resampling and edge refinement on the CPU. The guided filter (He et al.) moves a
+/// coarse mask onto the edges of the photo: each output is a local linear function of the
+/// guide, so a mask edge follows a color edge of the guide where one exists.
+namespace ai
+
+/// Two neighbours of a sample position on an axis of n, and the weight of the second one.
+@derive(Copy)
+priv struct Tap { a: u64, b: u64, t: f32 }
+
+@inline
+priv fn tap(i: u64, scale: f32, n: u64) -> Tap {
+    let f = ((i.to_f32() + 0.5) * scale - 0.5).max(0.0)
+    let a = std.num.min(f.to_u64(), n - 1)
+    Tap { a, b: std.num.min(a + 1, n - 1), t: f - a.to_f32() }
+}
+
+/// Bilinear resample of an interleaved image (c channels) from sw x sh to dw x dh.
+/// Pixel centers are aligned (no half-pixel shift at the border).
+@overflow(wrap)
+pub fn resample(src: [f32], sw: u64, sh: u64, c: u64, dw: u64, dh: u64) -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.filled(dw * dh * c, 0.0)
+    let sx = sw.to_f32() / dw.to_f32()
+    let sy = sh.to_f32() / dh.to_f32()
+    // The taps of a row are the same for all rows. In values, not pixels.
+    let taps: Vec<Tap> = Vec.with_capacity(dw)
+    for x in 0..dw {
+        let t = tap(x, sx, sw)
+        taps.push(Tap { a: t.a * c, b: t.b * c, t: t.t })
+    }
+    for y in 0..dh {
+        let v = tap(y, sy, sh)
+        let up = src[v.a * sw * c..(v.a + 1) * sw * c]
+        let down = src[v.b * sw * c..(v.b + 1) * sw * c]
+        let row = out.items.slice_mut(y * dw * c, (y + 1) * dw * c)
+        for x in 0..dw {
+            let t = taps[x]
+            for k in 0..c {
+                let a = up[t.a + k]
+                let b = up[t.b + k]
+                let d = down[t.a + k]
+                let e = down[t.b + k]
+                let top = a + (b - a) * t.t
+                let bottom = d + (e - d) * t.t
+                row[x * c + k] = top + (bottom - top) * v.t
+            }
+        }
+    }
+    out
+}
+
+/// The window of radius r around i on an axis of n: from the first to one after the last.
+@inline
+@overflow(wrap)
+priv fn window(i: u64, r: u64, n: u64) -> (u64, u64) {
+    (if i > r { i - r } else { 0 }, std.num.min(i + r, n - 1) + 1)
+}
+
+/// Guided filter of p (in place) with the guide (w x h, 0..1). Box radius r px,
+/// regularization eps. Box sums use summed-area tables in f64.
+@overflow(wrap)
+pub fn guided_filter(guide: [f32], mut p: [f32], w: u64, h: u64, r: u64, eps: f32) {
+    let n = w * h
+    // Tables with a (w + 1) x (h + 1) layout, four sums per position: guide, p,
+    // guide * guide, guide * p.
+    let iw = w + 1
+    let sums: Vec<[f64; 4]> = std.Vec.filled(iw * (h + 1), [0.0; 4])
+    for y in 0..h {
+        let g_row = guide[y * w..(y + 1) * w]
+        let p_row = p[y * w..(y + 1) * w]
+        let acc: [f64; 4] = [0.0; 4]
+        for x in 0..w {
+            let g = g_row[x].to_f64()
+            let q = p_row[x].to_f64()
+            acc[0] += g
+            acc[1] += q
+            acc[2] += g * g
+            acc[3] += g * q
+            let u = sums[y * iw + x + 1]
+            sums[(y + 1) * iw + x + 1] = [u[0] + acc[0], u[1] + acc[1], u[2] + acc[2], u[3] + acc[3]]
+        }
+    }
+    let ab: Vec<[f32; 2]> = std.Vec.filled(n, [0.0; 2])
+    let eps64 = eps.to_f64()
+    for y in 0..h {
+        let (y0, y1) = window(y, r, h)
+        let top = sums.view_of()[y0 * iw..(y0 + 1) * iw]
+        let bottom = sums.view_of()[y1 * iw..(y1 + 1) * iw]
+        let row = ab.items.slice_mut(y * w, (y + 1) * w)
+        for x in 0..w {
+            let (x0, x1) = window(x, r, w)
+            let count = ((x1 - x0) * (y1 - y0)).to_f64()
+            let a = bottom[x1]
+            let b = top[x1]
+            let c = bottom[x0]
+            let d = top[x0]
+            let mean_g = (a[0] - b[0] - c[0] + d[0]) / count
+            let mean_p = (a[1] - b[1] - c[1] + d[1]) / count
+            let var_g = (a[2] - b[2] - c[2] + d[2]) / count - mean_g * mean_g
+            let cov = (a[3] - b[3] - c[3] + d[3]) / count - mean_g * mean_p
+            let slope = cov / (var_g + eps64)
+            row[x] = [slope.to_f32(), (mean_p - slope * mean_g).to_f32()]
+        }
+    }
+    // Average a and b over the windows, then q = a guide + b.
+    let avg: Vec<[f64; 2]> = std.Vec.filled(iw * (h + 1), [0.0; 2])
+    for y in 0..h {
+        let ab_row = ab.view_of()[y * w..(y + 1) * w]
+        let sum_a: f64 = 0.0
+        let sum_b: f64 = 0.0
+        for x in 0..w {
+            sum_a += ab_row[x][0].to_f64()
+            sum_b += ab_row[x][1].to_f64()
+            let u = avg[y * iw + x + 1]
+            avg[(y + 1) * iw + x + 1] = [u[0] + sum_a, u[1] + sum_b]
+        }
+    }
+    for y in 0..h {
+        let (y0, y1) = window(y, r, h)
+        let top = avg.view_of()[y0 * iw..(y0 + 1) * iw]
+        let bottom = avg.view_of()[y1 * iw..(y1 + 1) * iw]
+        let g_row = guide[y * w..(y + 1) * w]
+        for x in 0..w {
+            let (x0, x1) = window(x, r, w)
+            let count = ((x1 - x0) * (y1 - y0)).to_f64()
+            let a = bottom[x1]
+            let b = top[x1]
+            let c = bottom[x0]
+            let d = top[x0]
+            let mean_a = (a[0] - b[0] - c[0] + d[0]) / count
+            let mean_b = (a[1] - b[1] - c[1] + d[1]) / count
+            p[y * w + x] = (mean_a * g_row[x].to_f64() + mean_b).to_f32()
+        }
+    }
+}
+
+/// Luminance (Rec. 709 weights on sRGB-like values) of an RGB image.
+@overflow(wrap)
+priv fn luma(rgb: [f32], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.filled(n, 0.0)
+    for i in 0..n {
+        let p = rgb[i * 3..i * 3 + 3]
+        out[i] = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+    }
+    out
+}
+
+/// Min-max normalizes v in place to 0..1 (flat input becomes 0).
+priv fn normalize_unit(mut v: [f32]) {
+    let lo: f32 = std.f32.MAX
+    let hi: f32 = -std.f32.MAX
+    for x in v {
+        lo = lo.min(x)
+        hi = hi.max(x)
+    }
+    let span = hi - lo
+    for x in mut v { x = if span > 1e-8 { (x - lo) / span } else { 0.0 } }
+}
+
+/// The 8-bit code of a value 0..1 (the conversion clamps).
+@inline
+priv fn code8(v: f32) -> u8 { (v * 255.0 + 0.5).to_u8() }
+
+/// Values 0..1 as the 8-bit codes of a mask.
+priv fn mask_codes(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.filled(v.len(), 0)
+    for i in 0..v.len() { out[i] = code8(v[i]) }
+    out
+}
+
+/// Interleaved pixels (c channels) as planes, each value through f(value, channel).
+@inline(always)
+@overflow(wrap)
+priv fn planes(px: [f32], c: u64, f: (f32, u64) -> f32) -> Vec<f32> {
+    let n = px.len() / c
+    let out: Vec<f32> = std.Vec.filled(n * c, 0.0)
+    for k in 0..c {
+        let plane = out.items.slice_mut(k * n, (k + 1) * n)
+        for i in 0..n { plane[i] = f(px[i * c + k], k) }
+    }
+    out
+}

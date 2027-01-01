@@ -1,0 +1,291 @@
+/// The LUTs: a browser of tiles with live previews, the Input row and the Amount row. Import and
+/// delete are in luts_files.blood.
+namespace app
+
+/// Least width of a tile in the band, and the widest least one in a panel.
+priv const LUT_TILE_W: f32 = 100.0
+priv const LUT_TILE_BIG_W: f32 = 140.0
+/// Above and below the rows at the foot of the panel.
+priv const LUT_FOOT_PAD: f32 = 6.0
+/// The rows at the foot are side by side from twice this width.
+priv const LUT_FOOT_COLUMN_W: f32 = 330.0
+priv const LUT_TILE_ASPECT: f32 = 75.0 / 112.0
+priv const LUT_TILE_GAP: f32 = 8.0
+priv const LUT_NAME_H: f32 = 16.0
+
+/// The spaces of core.LutSpace, in their order.
+priv const LUT_SPACE_NAMES: [str; 10] = ["Rec.709", "Rec.709 2.4", "Display P3", "Rec.2020", "LogC3", "S-Log3", "V-Log", "C-Log3", "F-Log", "Rec.709 Scene"]
+
+pub struct LutBand {
+    /// True once when an import wants the LUT band open. The band reads it.
+    pub open_request: bool = false
+    priv favorites_only: bool = false
+    /// This tile shows no preview until the mouse leaves it.
+    priv hover_block: Option<u64> = .None
+    /// The LUT that gets a new name.
+    priv renaming: Option<u64> = .None
+    priv rename_focus: bool = false
+    priv rename_text: str = ""
+    files: LutFiles = LutFiles {}
+}
+
+/// A scene space: the LUT replaces the base tone, so it does nothing while film is on.
+priv fn lut_is_log(s: core.LutSpace) -> bool { s.index() >= core.LutSpace.LogC3.index() }
+
+/// Name of the LUT on the photo, "" = none.
+pub fn App.lut_band_choice(a: App) -> str needs { AppSys } {
+    let id = a.edit.params.lut.id
+    if id == 0 { "" } else { a.cat.lut_name(id) }
+}
+
+/// True when the photo names a LUT without a table.
+pub fn App.lut_band_missing(a: App) -> bool needs { AppSys } {
+    let id = a.edit.params.lut.id
+    if id == 0 { return false }
+    if a.cat.lut_find(id) is .Some(e) { e.missing } else { true }
+}
+
+/// True when the band has its fixed Amount row.
+pub fn App.lut_band_has_amount(a: App) -> bool needs { AppSys } { a.edit.params.lut.id != 0 }
+
+/// The LUT on the photo has no effect.
+priv fn App.lut_is_off(a: App) -> bool needs { AppSys } { a.lut_band_missing() || (a.edit.params.film.enabled && lut_is_log(a.edit.params.lut.space)) }
+
+/// The fixed Amount row under the band.
+pub fn App.lut_band_amount(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let off = a.lut_is_off()
+    a.ui.layout_push(r, pad: core.v2(th.pad, (r.h - th.row_h) / 2.0))
+    a.ui.keep_gutter(th.revert_w)
+    a.ui.slider("LUT Amount", mut a.edit.params.lut.amount, 0.0, 100.0, default: 100.0, dim: off)
+    let _ = a.ui.layout_pop()
+}
+
+/// The browser in the band, with the space of the LUT below the tiles.
+pub fn App.lut_band_body(mut a: App) needs { AppSys } {
+    a.lut_browser(LUT_TILE_W)
+    if !a.cat.luts.is_empty() && a.edit.params.lut.id != 0 {
+        a.ui.space(4.0)
+        a.lut_input_row()
+    }
+}
+
+/// The LUT panel: larger tiles in a wide one. The space and the amount stay at its foot.
+fn App.lut_panel(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    if a.cat.luts.is_empty() && a.edit.params.lut.id == 0 {
+        // Only the import.
+        let size = core.v2(LUT_TILE_BIG_W, LUT_TILE_BIG_W * LUT_TILE_ASPECT + LUT_NAME_H)
+        let at = core.rect(r.x + (r.w - size.x) / 2.0, r.y + ((r.h - size.y) / 2.0).max(PANEL_PAD).min(96.0), size.x, size.y)
+        a.lut_import_tile(at, .Center)
+        return
+    }
+    let rest = r
+    if a.lut_band_has_amount() {
+        let wide = r.w >= 2.0 * LUT_FOOT_COLUMN_W
+        let foot = ui.cut_bottom(mut rest, (if wide { th.row_h } else { 2.0 * th.row_h + th.spacing }) + 2.0 * LUT_FOOT_PAD)
+        a.ui.draw_hline(foot.x, foot.x + foot.w, foot.y, th.separator)
+        a.ui.layout_push(foot, pad: core.v2(th.pad, LUT_FOOT_PAD))
+        a.ui.columns_begin([1.0, 1.0], max_w: PANEL_COLUMN_MAX_W, gutter: th.revert_w)
+        a.lut_input_row()
+        if wide { a.ui.group_rule() }
+        let off = a.lut_is_off()
+        a.ui.slider("LUT Amount", mut a.edit.params.lut.amount, 0.0, 100.0, default: 100.0, dim: off)
+        a.ui.columns_end()
+        let _ = a.ui.layout_pop()
+    }
+    a.ui.scroll_begin("rows", rest, core.v2(th.pad, PANEL_PAD))
+    a.lut_browser((r.w / 6.0).max(LUT_TILE_W).min(LUT_TILE_BIG_W))
+    a.ui.scroll_end()
+}
+
+/// The tiles, not narrower than tile_w.
+priv fn App.lut_browser(mut a: App, tile_w: f32) needs { AppSys } {
+    let empty = a.cat.luts.is_empty()
+    if !empty { a.lut_filter_row() }
+    let shown = [i for i in 0..a.cat.luts.len() if !a.lb.favorites_only || a.cat.luts[i].favorite]
+    // Without LUTs one tile imports. With LUTs the button does.
+    let count = if empty { 1u64 } else { shown.len() }
+    let g = a.ui.grid(count, tile_w, aspect: LUT_TILE_ASPECT, extra_h: LUT_NAME_H, spacing: LUT_TILE_GAP)
+    let hovered: Option<u64> = .None
+    for k in g.first..g.last {
+        let cell = g.cell(k)
+        if empty { a.lut_import_tile(cell, .Left) } else if a.lut_tile(shown[k], cell) { hovered = .Some(a.cat.luts[shown[k]].id) }
+    }
+    if hovered != a.lb.hover_block { a.lb.hover_block = .None }
+}
+
+/// All, the favorites, and the Import button at the right.
+priv fn App.lut_filter_row(mut a: App) needs { AppSys } {
+    let th = a.ui.theme
+    let r = a.ui.next_rect(th.chip_h)
+    let all = core.rect(r.x, r.y, a.ui.measure("All", font: .Medium).x + 2.0 * th.chip_pad, r.h)
+    let (clicked, c) = lut_chip(mut a.ui, "lut all", all, !a.lb.favorites_only)
+    if clicked { a.lb.favorites_only = false }
+    a.ui.draw_text_rect("All", all, c, align: .Center, font: if a.lb.favorites_only { .Regular } else { .Medium })
+
+    let star = core.rect(all.x + all.w + th.chip_gap, r.y, r.h + 4.0, r.h)
+    let (clicked, c) = lut_chip(mut a.ui, "lut favorites", star, a.lb.favorites_only)
+    if clicked { a.lb.favorites_only = true }
+    a.ui.draw_icon(if a.lb.favorites_only { .StarFilled } else { .Star }, ui.center_square(star, 13.0), c)
+
+    let w = a.ui.measure("Import", font: .Medium).x + 2.0 * th.chip_pad
+    let import_r = core.rect(r.x + r.w - w, r.y, w, r.h)
+    let (clicked, c) = lut_chip(mut a.ui, "lut import", import_r, false)
+    if clicked { a.lut_import_dialog() }
+    a.ui.draw_text_rect("Import", import_r, c, align: .Center)
+    a.ui.space(4.0)
+}
+
+/// Box of a chip: clicked, and the color of its content.
+priv fn lut_chip(mut u: ui.Ui, key: str, r: core.Rect, on: bool) -> (bool, core.Color) {
+    let th = u.theme
+    let id = u.id(key)
+    let ia = u.interact(id, r)
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    u.draw_rect(r, th.raised_hover.fade(if on { 1.0 } else { h }), radius: th.radius)
+    (ia.clicked, if on { th.text_strong } else { th.text_dim.lerp(th.text, h) })
+}
+
+/// The tile of a LUT of the list. True while the mouse is on its image.
+priv fn App.lut_tile(mut a: App, i: u64, cell: core.Rect) -> bool needs { AppSys } {
+    let th = a.ui.theme
+    let lut = core.LutRef { id: a.cat.luts[i].id, space: a.cat.luts[i].space }
+    let missing = a.cat.luts[i].missing
+    let active = a.edit.params.lut.id == lut.id
+    let id = a.ui.id(lut.id)
+    let image = core.rect(cell.x, cell.y, cell.w, cell.h - LUT_NAME_H)
+    let name = core.rect(cell.x, image.y + image.h, cell.w, LUT_NAME_H)
+    let star = core.rect(image.x + image.w - 20.0, image.y + 2.0, 18.0, 18.0)
+    let radius = th.radius_sm - 1.0
+
+    let sa = a.ui.interact(ui.sub_id(id, 3), star)
+    let ia = a.ui.interact(id, image)
+    let hot = ia.hovered || sa.hovered || a.ui.hoverable(image)
+    if ia.clicked { a.lut_tile_click(lut, active, missing) }
+    if sa.clicked { a.cat.lut_set_favorite(lut.id, !a.cat.luts[i].favorite) }
+    if a.ui.right_clicked(cell) { a.lb.files.menu_request = .Some(lut.id) }
+
+    let scale = a.ui.scale
+    let preview: Option<PreviewImage> = if missing { .None } else { a.lut_preview(lut, [lut_box_side(image.w, scale), lut_box_side(image.h, scale)]) }
+    let log = lut_is_log(lut.space)
+    draw_preview(mut a.ui, id, image, preview, radius, if log && a.edit.params.film.enabled { 0.5 } else { 1.0 })
+    if missing { a.ui.draw_circle(image.center(), 3.0, th.missing) }
+    if log {
+        let tag = core.rect(image.x + 3.0, image.y + image.h - 15.0, a.ui.measure("LOG", font: .Medium, size: 9.0).x + 6.0, 12.0)
+        a.ui.draw_rect(tag, th.backdrop, radius: 2.0)
+        a.ui.draw_text_rect("LOG", tag, th.text, align: .Center, font: .Medium, size: 9.0)
+    }
+    if active {
+        a.ui.draw_frame(image, th.text_strong, radius: radius, width: 2.0)
+    } else if hot {
+        a.ui.draw_frame(image, th.text_faint, radius: radius, width: 1.0)
+    }
+
+    let favorite = a.cat.luts[i].favorite
+    if hot { a.ui.draw_rect(star, th.backdrop.fade(0.6), radius: 3.0) }
+    if hot || favorite {
+        a.ui.draw_icon(if favorite { .StarFilled } else { .Star }, ui.center_square(star, 12.0), if sa.hovered || favorite { th.text_strong } else { th.text })
+    }
+    a.lut_tile_name(i, ui.sub_id(id, 4), name, if active { th.text_strong } else { th.text_dim })
+
+    if !ia.hovered || !a.ui.active.is_none() { return false }
+    if !active && !missing && a.lb.hover_block != .Some(lut.id) { a.lut_hover(lut) }
+    true
+}
+
+/// Device pixels of a side of a tile, in steps of 16: a panel drag does not render each width.
+priv fn lut_box_side(side: f32, scale: f32) -> u64 { (side * scale / 16.0).ceil().to_u64() * 16 }
+
+/// Puts the LUT on the photo, or takes it off. A missing one asks for its file.
+priv fn App.lut_tile_click(mut a: App, lut: core.LutRef, active: bool, missing: bool) needs { AppSys } {
+    if missing {
+        a.lut_import_dialog()
+        return
+    }
+    if active { a.lb.hover_block = .Some(lut.id) }
+    a.lut_set(if active { core.LutRef {} } else { lut }, "LUT")
+}
+
+/// One step of the history.
+fn App.lut_set(mut a: App, lut: core.LutRef, step: str) needs { AppSys } { a.edit_set(core.EditParams { lut, ..a.edit.params }, step) }
+
+/// The name below a tile, or its field.
+priv fn App.lut_tile_name(mut a: App, i: u64, id: ui.Id, r: core.Rect, color: core.Color) needs { AppSys } {
+    let lut = a.cat.luts[i].id
+    if a.lb.renaming == .Some(lut) {
+        a.lut_rename_field(lut, ui.sub_id(id, 1), r)
+        return
+    }
+    let ia = a.ui.interact(id, r)
+    a.ui.draw_text_rect(a.cat.luts[i].name, r, color, size: a.ui.theme.font_size_small)
+    if ia.hovered { a.ui.tooltip(a.cat.luts[i].name) }
+    // The field comes in the next frame: this press would end it.
+    if ia.double_clicked { a.lut_rename_start(lut) }
+}
+
+fn App.lut_rename_start(mut a: App, lut: u64) {
+    let .Some(e) = a.cat.lut_find(lut) else { return }
+    a.lb.rename_text = e.name.clone()
+    a.lb.renaming = .Some(lut)
+    a.lb.rename_focus = true
+}
+
+priv fn App.lut_rename_field(mut a: App, lut: u64, id: ui.Id, r: core.Rect) needs { AppSys } {
+    if a.lb.rename_focus {
+        a.ui.focus = id
+        a.ui.edit.id = ui.NO_ID
+        a.lb.rename_focus = false
+    }
+    let res = a.ui.text_edit(id, mut a.lb.rename_text, r, tab_stop: false, size: a.ui.theme.font_size_small)
+    if res.cancelled { a.lb.renaming = .None }
+    if !res.submitted { return }
+    // An empty name keeps the field, but a click elsewhere closes it.
+    if a.cat.lut_rename(lut, a.lb.rename_text) || a.ui.input.mouse_pressed.contains(.Left) { a.lb.renaming = .None } else { a.lb.rename_focus = true }
+}
+
+/// A dashed tile with a plus.
+priv fn App.lut_import_tile(mut a: App, cell: core.Rect, align: ui.Align) needs { AppSys } {
+    let th = a.ui.theme
+    let id = a.ui.id("lut import tile")
+    let image = core.rect(cell.x, cell.y, cell.w, cell.h - LUT_NAME_H)
+    let ia = a.ui.interact(id, cell)
+    let h = a.ui.hover_fade(id, ia.hovered || ia.active)
+    if h > 0.0 { a.ui.draw_rect(image, th.raised_hover.fade(h), radius: th.radius_sm - 1.0) }
+    let c = th.text_faint.lerp(th.text, h)
+    draw_dashed(mut a.ui, image, c)
+    a.ui.draw_icon(.Plus, ui.center_square(image, 16.0), c)
+    a.ui.draw_text_rect("Import", core.rect(cell.x, image.y + image.h, cell.w, LUT_NAME_H), th.text_dim.lerp(th.text, h), align: align, size: th.font_size_small)
+    if ia.clicked { a.lut_import_dialog() }
+}
+
+priv fn draw_dashed(mut u: ui.Ui, r: core.Rect, c: core.Color) {
+    let dash = 4.0f32
+    let step = 7.0f32
+    let w = u.px()
+    let x = r.x
+    while x < r.x + r.w {
+        let len = dash.min(r.x + r.w - x)
+        u.draw_rect(core.rect(x, r.y, len, w), c)
+        u.draw_rect(core.rect(x, r.y + r.h - w, len, w), c)
+        x += step
+    }
+    let y = r.y
+    while y < r.y + r.h {
+        let len = dash.min(r.y + r.h - y)
+        u.draw_rect(core.rect(r.x, y, w, len), c)
+        u.draw_rect(core.rect(r.x + r.w - w, y, w, len), c)
+        y += step
+    }
+}
+
+/// The space that the LUT reads. The LUT keeps it for its next photo.
+priv fn App.lut_input_row(mut a: App) needs { AppSys } {
+    let i = a.edit.params.lut.space.index()
+    let off = a.lut_is_off()
+    if !a.ui.dropdown_row("Input", LUT_SPACE_NAMES, mut i, dim: off) { return }
+    let .Some(space) = core.LutSpace.at(i) else { return }
+    let lut = core.LutRef { space, ..a.edit.params.lut }
+    a.lut_set(lut, "LUT Input")
+    a.cat.lut_set_space(lut.id, space)
+}

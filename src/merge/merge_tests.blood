@@ -1,0 +1,361 @@
+/// Alignment, HDR and panorama on photos that are made here and go through the real decode and
+/// TIFF paths.
+namespace merge
+
+priv bundle TestHost = {
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, core.Trace.Live,
+    decode.Hooks.Off, decode.Demosaic.Off, decode.Live,
+}
+
+/// Hashed value per integer pixel: shifts by whole pixels keep the texture.
+@overflow(wrap)
+priv fn hash01(ix: i64, iy: i64) -> f32 {
+    let h = ix.to_u32() * 374761393 + iy.to_u32() * 668265263
+    h = (h ^ h >> 13) * 1274126177
+    (h & 0xffff).to_f32() / 65535.0
+}
+
+/// 8-bit test texture with fine detail (the alignment needs contours in both directions).
+priv fn texture8(x: i64, y: i64) -> u8 {
+    (40.0 + 170.0 * hash01(x, y) * 0.5 + 80.0 * hash01(x / 3, y / 3) * 0.5 + 30.0 * hash01(x / 9, y / 9)).to_u8()
+}
+
+/// Smooth scene with texture, radiance in [0.03, 2.5], mean about 0.3.
+priv fn scene(x: i64, y: i64) -> f32 {
+    let base = 0.3 + 0.4 * (x.to_f32() * 0.011).sin() * (y.to_f32() * 0.017).cos()
+    let tex = 0.25 * (hash01(x, y) - 0.5) + 0.05 * (hash01(x / 4, y / 4) - 0.5)
+    ((base + tex) * 1.4).clamp(0.03, 2.5)
+}
+
+priv fn code16(v: f32) -> u16 { (v * 65535.0 + 0.5).to_u16() }
+
+/// Writes a linear TIFF whose codes are scene(x, y) * gain, clipped at 1. With object, a patch of
+/// radiance 0.9 that moved sits in the photo.
+priv fn write_frame(path: str, w: u64, h: u64, shift: (i64, i64), gain: f32, object: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let px: Vec<u16> = Vec.filled(w * h * 3, 0)
+    std.tasks.par_for_chunks_mut(mut px.items.slice_mut(0, w * h * 3), w * 3) { y, mut row =>
+        for x in 0..w {
+            let v = scene(x.to_i64() - shift.0, y.to_i64() - shift.1) * gain
+            if object && x >= w / 3 && x < w / 3 + 60 && y >= h / 3 && y < h / 3 + 60 { v = 0.9 * gain }
+            for c in 0u64..3 { row[x * 3 + c] = code16(v * (1.0 + 0.04 * c.to_f32())) }
+        }
+    }
+    write_linear_tiff(path, w, h, px, 0.0, .SRGB, .Normal)?
+}
+
+/// Three bracketed photos in dir.
+priv fn write_bracket(dir: str, gains: [f32; 3], object: bool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let shifts: [(i64, i64); 3] = [(-6, 3), (0, 0), (5, -2)]
+    let paths: Vec<str> = ["${dir}/in_${i}.tif" for i in 0..3]
+    for i in 0u64..3 { write_frame(paths[i], 720, 540, shifts[i], gains[i], object && i == 0)? }
+    paths
+}
+
+/// Mean relative error of the first channel against the scene times gain, over the pixels of a
+/// rectangle with a radiance in a range. Also the number of these pixels.
+priv fn scene_error(img: core.PixelBuffer, x0: u64, y0: u64, x1: u64, y1: u64, gain: f32, lo: f32, hi: f32) -> (f64, u64) {
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let r = scene(x.to_i64(), y.to_i64()) * gain
+            if r < lo || r > hi { continue }
+            let v = img.pixels[(y * img.width + x) * 4].to_f32() / 65535.0 * pow2(img.scale_ev)
+            sum += ((v - r).abs() / r).to_f64()
+            n += 1
+        }
+    }
+    (sum / std.num.max(n, 1).to_f64(), n)
+}
+
+test "median threshold alignment on a textured image with known offsets" {
+    let w: u64 = 640
+    let h: u64 = 480
+    let base: Vec<u8> = []
+    for y in 0..h { for x in 0..w { base.push(texture8(x.to_i64(), y.to_i64())) } }
+    let pyramid = mtb_pyramid(base, w, h)
+    let cases: [(i64, i64); 5] = [(23, -11), (5, 3), (0, 3), (-7, 2), (0, -5)]
+    for c in cases {
+        // The second exposure is brighter: img(x) = base(x - d) * 1.5 + 10.
+        let gray: Vec<u8> = []
+        for y in 0i64..480 {
+            for x in 0i64..640 {
+                let v = base[(std.num.clamp(y - c.1, 0, 479) * 640 + std.num.clamp(x - c.0, 0, 639)).to_u64()].to_u64()
+                gray.push(std.num.min(v * 3 / 2 + 10, 255).to_u8())
+            }
+        }
+        let (dx, dy) = mtb_shift(pyramid, mtb_pyramid(gray, w, h))
+        // The method is good to about one pixel.
+        assert (dx - c.0).abs() <= 1 && (dy - c.1).abs() <= 1
+    }
+}
+
+test "a written file comes back" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let px: Vec<u16> = [(i * 37 % 65536).to_u16() for i in 0u64..64 * 48 * 3]
+        let path = "${dir.path()}/round.tif"
+        write_linear_tiff(path, 64, 48, px, 2.5, .Rec2020, .Rotate90CW)?
+        let d = decode.load_sync(path, .Full, 0, false)
+        assert d.error.is_none() && (d.image.width, d.image.height) == (64, 48)
+        assert d.image.scale_ev == 2.5 && d.image.is_raw && d.image.primaries == .Rec2020
+        assert d.metadata.orientation == .Rotate90CW
+        for i in 0u64..64 * 48 { for c in 0u64..3 { assert d.image.pixels[i * 4 + c] == px[i * 3 + c] } }
+        // The file must be new.
+        assert (try write_linear_tiff(path, 64, 48, px, 2.5, .Rec2020, .Rotate90CW)).is_err()
+        assert (try write_linear_tiff("${dir.path()}/none/round.tif", 64, 48, px, 2.5, .Rec2020, .Normal)).is_err()
+    }
+}
+
+test "hdr of three exposures" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        // Exposures 1/4, 1 and 4 relative to the middle photo.
+        let paths = write_bracket(dir.path(), [0.25, 1.0, 4.0], false)?
+        let out = "${dir.path()}/out.tif"
+        hdr(paths, out, HdrOptions { deghost: .None }, { _, _, _ => true })?
+        let d = decode.load_sync(out, .Full, 0, false)
+        assert d.error.is_none() && (d.image.width, d.image.height) == (720, 540)
+        assert d.image.is_raw && d.image.transfer == .Linear
+        // Inside the range that all photos see.
+        let (mean, n) = scene_error(d.image, 20, 20, 700, 520, 1.0, 0.06, 0.9)
+        assert mean < 0.01 && n > 200000
+    }
+}
+
+test "deghost removes a moving object" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        // The object is in the darkest photo. The merge without deghost keeps it.
+        let paths = write_bracket(dir.path(), [0.25, 0.5, 1.0], true)?
+        let error: [f64; 2] = [0.0; 2]
+        for i in 0u64..2 {
+            let out = "${dir.path()}/out_${i}.tif"
+            hdr(paths, out, HdrOptions { deghost: if i == 0 { .None } else { .High } }, { _, _, _ => true })?
+            let d = decode.load_sync(out, .Full, 0, false)
+            assert d.error.is_none()
+            // The result is in units of the reference photo.
+            error[i] = scene_error(d.image, 255, 195, 285, 225, 0.5, 0.0, 9.0).0
+        }
+        assert error[1] < 0.1 && error[1] < error[0] * 0.5
+    }
+}
+
+test "input that cannot be merged" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let flat: Vec<u16> = Vec.filled(80 * 60 * 3, 30000)
+        write_linear_tiff("${dir.path()}/small.tif", 80, 60, flat, 0.0, .SRGB, .Normal)?
+        write_linear_tiff("${dir.path()}/tall.tif", 60, 80, flat, 0.0, .SRGB, .Normal)?
+        assert hdr_error(dir.path(), ["small"]) == Option.Some(Error.Count)
+        assert pano_error(dir.path(), ["small"]) == Option.Some(Error.Count)
+        let many: Vec<str> = ["small" for _ in 0..21]
+        assert hdr_error(dir.path(), many[0..10]) == Option.Some(Error.Count)
+        assert pano_error(dir.path(), many) == Option.Some(Error.Count)
+        assert hdr_error(dir.path(), ["small", "none"]) == Option.Some(Error.LoadFailed)
+        assert pano_error(dir.path(), ["small", "none"]) == Option.Some(Error.LoadFailed)
+        assert hdr_error(dir.path(), ["small", "tall"]) == Option.Some(Error.MixedFormat)
+        assert pano_error(dir.path(), ["small", "tall"]) == Option.Some(Error.MixedFormat)
+        // No corners, so no overlap.
+        assert pano_error(dir.path(), ["small", "small"]) == Option.Some(Error.AlignFailed)
+        assert !std.sys.Fs.exists("${dir.path()}/out.tif")?
+        assert hdr_error(dir.path(), ["small", "small"]).is_none()
+        // The file must be new.
+        assert hdr_error(dir.path(), ["small", "small"]) == Option.Some(Error.WriteFailed)
+    }
+}
+
+/// Merges photos of a folder to out.tif there.
+priv fn hdr_error(dir: str, names: [str]) -> Option<Error> needs { decode.Load, decode.Hooks } {
+    let paths: Vec<str> = ["${dir}/${name}.tif" for name in names]
+    (try hdr(paths, "${dir}/out.tif", HdrOptions {}, { _, _, _ => true })).err()
+}
+
+priv fn pano_error(dir: str, names: [str]) -> Option<Error> needs { decode.Load, decode.Hooks } {
+    let paths: Vec<str> = ["${dir}/${name}.tif" for name in names]
+    (try pano(paths, "${dir}/out.tif", PanoOptions {}, { _, _, _ => true })).err()
+}
+
+test "each step can stop a merge" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let paths: Vec<str> = ["${dir.path()}/in_${i}.tif" for i in 0..3]
+        for i in 0u64..3 {
+            let flat: Vec<u16> = Vec.filled(80 * 60 * 3, (10000 + i * 10000).to_u16())
+            write_linear_tiff(paths[i], 80, 60, flat, 0.0, .SRGB, .Normal)?
+        }
+        let seen: Vec<(Stage, u64, u64)> = []
+        hdr(paths, "${dir.path()}/all.tif", HdrOptions {}, { stage, done, total =>
+            seen.push((stage, done, total))
+            true
+        })?
+        assert seen == steps(3, 3, 3)
+        for stop in [0u64, 2, 5, 8, 11, 12] {
+            let out = "${dir.path()}/stop.tif"
+            let calls: u64 = 0
+            let r = try hdr(paths, out, HdrOptions {}, { _, _, _ =>
+                calls += 1
+                calls <= stop
+            })
+            assert r.err() == Option.Some(Error.Canceled) && calls == stop + 1
+            assert !std.sys.Fs.exists(out)?
+        }
+    }
+}
+
+/// All calls of tick for a number of steps in each stage. Each stage starts with 0.
+priv fn steps(load: u64, align: u64, blend: u64) -> Vec<(Stage, u64, u64)> {
+    let out: Vec<(Stage, u64, u64)> = []
+    for i in 0..load + 1 { out.push((.Load, i, load)) }
+    for i in 0..align + 1 { out.push((.Align, i, align)) }
+    for i in 0..blend + 1 { out.push((.Merge, i, blend)) }
+    out.push((.Write, 0, 1))
+    out.push((.Write, 1, 1))
+    out
+}
+
+/// Smooth value noise with fine detail, in [0.05, 0.95].
+priv fn pano_scene(x: f64, y: f64) -> f32 {
+    let ix = (x / 6.0).floor()
+    let iy = (y / 6.0).floor()
+    let fx = (x / 6.0 - ix).to_f32()
+    let fy = (y / 6.0 - iy).to_f32()
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let cx = ix.to_i64()
+    let cy = iy.to_i64()
+    let top = hash01(cx, cy) * (1.0 - sx) + hash01(cx + 1, cy) * sx
+    let low = hash01(cx, cy + 1) * (1.0 - sx) + hash01(cx + 1, cy + 1) * sx
+    (0.5 + 0.35 * (top * (1.0 - sy) + low * sy - 0.5) + 0.15 * (hash01(x.to_i64(), y.to_i64()) - 0.5)).clamp(0.05, 0.95)
+}
+
+/// Bilinear sample of a w x h image; pixel i has its center at i + 0.5.
+priv fn sample_bilinear(img: [f32], w: i64, h: i64, x: f64, y: f64) -> f32 {
+    let ix = (x - 0.5).floor()
+    let iy = (y - 0.5).floor()
+    let tx = (x - 0.5 - ix).to_f32()
+    let ty = (y - 0.5 - iy).to_f32()
+    let x0 = std.num.clamp(ix.to_i64(), 0, w - 1).to_u64()
+    let x1 = std.num.clamp(ix.to_i64() + 1, 0, w - 1).to_u64()
+    let y0 = (std.num.clamp(iy.to_i64(), 0, h - 1) * w).to_u64()
+    let y1 = (std.num.clamp(iy.to_i64() + 1, 0, h - 1) * w).to_u64()
+    (1.0 - tx) * (1.0 - ty) * img[y0 + x0] + tx * (1.0 - ty) * img[y0 + x1] + (1.0 - tx) * ty * img[y1 + x0] + tx * ty * img[y1 + x1]
+}
+
+/// Rotation about the vertical axis.
+priv fn rot_yaw(degrees: f64) -> [[f64; 3]; 3] {
+    let (s, c) = (degrees * std.f64.PI / 180.0).sin_cos()
+    [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+}
+
+/// Merges five photos of a plane seen by a camera that turns about its vertical axis, then compares
+/// the panorama with the plane. The model of the merge: photo ray = R (x, y, f); the plane is the
+/// canvas of the reference photo.
+priv fn check_pano(dir: str, proj: Projection) needs { std.sys.Fs, decode.Load, decode.Hooks } fails { Error } {
+    let w: u64 = 800
+    let h: u64 = 600
+    let f: f64 = 900.0
+    let sw: i64 = 2600
+    let sh: i64 = 1000
+    let yaws: [f64; 5] = [-12.0, -6.0, 0.0, 6.0, 12.0]
+    let rows: Vec<i64> = [y for y in 0..sh]
+    let plane: Vec<f32> = []
+    for row in std.tasks.par_map_dynamic(rows, 16, { y => plane_row(sw, y) }) { plane.append_copy(row) }
+
+    let paths: Vec<str> = ["${dir}/in_${i}.tif" for i in 0..5]
+    for i in 0u64..5 {
+        let rot = rot_yaw(yaws[i])
+        let px: Vec<u16> = Vec.filled(w * h * 3, 0)
+        std.tasks.par_for_chunks_mut(mut px.items.slice_mut(0, w * h * 3), w * 3) { y, mut row =>
+            for x in 0..w {
+                let ray = mat_apply(rot, [x.to_f64() + 0.5 - 400.0, y.to_f64() + 0.5 - 300.0, f])
+                let v = sample_bilinear(plane, sw, sh, f * ray[0] / ray[2] + 1300.0, f * ray[1] / ray[2] + 500.0)
+                for c in 0u64..3 { row[x * 3 + c] = code16(v) }
+            }
+        }
+        write_linear_tiff(paths[i], w, h, px, 0.0, .SRGB, .Normal)?
+    }
+
+    let out = "${dir}/out.tif"
+    let seen: Vec<(Stage, u64, u64)> = []
+    pano(paths, out, PanoOptions { projection: proj, auto_crop: false }, { stage, done, total =>
+        seen.push((stage, done, total))
+        true
+    })?
+    // Five photos make ten pairs.
+    assert seen == steps(5, 10, 5)
+    let d = decode.load_sync(out, .Full, 0, false)
+    assert d.error.is_none() && d.image.width >= w
+
+    // Canvas origin: the bounding box of the photo edges with the true focal length.
+    let photo = PanoFormat { transfer: .Linear, primaries: .SRGB, orientation: .Normal, w, h, full_w: w, full_h: h }
+    let left: f64 = 1.0e9
+    let top: f64 = 1.0e9
+    for yaw in yaws {
+        let b = photo_bounds(proj, rot_yaw(yaw), f, photo)
+        left = left.min(b.umin)
+        top = top.min(b.vmin)
+    }
+    // Search the canvas origin around the estimate; compare on a sample grid.
+    let offsets: Vec<i64> = [i for i in -25i64..26]
+    let errors = std.tasks.par_map_dynamic(offsets, 1, { dv =>
+        let best: f64 = 1.0e9
+        for du in -25i64..26 { best = best.min(plane_error(d.image, plane, sw, sh, proj, f, left + du.to_f64(), top + dv.to_f64())) }
+        best
+    })
+    let best: f64 = 1.0e9
+    for e in errors { best = best.min(e) }
+    // The texture has noise of about 0.07 in each pixel; the blend averages it.
+    assert best < 0.03
+}
+
+priv fn plane_row(sw: i64, y: i64) -> Vec<f32> { [pano_scene(x.to_f64() + 0.5 - 1300.0, y.to_f64() + 0.5 - 500.0) for x in 0..sw] }
+
+/// Mean difference between a panorama whose top left corner is at (left, top) and the plane.
+priv fn plane_error(img: core.PixelBuffer, plane: [f32], sw: i64, sh: i64, proj: Projection, f: f64, left: f64, top: f64) -> f64 {
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    for gy in 0u64..40 {
+        for gx in 0u64..40 {
+            let x = 20 + gx * (img.width - 40) / 40
+            let y = 20 + gy * (img.height - 40) / 40
+            let code = img.pixels[(y * img.width + x) * 4]
+            if code == 0 { continue }
+            let ray = canvas_ray(ray_column(proj, left + x.to_f64() + 0.5, f), ray_row(proj, top + y.to_f64() + 0.5, f))
+            if ray[2] <= 1.0e-9 { continue }
+            let want = sample_bilinear(plane, sw, sh, f * ray[0] / ray[2] + 1300.0, f * ray[1] / ray[2] + 500.0)
+            sum += (code.to_f32() / 65535.0 - want).abs().to_f64()
+            n += 1
+        }
+    }
+    if n > 200 { sum / n.to_f64() } else { 1.0e9 }
+}
+
+test "spherical panorama" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        check_pano(dir.path(), .Spherical)?
+    }
+}
+
+test "cylindrical panorama" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        check_pano(dir.path(), .Cylindrical)?
+    }
+}
+
+test "perspective panorama" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        check_pano(dir.path(), .Perspective)?
+    }
+}

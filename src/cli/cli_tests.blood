@@ -1,0 +1,312 @@
+/// The expected texts were compared with the Odin client: same request bytes, output and status.
+namespace cli
+
+priv fn words(args: Vec<str>) -> Vec<std.bytes.Bytes> { [bytes_of(a) for a in args] }
+
+priv fn text_of(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? "not UTF-8" }
+
+/// The options as text, or the message for the user.
+priv fn options(args: Vec<str>) -> str {
+    let list = words(args)
+    let o = parse_options(list, bytes_of("env")) catch { Refused { message, .. } => return text_of(message) }
+    if o.help { return "help" }
+    let command = text_of(join_words(o.words))
+    "${text_of(o.root)} | ${text_of(o.photo)} | ${o.timeout} | $command"
+}
+
+/// `method params`, or `status message`.
+priv fn built(args: Vec<str>, photo: str) -> str needs { std.sys.Stdio } {
+    let list = words(args)
+    let r = build_request(list, std.bytes.of_str(photo)) catch {
+        Refused { message, status } => return "$status ${text_of(message)}"
+    }
+    "${text_of(r.method)} ${text_of(r.params)}"
+}
+
+/// `text` read and written again, or the error.
+priv fn again(text: str, spec: Spec) -> str {
+    let value = parse_json(std.bytes.of_str(text), spec) catch { e => return "$e".replace("JsonError.", "") }
+    let out = std.bytes.Bytes.new()
+    push_json(mut out, value)
+    text_of(out)
+}
+
+priv fn cleaned(path: str, flavor: std.path.PathFlavor) -> str { text_of(clean_path(std.bytes.of_str(path), flavor)) }
+
+test "options can be anywhere and the last one wins" {
+    assert options([]) == "env |  | 60 | "
+    assert options(["status"]) == "env |  | 60 | status"
+    assert options(["--root", "/a", "get", "--photo=7", "x", "--root=/b", "--timeout", "5"]) == "/b | 7 | 5 | get x"
+    assert options(["--root="]) == " |  | 60 | "
+    assert options(["set", "--max", "--"]) == "env |  | 60 | set --max --"
+    assert options(["status", "-h"]) == "help"
+    assert options(["--help", "--timeout", "x"]) == "help"
+    assert options(["--timeout"]) == "--timeout needs a number of seconds"
+    assert options(["--root"]) == "--root needs a folder"
+    assert options(["get", "--photo"]) == "--photo needs a path or id"
+}
+
+test "a timeout is a whole number of seconds from 1 to 3600" {
+    for good in ["1", "3600", "+5", "1_0", "_9_", "0007", "18446744073709551621"] {
+        assert (try parse_timeout(std.bytes.of_str(good))).is_ok()
+    }
+    for bad in ["", "0", "3601", "-5", "+", "_", "abc", "1.5", "0x10", "5 ", "9223372036854775808"] {
+        assert options(["--timeout", bad.clone()]) == "--timeout needs a number of seconds from 1 to 3600"
+    }
+    assert parse_timeout(b"1_0")? == 10
+}
+
+test "requests of the commands" {
+    provide { std.sys.Stdio.Null } {
+        assert built(["status"], "") == "status {}"
+        assert built(["ping", "x"], "7") == "status {}"
+        for name in ["photos", "schema", "luts", "undo", "redo"] { assert built([name.clone()], "") == "$name {}" }
+        assert built(["get"], "") == "get {}"
+        assert built(["get", "8"], "") == r#"get {"photo": "8"}"#
+        assert built(["history", "8"], "7") == r#"history {"photo": "7"}"#
+        assert built(["reset", "a\"b\\c\n\t\u{1}é"], "") == r#"reset {"photo": "a\"b\\c\n\t\u0001é"}"#
+        assert built(["select", "8"], "7") == r#"select {"photo": "8"}"#
+        assert built(["select"], "7") == r#"select {"photo": "7"}"#
+        assert built(["select"], "") == "1 select needs a photo path or id"
+        assert built(["open", "/tmp/a", "b"], "") == r#"open {"path": "/tmp/a b"}"#
+        assert built(["open"], "") == "1 open needs a path"
+        assert built(["raw", "undo"], "") == "undo {}"
+        assert built(["raw", "set", "{", "a", "}"], "") == "set { a }"
+        assert built(["raw", "set", ""], "") == "set "
+        assert built(["raw"], "") == "1 raw needs a method"
+        assert built(["a\"\u{1b}€"], "").starts_with("2 ghest-cli: unknown command \"a\\\"\\e\\u20ac\"\n\nusage: ghest-cli")
+    }
+}
+
+test "preview parameters" {
+    provide { std.sys.Stdio.Null } {
+        assert built(["preview"], "") == "preview {}"
+        assert built(["preview", "--format", "png", "a b.png", "--max", "10", "--quality", "x"], "")
+            == r#"preview {"path": "a b.png", "max_size": 10, "quality": x, "format": "png"}"#
+        assert built(["preview", "--max", "10"], "") == r#"preview {"max_size": 10}"#
+        assert built(["preview", "a", "b"], "") == "1 preview: unknown argument b"
+        assert built(["preview", "--max"], "") == "1 preview: unknown argument --max"
+    }
+}
+
+test "set takes pairs or an object" {
+    provide { std.sys.Stdio.Null } {
+        let one = "0000000000000000"
+        assert built(["set", "exposure=0.8"], "") == r#"set {"patch": {"exposure":0.8000000000000000}}"#
+        assert built(["set", "a=1"], "/p") == "set {\"photo\": \"/p\", \"patch\": {\"a\":1.$one}}"
+        assert built(["set", "a.b.c=-20", "a.b.d=x", "a.e="], "") == "set {\"patch\": {\"a\":{\"b\":{\"c\":-20.$one,\"d\":\"x\"},\"e\":\"\"}}}"
+        assert built(["set", "a={\"x\":true}", "a.b=null", "a.x.y=1"], "") == "set {\"patch\": {\"a\":{\"x\":{\"y\":1.$one},\"b\":null}}}"
+        assert built(["set", " a..b. = b=c "], "") == r#"set {"patch": {"a":{"":{"b":{"":" b=c "}}}}}"#
+        assert built(["set", "d=2024-01-01"], "") == "set {\"patch\": {\"d\":2024.$one}}"
+        assert built(["set", " {a:", "+1}", "x"], "") == "set {\"patch\": {\"a\":1.$one}}"
+        assert built(["set"], "") == "1 set needs JSON or KEY=VALUE pairs"
+        for bad in ["a", "=5", " =5", "{a:1", "{a:1,a:2}", "{a 1}", "\u{3000}{a:1}"] {
+            assert built(["set", bad.clone()], "") == "1 set: invalid JSON or KEY=VALUE arguments"
+        }
+    }
+}
+
+test "JSON of Odin takes more than the standard" {
+    assert again("[1,true , false,null,]x", .Json) == "[1.0000000000000000,true,false,null]"
+    assert again("{\"b\":{},\"\":1,\"a\":[]}", .Json) == "{\"b\":{},\"a\":[]}"
+    assert again("\u{feff}01", .Json) == "1.0000000000000000"
+    assert again("1e", .Json) == "0.0000000000000000"
+    assert again("-1e999", .Json) == "-Inf"
+    assert again("\"abc", .Json) == "\"\""
+    assert again("[1 2]", .Json) == "UnexpectedToken"
+    assert again("", .Json) == "UnexpectedToken"
+    assert again("+5", .Json) == "UnexpectedToken"
+    assert again("'x'", .Json) == "UnexpectedToken"
+    assert again("{a:1}", .Json) == "ExpectedStringForObjectKey"
+    assert again("{\"a\" 1}", .Json) == "ExpectedColonAfterKey"
+    assert again("{\"a\":1,\"a\":2}", .Json) == "DuplicateObjectKey"
+}
+
+test "JSON5" {
+    assert again("{ // c\n a: 'x\\'\\x41', /* z */ 'b': -Infinity NaN1: NaN, c: 0x1f }", .Json5)
+        == "{\"a\":\"x'A\",\"b\":-Inf,\"NaN1\":NaN,\"c\":0.0000000000000000}"
+    assert again("[1 2,]", .Json5) == "[1.0000000000000000,2.0000000000000000]"
+    assert again(".5", .Json5) == "UnexpectedToken"
+    assert again("{true: 1}", .Json5) == "ExpectedStringForObjectKey"
+    assert again("1/* no end", .Json5) == "1.0000000000000000"
+    assert again("[1/* no end", .Json5) == "UnexpectedToken"
+}
+
+test "numbers have 16 decimals, a tie goes to the even digit" {
+    assert again("[0.1,-0,6e-17,0.00000762939453125,0.00002288818359375]", .Json)
+        == "[0.1000000000000000,-0.0000000000000000,0.0000000000000001,0.0000076293945312,0.0000228881835938]"
+    assert again("9007199254740993", .Json) == "9007199254740992.0000000000000000"
+}
+
+test "escapes of values and keys" {
+    assert again(r#""\ud83d\ude00 \ud800 \u00e9 \u20ac \u0007\n\/""#, .Json) == r#""\ud83d\ude00 \ufffd é \u20ac \u0007\n/""#
+    assert again(r#"{"\ud83d\ude00\u20ac\u0007\u001b\u000b\u0001\u007f": 1}"#, .Json) == r#"{"\U0001f600\u20ac\a\e\v\x01\u007f":1.0000000000000000}"#
+    // A wrong escape and a control character end the text.
+    assert again(r#""ab\qcd""#, .Json) == "\"ab\""
+    assert again("\"ab\tcd\"", .Json) == "\"ab\""
+    let out = std.bytes.Bytes.new()
+    push_quoted(mut out, b"x\xff\xc3", .Json)
+    assert text_of(out) == r#""x\xff\xc3""#
+}
+
+test "paths are cleaned" {
+    for (path, want) in [
+        ("//a//b/./c/..", "/a/b"), ("a/../b", "b"), ("../../x/", "../../x"), ("a/../..", ".."), ("/../a", "/a"),
+        ("./", "."), ("/..", "/"), ("a\\..\\b", "a\\..\\b"),
+    ] {
+        assert cleaned(path, .Posix) == want
+    }
+    for (path, want) in [
+        ("C:/a//b/../c", r"C:\a\c"), ("c:a/../..", "c:"), (r"\\host\share\a\..\..\b", r"\\host\share\b"), (r"\\?\C:\a\..\..", r"\\?\C:\"),
+        (r"\\.\pipe\..\x", r"\\.\pipe\..\x"), (r"a\..\..\b", r"..\b"), (r"\a\b", r"a\b"),
+    ] {
+        assert cleaned(path, .Windows) == want
+    }
+}
+
+test "support folder" {
+    provide { std.sys.Env.Test } {
+        assert support_dir(b"/r/").is_some()
+        assert support_dir(b"").is_none()
+        std.sys.Env.Test.set("HOME", "/Users/x")
+        std.sys.Env.Test.set("LOCALAPPDATA", r"C:\x")
+        let .Some(dir) = support_dir(b"") else { assert false; return }
+        assert text_of(dir) == (if std.os.target() is .Windows { r"C:\x\Ghest" } else { "/Users/x/Library/Application Support/Ghest" })
+    }
+}
+
+test "control file" {
+    let .Some(c) = parse_control(b"{\"port\": 8080.9, \"token\": \"t\", \"pid\": 1} x") else { assert false; return }
+    assert c.port == 8080 && text_of(c.token) == "t"
+    for bad in ["", "[1]", "{\"port\": 80}", "{\"port\": 80, \"token\": \"\"}", "{\"port\": 0, \"token\": \"t\"}", "{\"port\": 70000, \"token\": \"t\"}", "{\"port\": \"80\", \"token\": \"t\"}"] {
+        assert parse_control(std.bytes.of_str(bad)).is_none()
+    }
+}
+
+test "answers" {
+    assert is_ok(b"status", b"{\"ok\": true}")
+    assert !is_ok(b"status", b"{\"ok\": \"true\"}") && !is_ok(b"status", b"{\"ok\": false}") && !is_ok(b"status", b"hello")
+    // An image answer is not parsed.
+    assert is_ok(b"render", b"{\"ok\": true, broken") && !is_ok(b"reference", b"{\"ok\":true}")
+    assert is_pending(b"{\"result\": {\"pending\": true}}")
+    assert !is_pending(b"{\"result\": {\"pending\": false}}") && !is_pending(b"{\"pending\": true}") && !is_pending(b"")
+}
+
+/// What the client printed, and what the fake app received.
+@derive(Eq, std.Show)
+priv struct Talk { status: u8, out: str, err: str, requests: Vec<str> }
+
+/// A reply of the fake app: no answer until the client goes away.
+priv const SILENT: str = "silent"
+
+/// The fake app: one connection for each reply. Returns the requests.
+priv fn serve(listener: std.os.Fd, replies: [str]) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let requests: Vec<str> = []
+    for reply in replies {
+        let socket = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move socket)
+        let line = std.bytes.Bytes.new()
+        while !line.view_of().ends_with(b"\n") {
+            if std.sys.Net.recv(socket, mut line)? == 0 { break }
+        }
+        requests.push(text_of(line))
+        if reply == SILENT {
+            let rest = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(socket, mut rest)?
+        } else {
+            std.sys.Net.send(socket, std.bytes.of_str(reply))?
+        }
+    }
+    requests
+}
+
+/// If the client made too few requests, the app still waits. These connections end it.
+priv fn end_app(port: u16, count: u64) needs { std.sys.Net } {
+    for _ in 0..count {
+        let .Ok(socket) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) else { return }
+        std.sys.Net.close_quiet(move socket)
+    }
+}
+
+/// Runs the client while the fake app gives `replies`.
+priv fn talk(args: Vec<str>, replies: Vec<str>) -> Talk
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Stdio.CaptureControl,
+        std.tasks.Tasks,
+    }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Fs.make_dir_all("/r/support")?
+    std.sys.Fs.write("/r/support/control.json", bytes_of("{\"port\": $port, \"token\": \"t\\\"1\"}").view_of().to_vec())?
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let list = words(["--root", "/r"])
+    for a in args { list.push(bytes_of(a)) }
+    scope {
+        let app = fork { serve(listener, replies)? }
+        let status = run(list)
+        end_app(port, replies.len())
+        let requests = std.tasks.Task.join(move app)?
+        Talk { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()?, requests }
+    }
+}
+
+test "one request and its answer" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let request = "{\"token\": \"t\\\"1\", \"method\": \"get\", \"params\": {\"photo\": \"7\"}}\n"
+        let good = talk(["get", "7"], ["{\"ok\": true}\nnot used\n"])?
+        assert good == Talk { status: 0, out: "{\"ok\": true}\n", err: "", requests: [request.clone()] }
+        let bad = talk(["get", "7"], ["{\"ok\": false, \"error\": \"no photo\"}\n"])?
+        assert bad == Talk { status: 1, out: "{\"ok\": false, \"error\": \"no photo\"}\n", err: "", requests: [request.clone()] }
+
+        let image = "{\"ok\": true, \"result\": \"${"QUJD".repeat(500_000)}\"}\n"
+        let big = talk(["raw", "render"], [image.clone()])?
+        assert big.status == 0 && big.out == image
+
+        let part = talk(["get", "7"], ["{\"ok\": true}"])?
+        assert part.status == 1 && part.out == "" && part.err == "ghest-cli: Ghest closed the connection before it answered\n"
+        let empty = talk(["get", "7"], ["\n"])?
+        assert empty.status == 1 && empty.err.starts_with("ghest-cli: Ghest is not running (no control server in /r")
+        let silent = talk(["--timeout", "1", "get", "7"], [SILENT])?
+        assert silent.status == 1 && silent.requests == [request]
+        assert silent.err.starts_with("ghest-cli: no answer from Ghest in 1 seconds. The app is busy;")
+    }
+}
+
+test "select asks again until the photo is open" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let pending = "{\"ok\": true, \"result\": {\"pending\": true}}\n"
+        let done = "{\"ok\": true, \"result\": {\"id\": 3}}\n"
+        let open = talk(["select", "3"], [pending.clone(), pending.clone(), done.clone()])?
+        assert open.status == 0 && open.out == done && open.requests.len() == 3
+        let other = talk(["raw", "select"], [pending.clone()])?
+        assert other.status == 0 && other.out == pending
+    }
+}
+
+test "no app and wrong command lines" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        std.sys.Env.Test.set("GHEST_ROOT", "/x/../r")
+        assert run(words(["status"])) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "ghest-cli: Ghest is not running (no control server in /r/support)\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert run([]) == 2
+        assert run(words(["status", "--help"])) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "$USAGE\n$USAGE\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(words(["foo"])) == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "ghest-cli: unknown command \"foo\"\n\n$USAGE\n"
+    }
+}
+
+test "raw reads JSON from stdin" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(" { \"a\" : [ 1 , \"x\" ] } ")
+        assert built(["raw", "set", "-"], "") == "set {\"a\":[1.0000000000000000,\"x\"]}"
+        std.sys.Stdio.Capture.feed_text("{a: 1}")
+        assert built(["raw", "set", "-"], "") == "1 invalid stdin JSON"
+    }
+}

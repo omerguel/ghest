@@ -1,0 +1,210 @@
+namespace build
+
+/// What the build uses of the system.
+pub bundle Host = { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock }
+
+/// The exit code after Ctrl+C.
+const STOPPED: u8 = 130
+
+const USAGE: str = """
+Usage: ./build.sh [mode] [--windows]
+  debug                  debug build (default)
+  release                optimized build
+  run [args]             debug build, then run
+  run-release [args]     optimized build, then run
+  check [package]        type check
+  test [package] [args]  tests
+  assets                 build/assets only
+  bundle                 build/Ghest.app, or build/Ghest-windows-x64.zip
+  install [directory]    bundle, then copy it to /Applications
+  notarize               the app for other Macs, checked by Apple: build/Ghest-macos-arm64.zip
+  setup                  Windows libraries
+  clean [all]            remove the apps, or all of build/ and the compiler cache
+--windows makes the Windows app on macOS: debug, release, bundle, assets, setup.
+"""
+
+pub fn main() -> u8 needs { Host, std.sys.Signals } {
+    let c = Console.open()
+    try { work(mut c, std.os.args())? } catch {
+        Stop { why, output } => { c.stopped(Stop { why, output }); 1 }
+        std.sys.IoError { path, kind } => { c.stopped(Stop { why: "$path: ${kind.message()}" }); 1 }
+    }
+}
+
+/// Runs one mode. Returns the exit code.
+priv fn work(mut c: Console, args: Vec<str>) -> u8 needs { Host, std.sys.Signals } fails { Stop, std.sys.IoError } {
+    let mode = if args.is_empty() { "debug" } else { args[0].clone() }
+    let rest: Vec<str> = if args.is_empty() { [] } else { args.slice(1, args.len()) }
+    if !std.sys.Fs.exists("workspace.blood")? { fail Stop { why: "start this tool in the root of the repository" } }
+    let on_windows = std.os.target() is .Windows
+    match mode {
+        "help" | "-h" | "--help" => { print("$USAGE\n"); return 0 }
+        "clean" if rest.is_empty() => { clean(mut c)?; return 0 }
+        "check" => return blood_here("check", rest, [])?,
+        _ => {}
+    }
+    let v = Version.read()
+    match mode {
+        "run" | "run-release" => {
+            let app = build_app(mut c, v, mode == "run-release", on_windows)?
+            return run_app(mut c, app, rest)?
+        }
+        "test" => {
+            let env = test_env(mut c)?
+            build_assets(mut c, "build/assets", on_windows, v)?
+            return blood_here("test", rest, env)?
+        }
+        _ => {}
+    }
+
+    let windows = on_windows
+    let dir = "/Applications"
+    for a in rest {
+        if a == "--windows" { windows = true }
+        else if mode == "install" && !a.starts_with("-") { dir = a.clone() }
+        else { fail Stop { why: "unknown argument: $a (see: help)" } }
+    }
+    match mode {
+        "debug" | "release" => { let _ = build_app(mut c, v, mode == "release", windows)? }
+        "assets" => {
+            // Tests and a development build read build/assets. A Windows app has them beside it.
+            let assets = if windows && !on_windows { "$WINDOWS_APP/assets" } else { "build/assets" }
+            build_assets(mut c, assets, windows, v)?
+            c.ok(assets)
+        }
+        "bundle" => bundle(mut c, v, windows)?,
+        "install" => {
+            if windows { fail Stop { why: "install is for macOS only" } }
+            bundle(mut c, v, false)?
+            install_mac(mut c, dir)?
+        }
+        "notarize" => {
+            if windows { fail Stop { why: "notarize is for macOS only" } }
+            notarize(mut c, v)?
+        }
+        "setup" => {
+            if !windows { fail Stop { why: "macOS uses the libraries of Homebrew; --windows gets the Windows libraries" } }
+            setup_deps(mut c, windows_tools(mut c)?)?
+            c.ok(DEPS)
+        }
+        _ => fail Stop { why: "unknown mode: $mode (see: help)" },
+    }
+    0
+}
+
+/// Removes the apps. The rest of build/ stays: without it the next build makes the shaders and
+/// prepares the libraries again. The build scripts do `clean all`, which also removes the store
+/// that this tool runs from.
+priv fn clean(mut c: Console) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for path in [APP, "build/ghest", "build/ghest-cli", "build/windows", WINDOWS_ZIP, MAC_ZIP] { std.sys.Fs.remove_tree(path)? }
+    c.ok("removed the apps")
+}
+
+/// The version of macOS that the app needs: the one the libraries of Homebrew are made for.
+priv fn min_macos() -> str needs { std.sys.Process } fails { Stop } {
+    let version = output(command("sw_vers", ["-productVersion"]))?
+    "${version.split(".")[0].trim()}.0"
+}
+
+/// Builds the assets and the programs. Returns the path of the app.
+priv fn build_app(mut c: Console, v: Version, release: bool, windows: bool) -> str
+    needs { Host } fails { Stop, std.sys.IoError }
+{
+    let kind = if release { "release" } else { "debug" }
+    if windows {
+        let w = windows_tools(mut c)?
+        setup_deps(mut c, w)?
+        build_assets(mut c, "$WINDOWS_APP/assets", true, v)?
+        let env = w.env.clone()
+        env.push(("LINK", link_options(compile_resources(w)?)))
+        let app = "$WINDOWS_APP/Ghest.exe"
+        compile(mut c, "app.main", kind, app, ["--target", "x86_64-pc-windows-msvc"], env)?
+        stage_windows(release)?
+        c.ok(app)
+        return app
+    }
+    build_assets(mut c, "build/assets", false, v)?
+    let env = mac_env()?
+    compile(mut c, "app.main", kind, "build/ghest", [], env)?
+    compile(mut c, "cli.main", kind, "build/ghest-cli", [], env)?
+    c.ok("build/ghest")
+    "build/ghest"
+}
+
+/// The deployment target, and room in the header of a program for the longer library paths of
+/// the bundle. A Blood manifest cannot name this linker option, but clang takes it from here.
+/// Blood does not know this variable. It knows LINK, which does nothing on macOS: with it, a
+/// program that was linked without the room does not come from the cache.
+priv fn mac_env() -> Vec<(str, str)> needs { std.sys.Process } fails { Stop } {
+    [
+        ("MACOSX_DEPLOYMENT_TARGET", min_macos()?),
+        ("CCC_OVERRIDE_OPTIONS", "#+-Wl,-headerpad_max_install_names"),
+        ("LINK", "headerpad"),
+    ]
+}
+
+priv fn compile(mut c: Console, entry: str, kind: str, out: str, target: [str], env: Vec<(str, str)>) needs { Host } fails { Stop } {
+    c.step("blood", "$entry ($kind)")
+    let args: Vec<str> = ["build", entry.clone(), "-o", out.clone()]
+    args.append_move(if kind == "release" { ["--release", "--lto", "thin"] } else { ["--dev"] })
+    for t in target { args.push(t.clone()) }
+    if c.color { args.append_move(["--format=tty", "--color", "always"]) }
+    let b = command("blood", move args)
+    b.env = .Some(env_with(env))
+    let warnings = run_all([b])?
+    c.done("")
+    c.warn(unexpected(warnings))
+}
+
+priv fn bundle(mut c: Console, v: Version, windows: bool) needs { Host } fails { Stop, std.sys.IoError } {
+    let _ = build_app(mut c, v, true, windows)?
+    if windows { zip_windows(mut c)? } else { bundle_mac(mut c, v, min_macos()?, signing_identity())? }
+}
+
+/// Runs the app on this terminal until it quits. Returns its exit code.
+priv fn run_app(mut c: Console, app: str, args: Vec<str>) -> u8
+    needs { Host, std.sys.Signals } fails { Stop, std.sys.IoError }
+{
+    let words: Vec<str> = [app.clone()]
+    for a in args { words.push(a.clone()) }
+    c.step("run", std.text.join(words, " "))
+    c.end("(Ctrl+C to quit)")
+    c.start = std.perf.now_ns()
+    match foreground(app, args, [])? {
+        // `blood run` is gone since Ctrl+C, so a line now would come after the next prompt.
+        .None => STOPPED,
+        .Some(.Code(0)) => { c.ok("exited"); 0 }
+        .Some(.Code(code)) => { c.stopped(Stop { why: "exited with code $code" }); code }
+        .Some(.Signal(number)) => { c.stopped(Stop { why: "crashed (signal $number)" }); 128 + number }
+        .Some(.Unknown) => { c.stopped(Stop { why: "ended for an unknown reason" }); 1 }
+    }
+}
+
+/// The environment of tests: they link the same libraries as the app.
+priv fn test_env(mut c: Console) -> Vec<(str, str)> needs { Host } fails { Stop, std.sys.IoError } {
+    if !(std.os.target() is .Windows) { return mac_env()? }
+    let w = windows_tools(mut c)?
+    setup_deps(mut c, w)?
+    w.env.clone()
+}
+
+/// `blood check` or `blood test` on this terminal, for one package or for all.
+priv fn blood_here(verb: str, rest: Vec<str>, env: [(str, str)]) -> u8
+    needs { Host, std.sys.Signals } fails { Stop, std.sys.IoError }
+{
+    let args: Vec<str> = [verb.clone()]
+    for i in 0..rest.len() {
+        let a = rest[i]
+        if i == 0 && !a.starts_with("-") { args.push(package_dir(a)?) } else { args.push(a.clone()) }
+    }
+    match foreground("blood", args, env)? {
+        .Some(.Code(code)) => code,
+        _ => STOPPED,
+    }
+}
+
+/// `film` is src/film, `build` is tools/build. A path stays a path.
+priv fn package_dir(name: str) -> str needs { std.sys.Fs } fails { Stop } {
+    for dir in ["src/$name", "tools/$name", "$name"] { if exists("$dir/package.blood") { return dir.clone() } }
+    fail Stop { why: "no package has the name $name" }
+}

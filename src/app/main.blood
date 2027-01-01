@@ -1,0 +1,289 @@
+/// Ghest: photo library and editor.
+namespace app
+
+priv const USAGE: str = """
+    usage: ghest [options]
+      --root DIR          catalog and cache folder (tests)
+      --open PATH         folder to add or photo to open
+      --module NAME       library | develop
+      --script FILE       synthetic input, runs offscreen (GHEST_LIVE=1: in the window)
+      --screenshot PNG    offscreen screenshot of the last frame
+      --frames N          stop after N frames
+      --size WxH          offscreen window size in points (default 1440x900)
+      --dpi S             offscreen scale (default 2)
+    """
+
+pub struct Options {
+    pub root: str = ""
+    pub open: str = ""
+    pub module: Option<Module> = .None
+    pub script: str = ""
+    pub screenshot: str = ""
+    pub frames: u64 = 0
+    pub size: core.Vec2 = core.Vec2 { x: 1440.0, y: 900.0 }
+    pub dpi: f32 = 2.0
+    /// --script in the real window (GHEST_LIVE=1).
+    pub live: bool = false
+}
+
+/// Runs without a window.
+pub fn Options.is_headless(o: Options) -> bool { (o.script != "" && !o.live) || o.screenshot != "" }
+
+priv struct BadOption { text: str }
+
+priv fn parse_args(args: [str], live: bool) -> Options fails { BadOption } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        // Old Finder launch argument.
+        if arg.starts_with("-psn_") { i += 1; continue }
+        if !arg.starts_with("--") || i + 1 >= args.len() { fail BadOption { text: "bad argument: $arg" } }
+        let v = args[i + 1].clone()
+        i += 2
+        match arg {
+            // An empty value must not open the library of the user.
+            "--root" => { if v == "" { fail BadOption { text: "--root is empty" } }; o.root = v }
+            "--open" => { o.open = v }
+            "--script" => { o.script = v }
+            "--screenshot" => { o.screenshot = v }
+            "--frames" => { o.frames = parse_u64(v) ?? 0 }
+            "--dpi" => { o.dpi = std.num.parse_f32(v) ?? 2.0 }
+            "--module" => {
+                o.module = match v {
+                    "library" => .Some(.Library)
+                    "develop" => .Some(.Develop)
+                    _ => fail BadOption { text: "unknown module: $v" }
+                }
+            }
+            "--size" => {
+                let parts = v.split("x")
+                if parts.len() != 2 { fail BadOption { text: "bad size: $v" } }
+                o.size = core.v2((parse_u64(parts[0]) ?? 1440).to_f32(), (parse_u64(parts[1]) ?? 900).to_f32())
+            }
+            _ => fail BadOption { text: "unknown option: $arg" }
+        }
+    }
+    o.live = live && o.script != "" && o.screenshot == ""
+    o
+}
+
+/// A whole number, None when the text is not one.
+pub fn parse_u64(text: str) -> Option<u64> { try std.num.parse_u64(text) }
+
+/// What the app uses of the system.
+pub bundle Host = {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Net,
+}
+
+pub fn main() -> u8 needs { Host, std.sys.Signals } {
+    let opts = try { parse_args(std.os.args(), env_on("GHEST_LIVE"))? } catch {
+        BadOption { text } => {
+            std.sys.Stdio.eprintln(text)
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    let models = ai.ModelOptions.from_env()
+    let assets = asset_folder()
+    let log = env_on("GHEST_THUMBLOG")
+    let headless = opts.is_headless()
+    provide { std.Unsafe, std.tasks.PoolTasks, core.Assets.Dir(assets), core.Trace.Live, platform.Native, text.Native, ai.Ort, catalog.Native, ThumbLog.Live(log) } {
+        // Only main can provide layers, so both branches list them.
+        if std.os.target() is .Windows {
+            provide { mtl.D3d11Sys, mtl.Gpu.D3d11 } {
+                provide { AppBase, develop.GpuDemosaic(gpu_raw()), ai.Models.Live(models) } {
+                    provide { decode.Hooks.Off, develop.People.Live } { provide { AppClipboard(headless), AppLive, ai.Downloads.Live } { start(opts) } }
+                }
+            }
+        } else {
+            provide { mtl.MetalSys, mtl.Gpu.Metal } {
+                provide { AppBase, develop.GpuDemosaic(gpu_raw()), ai.Models.Live(models) } {
+                    provide { decode.Hooks.Off, develop.People.Live } { provide { AppClipboard(headless), AppLive, ai.Downloads.Live } { start(opts) } }
+                }
+            }
+        }
+    }
+}
+
+/// The variable is set and not empty.
+pub fn env_on(name: str) -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty(name).is_some() }
+
+/// GHEST_GPU_RAW=0: LibRaw makes all raw images, also those of the view.
+priv fn gpu_raw() -> bool needs { std.sys.Env } { std.sys.Env.var("GHEST_GPU_RAW") != .Some("0") }
+
+/// The folder of the shaders, fonts and film data: in the app bundle, beside the exe, or
+/// build/assets of the checkout.
+priv fn asset_folder() -> str needs { std.sys.Process, std.sys.Fs } {
+    let dir = core.parent_path(std.sys.Process.self_path() ?? "")
+    for name in ["../Resources/assets", "assets"] {
+        let path = core.join_path(dir, name)
+        if is_dir(path) { return path }
+    }
+    "build/assets"
+}
+
+/// Everything after the layers are there. Gives the exit code.
+priv fn start(opts: Options) -> u8 needs { AppSys, core.Trace, std.sys.Signals, std.sys.Net } {
+    if !opts.is_headless() && platform.activate_running_instance() { return 0 }
+    let a = try { App.new(opts)? } catch {
+        AppError { text } => {
+            std.sys.Stdio.eprintln(text)
+            if !opts.is_headless() { platform.show_start_error(text) }
+            return 1
+        }
+    }
+    a.run_with_workers()
+    a.release()
+    0
+}
+
+priv bundle WorkerNeeds = { IoSys, JobSys, Io, Jobs, Control, decode.Pool, catalog.Scanner, ai.Downloads, std.sys.Net }
+
+/// Workers with a number below this one have a fixed job, all others decode.
+priv const FIRST_DECODER: u64 = 6 + decode.URGENT_THREADS + IO_THREADS + JOB_THREADS
+
+/// The job of worker i until the app ends.
+priv fn work(i: u64) needs { WorkerNeeds } {
+    match i {
+        0 => catalog.writer_worker()
+        1 => catalog.scan_worker()
+        2 => ai.download_worker()
+        3 => lens.preload()
+        4 => film.load_worker({ => platform.Wake.request_redraw() })
+        5 => control_worker()
+        _ => {
+            if i < 6 + decode.URGENT_THREADS { decode.worker(true) }
+            else if i < 6 + decode.URGENT_THREADS + IO_THREADS { io_worker() }
+            else if i < FIRST_DECODER { job_worker() }
+            else { decode.worker(false) }
+        }
+    }
+}
+
+/// Starts the workers, runs the frame loop and ends the workers.
+priv fn App.run_with_workers(mut a: App) needs { AppSys, std.sys.Net } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let count = FIRST_DECODER + decode.thread_count()
+        // One fork for all jobs: the compiler refuses a second fork in this scope. Job 0, the
+        // catalog writer, is the last task.
+        for i in 1..=count { tasks.push_linear(fork { work(count - i) }) }
+        a.init()
+        a.run()
+        a.finish()
+        let left = count
+        tasks.drain_with { move t =>
+            left -= 1
+            if left == 0 {
+                // The other workers could give files to the writer until they ended.
+                let _ = a.cat.flush()
+                catalog.Writer.stop()
+            }
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+/// The app cannot start.
+pub struct AppError { pub text: str }
+
+/// The window, the GPU state and the catalog. No worker runs yet.
+priv fn App.new(opts: Options) -> App needs { AppSys } fails { AppError } {
+    let headless = opts.is_headless()
+    let size = if headless || opts.live { opts.size } else { core.v2(1440.0, 900.0) }
+    let win = try {
+        if headless { platform.Platform.headless(size.x, size.y)? } else {
+            platform.Platform.open(platform.WindowOptions { width: size.x.to_u64(), height: size.y.to_u64() })?
+        }
+    } catch { platform.PlatformError { what } => fail AppError { text: what } }
+    if opts.live { platform.no_app_nap() }
+    if Texts.problem() != "" { fail AppError { text: Texts.problem() } }
+    let native = if headless { 0 } else { win.metal_layer() }
+    let renderer = try { gpu.Renderer.new(native, gpu.Options {})? } catch { mtl.GpuError { what } => fail AppError { text: what } }
+    let dev = try { develop.Develop.new(gpu_raw())? } catch { mtl.GpuError { what } => fail AppError { text: what } }
+    let cat = try { catalog.Catalog.open(opts.root)? } catch { std.sys.IoError { .. } => fail AppError { text: "catalog: cannot open ${opts.root}" } }
+    App {
+        win: move win, gpu: move renderer, dev: move dev, cat: move cat, colors: ColorTables.new(), build: BuildInfo.load(),
+        aux_queue: mtl.Gpu.new_queue(), headless, live: opts.live, opts: opts.clone(),
+    }
+}
+
+priv const WHEEL: u64 = 512
+
+/// The state of the features. The workers run.
+priv fn App.init(mut a: App) needs { AppSys } {
+    if !a.headless {
+        a.menu_init()
+        if a.opts.root == "" { a.win.remember_window_frame("Ghest") }
+    }
+    a.debug.diff = env_on("GHEST_DIFF")
+    a.folders_update()
+    ai.Models.set_dir(a.cat.ai_models_dir())
+    if a.cat.damaged { a.request_modal(MODAL_DAMAGED) }
+    let _ = a.cat.rescan_if_changed()
+    a.prefs_load()
+    // Edits and presets name their film stock and its data. This waits for the worker that loads them.
+    film.read({ sys => a.cat.set_film_stocks(sys) })
+    a.win.set_ui_scale(a.ui_scale)
+    a.perf_init()
+    a.gprof_init()
+    a.timing_init()
+    a.dev.pan_log = env_on("GHEST_PANLOG")
+    a.dev.pan_off = env_on("GHEST_NOPANCACHE")
+
+    Texts.set_atlas(a.gpu.register_texture(Texts.atlas_texture()))
+    a.gpu.set_clear_color(a.ui.theme.bg)
+    a.ui.wheel_texture = a.gpu.create_texture(WHEEL, WHEEL, .RGBA8Srgb, ui.wheel_image(WHEEL), WHEEL * 4)
+
+    a.sources_init()
+    a.export_init()
+    a.editor_init()
+    a.auto_import_init()
+    a.merge_init()
+    a.faces_init()
+    if a.opts.open != "" { let path = a.opts.open.clone(); a.open_path(path) } else { a.session_restore() }
+    if !a.script_init() { a.run.failed = true }
+    a.control_init()
+}
+
+/// Saves what is open and ends the workers.
+priv fn App.finish(mut a: App) needs { AppSys, core.Trace } {
+    a.perf_window_close()
+    a.gprof_shutdown()
+    if a.headless {
+        a.timing_print()
+        a.run.print_frames()
+    }
+    a.control_shutdown()
+    Control.close()
+    a.edit_flush()
+    a.cat.history_seal(a.edit.photo)
+    a.prefs_finish()
+    if a.dock.dirty { a.dock_save() }
+    a.faces_finish()
+    Jobs.close()
+    Io.close()
+    decode.Pool.close()
+    ai.Downloads.stop()
+    catalog.Scanner.stop()
+    let _ = a.cat.backup_catalog(a.backup_every)
+}
+
+/// Frees the GPU state and closes the catalog and the window. No worker runs any more.
+priv fn App.release(move a: App) needs { AppSys } {
+    a.film_previews_destroy()
+    a.detail_release()
+    a.nodes_destroy()
+    a.scopes_destroy()
+    a.group_cells_clear()
+    a.viewer_destroy()
+    a.thumbs_destroy()
+    a.dev.release()
+    Texts.release()
+    a.aux_queue.release()
+    a.gpu.shutdown()
+    let App { cat, win, .. } = move a
+    cat.close()
+    win.shutdown()
+}

@@ -1,0 +1,463 @@
+/// The lab scanner (f64): its channels, the inversion of a negative, and the shared profile
+/// of colour negatives.
+namespace film
+
+pub fn scanner_channels() -> [Spectrum; 3] {
+    let s: [Spectrum; 3] = [Spectrum {}; 3]
+    for k in 0..81 {
+        let l = wavelength(k)
+        s[0].v[k] = gauss(l, 450.0, 12.0)
+        s[1].v[k] = gauss(l, 540.0, 13.0)
+        s[2].v[k] = gauss(l, 665.0, 13.0)
+    }
+    s
+}
+
+/// Scanner channel weights through the base.
+@derive(Copy)
+pub struct ScanWeights {
+    pub w: [Spectrum; 3] = [Spectrum {}; 3]
+    pub sum: [f64; 3] = [0.0; 3]
+}
+
+pub fn ScanWeights.new(p: Prepared, scanner: [Spectrum; 3]) -> ScanWeights {
+    let sw = ScanWeights {}
+    for k in 0..81 {
+        let base = exp10(-p.dmin.v[k])
+        for j in 0..3 {
+            sw.w[j].v[k] = scanner[j].v[k] * base
+            sw.sum[j] += sw.w[j].v[k]
+        }
+    }
+    // The bands outside the channels do not count.
+    let lo: u64 = 81
+    let hi: u64 = 0
+    for k in 0..81 {
+        for j in 0..3 {
+            if sw.w[j].v[k] > 1.0e-12 * sw.sum[j] {
+                lo = std.num.min(lo, k)
+                hi = k + 1
+            }
+        }
+    }
+    for k in 0..81 { if k < lo || k >= hi { for j in 0..3 { sw.w[j].v[k] = 0.0 } } }
+    sw
+}
+
+/// Scanner densities (B, G, R) of dye amounts c of p.
+pub fn ScanWeights.density(sw: ScanWeights, p: Prepared, c: [f64; 3]) -> [f64; 3] {
+    let num: [f64; 3] = [0.0; 3]
+    let t = transmittance(p.dye, Spectrum {}, c)
+    for k in 0..81 { for j in 0..3 { num[j] += sw.w[j].v[k] * t.v[k] } }
+    let d: [f64; 3] = [0.0; 3]
+    for j in 0..3 { d[j] = -(num[j] / sw.sum[j]).max(1.0e-30).log10() }
+    d
+}
+
+priv fn mean3(d: [f64; 3]) -> f64 { (d[0] + d[1] + d[2]) / 3.0 }
+
+/// The scanner side of calibrate, for a negative: the gray point, the inversion tables, the
+/// cast axis, and the profile (scan path) or the printing gamma (print path).
+priv fn calibrate_scan(sys: System, mut cal: Calibration, neg: Prepared, prt: Option<view Prepared>, setup: SpectralSetup, opts: CalibrationOptions) {
+    let g = neg.log_h_ref + opts.rating
+    let sw = ScanWeights.new(neg, setup.scanner)
+    cal.scan_gray = sw.density(neg, cal.neg_gray)
+    // Unmixing: the scanner channels see some of every dye. Linearized at the gray card.
+    let a = Mat3d {}
+    for i in 0..3 {
+        let c = cal.neg_gray
+        c[i] += 0.05
+        let d = sw.density(neg, c)
+        for j in 0..3 { a.m[j][i] = (d[j] - cal.scan_gray[j]) / 0.05 }
+    }
+    if neg.mono {
+        cal.scan_u = IDENTITY3
+        for j in 0..3 { cal.scan_u.m[j][j] = 1.0 / (a.m[j][0] + a.m[j][1] + a.m[j][2]).max(1.0e-6) }
+    } else {
+        cal.scan_u = a.inverse()
+    }
+    cal.scan_inversion(neg, sw)
+    let h: f64 = 0.3
+    cal.scan_slope = div3(sub3(sw.density(neg, neg.net3(g + h)), sw.density(neg, neg.net3(g - h))), 2.0 * h)
+    // Direction a change of light colour moves a gray on this film: 3200 K -> 8000 K.
+    let warm = sys.tables.light_chroma(neg, 3200.0)
+    let cool = sys.tables.light_chroma(neg, 8000.0)
+    let ax: [f64; 2] = [warm[0] - cool[0], warm[1] - cool[1]]
+    let n = (ax[0] * ax[0] + ax[1] * ax[1]).sqrt()
+    cal.scan_axis = if n > 1.0e-9 { [ax[0] / n, ax[1] / n] } else { [0.42, -0.91] }
+    if prt is .Some(pr) {
+        // Printing gamma of the negative at the gray card: print log H per camera log H, so
+        // an exposure correction becomes printer lights.
+        let hp: f64 = 0.1
+        let lo = print_log_exposure(neg, pr, setup.lamp, neg.net3(g - hp))
+        let hi = print_log_exposure(neg, pr, setup.lamp, neg.net3(g + hp))
+        cal.print_gamma = div3(sub3(lo, hi), 2.0 * hp)
+        return
+    }
+    cal.scan_fixed = !neg.mono
+    cal.scan_m = IDENTITY3
+    if cal.scan_fixed {
+        let profile = scan_profile(neg.stock.scan_film_type())
+        cal.scan_gamma = profile.gamma
+        cal.scan_m = profile.m
+        cal.scan_m = sys.scan_skin_tune(neg, setup, cal, opts.dir)
+    }
+}
+
+/// Layer log exposures of a gray under a light, as (R - G, B - G).
+priv fn SpectralTables.light_chroma(t: SpectralTables, neg: Prepared, kelvin: f64) -> [f64; 2] {
+    let l = t.normalize_light(t.light_kelvin(kelvin))
+    let x: [f64; 3] = [0.0; 3]
+    for i in 0..3 { x[i] = l.dot(neg.sens[i]).max(1.0e-30).log10() }
+    [x[2] - x[1], x[0] - x[1]]
+}
+
+/// Samples of the negative's gray scale for the inversion.
+const SCAN_RAMP: u64 = 1024
+
+/// Scanner inversion. The scanner densities are unmixed into dye estimates (scan_u), then
+/// row 0 maps each dye estimate to the layer's log exposure L on the negative's own gray
+/// scale (gray balanced at every density; a light-colour cast is a constant offset here,
+/// like printer lights). The colour matrix acts on the linear layer exposures. Row 1:
+/// x = g(L) per channel, the mean channel curve normalized to slope 1 at the gray card, so
+/// the scan keeps the film's average toe and shoulder. Row 2: reliability of each channel at
+/// L (its local gamma over its peak gamma; toe and shoulder lose the colour information),
+/// for the scene analysis.
+priv fn Calibration.scan_inversion(mut cal: Calibration, neg: Prepared, sw: ScanWeights) {
+    let l0 = neg.dom[0]
+    let l1 = neg.dom[1]
+    let e = SCAN_RAMP - 1
+    let ls: [f64; 1024] = [0.0; 1024]
+    let ds: [[f64; 3]; 1024] = [[0.0; 3]; 1024]
+    let ms: [f64; 1024] = [0.0; 1024]
+    let peak: [f64; 3] = [0.0; 3]
+    let c: [f64; 3] = [-1.0; 3]
+    let d: [f64; 3] = [0.0; 3]
+    for r in 0..SCAN_RAMP {
+        ls[r] = l0 + r.to_f64() * (l1 - l0) / e.to_f64()
+        // The curve is constant outside its data, a third of the ramp.
+        let next = neg.net3(ls[r])
+        if next != c || r == 0 {
+            c = next
+            d = sw.density(neg, c)
+        }
+        ms[r] = mean3(d)
+        ds[r] = cal.scan_u.apply(d)
+        // Dye estimates rise with exposure; keep them strictly monotone for the inversion.
+        if r > 0 {
+            for j in 0..3 {
+                ds[r][j] = ds[r][j].max(ds[r - 1][j] + 1.0e-7)
+                peak[j] = peak[j].max(ds[r][j] - ds[r - 1][j])
+            }
+        }
+    }
+    let h: f64 = 0.15
+    let m0 = mean3(sw.density(neg, neg.net3(0.0)))
+    let slope = ((mean3(sw.density(neg, neg.net3(h))) - mean3(sw.density(neg, neg.net3(-h)))) / (2.0 * h)).max(0.05)
+
+    let lo: f64 = 1.0e9
+    let hi: f64 = -1.0e9
+    for j in 0..3 {
+        lo = lo.min(ds[0][j])
+        hi = hi.max(ds[e][j])
+    }
+    lo -= 0.1
+    hi += 0.1
+    let steps = (CURVE_N - 1).to_f64()
+    cal.scan_lo = lo
+    cal.scan_step = (hi - lo) / steps
+    cal.scan_llo = l0 - 1.0
+    cal.scan_lstep = (l1 + 1.0 - cal.scan_llo) / steps
+    cal.scan_tab = Vec.filled(3 * 4 * CURVE_N, 0.0)
+    // The last ramp sample under d, per channel.
+    let at: [u64; 3] = [0; 3]
+    for n in 0..CURVE_N {
+        let d = lo + n.to_f64() * cal.scan_step
+        for j in 0..3 {
+            let l = if d <= ds[0][j] {
+                ls[0] + (d - ds[0][j]) * (ls[1] - ls[0]) / (ds[1][j] - ds[0][j]).max(1.0e-6)
+            } else if d >= ds[e][j] {
+                ls[e] + (d - ds[e][j]) * (ls[e] - ls[e - 1]) / (ds[e][j] - ds[e - 1][j]).max(1.0e-6)
+            } else {
+                while ds[at[j] + 1][j] < d { at[j] += 1 }
+                let a = at[j]
+                ls[a] + (ls[a + 1] - ls[a]) * (d - ds[a][j]) / (ds[a + 1][j] - ds[a][j])
+            }
+            // The fog is nearly flat: keep the extrapolation in a sane range.
+            cal.scan_tab[4 * n + j] = l.clamp(l0 - 1.0, l1 + 1.0).to_f32()
+        }
+        // Film tone: g(L), held at the ends of the curve with a gentle slope.
+        let l = cal.scan_llo + n.to_f64() * cal.scan_lstep
+        let x = ((l - l0) / (l1 - l0) * e.to_f64()).clamp(0.0, e.to_f64())
+        let k = std.num.min(x.to_u64(), SCAN_RAMP - 2)
+        let m = ms[k] + (ms[k + 1] - ms[k]) * (x - k.to_f64())
+        let g = (m - m0) / slope
+        if l < l0 { g += 0.05 * (l - l0) }
+        if l > l1 { g += 0.05 * (l - l1) }
+        let kk = std.num.max(k, 1)
+        for j in 0..3 {
+            cal.scan_tab[4 * (CURVE_N + n) + j] = g.to_f32()
+            cal.scan_tab[4 * (2 * CURVE_N + n) + j] = if l < l0 || l > l1 { 0.0 } else { ((ds[kk][j] - ds[kk - 1][j]) / peak[j].max(1.0e-9)).to_f32() }
+        }
+    }
+}
+
+/// Layer log exposures of scanner densities d (CPU copy of the GPU tables).
+pub fn Calibration.scan_log_h(cal: Calibration, d: [f64; 3]) -> [f64; 3] {
+    let c = cal.scan_u.apply(d)
+    let l: [f64; 3] = [0.0; 3]
+    for j in 0..3 {
+        let x = ((c[j] - cal.scan_lo) / cal.scan_step).clamp(0.0, (CURVE_N - 1).to_f64())
+        let k = std.num.min(x.to_u64(), CURVE_N - 2)
+        let a = cal.scan_tab[4 * k + j].to_f64()
+        l[j] = a + (cal.scan_tab[4 * k + 4 + j].to_f64() - a) * (x - k.to_f64())
+    }
+    l
+}
+
+/// The lab scanner of a colour negative. A Frontier or a Noritsu does
+/// not know the stock's curves: it reads densities above the base, sets one gray point per
+/// channel (the film-type setting: here the gray card; the frame analysis refines it) and
+/// inverts every film of a process with the same gamma per channel, then one colour matrix.
+/// So the stock's own contrast, toe, shoulder, crossover and colour rendering stay in the
+/// scan. The constants come from a fit:
+/// the gamma is the mean scanner density slope of the process's negatives over +-1 stop
+/// around the gray card, the matrix one fit over the calibration colours and three skin
+/// colours (weight 3) of all of them developed with their DIR (a real profile is made on
+/// real film, interimage effects included). C-41: fitted on the 12 C-41 stocks; ECN-2: the
+/// four Vision3 stocks. CineStill 800T (a Vision3 emulsion in C-41) takes the ECN-2 profile
+/// (`scan_process`): through the C-41 one its skin went 38 degrees yellow.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ScanFilmType { C41, ECN2 }
+
+@derive(Copy, Eq)
+pub struct ScanProfile {
+    /// Scanner density per log H (B, G, R).
+    pub gamma: [f64; 3]
+    /// Layer log exposures (R, G, B) -> scene log10 Rec.2020 / 0.18, rows sum to 1.
+    pub m: Mat3d
+}
+
+pub fn Stock.scan_film_type(s: Stock) -> ScanFilmType { if s.process == .ECN2 || s.scan_process == .ECN2 { .ECN2 } else { .C41 } }
+
+const SCAN_PROFILE_C41: ScanProfile = ScanProfile {
+    gamma: [0.6368, 0.6021, 0.6483]
+    m: Mat3d { m: [[0.84886, 0.10321, 0.04794], [0.11240, 0.70416, 0.18343], [0.02010, 0.07172, 0.90818]] }
+}
+
+const SCAN_PROFILE_ECN2: ScanProfile = ScanProfile {
+    gamma: [0.5424, 0.5878, 0.5101]
+    m: Mat3d { m: [[0.85841, 0.14646, -0.00488], [0.13592, 0.73224, 0.13183], [0.03609, 0.10017, 0.86374]] }
+}
+
+pub fn scan_profile(t: ScanFilmType) -> ScanProfile { if t == .ECN2 { SCAN_PROFILE_ECN2 } else { SCAN_PROFILE_C41 } }
+
+/// Layer log exposures (gray card 0) of scanner densities d with the profile gamma g.
+pub fn Calibration.scan_fixed_log_h(cal: Calibration, g: [f64; 3], d: [f64; 3]) -> [f64; 3] {
+    let l: [f64; 3] = [0.0; 3]
+    for j in 0..3 { l[j] = (d[j] - cal.scan_gray[j]) / g[j] }
+    l
+}
+
+/// One calibration colour through a negative and the scanner inversion: the layer log
+/// exposures (R, G, B), the scene Rec.2020 value it came from and its weight.
+@derive(Copy, Eq)
+pub struct ScanSample {
+    pub e: [f64; 3]
+    pub t: [f64; 3]
+    pub w: f64
+}
+
+const SCAN_SKIN_W: f64 = 3.0
+
+/// Log H per layer of a fitted colour at a level (rgb sum) on the calibrated negative.
+priv fn Calibration.colour_log_h(cal: Calibration, neg: Prepared, setup: SpectralSetup, col: CalibrationColour, level: f64) -> [f64; 3] {
+    let h = col.fit.exposure(setup.film_light, neg.sens, cal.k)
+    let l: [f64; 3] = [0.0; 3]
+    for i in 0..3 { l[i] = (level * h[i]).max(1.0e-10).log10() + neg.log_h_ref + cal.rating }
+    l
+}
+
+/// The calibration colours and skin through the negative (dev: with the stock's DIR as a
+/// uniform area) and the scanner inversion (gamma: the shared profile's, else the stock's
+/// own gray scale).
+pub fn System.scan_samples(sys: System, neg: Prepared, setup: SpectralSetup, cal: Calibration, gamma: Option<[f64; 3]>, dev: Option<view DevModel>) -> Vec<ScanSample> {
+    let out: Vec<ScanSample> = []
+    let sw = ScanWeights.new(neg, setup.scanner)
+    let n = sys.colours.len()
+    for i in 0..n + 3 {
+        let col = if i < n { sys.colours[i] } else { sys.skin[i - n] }
+        let l = cal.colour_log_h(neg, setup, col, 0.54)
+        let c: [f64; 3] = [neg.net_density(0, l[0]), neg.net_density(1, l[1]), neg.net_density(2, l[2])]
+        if dev is .Some(m) { c = m.dye(l) }
+        let d = sw.density(neg, c)
+        let x = if gamma is .Some(g) {
+            cal.scan_fixed_log_h(g, d)
+        } else {
+            let y = cal.scan_log_h(d)
+            [y[0] - cal.rating, y[1] - cal.rating, y[2] - cal.rating]
+        }
+        // White is the first colour.
+        let t: [f64; 3] = if i == 0 { [0.18, 0.18, 0.18] } else { scale3(col.b, 0.54) }
+        out.push(ScanSample { e: [x[2], x[1], x[0]], t, w: if i < n { 1.0 } else { SCAN_SKIN_W } })
+    }
+    out
+}
+
+/// The scanner's film-type setting (Frontier / Noritsu film channels, which labs tune on
+/// skin): a hue rotation of the shared profile's output around the gray axis that takes
+/// SCAN_SKIN_TUNE of the stock's light and medium skin hue error out (developed with the
+/// stock's DIR as a uniform area); the rest stays as stock character. Without it the C-41
+/// stocks put light skin at -8..+16 degrees on the scan (Superia, C200 and UltraMax yellow).
+pub const SCAN_SKIN_TUNE: f64 = 0.7
+
+pub fn System.scan_skin_tune(sys: System, neg: Prepared, setup: SpectralSetup, cal: Calibration, dir: [[f64; 3]; 3]) -> Mat3d {
+    let dev = DevModel.new(neg, dir)
+    let sw = ScanWeights.new(neg, setup.scanner)
+    // Layer log exposures (R, G, B) through the profile inversion, and the target hue.
+    let e: [[f64; 3]; 2] = [[0.0; 3]; 2]
+    let hue: [f64; 2] = [0.0; 2]
+    for n in 0..2 {
+        // At the skin's own level (light skin is a stop over the gray card).
+        let l = cal.colour_log_h(neg, setup, sys.skin[n], sys.skin[n].level)
+        let x = cal.scan_fixed_log_h(cal.scan_gamma, sw.density(neg, dev.dye(l)))
+        e[n] = [x[2], x[1], x[0]]
+        let t = lab(REC2020_TO_XYZ.apply(scale3(sys.skin[n].b, sys.skin[n].level)), D65_XYZ)
+        hue[n] = t[2].atan2(t[1])
+    }
+    let m0 = cal.scan_m
+    let goal = (1.0 - SCAN_SKIN_TUNE) * hue_error(m0, e, hue)
+    let th: f64 = 0.0
+    for _ in 0..4 { th -= hue_error(gray_axis_rotation(th).mul(m0), e, hue) - goal }
+    gray_axis_rotation(th).mul(m0)
+}
+
+/// Rotation of rgb around the gray axis.
+priv fn gray_axis_rotation(th: f64) -> Mat3d {
+    let u1 = div3([2.0, -1.0, -1.0], (6.0f64).sqrt())
+    let u2 = div3([0.0, 1.0, -1.0], (2.0f64).sqrt())
+    let w = div3([1.0, 1.0, 1.0], (3.0f64).sqrt())
+    let c = th.cos()
+    let s = th.sin()
+    let m = Mat3d {}
+    for r in 0..3 { for q in 0..3 { m.m[r][q] = w[r] * w[q] + c * (u1[r] * u1[q] + u2[r] * u2[q]) + s * (u2[r] * u1[q] - u1[r] * u2[q]) } }
+    m
+}
+
+/// Mean hue error of the skins e through matrix m.
+priv fn hue_error(m: Mat3d, e: [[f64; 3]; 2], hue: [f64; 2]) -> f64 {
+    let sum: f64 = 0.0
+    for n in 0..2 {
+        let l = m.apply(e[n])
+        let a = lab(REC2020_TO_XYZ.apply(scale3([exp10(l[0]), exp10(l[1]), exp10(l[2])], 0.18)), D65_XYZ)
+        let d = a[2].atan2(a[1]) - hue[n]
+        while d > std.f64.PI { d -= std.f64.TAU }
+        while d < -std.f64.PI { d += std.f64.TAU }
+        sum += d / 2.0
+    }
+    sum
+}
+
+/// The matrix of the fit: x[2 r], x[2 r + 1] are the first two of row r, the rows sum to 1.
+priv fn rows_to_one(x: [f64; 6]) -> Mat3d {
+    let m = Mat3d {}
+    for r in 0..3 { m.m[r] = [x[2 * r], x[2 * r + 1], 1.0 - x[2 * r] - x[2 * r + 1]] }
+    m
+}
+
+/// CIELAB errors of the samples through the matrix x.
+priv fn matrix_residuals(x: [f64; 6], samples: [ScanSample], mut out: [f64]) {
+    let m = rows_to_one(x)
+    for n in 0..samples.len() {
+        let s = samples[n]
+        let l = m.apply(s.e)
+        let a = lab(REC2020_TO_XYZ.apply(scale3([exp10(l[0]), exp10(l[1]), exp10(l[2])], 0.18)), D65_XYZ)
+        let b = lab(REC2020_TO_XYZ.apply(s.t), D65_XYZ)
+        let w = s.w.sqrt()
+        out[3 * n] = w * 0.5 * (a[0] - b[0])
+        out[3 * n + 1] = w * (a[1] - b[1])
+        out[3 * n + 2] = w * (a[2] - b[2])
+    }
+}
+
+/// Colour matrix of the scanner, in log exposure (density) space like a lab scanner's
+/// colour correction: from the inverted layer log exposures of the samples to their scene
+/// log10 Rec.2020 values relative to the gray card. Rows sum to 1, so gray stays gray.
+/// Least squares in log space first, then Gauss-Newton on the CIELAB error, since the
+/// film's overlapping sensitivities make any 3x3 a compromise and the log fit alone leaves
+/// yellows 25 degrees off.
+pub fn scan_matrix_fit(samples: [ScanSample]) -> Mat3d {
+    let ete = Mat3d {}
+    let tet = Mat3d {}
+    for s in samples {
+        let y: [f64; 3] = [(s.t[0] / 0.18).max(1.0e-3).log10(), (s.t[1] / 0.18).max(1.0e-3).log10(), (s.t[2] / 0.18).max(1.0e-3).log10()]
+        // Gray-relative form: fit the colour part, the rows then sum to 1.
+        let em = mean3(s.e)
+        let ym = mean3(y)
+        let e: [f64; 3] = [s.e[0] - em, s.e[1] - em, s.e[2] - em]
+        for r in 0..3 {
+            for q in 0..3 {
+                ete.m[r][q] += s.w * e[r] * e[q]
+                tet.m[r][q] += s.w * (y[r] - ym) * e[q]
+            }
+        }
+    }
+    // e has zero mean: the (1, 1, 1) direction is free.
+    for r in 0..3 { for q in 0..3 { ete.m[r][q] += 1.0e-3 } }
+    let m = tet.mul(ete.inverse())
+    let x: [f64; 6] = [0.0; 6]
+    for r in 0..3 {
+        let rest = (1.0 - sum3(m.m[r])) / 3.0
+        x[2 * r] = m.m[r][0] + rest
+        x[2 * r + 1] = m.m[r][1] + rest
+    }
+
+    let nr = 3 * samples.len()
+    let r0: Vec<f64> = Vec.filled(nr, 0.0)
+    let r1: Vec<f64> = Vec.filled(nr, 0.0)
+    let jac: Vec<[f64; 6]> = Vec.filled(nr, [0.0; 6])
+    matrix_residuals(x, samples, mut r0)
+    let c0 = sum_squares(r0)
+    let mu: f64 = 1.0e-3
+    for _ in 0..30 {
+        for q in 0..6 {
+            let xq = x
+            xq[q] += 1.0e-5
+            matrix_residuals(xq, samples, mut r1)
+            for i in 0..nr { jac[i][q] = (r1[i] - r0[i]) / 1.0e-5 }
+        }
+        let a: [[f64; 6]; 6] = [[0.0; 6]; 6]
+        let g: [f64; 6] = [0.0; 6]
+        for i in 0..nr {
+            for p in 0..6 {
+                g[p] += jac[i][p] * r0[i]
+                for q in 0..6 { a[p][q] += jac[i][p] * jac[i][q] }
+            }
+        }
+        let improved = false
+        for _ in 0..6 {
+            // (A + mu diag A) dx = -g
+            let sys: [f64; 42] = [0.0; 42]
+            for p in 0..6 {
+                for q in 0..6 { sys[p * 7 + q] = if p == q { a[p][q] * (1.0 + mu) } else { a[p][q] } }
+                sys[p * 7 + 6] = -g[p]
+            }
+            if !gauss_solve(mut sys, 6) { break }
+            let xn = x
+            for p in 0..6 { xn[p] += sys[p * 7 + 6] }
+            matrix_residuals(xn, samples, mut r1)
+            let c1 = sum_squares(r1)
+            if c1 < c0 {
+                improved = c0 - c1 > 1.0e-6 * c0
+                x = xn
+                c0 = c1
+                std.mem.swap(mut r0, mut r1)
+                mu = (mu * 0.3).max(1.0e-9)
+                break
+            }
+            mu *= 10.0
+        }
+        if !improved { break }
+    }
+    rows_to_one(x)
+}

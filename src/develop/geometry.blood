@@ -1,0 +1,562 @@
+/// Geometry of a render: orientation, crop, straighten, transform, the lens model, and
+/// the maps between the view, the frame and the source.
+namespace develop
+
+/// 2D affine map: p' = m p + t. `Affine {}` is the identity.
+@derive(Copy, Eq, Hash)
+pub struct Affine {
+    /// m[row][column].
+    pub m: [[f32; 2]; 2] = [[1.0, 0.0], [0.0, 1.0]]
+    pub t: core.Vec2 = core.Vec2 {}
+}
+
+/// Only the linear part: m p.
+@inline
+pub fn Affine.apply_vector(a: Affine, p: core.Vec2) -> core.Vec2 {
+    core.v2(std.f32.fma(a.m[0][1], p.y, a.m[0][0] * p.x), std.f32.fma(a.m[1][1], p.y, a.m[1][0] * p.x))
+}
+
+@inline
+pub fn Affine.apply(a: Affine, p: core.Vec2) -> core.Vec2 { a.apply_vector(p).add(a.t) }
+
+/// a after b.
+pub fn Affine.mul(a: Affine, b: Affine) -> Affine {
+    let m: [[f32; 2]; 2] = [[0.0; 2]; 2]
+    for r in 0..2 { for c in 0..2 { m[r][c] = std.f32.fma(a.m[r][1], b.m[1][c], a.m[r][0] * b.m[0][c]) } }
+    Affine { m, t: a.apply_vector(b.t).add(a.t) }
+}
+
+pub fn Affine.inverse(a: Affine) -> Affine {
+    let det = a.m[0][0] * a.m[1][1] - a.m[0][1] * a.m[1][0]
+    let inv = Affine { m: [[a.m[1][1] / det, -a.m[0][1] / det], [-a.m[1][0] / det, a.m[0][0] / det]] }
+    inv.t = inv.apply_vector(a.t).neg()
+    inv
+}
+
+/// Scale by s, then move by t.
+pub fn affine_scale(s: core.Vec2, t: core.Vec2) -> Affine { Affine { m: [[s.x, 0.0], [0.0, s.y]], t } }
+
+/// Rows for the shaders.
+pub fn Affine.rows(a: Affine) -> [[f32; 4]; 2] { [[a.m[0][0], a.m[0][1], a.t.x, 0.0], [a.m[1][0], a.m[1][1], a.t.y, 0.0]] }
+
+pub fn Affine.to_proj(a: Affine) -> Proj { Proj { m: [[a.m[0][0], a.m[0][1], a.t.x], [a.m[1][0], a.m[1][1], a.t.y], [0.0, 0.0, 1.0]] } }
+
+/// Projective map of points: p' = (m (p, 1)).xy / w, m[row][column]. `Proj {}` is the identity.
+@derive(Copy, Eq, Hash)
+pub struct Proj { pub m: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }
+
+@inline
+pub fn Proj.apply(a: Proj, p: core.Vec2) -> core.Vec2 {
+    let m = a.m
+    let x = m[0][0] * p.x + m[0][1] * p.y + m[0][2]
+    let y = m[1][0] * p.x + m[1][1] * p.y + m[1][2]
+    let w = m[2][0] * p.x + m[2][1] * p.y + m[2][2]
+    core.v2(x / w, y / w)
+}
+
+/// a after b.
+pub fn Proj.mul(a: Proj, b: Proj) -> Proj {
+    let o = Proj {}
+    for r in 0..3 {
+        for c in 0..3 { o.m[r][c] = std.f32.fma(a.m[r][2], b.m[2][c], std.f32.fma(a.m[r][1], b.m[1][c], a.m[r][0] * b.m[0][c])) }
+    }
+    o
+}
+
+/// Not finite when a is singular.
+pub fn Proj.inverse(a: Proj) -> Proj {
+    let m = a.m
+    let x = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+    let y = -m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+    let z = m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    let k = 1.0 / (x + y + z)
+    Proj {
+        m: [
+            [(m[1][1] * m[2][2] - m[2][1] * m[1][2]) * k, -(m[0][1] * m[2][2] - m[2][1] * m[0][2]) * k, (m[0][1] * m[1][2] - m[1][1] * m[0][2]) * k],
+            [-(m[1][0] * m[2][2] - m[2][0] * m[1][2]) * k, (m[0][0] * m[2][2] - m[2][0] * m[0][2]) * k, -(m[0][0] * m[1][2] - m[1][0] * m[0][2]) * k],
+            [(m[1][0] * m[2][1] - m[2][0] * m[1][1]) * k, -(m[0][0] * m[2][1] - m[2][0] * m[0][1]) * k, (m[0][0] * m[1][1] - m[1][0] * m[0][1]) * k],
+        ]
+    }
+}
+
+/// Rows for the shaders: row i holds (m[i][0], m[i][1], m[i][2], 0).
+pub fn Proj.rows(a: Proj) -> [[f32; 4]; 3] {
+    let r: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    for i in 0..3 { for j in 0..3 { r[i][j] = a.m[i][j] } }
+    r
+}
+
+/// Affine tangent of a projective map at p (film passes use affine maps).
+pub fn Proj.tangent(a: Proj, p: core.Vec2) -> Affine {
+    let o = a.apply(p)
+    let dx = a.apply(core.v2(p.x + 1.0, p.y)).sub(o)
+    let dy = a.apply(core.v2(p.x, p.y + 1.0)).sub(o)
+    let lin = Affine { m: [[dx.x, dy.x], [dx.y, dy.y]] }
+    lin.t = o.sub(lin.apply_vector(p))
+    lin
+}
+
+/// Radial lens model in oriented px. The sampling radius is r * f(s), with s = r * norm
+/// (norm = 1 / half diagonal) and f = (1 + k1 s^2 + k2 s^4) * profile(s): the sliders, then the
+/// lensfun profile (lens model). ca scales a color channel by (1 + ca s^2): lateral
+/// chromatic aberration of the sliders.
+@derive(Copy, Eq)
+pub struct LensWarp {
+    pub center: core.Vec2 = core.Vec2 {}
+    /// 1 / half diagonal.
+    pub norm: f32 = 0.0
+    pub k: [f32; 2] = [0.0; 2]
+    /// Red, blue.
+    pub ca: [f32; 2] = [0.0; 2]
+    pub prof: lens.Model = lens.Model {}
+}
+
+/// Scale of a full-range chromatic aberration slider at the corners (r = 1).
+pub const CA_SCALE: f32 = 0.005
+
+pub fn LensWarp.is_identity(l: LensWarp) -> bool {
+    l.k[0] == 0.0 && l.k[1] == 0.0 && l.ca[0] == 0.0 && l.ca[1] == 0.0 && !l.prof.dist_on() && !l.prof.tca_on()
+}
+
+/// Folds the lens model into a cache key.
+pub fn LensWarp.mix_into(l: LensWarp, mut h: u64) {
+    core.hash_mix(mut h, l.center)
+    core.hash_mix(mut h, l.norm)
+    for v in l.k { core.hash_mix(mut h, v) }
+    for v in l.ca { core.hash_mix(mut h, v) }
+    for v in l.prof.dist { core.hash_mix(mut h, v) }
+    for row in l.prof.tca { for v in row { core.hash_mix(mut h, v) } }
+    for v in l.prof.vig { core.hash_mix(mut h, v) }
+    core.hash_mix(mut h, l.prof.vig_amount)
+}
+
+/// Profile distortion polynomial at s (Horner, as in the shaders).
+@inline
+pub fn lens_profile(m: lens.Model, s: f32) -> f32 { 1.0 + s * (m.dist[0] + s * (m.dist[1] + s * (m.dist[2] + s * m.dist[3]))) }
+
+/// Shader row of a red or blue TCA: factor - 1, s, s^2.
+pub fn lens_tca_coefs(t: [f32; 3]) -> [f32; 4] { [t[0], t[1], t[2], 0.0] }
+
+/// Pre-lens oriented px -> sampled oriented px. ca: the shift of a colour channel, 0 = none.
+pub fn LensWarp.distort(l: LensWarp, q: core.Vec2, ca: f32) -> core.Vec2 {
+    if ca == 0.0 && l.is_identity() { return q }
+    let d = q.sub(l.center)
+    let s = (d.x * d.x + d.y * d.y).sqrt() * l.norm
+    let s2 = s * s
+    let f = (1.0 + s2 * (l.k[0] + s2 * l.k[1])) * lens_profile(l.prof, s) * (1.0 + ca * s2)
+    l.center.add(d.scale(f))
+}
+
+/// Content px -> pre-lens oriented px, the inverse of distort. Newton steps with a
+/// numeric Jacobian (the fixed point of the distortion itself does not converge at the
+/// corners of a strong correction).
+pub fn LensWarp.undistort(l: LensWarp, c: core.Vec2) -> core.Vec2 {
+    if l.is_identity() { return c }
+    // Start from the distortion evaluated at c (close to the answer).
+    let d0 = c.sub(l.center)
+    let r2 = (d0.x * d0.x + d0.y * d0.y) * l.norm * l.norm
+    let k = 1.0 + r2 * (l.k[0] + r2 * l.k[1])
+    let p = core.v2(l.center.x + d0.x / k, l.center.y + d0.y / k)
+    for _ in 0..12 {
+        let f0 = l.distort(p, 0.0)
+        let e = f0.sub(c)
+        if e.x.abs() < 1.0e-3 && e.y.abs() < 1.0e-3 { break }
+        let dx = l.distort(core.v2(p.x + 1.0, p.y), 0.0).sub(f0)
+        let dy = l.distort(core.v2(p.x, p.y + 1.0), 0.0).sub(f0)
+        let det = dx.x * dy.y - dy.x * dx.y
+        if det.abs() < 1.0e-9 { break }
+        // J = [dx dy] (columns): step = J^-1 e.
+        p = core.v2(p.x - (dy.y * e.x - dy.x * e.y) / det, p.y - (-dx.y * e.x + dx.x * e.y) / det)
+    }
+    p
+}
+
+/// Canvas (frame) px -> source texels: projective map to oriented px, lens model, then scale.
+/// Resample, the analysis proxy and the film pass are all built from this.
+@derive(Copy, Eq)
+pub struct Warp {
+    pub proj: Proj = Proj {}
+    pub lens: LensWarp = LensWarp {}
+    pub src: Affine = Affine {}
+}
+
+pub fn Warp.apply(w: Warp, p: core.Vec2, ca: f32) -> core.Vec2 { w.src.apply(w.lens.distort(w.proj.apply(p), ca)) }
+
+/// Texels of the source per px of frame at p (sqrt of the Jacobian determinant).
+pub fn Warp.footprint(w: Warp, p: core.Vec2) -> f32 {
+    let c = w.apply(p, 0.0)
+    let dx = w.apply(core.v2(p.x + 1.0, p.y), 0.0).sub(c)
+    let dy = w.apply(core.v2(p.x, p.y + 1.0), 0.0).sub(c)
+    (dx.x * dy.y - dx.y * dy.x).abs().sqrt()
+}
+
+priv const FLIP_H_INVERSE: Affine = Affine { m: [[-1.0, 0.0], [0.0, 1.0]], t: core.Vec2 { x: 1.0, y: 0.0 } }
+priv const ROTATE_CW_INVERSE: Affine = Affine { m: [[0.0, 1.0], [-1.0, 0.0]], t: core.Vec2 { x: 0.0, y: 1.0 } }
+
+/// Oriented normalized -> stored normalized for an EXIF orientation (swaps_axes tells
+/// which ones swap the axes).
+pub fn exif_inverse(o: core.Orientation) -> Affine {
+    match o {
+        .Normal => Affine {}
+        .FlipH => FLIP_H_INVERSE
+        .Rotate180 => Affine { m: [[-1.0, 0.0], [0.0, -1.0]], t: core.v2(1.0, 1.0) }
+        .FlipV => Affine { m: [[1.0, 0.0], [0.0, -1.0]], t: core.v2(0.0, 1.0) }
+        .Transpose => Affine { m: [[0.0, 1.0], [1.0, 0.0]] }
+        .Rotate90CW => ROTATE_CW_INVERSE
+        .Transverse => Affine { m: [[0.0, -1.0], [-1.0, 0.0]], t: core.v2(1.0, 1.0) }
+        .Rotate90CCW => Affine { m: [[0.0, -1.0], [1.0, 0.0]], t: core.v2(1.0, 0.0) }
+    }
+}
+
+/// Geometry of one render: maps between the output frame and the source.
+@derive(Copy, Eq)
+pub struct Geometry {
+    /// Oriented image size in full resolution pixels.
+    pub oriented: core.Vec2 = core.Vec2 {}
+    /// Output frame size in oriented pixel units.
+    pub frame: core.Vec2 = core.Vec2 {}
+    /// Oriented px -> source texture texels.
+    pub src_from_oriented: Affine = Affine {}
+    /// Frame px -> oriented px, before the lens model (straighten, transform).
+    pub oriented_from_frame: Proj = Proj {}
+    /// Oriented px -> sampled oriented px (distortion, chromatic aberration).
+    pub lens: LensWarp = LensWarp {}
+    /// Frame px -> straightened normalized (crop rect space).
+    pub straight_from_frame: Affine = Affine {}
+    /// Frame px -> crop space [-1, 1].
+    pub crop_from_frame: Affine = Affine {}
+    /// Film border: size of the image inside the frame (0 = no border).
+    pub image: core.Vec2 = core.Vec2 {}
+    /// Film border: frame px of the image origin.
+    pub border_lo: core.Vec2 = core.Vec2 {}
+}
+
+/// Warp of the whole frame, for the footprint of a region.
+pub fn Geometry.frame_warp(g: Geometry) -> Warp { Warp { proj: g.oriented_from_frame, lens: g.lens, src: g.src_from_oriented } }
+
+/// Oriented normalized -> stored normalized (the decoded texture): undo flip,
+/// quarter turns, then EXIF orientation.
+pub fn stored_from_oriented(o: core.Orientation, p: core.EditParams) -> Affine {
+    let chain = if p.flip_h { FLIP_H_INVERSE } else { Affine {} }
+    for _ in 0..p.rotate_quarters % 4 { chain = ROTATE_CW_INVERSE.mul(chain) }
+    exif_inverse(o).mul(chain)
+}
+
+/// Size of the image after EXIF orientation and quarter turns, full resolution px.
+pub fn Source.oriented_size(s: Source, p: core.EditParams) -> core.Vec2 {
+    let swaps = swaps_axes(s.orientation) != (p.rotate_quarters % 2 == 1)
+    let w = s.full_w.to_f32()
+    let h = s.full_h.to_f32()
+    if swaps { core.v2(h, w) } else { core.v2(w, h) }
+}
+
+/// Radians per degree.
+pub const DEG: f32 = 0.017453292519943295
+
+/// Cosine and sine of an angle in radians, each rounded once from f64: the system's
+/// cosf and sinf give the same bits.
+pub fn cos_sin(angle: f32) -> (f32, f32) {
+    let t = angle.to_f64()
+    (t.cos().to_f32(), t.sin().to_f32())
+}
+
+/// Largest crop with the image aspect that fits the image rotated by angle_deg.
+pub fn inscribed_rect(size: core.Vec2, angle_deg: f32) -> core.Rect {
+    if angle_deg == 0.0 { return core.UNIT_RECT }
+    let (c, s) = cos_sin(angle_deg.abs() * DEG)
+    let w = size.x
+    let h = size.y
+    let k = (w / (w * c + h * s)).min(h / (w * s + h * c))
+    core.rect((1.0 - k) / 2.0, (1.0 - k) / 2.0, k, k)
+}
+
+pub fn effective_crop(p: core.EditParams, oriented: core.Vec2) -> core.Rect {
+    let r = p.crop.rect
+    if r.w <= 0.0 || r.h <= 0.0 || r == core.UNIT_RECT { return inscribed_rect(oriented, p.crop.angle_deg) }
+    r
+}
+
+/// Keystone strength at +-100 (the projective term at the frame edge is +-KEYSTONE).
+pub const TF_KEYSTONE: f32 = 0.5
+/// Lens model strength at +-100 (k1 and k2 of LensWarp).
+pub const LENS_K1: f32 = 0.2
+pub const LENS_K2: f32 = 0.05
+
+/// The lens model of the frame: the sliders and the lensfun profile of the source.
+pub fn lens_params(p: core.EditParams, size: core.Vec2, prof: lens.Model) -> LensWarp {
+    let k = p.lens_distortion / 100.0
+    LensWarp {
+        center: core.v2(size.x / 2.0, size.y / 2.0)
+        norm: 2.0 / (size.x * size.x + size.y * size.y).sqrt()
+        k: [-LENS_K1 * k, -LENS_K2 * k]
+        ca: [p.ca_red_cyan / 100.0 * CA_SCALE, p.ca_blue_yellow / 100.0 * CA_SCALE]
+        prof
+    }
+}
+
+/// Lensfun profile of the source for the edit: the lens picked by hand, else the
+/// lens matched from the photo's EXIF. Empty when the profile is off or no lens matches.
+pub fn Source.profile(s: Source, p: core.EditParams) -> lens.Model needs { lens.Profiles } {
+    if !p.lens_profile_enable || (p.lens_profile_id == 0 && s.lens_auto.is_none()) { return lens.Model {} }
+    lens.read { db => profile_in(db, s, p) }
+}
+
+/// Source.profile for a database.
+pub fn profile_in(db: lens.Database, s: Source, p: core.EditParams) -> lens.Model {
+    if !p.lens_profile_enable { return lens.Model {} }
+    let at = if p.lens_profile_id != 0 { db.find_lens(p.lens_profile_id) } else { s.lens_auto }
+    let .Some(i) = at else { return lens.Model {} }
+    // Without a camera match the lens sets the crop factor it was calibrated for.
+    let shot = s.lens_shot.clone()
+    if shot.mount == "" { shot.crop = db.lenses[i].crop }
+    db.lenses[i].model_for(shot, lens.Options {
+        distortion: p.lens_profile_distortion / 100.0
+        vignette: p.lens_profile_vignette / 100.0
+        chromatic: p.lens_profile_ca
+    })
+}
+
+/// Transform: output px -> straightened oriented px. Sampling runs through
+/// rotate, aspect, keystone (projective, in half-size units), zoom and offset.
+/// scale is the total zoom (Transform Scale times the constrain factor).
+pub fn transform_proj(p: core.EditParams, size: core.Vec2, scale: f32) -> Proj {
+    if p.tf_vertical == 0.0 && p.tf_horizontal == 0.0 && p.tf_rotate == 0.0 && p.tf_aspect == 0.0 && p.tf_offset_x == 0.0 && p.tf_offset_y == 0.0 && scale == 1.0 { return Proj {} }
+    let ctr = core.v2(size.x / 2.0, size.y / 2.0)
+    let (c, sn) = cos_sin(p.tf_rotate * DEG)
+    let kh = p.tf_horizontal / 100.0 * TF_KEYSTONE
+    let kv = p.tf_vertical / 100.0 * TF_KEYSTONE
+    let off = core.v2(p.tf_offset_x / 100.0 * ctr.x * 0.5, p.tf_offset_y / 100.0 * ctr.y * 0.5)
+    let to_center = Proj { m: [[1.0, 0.0, -ctr.x], [0.0, 1.0, -ctr.y], [0.0, 0.0, 1.0]] }
+    let rot = Proj { m: [[c, sn, 0.0], [-sn, c, 0.0], [0.0, 0.0, 1.0]] }
+    let norm = Proj { m: [[1.0 / ctr.x, 0.0, 0.0], [0.0, 1.0 / ctr.y, 0.0], [0.0, 0.0, 1.0]] }
+    let aspect = Proj { m: [[1.0 + p.tf_aspect / 100.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }
+    let key = Proj { m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [kh, kv, 1.0]] }
+    let zoom = Proj { m: [[1.0 / scale, 0.0, 0.0], [0.0, 1.0 / scale, 0.0], [0.0, 0.0, 1.0]] }
+    let denorm = Proj { m: [[ctr.x, 0.0, 0.0], [0.0, ctr.y, 0.0], [0.0, 0.0, 1.0]] }
+    let place = Proj { m: [[1.0, 0.0, ctr.x + off.x], [0.0, 1.0, ctr.y + off.y], [0.0, 0.0, 1.0]] }
+    place.mul(denorm).mul(zoom).mul(key).mul(aspect).mul(norm).mul(rot).mul(to_center)
+}
+
+/// Samples per edge of a crop checked by warp_inside (the lens curves between the corners).
+priv const WARP_EDGE_SAMPLES: u64 = 16
+
+/// True when the rect (straight px) maps inside the source at every sample: corners and
+/// points along each edge, for the lens with no chromatic shift and with each channel's shift.
+pub fn warp_inside(m: Proj, l: LensWarp, r: core.Rect, size: core.Vec2) -> bool {
+    let x1 = r.x + r.w
+    let y1 = r.y + r.h
+    let cas: [f32; 3] = [0.0, l.ca[0], l.ca[1]]
+    for i in 0..=WARP_EDGE_SAMPLES {
+        let t = i.to_f32() / WARP_EDGE_SAMPLES.to_f32()
+        let q: [core.Vec2; 4] = [
+            core.v2(r.x + t * (x1 - r.x), r.y),
+            core.v2(x1, r.y + t * (y1 - r.y)),
+            core.v2(x1 - t * (x1 - r.x), y1),
+            core.v2(r.x, y1 - t * (y1 - r.y)),
+        ]
+        for c in q {
+            for ca in cas {
+                let v = l.distort(m.apply(c), ca)
+                if v.x < 0.0 || v.y < 0.0 || v.x > size.x || v.y > size.y { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Smallest zoom from the Transform Scale up that keeps the crop rect inside the source.
+pub fn constrain_scale(p: core.EditParams, l: LensWarp, size: core.Vec2, straight_rot: Proj, r: core.Rect) -> f32 {
+    let base = p.tf_scale / 100.0
+    if warp_inside(transform_proj(p, size, base).mul(straight_rot), l, r, size) { return base }
+    let lo = base
+    let hi = base * 4.0
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0
+        if warp_inside(transform_proj(p, size, mid).mul(straight_rot), l, r, size) { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+/// Straightened px -> oriented px: turn by -angle about the image center, y down.
+/// Also the cosine and the sine of the angle.
+priv fn straighten(angle_deg: f32, ctr: core.Vec2) -> (Proj, f32, f32) {
+    let (c, sn) = cos_sin(angle_deg * DEG)
+    let rot = Affine { m: [[c, sn], [-sn, c]] }
+    rot.t = ctr.sub(rot.apply_vector(ctr))
+    (rot.to_proj(), c, sn)
+}
+
+/// full: the whole straightened image, without the crop.
+pub fn Source.geometry(s: Source, p: core.EditParams, full: bool) -> Geometry needs { lens.Profiles } { s.geometry_with(p, full, s.profile(p)) }
+
+/// Source.geometry with the lens profile already at hand.
+pub fn Source.geometry_with(s: Source, p: core.EditParams, full: bool, prof: lens.Model) -> Geometry {
+    let o = s.oriented_size(p)
+    let g = Geometry { oriented: o }
+    g.src_from_oriented = affine_scale(core.v2(s.tex_w.to_f32(), s.tex_h.to_f32()), core.Vec2 {}).mul(stored_from_oriented(s.orientation, p).mul(affine_scale(core.v2(1.0 / o.x, 1.0 / o.y), core.Vec2 {})))
+
+    let ctr = core.v2(o.x / 2.0, o.y / 2.0)
+    let (straight_rot, c, sn) = straighten(p.crop.angle_deg, ctr)
+    let crop = effective_crop(p, o)
+    let crop_px = core.rect(crop.x * o.x, crop.y * o.y, crop.w * o.x, crop.h * o.y)
+    // The transform runs after the rotation; constrain raises its zoom until the crop has no empty corners.
+    let scale = p.tf_scale / 100.0
+    g.lens = lens_params(p, o, prof)
+    // A lens correction always constrains: the zoom grows until the warp leaves no empty border.
+    if p.tf_constrain || !g.lens.is_identity() { scale = constrain_scale(p, g.lens, o, straight_rot, crop_px) }
+    let oriented_from_straight = transform_proj(p, o, scale).mul(straight_rot)
+
+    let origin = crop_px.pos()
+    if full {
+        let ac = c.abs()
+        let as_ = sn.abs()
+        g.frame = core.v2(o.x * ac + o.y * as_, o.x * as_ + o.y * ac)
+        origin = core.v2(ctr.x - g.frame.x / 2.0, ctr.y - g.frame.y / 2.0)
+    } else {
+        g.frame = crop_px.size()
+        // A film border (rebate, carrier) widens the frame around the crop.
+        if p.film.enabled && p.film.border != .None {
+            // Whole pixels on each side keep the image on the pixel grid at 1:1.
+            let (lo, _) = film.border_extent(p.film, g.frame.to_array())
+            let m = core.v2((-lo[0]).max(0.0).ceil(), (-lo[1]).max(0.0).ceil())
+            g.image = g.frame
+            g.border_lo = m
+            g.frame = g.frame.add(m.scale(2.0))
+            origin = origin.sub(m)
+        }
+    }
+    let straight_from_frame_px = Affine { t: origin }
+    g.oriented_from_frame = oriented_from_straight.mul(straight_from_frame_px.to_proj())
+    g.straight_from_frame = affine_scale(core.v2(1.0 / o.x, 1.0 / o.y), core.Vec2 {}).mul(straight_from_frame_px)
+    let half = core.v2(crop_px.w / 2.0, crop_px.h / 2.0)
+    let center = crop_px.pos().add(half)
+    g.crop_from_frame = affine_scale(core.v2(1.0 / half.x, 1.0 / half.y), core.v2(-center.x / half.x, -center.y / half.y)).mul(straight_from_frame_px)
+    g
+}
+
+/// Placement of the frame in a view.
+@derive(Copy, Eq, Hash)
+pub struct Layout {
+    /// Output px per oriented px.
+    pub scale: f32 = 0.0
+    /// Frame size in output px.
+    pub size: [i64; 2] = [0; 2]
+    /// Output px of the frame origin (negative when zoomed).
+    pub origin: [i64; 2] = [0; 2]
+    /// Visible frame px range [min, max).
+    pub visible: [[i64; 2]; 2] = [[0; 2]; 2]
+}
+
+pub fn compute_layout(g: Geometry, view: View) -> Layout {
+    let fit = (std.num.max(view.size[0], 1).to_f32() / g.frame.x).min(std.num.max(view.size[1], 1).to_f32() / g.frame.y)
+    let l = Layout { scale: if view.zoom > 0.0 { view.zoom } else { fit } }
+    let frame = g.frame.to_array()
+    for i in 0..2 {
+        let v = view.size[i].to_i64()
+        let n = std.num.max((frame[i] * l.scale).round().to_i64(), 1)
+        l.size[i] = n
+        l.origin[i] = if n <= v { (v - n) / 2 } else { std.num.clamp((v.to_f32() / 2.0 - view.pan[i] * n.to_f32()).round().to_i64(), v - n, 0) }
+        l.visible[0][i] = std.num.max(0, -l.origin[i])
+        l.visible[1][i] = std.num.min(n, v - l.origin[i])
+    }
+    l
+}
+
+/// Frame px (oriented px units) -> view px.
+@inline
+pub fn Layout.to_view(l: Layout, frame: core.Vec2) -> core.Vec2 { core.v2(frame.x * l.scale + l.origin[0].to_f32(), frame.y * l.scale + l.origin[1].to_f32()) }
+
+/// View px -> frame px (oriented px units).
+@inline
+pub fn Layout.to_frame(l: Layout, p: core.Vec2) -> core.Vec2 { core.v2((p.x - l.origin[0].to_f32()) / l.scale, (p.y - l.origin[1].to_f32()) / l.scale) }
+
+/// Where a source is in a view.
+@derive(Copy)
+pub struct Placed { pub g: Geometry, pub l: Layout, pub mask: MaskFrame }
+
+pub fn Source.placed(s: Source, p: core.EditParams, view: View) -> Placed needs { lens.Profiles } { s.placed_with(p, view, s.profile(p)) }
+
+/// Source.placed with the lens profile already at hand.
+pub fn Source.placed_with(s: Source, p: core.EditParams, view: View, prof: lens.Model) -> Placed {
+    let g = s.geometry_with(p, view.show_full_for_crop, prof)
+    Placed { g, l: compute_layout(g, view), mask: s.mask_frame(p) }
+}
+
+/// Frame rect of the image in view pixels.
+pub fn Placed.image_rect(v: Placed) -> core.Rect { core.rect(v.l.origin[0].to_f32(), v.l.origin[1].to_f32(), v.l.size[0].to_f32(), v.l.size[1].to_f32()) }
+
+/// View pixel -> straightened normalized image coordinates (the space of Crop.rect).
+pub fn Placed.view_to_image(v: Placed, at: core.Vec2) -> core.Vec2 { v.g.straight_from_frame.apply(v.l.to_frame(at)) }
+
+pub fn Placed.image_to_view(v: Placed, q: core.Vec2) -> core.Vec2 { v.l.to_view(v.g.straight_from_frame.inverse().apply(q)) }
+
+/// Oriented px (the source of the transform, see upright) -> view px.
+pub fn Placed.oriented_to_view(v: Placed, o: core.Vec2) -> core.Vec2 { v.l.to_view(v.g.oriented_from_frame.inverse().apply(o)) }
+
+pub fn Placed.oriented_from_view(v: Placed, at: core.Vec2) -> core.Vec2 { v.g.oriented_from_frame.apply(v.l.to_frame(at)) }
+
+/// Source texel coordinates -> view px. Texel edges are whole numbers, so
+/// the inverse maps view px to texel coordinates; both follow the crop,
+/// straighten and orientation like the resample does.
+pub fn Placed.texel_to_view(v: Placed) -> Proj {
+    let frame_to_view = affine_scale(core.v2(v.l.scale, v.l.scale), core.v2(v.l.origin[0].to_f32(), v.l.origin[1].to_f32())).to_proj()
+    frame_to_view.mul(v.g.oriented_from_frame.inverse()).mul(v.g.src_from_oriented.to_proj().inverse())
+}
+
+/// The placement of a source in a view, .None when the source is gone. The functions of
+/// Placed map points between the view and the photo.
+pub fn Develop.placed(d: Develop, id: SourceId, p: core.EditParams, view: View) -> Option<Placed> needs { lens.Profiles } { if d.source(id) is .Some(s) { .Some(s.placed(p, view)) } else { .None } }
+
+/// Source texture size in texels.
+pub fn Develop.texel_size(d: Develop, id: SourceId) -> [u64; 2] { if d.source(id) is .Some(s) { [s.tex_w, s.tex_h] } else { [0; 2] } }
+
+/// One texel per decoded pixel: false when the texture is smaller than the
+/// image (MAX_TEXTURE_SIZE).
+pub fn Develop.texels_are_pixels(d: Develop, id: SourceId) -> bool { if d.source(id) is .Some(s) { s.tex_w == s.full_w && s.tex_h == s.full_h } else { false } }
+
+/// Share of nearest-neighbor filtering at a view scale: 0 smooth, 1 nearest,
+/// blended (smoothstep) from view.nearest_zoom[0] to [1]. Display only.
+pub fn nearest_mix(view: View, scale: f32) -> f32 {
+    let a = view.nearest_zoom[0]
+    if a <= 0.0 { return 0.0 }
+    let t = ((scale - a) / (view.nearest_zoom[1] - a).max(1.0e-3)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Size of the oriented image (after EXIF orientation and quarter turns) in pixels.
+pub fn Develop.image_size(d: Develop, id: SourceId, p: core.EditParams) -> core.Vec2 { if d.source(id) is .Some(s) { s.oriented_size(p) } else { core.Vec2 {} } }
+
+/// r scaled by k about its center.
+priv fn shrink(r: core.Rect, k: f32) -> core.Rect {
+    let cx = r.x + r.w / 2.0
+    let cy = r.y + r.h / 2.0
+    let hx = r.w / 2.0 * k
+    let hy = r.h / 2.0 * k
+    core.rect(cx - hx, cy - hy, 2.0 * hx, 2.0 * hy)
+}
+
+/// Crop that fills the frame at the current straighten angle (normalized). With
+/// a transform or lens correction it shrinks about the center until the warp keeps
+/// the crop inside the source.
+pub fn Develop.auto_crop(d: Develop, id: SourceId, p: core.EditParams) -> core.Rect needs { lens.Profiles } {
+    if d.source(id) is .Some(s) { s.auto_crop_with(p, s.profile(p)) } else { core.UNIT_RECT }
+}
+
+/// Develop.auto_crop of a source with the lens profile already at hand.
+pub fn Source.auto_crop_with(s: Source, p: core.EditParams, prof: lens.Model) -> core.Rect {
+    let o = s.oriented_size(p)
+    let r = inscribed_rect(o, p.crop.angle_deg)
+    let (rot, _, _) = straighten(p.crop.angle_deg, core.v2(o.x / 2.0, o.y / 2.0))
+    let m = transform_proj(p, o, p.tf_scale / 100.0).mul(rot)
+    let l = lens_params(p, o, prof)
+    if warp_inside(m, l, scaled(r, o), o) { return r }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0
+        if warp_inside(m, l, scaled(shrink(r, mid), o), o) { lo = mid } else { hi = mid }
+    }
+    shrink(r, lo)
+}
+
+priv fn scaled(r: core.Rect, o: core.Vec2) -> core.Rect { core.rect(r.x * o.x, r.y * o.y, r.w * o.x, r.h * o.y) }

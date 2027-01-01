@@ -1,0 +1,152 @@
+/// Undo histories on disk: support/history/<id>.txt, one file per photo, so undo works after a
+/// restart. A step has only the lines of its edit text (edit_to_json) that differ from the step
+/// before, so most steps take one line. The background writer writes the file with the sidecar.
+///
+///   ghest_history 1
+///   cursor 2
+///   brush {...}            strokes and tiles that any step can use
+///   step Open              a step, then its lines: + sets a key, - removes it
+///   +"ghest_edit": 2
+///   step Exposure
+///   +"exposure": 0.7
+///   snapshot Snapshot 1    a snapshot, in the same form
+namespace catalog
+
+priv const HISTORY_HEAD: str = "ghest_history 1"
+
+pub fn Catalog.history_path(c: Catalog, id: PhotoId) -> str { "${c.dirs.history}/${std.text.fmt_hex_u64(id.raw, 16)}.txt" }
+
+/// The members of an edit text, one line each, without tab and comma.
+priv fn edit_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if !line.starts_with("\t") { continue }
+        out.push((if line.ends_with(",") { line[1..line.len() - 1] } else { line[1..] }).clone())
+    }
+    out
+}
+
+/// The key of a line, with its quotes.
+priv fn line_key(line: view str) -> view str {
+    let end = line.find_from("\"", 1) ?? line.len() - 1
+    line[..end + 1]
+}
+
+/// Adds a state as its difference to the state before, which it replaces.
+priv fn push_state(mut b: str, kind: str, s: EditState, mut before: Vec<str>) {
+    b.push("$kind ${s.name.replace("\n", " ")}\n")
+    let lines = edit_lines(s.text)
+    for old in before { if !lines.any({ l => line_key(l) == line_key(old) }) { b.push("-${line_key(old)}\n") } }
+    for l in lines { if !before.contains(l) { b.push("+$l\n") } }
+    before = move lines
+}
+
+/// Queues the history file when the history changed, or its removal when there is nothing to undo.
+pub fn Catalog.history_save(mut c: Catalog, id: PhotoId) needs { Writer } {
+    let .Some(at) = c.histories.index_of_opt(id) else { return }
+    if !c.histories.values_view()[at].unsaved || c.histories.values_view()[at].in_change { return }
+    let is_raw = c.photo(id) is .Some(p) && p.kind.is_raw()
+    // A step keeps its text: the next save makes only the new ones.
+    let (steps, snapshots) = {
+        let h: view History = c.histories.values_view()[at]
+        ([c.state_text(s, is_raw) for s in h.steps], [c.state_text(s, is_raw) for s in h.snapshots])
+    }
+    c.histories.modify(id) { mut h =>
+        for i in 0..steps.len() { if !steps[i].is_empty() { h.steps[i].text = steps[i].clone() } }
+        for i in 0..snapshots.len() { if !snapshots[i].is_empty() { h.snapshots[i].text = snapshots[i].clone() } }
+        h.unsaved = false
+    }
+    let h: view History = c.histories.values_view()[at]
+    if h.steps.len() < 2 && h.snapshots.is_empty() {
+        Writer.remove(c.history_path(id))
+        return
+    }
+    let b: str = "$HISTORY_HEAD\ncursor ${h.cursor}\n"
+    if c.brushes.contains(id) {
+        brush_encode_tiles(mut c, id)
+        if c.brushes.get_view(id) is .Some(s) && s.next > 0 {
+            b.push("brush ")
+            brush_write(mut b, s, .None)
+            b.push("\n")
+        }
+    }
+    let before: Vec<str> = []
+    let h: view History = c.histories.values_view()[at]
+    for s in h.steps { push_state(mut b, "step", s, mut before) }
+    for s in h.snapshots { push_state(mut b, "snapshot", s, mut before) }
+    Writer.write(c.history_path(id), std.bytes.of_str(b))
+}
+
+/// The edit text of a state that has none yet, else "".
+fn Catalog.state_text(c: Catalog, s: EditState, is_raw: bool) -> str {
+    if s.text.is_empty() { c.edit_to_json(s.params, is_raw, all_groups(), .None) } else { "" }
+}
+
+/// The history file of a photo with the current edit params. An edit that changed without its
+/// history (another version of the app, a restored backup) becomes a new step. .None when there
+/// is no file, or a damaged one.
+fn Catalog.history_load(mut c: Catalog, id: PhotoId, params: core.EditParams) -> Option<History> needs { std.sys.Fs, Writer } {
+    let path = c.history_path(id)
+    let data: Vec<u8> = match Writer.pending(path) {
+        .Data(d) => d
+        .Removed => return .None
+        .None => (try std.sys.Fs.read(path)).ok()?
+    }
+    let is_raw = c.photo(id) is .Some(p) && p.kind.is_raw()
+    let text = (try std.text.from_utf8(data)).ok()?
+    let (h, brush) = c.history_parse(text, is_raw)?
+    if brush is .Some(s) {
+        // The sidecar leaves out the tiles that its edit does not use.
+        let i = c.brush_ensure(id)
+        if s.next >= c.brushes.values_view()[i].next { c.brushes.insert(id, s) }
+    }
+    if h.current() != params { h.push_sealed("Open", params) }
+    h.sealed = true
+    .Some(move h)
+}
+
+fn Catalog.history_parse(mut c: Catalog, text: str, is_raw: bool) -> Option<(History, Option<core.BrushStore>)> {
+    let lines = text.split("\n")
+    if lines.is_empty() || lines[0] != HISTORY_HEAD { return .None }
+    let h = History {}
+    let brush: Option<core.BrushStore> = .None
+    let cursor: u64 = 0
+    // The members of the state that is read now.
+    let members: Vec<str> = []
+    let name: Option<(str, bool)> = .None
+    for i in 1..lines.len() {
+        let line: view str = lines[i]
+        if line.starts_with("+") {
+            let key = line_key(line[1..])
+            match members.find_index({ m => line_key(m) == key }) {
+                .Some(at) => { members[at] = line[1..].clone() }
+                .None => members.push(line[1..].clone())
+            }
+        } else if line.starts_with("-") {
+            members.retain { m => line_key(m) != line[1..] }
+        } else if line.starts_with("cursor ") {
+            cursor = (try std.num.parse_u64(line[7..])).ok()?
+        } else if line.starts_with("brush ") {
+            let s = core.BrushStore {}
+            brush_read(parse_json5(std.bytes.of_str(line[6..]))?, mut s)
+            brush = .Some(move s)
+        } else {
+            // The next state, or the end: the lines before it are complete.
+            if name is .Some((n, snapshot)) {
+                let state = c.read_state(n, members, is_raw)?
+                if snapshot { h.snapshots.push(move state) } else { h.steps.push(move state) }
+            }
+            name = if line.starts_with("step ") { .Some((line[5..].clone(), false)) } else if line.starts_with("snapshot ") { .Some((line[9..].clone(), true)) } else { .None }
+        }
+    }
+    // The last line is empty. A file that ends without it is cut off.
+    if name.is_some() || h.steps.is_empty() { return .None }
+    h.cursor = std.num.min(cursor, h.steps.len() - 1)
+    .Some((move h, move brush))
+}
+
+priv fn Catalog.read_state(mut c: Catalog, name: str, members: Vec<str>, is_raw: bool) -> Option<EditState> {
+    let text = "{\n\t${std.text.join(members, ",\n\t")}\n}\n"
+    let params = c.edit_from_json(std.bytes.of_str(text), is_raw, all_groups())?
+    .Some(EditState { name: name.clone(), params, text: move text })
+}

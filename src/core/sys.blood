@@ -1,0 +1,44 @@
+/// The world outside the program, as the packages of the app see it.
+namespace core
+
+/// The files that ship with the app: compiled shaders, film stocks, the lens
+/// database and the small AI models. Names are relative: "film/stocks/x.json".
+pub shareable service Assets {
+    /// Path of an asset on disk.
+    fn path(name: str) -> str
+    fn read(name: str) -> Vec<u8> fails { std.sys.IoError }
+    /// Names of the files of an asset directory, sorted.
+    fn list(dir: str) -> Vec<str> fails { std.sys.IoError }
+}
+
+/// The assets are the files below root.
+pub layer Assets.Dir(root: str): Assets needs { std.sys.Fs } {
+    fn path(name: str) -> str { join_path(root, name) }
+    fn read(name: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(join_path(root, name))? }
+    fn list(dir: str) -> Vec<str> fails { std.sys.IoError } {
+        let out: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(join_path(root, dir))?]
+        out.sort()
+        out
+    }
+}
+
+/// What most functions that are not pure need: `needs { core.Sys }`.
+pub bundle Sys = {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Random,
+    std.tasks.Tasks, Trace, Assets
+}
+
+/// Sys for worker threads: they may not read the environment.
+pub bundle WorkerSys = {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random,
+    std.tasks.Tasks, Trace, Assets
+}
+
+/// A cache file was read. The files that were not used for the longest time go first, by their
+/// modification time. It changes at most twice a day: with each read, many small writes to the
+/// disk would hold up the reads after them.
+pub fn cache_file_used(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return }
+    if std.sys.Clock.wall().ns - st.modified.ns < 43_200_000_000_000 { return }
+    let _ = try std.sys.Fs.set_times(path, .Now, .Now)
+}

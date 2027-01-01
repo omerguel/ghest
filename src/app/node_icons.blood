@@ -1,0 +1,75 @@
+/// The small vector glyphs of the Nodes panel: the Parallel mixer and the buttons. All are drawn in
+/// a unit square of r.
+namespace app
+
+@derive(Copy, Eq, std.Enum)
+enum NodeTool { Serial, Parallel, Layer, Tidy, Fit }
+
+priv fn np(r: core.Rect, x: f32, y: f32) -> core.Vec2 { core.v2(r.x + x * r.w, r.y + y * r.h) }
+
+priv fn nl(mut u: ui.Ui, r: core.Rect, x0: f32, y0: f32, x1: f32, y1: f32, c: core.Color, w: f32) {
+    u.draw_line(np(r, x0, y0), np(r, x1, y1), w, c)
+}
+
+/// The glyph of a Parallel mixer.
+fn draw_mixer_glyph(mut u: ui.Ui, r: core.Rect, c: core.Color) {
+    let w = (r.w * 0.085).max(1.0)
+    u.draw_polyline([np(r, 0.1, 0.24), np(r, 0.34, 0.24), np(r, 0.62, 0.5), np(r, 0.92, 0.5)], w, c)
+    u.draw_polyline([np(r, 0.1, 0.76), np(r, 0.34, 0.76), np(r, 0.62, 0.5)], w, c)
+}
+
+/// A toolbar button glyph.
+fn draw_node_tool(mut u: ui.Ui, t: NodeTool, r: core.Rect, c: core.Color) {
+    let w = (u.theme.icon_stroke * 1.2).max(1.0)
+    match t {
+        .Serial => {
+            u.draw_rect(core.rect(r.x + r.w * 0.1, r.y + r.h * 0.26, r.w * 0.42, r.h * 0.48), core.CLEAR, radius: 1.5, border: w, border_color: c)
+            nl(mut u, r, 0.76, 0.26, 0.76, 0.74, c, w)
+            nl(mut u, r, 0.56, 0.5, 0.96, 0.5, c, w)
+        }
+        .Parallel => {
+            nl(mut u, r, 0.1, 0.5, 0.42, 0.5, c, w)
+            nl(mut u, r, 0.42, 0.5, 0.64, 0.26, c, w)
+            nl(mut u, r, 0.42, 0.5, 0.64, 0.74, c, w)
+            nl(mut u, r, 0.64, 0.26, 0.9, 0.26, c, w)
+            nl(mut u, r, 0.64, 0.74, 0.9, 0.74, c, w)
+        }
+        .Layer => {
+            u.draw_rect(core.rect(r.x + r.w * 0.12, r.y + r.h * 0.34, r.w * 0.5, r.h * 0.44), core.CLEAR, radius: 1.5, border: w, border_color: c.fade(0.65))
+            u.draw_rect(core.rect(r.x + r.w * 0.38, r.y + r.h * 0.18, r.w * 0.5, r.h * 0.44), core.CLEAR, radius: 1.5, border: w, border_color: c)
+        }
+        .Tidy => {
+            for (x, y) in [(0.12f32, 0.18f32), (0.12, 0.56), (0.4, 0.38), (0.68, 0.18), (0.68, 0.56)] {
+                u.draw_rect(core.rect(r.x + r.w * x, r.y + r.h * y, r.w * 0.2, r.h * 0.26), core.CLEAR, radius: 1.0, border: w, border_color: c)
+            }
+        }
+        .Fit => {
+            nl(mut u, r, 0.14, 0.36, 0.14, 0.16, c, w)
+            nl(mut u, r, 0.14, 0.16, 0.36, 0.16, c, w)
+            nl(mut u, r, 0.86, 0.36, 0.86, 0.16, c, w)
+            nl(mut u, r, 0.86, 0.16, 0.64, 0.16, c, w)
+            nl(mut u, r, 0.14, 0.64, 0.14, 0.84, c, w)
+            nl(mut u, r, 0.14, 0.84, 0.36, 0.84, c, w)
+            nl(mut u, r, 0.86, 0.64, 0.86, 0.84, c, w)
+            nl(mut u, r, 0.86, 0.84, 0.64, 0.84, c, w)
+        }
+    }
+}
+
+/// Name of a blend mode for the menus and labels.
+fn blend_label(b: core.Blend) -> str {
+    match b {
+        .Normal => "Normal"
+        .Add => "Add"
+        .Subtract => "Subtract"
+        .Multiply => "Multiply"
+        .Screen => "Screen"
+        .Overlay => "Overlay"
+        .SoftLight => "Soft Light"
+        .Lighten => "Lighten"
+        .Darken => "Darken"
+        .Difference => "Difference"
+        .Color => "Color"
+        .Luminosity => "Luminosity"
+    }
+}

@@ -1,0 +1,403 @@
+/// People: a job finds the faces of the photos (preview size, turned as shown) and their embeddings.
+/// A new face joins the person with the nearest centroid when they are similar enough, else it
+/// starts a person. The People list of the library shows the photos of one person. The face data
+/// is in the catalog (catalog/faces.blood), a small picture of each face in <cache>/faces.
+namespace app
+
+pub const MODAL_PERSON: str = "person name"
+/// Side of a face picture (RGBA8).
+priv const FACE_CROP_PX: u64 = 64
+/// Cosine similarity to join a person. SFace calls faces with 0.363 the same person.
+priv const FACE_GROUP_SIM: f32 = 0.36
+/// Long edge of the preview that is searched.
+priv const FACE_SCAN_SIZE: u64 = 640
+/// Milliseconds between two photos, so that the search stays in the background.
+priv const FACE_SCAN_NAP: i64 = 10
+/// Seconds between checks for new photos.
+priv const FACE_SCAN_EVERY: f64 = 2.0
+/// Seconds between saves of the face file while it changes.
+priv const FACE_SAVE_EVERY: f64 = 5.0
+/// Seconds between frames that take results of the search.
+priv const FACE_WAKE: f32 = 0.5
+/// People in the "Merge into" list.
+priv const FACE_MENU_MAX: u64 = 20
+
+/// Sum of the embeddings of one person; its direction is the centroid.
+struct PersonStat {
+    sum: [f32; 128] = [0.0; 128]
+    n: u64 = 0
+    /// Photo and index of the face that stands for the person.
+    cover: str = ""
+    cover_index: u64 = 0
+}
+
+@derive(Copy)
+struct FaceTexture {
+    /// Hash of the face it shows.
+    key: u64
+    /// None: the picture is not on disk, or a job reads it.
+    tex: core.TextureId = core.NO_TEXTURE
+}
+
+pub struct FacesState {
+    /// Settings: Face detection.
+    pub on: bool = false
+    priv scan: JobId = NO_JOB
+    /// The data was deleted: drop what the running search still finds.
+    priv discard: bool = false
+    /// The job that reads face pictures.
+    priv pictures: JobId = NO_JOB
+    priv stats: Map<u32, PersonStat> = Map.new()
+    priv stats_ready: bool = false
+    priv textures: Map<u32, FaceTexture> = Map.new()
+    priv next_scan: f64 = 0.0
+    priv saved_at: f64 = 0.0
+    /// Person of the context menu, 0 = none.
+    priv menu: u32 = 0
+    /// Rename dialog.
+    priv name: str = ""
+    priv rename_id: u32 = 0
+}
+
+struct FacesItem { path: str, size: i64, mtime: i64 }
+
+/// A face picture to read.
+struct FacePicture { person: u32, key: u64, path: str }
+
+pub enum FacesJob {
+    /// Finds the faces of the photos. dir: folder of the face pictures.
+    Scan { photos: Vec<FacesItem>, dir: str }
+    Pictures(Vec<FacePicture>)
+}
+
+struct FoundFace {
+    /// x0 y0 x1 y1 in the photo as shown, 0 to 1.
+    box: [f32; 4]
+    emb: [f32; 128]
+}
+
+pub enum FacesFound {
+    /// The faces of one photo.
+    Photo { photo: FacesItem, faces: Vec<FoundFace> }
+    Picture { person: u32, key: u64, pixels: Vec<u8> }
+}
+
+pub fn FacesJob.run(move j: FacesJob, id: JobId) needs { Jobs, JobSys } {
+    match move j {
+        .Scan { photos, dir } => {
+            for p in move photos {
+                if Jobs.canceled(id) { break }
+                let span = core.Trace.begin(.Ai, .Ai, "Faces", p.path, 0)
+                let found = faces_of(p, dir)
+                core.Trace.end(span)
+                if found is .Some(faces) { Jobs.post(id, .Face(.Photo { photo: move p, faces: move faces })) }
+                std.sys.Clock.sleep(std.time.millis(FACE_SCAN_NAP))
+            }
+        }
+        .Pictures(list) => {
+            for p in list {
+                let pixels = (try std.sys.Fs.read(p.path)).unwrap_or([])
+                if pixels.len() == FACE_CROP_PX * FACE_CROP_PX * 4 { Jobs.post(id, .Face(.Picture { person: p.person, key: p.key, pixels: move pixels })) }
+            }
+        }
+    }
+}
+
+/// The faces of a photo; their pictures go to dir. None: the models are not ready, so the photo is
+/// tried again later. A photo that does not decode has no faces.
+priv fn faces_of(p: FacesItem, dir: str) -> Option<Vec<FoundFace>> needs { JobSys } {
+    let r = decode.load_sync(p.path, .Preview, FACE_SCAN_SIZE, false)
+    if r.error.is_some() || r.image.width == 0 || r.image.pixels.is_empty() { return .Some([]) }
+    let img = develop.model_rgb_upright(r.image, r.image.width, r.image.height, r.metadata.orientation)
+    let .Ok(faces) = try ai.detect_faces(img.rgb, img.w, img.h) else { return .None }
+    let out: Vec<FoundFace> = []
+    let (w, h) = (img.w.to_f32(), img.h.to_f32())
+    for f in faces {
+        let .Ok(emb) = try ai.face_embed(img.rgb, img.w, img.h, f.lm) else { continue }
+        if out.is_empty() { let _ = try std.sys.Fs.make_dir_all(dir) }
+        let _ = try std.sys.Fs.write_atomic(face_picture_path(dir, p.path, out.len()), ai.face_thumb(img.rgb, img.w, img.h, f.box, FACE_CROP_PX))
+        out.push(FoundFace { box: [f.box[0] / w, f.box[1] / h, f.box[2] / w, f.box[3] / h], emb })
+    }
+    .Some(move out)
+}
+
+priv fn face_picture_path(dir: str, photo: str, index: u64) -> str { core.join_path(dir, "${std.text.fmt_hex_u64(std.hash.fnv1a(photo), 16)}-$index.rgba") }
+
+priv fn App.faces_dir(a: App) -> str { core.join_path(a.cat.dirs.cache, "faces") }
+
+pub fn App.faces_init(mut a: App) needs { AppSys } { a.cat.faces_load() }
+
+/// The app ends: saves the face data.
+pub fn App.faces_finish(mut a: App) needs { AppSys } { a.faces_save_now() }
+
+pub fn App.faces_running(a: App) -> bool needs { AppSys } { !a.faces.scan.is_none() || !a.faces.pictures.is_none() }
+
+/// The toggle in Settings. The next check starts a search when the models are in place.
+priv fn App.faces_set_on(mut a: App, on: bool) needs { AppSys } {
+    a.faces.on = on
+    a.prefs_dirty = true
+    if !on && !a.faces.scan.is_none() { Jobs.cancel(a.faces.scan) }
+}
+
+/// Deletes the face file, the pictures and the textures. Detection turns off too: a search would
+/// make the data again at once.
+priv fn App.faces_delete_data(mut a: App) needs { AppSys } {
+    a.faces_set_on(false)
+    a.faces.discard = !a.faces.scan.is_none()
+    a.cat.faces_delete_all()
+    for t in a.faces.textures.values_view() { a.gpu.destroy_texture(t.tex) }
+    a.faces.textures.clear()
+    a.faces.stats.clear()
+    a.faces.stats_ready = true
+    let _ = try std.sys.Fs.remove_tree(a.faces_dir())
+    a.filter.person = 0
+    a.query_dirty = true
+    a.ui.toast("Face data deleted")
+}
+
+/// Starts the next search and saves. Called once per frame.
+pub fn App.faces_update(mut a: App) needs { AppSys } {
+    let now = a.ui.time
+    if a.faces.on && a.faces.scan.is_none() && now >= a.faces.next_scan {
+        a.faces.next_scan = now + FACE_SCAN_EVERY
+        if a.faces_models_ready() { a.faces_start() }
+    }
+    if a.cat.faces.dirty && a.faces.scan.is_none() && now - a.faces.saved_at >= FACE_SAVE_EVERY { a.faces_save_now() }
+    if !a.faces.scan.is_none() { a.ui.request_wake(FACE_WAKE) }
+}
+
+priv fn App.faces_save_now(mut a: App) needs { AppSys } {
+    if !a.cat.faces.dirty { return }
+    if !a.cat.faces_save() { a.ui.toast("Face data not saved") }
+    a.faces.saved_at = a.ui.time
+}
+
+/// The two models are in place. A missing one starts its download, one at a time.
+priv fn App.faces_models_ready(mut a: App) -> bool needs { AppSys } {
+    if !ai.Models.available() { return false }
+    let detect = a.ai_ensure_model(.FaceDetect)
+    let embed = a.ai_ensure_model(.FaceEmbed)
+    detect && embed
+}
+
+/// Searches every photo that has no face data for its size and mtime.
+priv fn App.faces_start(mut a: App) needs { AppSys } {
+    let photos: Vec<FacesItem> = []
+    for p in a.cat.photos {
+        if p.missing || !p.master.is_none() || a.cat.faces.photo(p.path, p.size, p.mtime).is_some() { continue }
+        photos.push(FacesItem { path: p.path.clone(), size: p.size, mtime: p.mtime })
+    }
+    if !photos.is_empty() { a.faces.scan = Jobs.start(.Faces(.Scan { photos: move photos, dir: a.faces_dir() })) }
+}
+
+pub fn App.faces_on_found(mut a: App, id: JobId, move r: FacesFound) needs { AppSys } {
+    a.redraw()
+    match move r {
+        .Photo { photo, faces } => if !a.faces.discard { a.faces_add(photo, faces) }
+        .Picture { person, key, pixels } => {
+            // The person can have another face now.
+            if !(a.faces.textures.lookup(person) is .Some(t) && t.key == key && t.tex.is_none()) { return }
+            let tex = a.gpu.create_texture(FACE_CROP_PX, FACE_CROP_PX, .RGBA8SrgbP3, pixels, FACE_CROP_PX * 4)
+            a.faces.textures.insert(person, FaceTexture { key, tex })
+        }
+    }
+}
+
+pub fn App.faces_on_done(mut a: App, id: JobId) needs { AppSys } {
+    if id == a.faces.pictures { a.faces.pictures = NO_JOB }
+    if id != a.faces.scan { return }
+    a.faces.scan = NO_JOB
+    if a.faces.discard {
+        // Pictures that the search wrote after the data was deleted.
+        a.faces.discard = false
+        let _ = try std.sys.Fs.remove_tree(a.faces_dir())
+    } else {
+        a.faces_save_now()
+    }
+}
+
+/// Adds each face of a photo to a person and stores the photo.
+priv fn App.faces_add(mut a: App, photo: FacesItem, faces: [FoundFace]) needs { AppSys } {
+    if !a.faces.stats_ready { a.faces_rebuild_stats() }
+    let entries: Vec<catalog.FaceEntry> = []
+    for i in 0..faces.len() {
+        let f: view FoundFace = faces[i]
+        let person = nearest_person(a.faces.stats, f.emb) ?? a.cat.faces.person_new()
+        add_face(mut a.faces.stats, person, f.emb, photo.path, i)
+        entries.push(catalog.FaceEntry { box: f.box, emb: f.emb, person })
+    }
+    a.cat.faces.set_photo(photo.path, photo.size, photo.mtime, move entries)
+    // The search wrote pictures: read again those that were not on disk.
+    a.faces.textures.retain { _, t => !t.tex.is_none() }
+}
+
+priv fn add_face(mut stats: Map<u32, PersonStat>, person: u32, emb: [f32; 128], photo: str, index: u64) {
+    let st = stats.remove(person) ?? PersonStat {}
+    for k in 0..128u64 { st.sum[k] += emb[k] }
+    st.n += 1
+    if st.cover == "" {
+        st.cover = photo.clone()
+        st.cover_index = index
+    }
+    stats.insert(person, move st)
+}
+
+/// The person whose centroid is nearest to emb, None when no one is similar enough.
+priv fn nearest_person(stats: Map<u32, PersonStat>, emb: [f32; 128]) -> Option<u32> {
+    let best: Option<u32> = .None
+    let best_sim = FACE_GROUP_SIM
+    let ids = stats.keys_view()
+    let list = stats.values_view()
+    for i in 0..ids.len() {
+        let dot: f32 = 0.0
+        let norm: f32 = 0.0
+        for k in 0..128u64 {
+            dot += list[i].sum[k] * emb[k]
+            norm += list[i].sum[k] * list[i].sum[k]
+        }
+        if norm <= 0.0 { continue }
+        let sim = dot / norm.sqrt()
+        if sim >= best_sim {
+            best = .Some(ids[i])
+            best_sim = sim
+        }
+    }
+    best
+}
+
+/// Makes the centroids and the covers again from the face data.
+priv fn App.faces_rebuild_stats(mut a: App) {
+    a.faces.stats.clear()
+    let paths = a.cat.faces.photos.keys_view()
+    let photos = a.cat.faces.photos.values_view()
+    for i in 0..paths.len() {
+        for k in 0..photos[i].faces.len() {
+            let f: view catalog.FaceEntry = photos[i].faces[k]
+            if f.person != 0 && !f.removed { add_face(mut a.faces.stats, f.person, f.emb, paths[i], k) }
+        }
+    }
+    a.faces.stats_ready = true
+    if !a.faces.stats.contains(a.filter.person) { a.filter.person = 0 }
+}
+
+/// The picture of the person, none while it is not read.
+priv fn App.face_texture(mut a: App, person: u32, mut wanted: Vec<FacePicture>) -> core.TextureId needs { AppSys } {
+    let .Some(st) = a.faces.stats.get_view(person) else { return core.NO_TEXTURE }
+    let key = std.hash.fnv1a("${st.cover}#${st.cover_index}")
+    let old = a.faces.textures.lookup(person)
+    if old is .Some(t) && t.key == key { return t.tex }
+    if !a.faces.pictures.is_none() { return core.NO_TEXTURE }
+    wanted.push(FacePicture { person, key, path: face_picture_path(a.faces_dir(), st.cover, st.cover_index) })
+    if old is .Some(t) { a.gpu.destroy_texture(t.tex) }
+    a.faces.textures.insert(person, FaceTexture { key })
+    core.NO_TEXTURE
+}
+
+/// The name of a person, or "Person N". N is the id, so it stays.
+priv fn person_label(p: catalog.Person) -> str { if p.name != "" { p.name.clone() } else { "Person ${p.id}" } }
+
+/// People in the left panel of the library: one row per person with a picture.
+pub fn App.people_section(mut a: App) needs { AppSys } {
+    if !a.faces.stats_ready { a.faces_rebuild_stats() }
+    if a.cat.faces.persons.is_empty() || !a.ui.section_begin("People") { return }
+    let wanted: Vec<FacePicture> = []
+    for i in 0..a.cat.faces.persons.len() {
+        let id = a.cat.faces.persons[i].id
+        let label = person_label(a.cat.faces.persons[i])
+        let n = if a.faces.stats.get_view(id) is .Some(st) { st.n } else { 0 }
+        if n == 0 { continue }
+        a.ui.push_id(i)
+        let (ia, row) = a.list_row("$label##person", n, a.filter.person == id, 30.0)
+        let tex = a.face_texture(id, mut wanted)
+        a.ui.draw_image(core.rect(row.x + 6.0, row.y + (row.h - 20.0) / 2.0, 20.0, 20.0), tex, radius: 3.0, version: tex.id.to_u64())
+        if ia.clicked {
+            a.filter.person = if a.filter.person == id { 0 } else { id }
+            a.show_collection(.Builtin(.All))
+        }
+        let menu = a.ui.right_clicked(row)
+        a.ui.pop_id()
+        // Outside the id of the row: people_menu finds the popup by the id of the list.
+        if menu {
+            a.faces.menu = id
+            a.ui.popup_open("person menu", a.ui.input.mouse_pos)
+        }
+    }
+    a.ui.section_end()
+    if !wanted.is_empty() { a.faces.pictures = Jobs.start(.Faces(.Pictures(move wanted))) }
+}
+
+/// Context menu of a person: rename, merge into another person, remove the face shown.
+pub fn App.people_menu(mut a: App) needs { AppSys } {
+    let id = a.faces.menu
+    let merge_to: u32 = 0
+    if !a.ui.popup_begin("person menu") { return }
+    if a.cat.faces.person_index(id).is_some() {
+        if a.ui.menu_item("Rename…") { a.person_rename_open(id) }
+        let shown: u64 = 0
+        for p in a.cat.faces.persons {
+            if p.id == id || shown >= FACE_MENU_MAX { continue }
+            shown += 1
+            if a.ui.menu_item("Merge into ${person_label(p)}") { merge_to = p.id }
+        }
+        a.ui.menu_separator()
+        if a.ui.menu_item("Remove Face") { a.face_remove_cover(id) }
+    }
+    a.ui.popup_end()
+    if merge_to != 0 { a.people_merge(id, merge_to) }
+}
+
+priv fn App.face_drop_texture(mut a: App, person: u32) needs { AppSys } {
+    if a.faces.textures.remove(person) is .Some(t) { a.gpu.destroy_texture(t.tex) }
+}
+
+priv fn App.face_remove_cover(mut a: App, person: u32) needs { AppSys } {
+    let .Some(st) = a.faces.stats.get_view(person) else { return }
+    a.cat.faces.face_remove(st.cover, st.cover_index)
+    if a.cat.faces.person_index(person).is_none() { a.face_drop_texture(person) }
+    a.faces_rebuild_stats()
+    a.query_dirty = true
+}
+
+priv fn App.people_merge(mut a: App, from: u32, to: u32) needs { AppSys } {
+    if from == to { return }
+    a.face_drop_texture(from)
+    a.cat.faces.person_merge(from, to)
+    if a.filter.person == from { a.filter.person = to }
+    a.faces_rebuild_stats()
+    a.query_dirty = true
+}
+
+priv fn App.person_rename_open(mut a: App, person: u32) {
+    let .Some(i) = a.cat.faces.person_index(person) else { return }
+    a.faces.rename_id = person
+    a.faces.name = a.cat.faces.persons[i].name.clone()
+    a.focus_field = true
+    a.request_modal(MODAL_PERSON)
+}
+
+/// The dialog with the name of a person. An empty name gives "Person N" again.
+pub fn App.faces_rename_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_PERSON, core.v2(300.0, 0.0)) { return }
+    if a.focus_field {
+        a.ui.set_focus("name##person")
+        a.focus_field = false
+    }
+    let res = a.ui.text_field("name##person", mut a.faces.name, "Name")
+    let hit = a.dialog_buttons("Save")
+    if hit == .Cancel || res.cancelled { a.ui.modal_close() }
+    if hit == .Ok || (res.submitted && a.ui.key_pressed(.Enter)) {
+        a.cat.faces.person_rename(a.faces.rename_id, a.faces.name.trim())
+        a.ui.modal_close()
+    }
+    a.ui.modal_end()
+}
+
+/// Rows of the Settings dialog.
+pub fn App.faces_settings_rows(mut a: App) needs { AppSys } {
+    let h = a.ui.theme.button_h
+    a.ui.row(h, [.Fill])
+    let on = a.faces.on
+    if a.ui.toggle("Face detection", mut on) { a.faces_set_on(on) }
+    a.ui.row(h, [.Fill])
+    if a.ui.button("Delete face data") { a.faces_delete_data() }
+}

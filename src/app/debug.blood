@@ -1,0 +1,75 @@
+/// Checks of offscreen runs.
+namespace app
+
+pub struct DebugState {
+    /// GHEST_DIFF is set.
+    pub diff: bool = false
+    priv prev: Vec<str> = []
+    priv order: Vec<catalog.PhotoId> = []
+}
+
+priv fn rect_text(r: core.Rect) -> str { "${r.x},${r.y} ${r.w}x${r.h}" }
+priv fn color_text(c: core.Color) -> str { "(${c.r},${c.g},${c.b},${c.a})" }
+priv fn border_text(w: f32, c: core.Color) -> str { if w > 0.0 { " border $w ${color_text(c)}" } else { "" } }
+
+/// A draw command as text with all its values, so frames compare by value.
+priv fn command_text(dl: core.DrawList, cmd: core.DrawCmd) -> str {
+    match cmd {
+        .Rect(v) => "rect ${rect_text(v.rect)} ${color_text(v.color)} radius ${v.radius}${border_text(v.border_width, v.border_color)}"
+        .Image(v) => "image ${v.texture.id} rev ${v.revision} ${rect_text(v.rect)} uv ${rect_text(v.uv)} ${color_text(v.tint)} radius ${v.radius} under ${v.under}"
+        .Glyphs(v) => {
+            let h = core.HASH_SEED
+            for i in v.first.to_u64()..(v.first + v.count).to_u64() {
+                let g = dl.glyphs[i]
+                for x in [g.rect.x, g.rect.y, g.rect.w, g.rect.h, g.uv.x, g.uv.y, g.uv.w, g.uv.h] { core.hash_mix(mut h, x.to_bits()) }
+            }
+            let at = if v.count > 0 { rect_text(dl.glyphs[v.first.to_u64()].rect) } else { "" }
+            "glyphs ${v.count} at $at hash $h atlas ${v.atlas.id} rev ${v.revision} ${color_text(v.color)}"
+        }
+        .Line(v) => "line ${v.a.x},${v.a.y} to ${v.b.x},${v.b.y} width ${v.width} ${color_text(v.color)}"
+        .Polyline(v) => {
+            let h = core.HASH_SEED
+            for i in v.first.to_u64()..(v.first + v.count).to_u64() {
+                core.hash_mix(mut h, dl.points[i].x.to_bits())
+                core.hash_mix(mut h, dl.points[i].y.to_bits())
+            }
+            "polyline ${v.count} hash $h width ${v.width} fill ${v.fill} ${v.fill_base_y} ${color_text(v.color)}"
+        }
+        .Circle(v) => "circle ${v.center.x},${v.center.y} radius ${v.radius} ${color_text(v.color)}${border_text(v.border_width, v.border_color)}"
+        .Triangle(v) => "triangle ${v.p[0].x},${v.p[0].y} ${v.p[1].x},${v.p[1].y} ${v.p[2].x},${v.p[2].y} ${color_text(v.color)}"
+        .ClipPush(r) => "clip ${rect_text(r)}"
+        .ClipPop => "clip end"
+        .LayerBegin(v) => "layer ${v.id} hash ${v.hash} ${rect_text(v.rect)} opacity ${v.opacity}"
+        .LayerEnd => "layer end"
+    }
+}
+
+/// With GHEST_DIFF: prints the draw commands that differ from the previous frame. It finds
+/// changes in each frame that cost painting.
+pub fn App.debug_diff_frame(mut a: App) needs { std.sys.Stdio } {
+    if !a.debug.diff { return }
+    let cur = [command_text(a.ui.dl, c) for c in a.ui.dl.cmds]
+    let n: u64 = 0
+    if !a.debug.prev.is_empty() {
+        for i in 0..std.num.max(cur.len(), a.debug.prev.len()) {
+            if i < cur.len() && i < a.debug.prev.len() && cur[i] == a.debug.prev[i] { continue }
+            if n < 8 && i < cur.len() { say("frame ${a.frame} cmd $i/${cur.len()}: ${cur[i]}") }
+            n += 1
+        }
+        if n > 8 { say("frame ${a.frame}: $n commands differ") }
+    }
+    a.debug.prev = move cur
+}
+
+/// Prints when the grid order of the same photos changes.
+pub fn App.debug_order_frame(mut a: App) needs { std.sys.Stdio } {
+    if a.debug.order.len() == a.ids.len() && !a.ids.is_empty() {
+        let moved: u64 = 0
+        for i in 0..a.ids.len() { if a.debug.order[i] != a.ids[i] { moved += 1 } }
+        if moved > 0 { say("frame ${a.frame}: grid order changed, $moved of ${a.ids.len()} photos moved") }
+    }
+    a.debug.order = a.ids.clone()
+}
+
+/// One line on the console.
+pub fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }

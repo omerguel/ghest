@@ -1,0 +1,81 @@
+namespace decode
+
+priv struct KnownPrimaries { p: core.Primaries, red: [f64; 3], green: [f64; 3] }
+
+/// Bradford-adapted D50 colorants of the known spaces.
+const KNOWN_PRIMARIES: [KnownPrimaries; 5] = [
+    KnownPrimaries { p: core.Primaries.SRGB, red: [0.4361, 0.2225, 0.0139], green: [0.3851, 0.7169, 0.0971] },
+    KnownPrimaries { p: core.Primaries.DisplayP3, red: [0.5151, 0.2412, -0.0011], green: [0.2919, 0.6922, 0.0419] },
+    KnownPrimaries { p: core.Primaries.AdobeRGB, red: [0.6097, 0.3111, 0.0195], green: [0.2053, 0.6257, 0.0609] },
+    KnownPrimaries { p: core.Primaries.Rec2020, red: [0.6734, 0.2790, -0.0019], green: [0.1656, 0.6753, 0.0300] },
+    KnownPrimaries { p: core.Primaries.ProPhoto, red: [0.7977, 0.2880, 0.0000], green: [0.1352, 0.7119, 0.0000] },
+]
+
+priv fn s15(d: [u8], at: u64) -> f64 { std.bytes.load_i32_be(d, at).to_f64() / 65536.0 }
+
+/// Classifies an ICC profile by its red and green colorant tags (D50 XYZ): the nearest known
+/// space. Malformed profiles are sRGB.
+priv fn icc_primaries(icc: [u8]) -> core.Primaries {
+    if icc.len() < 132 { return .SRGB }
+    let count = std.bytes.load_u32_be(icc, 128).to_u64()
+    let red: [f64; 3] = [0.0; 3]
+    let green: [f64; 3] = [0.0; 3]
+    let found: u64 = 0
+    for i in 0..count {
+        let e = 132 + i * 12
+        if e + 12 > icc.len() { break }
+        let off = std.bytes.load_u32_be(icc, e + 4).to_u64()
+        let size = std.bytes.load_u32_be(icc, e + 8)
+        if size < 20 || off + 20 > icc.len() { continue }
+        if !std.bytes.eq(icc[off..off + 4], b"XYZ ") { continue }
+        let xyz: [f64; 3] = [s15(icc, off + 8), s15(icc, off + 12), s15(icc, off + 16)]
+        let sig = icc[e..e + 4]
+        if std.bytes.eq(sig, b"rXYZ") {
+            red = xyz
+            found += 1
+        } else if std.bytes.eq(sig, b"gXYZ") {
+            green = xyz
+            found += 1
+        }
+    }
+    if found < 2 { return .SRGB }
+    let best = core.Primaries.SRGB
+    let best_d = std.f64.MAX
+    for k in KNOWN_PRIMARIES {
+        let d: f64 = 0.0
+        for i in 0..3 { d += (red[i] - k.red[i]) * (red[i] - k.red[i]) }
+        for i in 0..3 { d += (green[i] - k.green[i]) * (green[i] - k.green[i]) }
+        if d < best_d {
+            best_d = d
+            best = k.p
+        }
+    }
+    best
+}
+
+/// Numbers of H.273, as in the nclx box of HEIF and in the cICP chunk of PNG.
+const PRIMARIES_BT709: i32 = 1
+const PRIMARIES_BT2020: i32 = 9
+const PRIMARIES_P3: i32 = 12
+const CURVE_LINEAR: i32 = 8
+const CURVE_PQ: i32 = 16
+const CURVE_HLG: i32 = 18
+
+/// None: not one of ours.
+priv fn primaries_from_code(p: i32) -> Option<core.Primaries> {
+    match p {
+        PRIMARIES_BT709 => .Some(.SRGB)
+        PRIMARIES_P3 => .Some(.DisplayP3)
+        PRIMARIES_BT2020 => .Some(.Rec2020)
+        _ => .None
+    }
+}
+
+priv fn transfer_from_code(t: i32) -> core.Transfer {
+    match t {
+        CURVE_LINEAR => .Linear
+        CURVE_PQ => .PQ
+        CURVE_HLG => .HLG
+        _ => .SRGB
+    }
+}

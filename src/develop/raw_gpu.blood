@@ -1,0 +1,262 @@
+/// GPU raw path (macOS): LibRaw unpacks and prepares the scaled Bayer frame; the GPU does AHD demosaic, highlight blend
+/// and camera -> linear Rec.2020 directly into the source texture (no CPU RGBA intermediate).
+namespace develop
+
+/// The kernels of shaders/raw, the index of Develop.raw_pso.
+@derive(Copy, Eq, std.Enum)
+pub enum RawKernel {
+    /// To the source texture, linear Rec.2020.
+    @std.Name(text: "raw_ahd") Texture
+    /// To a RGBA16 linear ProPhoto buffer.
+    @std.Name(text: "raw_ahd_rgb") Buffer
+}
+
+/// Threads of a tile and the pixels that it makes, on each side (TILE and TILE_OUT of the shader).
+priv const RAW_TILE: u64 = 32
+priv const RAW_TILE_OUT: u64 = 28
+/// Rows of a command buffer.
+priv const RAW_BAND_ROWS: u64 = 18 * RAW_TILE_OUT
+
+/// Raw_Uniforms
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct RawUniforms {
+    width: i32
+    height: i32
+    out_y0: i32
+    clip: i32
+    filters: u32
+    pad: [u32; 3] = [0; 3]
+    xyz_cam: [[f32; 4]; 3]
+    out_cam: [[f32; 4]; 3]
+    to_2020: [[f32; 4]; 3]
+}
+
+priv const RAW_XYZ_RGB: [[f64; 3]; 3] = [
+    [0.4124564, 0.3575761, 0.1804375],
+    [0.2126729, 0.7151522, 0.0721750],
+    [0.0193339, 0.1191920, 0.9503041],
+]
+priv const RAW_D65: [f64; 3] = [0.95047, 1.0, 1.08883]
+priv const RAW_PROPHOTO_RGB: [[f64; 3]; 3] = [
+    [0.529317, 0.330092, 0.140588],
+    [0.098368, 0.873465, 0.028169],
+    [0.016879, 0.117663, 0.865457],
+]
+
+/// m * rgb_cam, each row divided by its white, summed in f32 as LibRaw does.
+priv fn raw_camera_rows(m: [[f64; 3]; 3], white: [f64; 3], rgb_cam: [[f32; 3]; 3]) -> [[f32; 4]; 3] {
+    let out: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    for i in 0..3 {
+        for j in 0..3 {
+            let acc: f32 = 0.0
+            for k in 0..3 { acc += (m[i][k] * rgb_cam[k][j].to_f64() / white[i]).to_f32() }
+            out[i][j] = acc
+        }
+    }
+    out
+}
+
+/// The pipelines of Develop.raw_pso (library "raw"). All none() on Windows.
+pub fn load_raw_kernels() -> [mtl.Pipeline; 2] needs { mtl.Gpu } fails { mtl.GpuError } {
+    let pso: [mtl.Pipeline; 2] = [mtl.Pipeline.none(); 2]
+    if std.os.target() is .Windows { return pso }
+    let lib = mtl.Gpu.new_library("raw")?
+    for k in RawKernel.values() { pso[k.index()] = mtl.Gpu.new_pipeline(lib, k.name())? }
+    lib.release()
+    pso
+}
+
+/// The GPU demosaics raw frames (macOS only).
+pub fn Develop.raw_gpu_available(d: Develop) -> bool { !d.raw_pso[RawKernel.Texture.index()].is_none() }
+
+/// The Bayer frame for the GPU: in place when it is page-aligned, else a copy.
+priv fn raw_staging(bayer: [u16]) -> mtl.Buffer needs { mtl.Gpu } {
+    let b = mtl.buffer_over_u16(bayer)
+    if !b.is_none() { return b }
+    let c = mtl.Gpu.new_buffer(bayer.len() * 2, .Shared)
+    c.write_u16(0, bayer)
+    c
+}
+
+/// Threads for n pixels in whole tiles.
+priv fn raw_tile_threads(n: u64) -> u64 { (n + RAW_TILE_OUT - 1) / RAW_TILE_OUT * RAW_TILE }
+
+/// AHD demosaic of the output rows out_y0 .. out_y0 + RAW_BAND_ROWS into tex (linear Rec.2020)
+/// or, when tex is none(), into out (RGBA16 linear ProPhoto).
+priv fn raw_encode_band(pso: [mtl.Pipeline; 2], cmd: mtl.CommandBuffer, raw: decode.RawGpu, bayer: mtl.Buffer, out_y0: u64, tex: mtl.Texture, out: mtl.Buffer) needs { mtl.Gpu } {
+    let clip = (65535.0 * raw.pre_mul[0]).min(65535.0 * raw.pre_mul[1]).min(65535.0 * raw.pre_mul[2]).to_i32()
+    let u = RawUniforms {
+        width: raw.width.to_i32(), height: raw.height.to_i32(), out_y0: out_y0.to_i32(), clip, filters: raw.filters
+        // The xyz_cam table of LibRaw::cielab, and the ProPhoto matrix of its convert_to_rgb (prophoto_rgb * rgb_cam).
+        xyz_cam: raw_camera_rows(RAW_XYZ_RGB, RAW_D65, raw.rgb_cam), out_cam: raw_camera_rows(RAW_PROPHOTO_RGB, [1.0; 3], raw.rgb_cam)
+        to_2020: to_rec2020(.ProPhoto).rows()
+    }
+    let enc = cmd.compute()
+    enc.pipeline(pso[(if tex.is_none() { RawKernel.Buffer } else { RawKernel.Texture }).index()])
+    enc.buffer(bayer, 0)
+    enc.value(u, 1)
+    if tex.is_none() { enc.buffer(out, 2) } else { enc.texture(tex, 0) }
+    let rows = std.num.min(RAW_BAND_ROWS, raw.height - out_y0)
+    enc.threads([raw_tile_threads(raw.width), raw_tile_threads(rows), 1], [RAW_TILE, RAW_TILE, 1])
+    enc.end()
+}
+
+/// Like set_source for a scaled Bayer frame. scale_ev: PixelBuffer.scale_ev of the decode. The
+/// caller keeps raw.bayer alive until cmd has completed. SourceId {}: it did not work.
+pub fn Develop.set_raw_source(mut d: Develop, cmd: mtl.CommandBuffer, raw: decode.RawGpu, scale_ev: f32, meta: core.PhotoMetadata, queue: mtl.Queue) -> SourceId needs { Host } {
+    d.collect_staging()
+    let w = raw.width
+    let h = raw.height
+    if w == 0 || h == 0 || raw.bayer.len() < w * h || w > MAX_TEXTURE_SIZE || h > MAX_TEXTURE_SIZE || !d.raw_gpu_available() { return SourceId {} }
+    let tex = d.raw_texture(w, h)
+    if tex.is_none() { return SourceId {} }
+    let staging = raw_staging(raw.bayer)
+    if staging.is_none() {
+        tex.release_large()
+        return SourceId {}
+    }
+    // Each band in its own command buffer, so frames on other queues run in
+    // between (a 61 MP file takes some tens of milliseconds).
+    let y: u64 = 0
+    while y < h {
+        let last = y + RAW_BAND_ROWS >= h
+        let c = if last { cmd } else { queue.commands() }
+        raw_encode_band(d.raw_pso, c, raw, staging, y, tex, mtl.Buffer.none())
+        if !last {
+            c.commit()
+            c.release()
+        }
+        y += RAW_BAND_ROWS
+    }
+    let blit = cmd.blit()
+    blit.mipmaps(tex)
+    blit.end()
+    cmd.retain()
+    let id = d.new_id()
+    let s = source_of(id, w, h, meta)
+    s.is_raw = true
+    s.peak = 1.0
+    s.camera = meta.camera_model.clone()
+    s.baseline_ev = meta.baseline_exposure + scale_ev
+    s.camera_wb = true
+    s.tex_w = w
+    s.tex_h = h
+    s.tex = tex
+    s.staging = staging
+    s.staging_cmd = cmd
+    d.sources.insert(id, move s)
+    id
+}
+
+/// The queue and the pipelines of GpuDemosaic, made at the first use.
+@derive(Copy)
+priv struct RawEngine { queue: mtl.Queue, pso: [mtl.Pipeline; 2] }
+
+@derive(Copy)
+priv struct RawEngineSlot { tried: bool = false, engine: Option<RawEngine> = Option.None }
+
+priv fn raw_engine_new() -> RawEngine needs { mtl.Gpu } fails { mtl.GpuError } {
+    let pso = load_raw_kernels()?
+    RawEngine { queue: mtl.Gpu.new_queue(), pso }
+}
+
+priv fn RawEngineSlot.get(mut s: RawEngineSlot) -> Option<RawEngine> needs { mtl.Gpu } {
+    if !s.tried {
+        s.tried = true
+        if !(std.os.target() is .Windows) && mtl.Gpu.problem() == "" { s.engine = (try raw_engine_new()).ok() }
+    }
+    s.engine
+}
+
+priv fn raw_engine_drop(move m: std.sync.Mutex<RawEngineSlot>) needs { mtl.Gpu } {
+    if std.sync.Mutex.into_inner(move m).engine is .Some(e) {
+        for p in e.pso { p.release() }
+        e.queue.release()
+    }
+}
+
+/// AHD demosaic for the decode workers: RGBA16 linear ProPhoto as LibRaw gives it. When it is
+/// not on, LibRaw does the work.
+pub layer GpuDemosaic(on: bool): decode.Demosaic needs { mtl.Gpu } {
+    let slot: std.sync.Mutex<RawEngineSlot> = std.sync.Mutex.new(RawEngineSlot {})
+    defer raw_engine_drop(move slot)
+    // One demosaic at a time: the images are large.
+    let turn: std.sync.Semaphore = std.sync.Semaphore.new(1)
+    fn available() -> bool { on && slot.with { mut s => s.get().is_some() } }
+    fn run(raw: decode.RawGpu, mut out: [u16]) -> bool {
+        let engine = slot.with { mut s => s.get() }
+        let .Some(e) = engine else { return false }
+        turn.acquire(1)
+        let ok = e.demosaic(raw, mut out)
+        turn.release(1)
+        ok
+    }
+}
+
+/// Blocks until the GPU is done.
+priv fn RawEngine.demosaic(e: RawEngine, raw: decode.RawGpu, mut out: [u16]) -> bool needs { mtl.Gpu } {
+    let w = raw.width
+    let h = raw.height
+    let n = w * h * 4
+    if n == 0 || raw.bayer.len() < w * h || out.len() < n { return false }
+    let pool = mtl.Gpu.pool_push()
+    defer mtl.Gpu.pool_pop(pool)
+    let bayer = raw_staging(raw.bayer)
+    // The GPU writes into out itself when out starts on a page and fills its last one.
+    let direct = mtl.buffer_over_u16(out)
+    let dst = if direct.is_none() { mtl.Gpu.new_buffer(n * 2, .Shared) } else { direct }
+    let ok = !bayer.is_none() && !dst.is_none()
+    if ok {
+        let y: u64 = 0
+        while y < h {
+            let cmd = e.queue.commands()
+            raw_encode_band(e.pso, cmd, raw, bayer, y, mtl.Texture.none(), dst)
+            cmd.commit()
+            y += RAW_BAND_ROWS
+            if y >= h {
+                cmd.wait()
+                ok = cmd.status() is .Done
+            }
+            cmd.release()
+        }
+        // Also in place, where it copies out onto itself: the compiler must see that out changed.
+        if ok { mtl.Gpu.buffer_read_u16(dst, 0, mut out[..n]) }
+    }
+    bayer.release()
+    dst.release_large()
+    ok
+}
+
+/// Copies the analysis of another source of the same photo (typically Preview) onto dst. Raw
+/// sample stats scale by the pixel-area ratio; the person matte is copied on cmd.
+pub fn Develop.copy_source_analysis(mut d: Develop, dst: SourceId, src: SourceId, cmd: mtl.CommandBuffer) needs { mtl.Gpu } {
+    if std.os.target() is .Windows { return }
+    let .Some(to) = d.sources.index_of_opt(dst) else { return }
+    let .Some(at) = d.sources.index_of_opt(src) else { return }
+    let vs = d.sources.values_view_mut()
+    vs[to].scene_pts = vs[at].scene_pts
+    vs[to].has_pts = vs[at].has_pts
+    vs[to].meter_ev = vs[at].meter_ev
+    vs[to].has_meter = vs[at].has_meter
+    let k = vs[at].unit * vs[at].unit
+    vs[to].noise = [vs[at].noise[0] * k, vs[at].noise[1] * k]
+    vs[to].film_input = vs[at].film_input
+    if vs[to].brush.photo.is_empty() {
+        let photo = vs[at].brush.photo.clone()
+        vs[to].brush.photo = move photo
+    }
+    let matte = vs[at].skin_mask
+    if !matte.is_none() {
+        let (w, h) = (matte.width(), matte.height())
+        let t = mtl.Gpu.new_texture(mtl.TextureDesc { format: .R8Unorm, width: w, height: h, storage: .Shared })
+        if !t.is_none() && !cmd.is_none() {
+            let blit = cmd.blit()
+            blit.copy_region(matte, mtl.Region { w, h }, t, 0, 0)
+            blit.end()
+        }
+        vs[to].skin_mask.release()
+        vs[to].skin_mask = t
+    }
+    d.target.invalidate(mut vs[to], false)
+}

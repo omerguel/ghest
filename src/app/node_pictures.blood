@@ -1,0 +1,140 @@
+/// The pictures on the cards of the Nodes panel: the photo with the same edit and the graph
+/// output at the node. One picture per frame, only for cards in view. While a slider moves, only the
+/// picture of the active node changes, a few times per second. The pictures go when the panel
+/// closes.
+namespace app
+
+/// Device pixels that a picture covers.
+const NODE_PICTURE_BOX: [u64; 2] = [360, 240]
+/// Seconds between two pictures while a slider moves.
+const NODE_PICTURE_LIVE: f64 = 0.07
+
+@derive(Copy)
+struct NodePicture {
+    /// Key of the edit that the card wants, and of the one that it shows.
+    want: u64 = 0
+    key: u64 = 0
+    tex: mtl.Texture = mtl.Texture.none()
+    image: Option<PreviewImage> = .None
+}
+
+struct NodePictures {
+    /// Frame of the last draw of the panel.
+    pub asked: Option<u64> = .None
+    priv cards: [NodePicture; 12] = [NodePicture {}; 12]
+    /// Cards in the view of the last draw.
+    pub wanted: [bool; 12] = [false; 12]
+    priv renderer: develop.ThumbRenderer = develop.ThumbRenderer {}
+    /// The photo of the cards, and the key of the edit that they want.
+    priv photo: catalog.PhotoId = catalog.NO_PHOTO
+    priv key: u64 = 0
+    /// Time of the last render.
+    priv rendered: f64 = 0.0
+}
+
+/// The picture of node k. A new node shows the one of the node that it reads until it has its own.
+fn Nodes.node_picture(n: Nodes, k: u64) -> Option<PreviewImage> {
+    let at = k
+    for _ in 0..core.MAX_NODES {
+        if n.pictures.cards[at].image is .Some(im) { return .Some(im) }
+        let .Node(from) = n.shown.nodes[at].inputs[0] else { return .None }
+        at = from
+    }
+    .None
+}
+
+/// A new key for the pictures: the photo, the source and the whole edit.
+fn App.nodes_key(a: App, base: core.EditParams) -> u64 needs { AppSys } {
+    let key = core.HASH_SEED
+    core.hash_mix(mut key, a.viewer.photo)
+    core.hash_mix(mut key, a.viewer.src_raw)
+    core.hash_mix(mut key, a.dev.cube_generation())
+    // Not the places of the cards or the active node.
+    develop.mix_edit(mut key, base)
+    key
+}
+
+/// Once per frame before the interface.
+pub fn App.nodes_update(mut a: App) needs { AppSys } {
+    let .Some(asked) = a.nodes.pictures.asked else { return }
+    // The panel closed: the pictures go.
+    if asked + 1 < a.frame {
+        a.nodes_destroy()
+        return
+    }
+    // No new picture while a card or a wire moves: the old ones stay.
+    if a.nodes.drag.kind != .None { return }
+    let live = !a.ui.input.mouse_down.is_empty()
+    if live && a.ui.time - a.nodes.pictures.rendered < NODE_PICTURE_LIVE { return }
+    if a.cmd.is_none() || a.viewer.src.is_none() { return }
+    if a.edit.photo.is_none() || a.viewer.photo != a.edit.photo { return }
+    let base = a.source_params(a.edit.params).whole()
+    let photo = a.viewer.photo
+    if a.nodes.pictures.photo != photo {
+        a.node_cards_drop()
+        a.nodes.pictures.photo = photo
+    }
+    let key = a.nodes_key(base)
+    a.nodes.pictures.key = key
+    let list = base.graph.list()
+    for k in list {
+        if !a.nodes.pictures.wanted[k] { continue }
+        let want = key
+        core.hash_mix(mut want, k)
+        a.nodes.pictures.cards[k].want = want
+    }
+    if !a.node_tables_ready(base) {
+        a.wake_in(0.05)
+        return
+    }
+    for k in list {
+        if !a.nodes.pictures.wanted[k] || live && k != a.edit.params.node { continue }
+        let e = a.nodes.pictures.cards[k]
+        if e.key == e.want || e.want == 0 { continue }
+        a.nodes.pictures.rendered = a.ui.time
+        a.node_picture_render(k, base)
+        return
+    }
+}
+
+/// The film engine and the tables of the LUTs load on a worker first: a load in the render stops
+/// the frame.
+fn App.node_tables_ready(mut a: App, base: core.EditParams) -> bool needs { AppSys } {
+    if base.film.enabled && !film.Films.is_ready() { return false }
+    for k in base.graph.list() {
+        let id = base.node_grade(k).lut.id
+        if id == 0 { continue }
+        if !a.lut_table_ready(id) { return false }
+    }
+    true
+}
+
+fn App.node_picture_render(mut a: App, k: u64, base: core.EditParams) needs { AppSys } {
+    let q = base
+    q.graph.out = .Node(k)
+    let e = a.nodes.pictures.cards[k]
+    if a.dev.render_thumb(mut a.cmd, mut a.nodes.pictures.renderer, a.viewer.src, q, a.cat.brush(a.viewer.photo), NODE_PICTURE_BOX, mut e.tex) {
+        if e.image is .Some(im) { a.gpu.unregister_texture(im.id) }
+        e.image = .Some(a.preview_image(e.tex))
+        e.key = e.want
+        a.nodes.pictures.cards[k] = e
+        a.redraw()
+    } else {
+        a.wake_in(0.05)
+    }
+}
+
+fn App.node_cards_drop(mut a: App) needs { AppSys } {
+    for e in a.nodes.pictures.cards {
+        if e.image is .Some(im) { a.gpu.unregister_texture(im.id) }
+        if !e.tex.is_none() { e.tex.release() }
+    }
+    a.nodes.pictures.cards = [NodePicture {}; 12]
+}
+
+/// Frees the pictures. They come again when the panel draws.
+pub fn App.nodes_destroy(mut a: App) needs { AppSys } {
+    a.node_cards_drop()
+    a.nodes.pictures.renderer.release()
+    a.nodes.pictures = NodePictures {}
+}

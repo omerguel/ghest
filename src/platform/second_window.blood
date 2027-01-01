@@ -1,0 +1,120 @@
+/// A second window with its own input (the Performance window). Its events never reach the
+/// input of the main window, and they do not cost a main frame. macOS only: on Windows the
+/// painter has one swap chain, so aux_open gives .None there.
+namespace platform
+
+priv struct Aux {
+    window: u64 = 0
+    id: u32 = 0
+    /// SDL_MetalView.
+    view_: u64 = 0
+    input: core.Input = core.Input {}
+    /// The user closed it, see aux_take_closed.
+    closed: bool = false
+    /// Events came since aux_take_work.
+    work: bool = false
+}
+
+/// Opens the window, still hidden, and returns its CAMetalLayer. .None when it is open
+/// already or fails. The window keeps its frame between runs. Sizes are in points.
+pub fn Platform.aux_open(mut p: Platform, title: str, width: u64, height: u64) -> Option<u64> needs { Native } {
+    if std.os.target() is .Windows { return .None }
+    if p.window == 0 || p.aux.window != 0 { return .None }
+    let window = provide { std.mem.Arena } {
+        Sdl.create_window(c_str(title), width.to_i32(), height.to_i32(), RESIZABLE | HIGH_PIXEL_DENSITY | METAL | HIDDEN)
+    }
+    if window == 0 { return .None }
+    p.aux = Aux { window, id: Sdl.window_id(window) }
+    set_aux_id(p, p.aux.id)
+    Sdl.set_min_size(window, 640, 420)
+    mac_dark_appearance(window)
+    mac_remember_frame(window, "Ghest $title")
+    p.aux.view_ = Sdl.metal_view(window)
+    let surface = Sdl.metal_layer(p.aux.view_)
+    if surface == 0 {
+        p.aux_close()
+        return .None
+    }
+    .Some(surface)
+}
+
+/// Tells the event watch which events are not for the main window.
+priv fn set_aux_id(p: Platform, id: u32) needs { Native } {
+    let s = load_shared(p.shared_at)
+    s.aux_id = id
+    store_shared(p.shared_at, s)
+}
+
+pub fn Platform.aux_show(p: Platform) needs { Native } { if p.aux.window != 0 { Sdl.show_window(p.aux.window) } }
+
+pub fn Platform.aux_close(mut p: Platform) needs { Native } {
+    if p.aux.window == 0 { return }
+    if p.aux.view_ != 0 { Sdl.destroy_metal_view(p.aux.view_) }
+    Sdl.destroy_window(p.aux.window)
+    p.aux = Aux {}
+    set_aux_id(p, 0)
+}
+
+/// True once after the user closed the window. The caller calls aux_close.
+pub fn Platform.aux_take_closed(mut p: Platform) -> bool { std.mem.replace(mut p.aux.closed, false) }
+
+/// True once after the window got events.
+pub fn Platform.aux_take_work(mut p: Platform) -> bool { std.mem.replace(mut p.aux.work, false) }
+
+/// False while no pixel of the window is on a display.
+pub fn Platform.aux_visible(p: Platform) -> bool needs { Native } {
+    p.aux.window != 0 && Sdl.flags(p.aux.window) & (HIDDEN | MINIMIZED | OCCLUDED) == 0
+}
+
+/// Size of the drawable of the window in pixels.
+pub fn Platform.aux_drawable_size(p: Platform) -> core.Vec2 needs { Native } { pixel_size(p.aux.window) }
+
+/// The input since the last call, with the size of now.
+pub fn Platform.aux_take_input(mut p: Platform) -> core.Input needs { Native } {
+    let time = (std.perf.now_ns() - p.start_ns).to_f64() / 1.0e9
+    let next = core.Input { mouse_pos: p.aux.input.mouse_pos, mouse_down: p.aux.input.mouse_down, keys_down: p.aux.input.keys_down, time }
+    let got = std.mem.replace(mut p.aux.input, next)
+    got.dt = (time - got.time).to_f32()
+    got.time = time
+    let (w, h) = window_size(p.aux.window)
+    got.window_size = points(w.to_f32(), h.to_f32(), p.ui_scale)
+    got.dpi_scale = window_dpi(p.aux.window) * p.ui_scale
+    got.modifiers = map_mods(Sdl.mod_state())
+    got
+}
+
+/// Takes the events of the window out of the queue. True when an event or a redraw request
+/// waits for the main window.
+pub fn Platform.aux_poll(mut p: Platform) -> bool needs { Native, Wake } {
+    if p.aux.window == 0 { return true }
+    Sdl.pump()
+    let rest: Vec<RawEvent> = []
+    loop {
+        let some = [RawEvent {}; 64]
+        let n = Sdl.peep(mut some, 64, GET_EVENTS, 0, LAST_EVENT)
+        for i in 0..std.num.max(n, 0).to_u64() { if !aux_takes(mut p, some[i]) { rest.push(some[i]) } }
+        if n < 64 { break }
+    }
+    // Back into the queue, in the same order.
+    let n = rest.len()
+    if n > 0 { Sdl.peep(mut rest, n.to_i32(), ADD_EVENTS, 0, LAST_EVENT) }
+    n > 0 || Wake.requested()
+}
+
+/// Gives the event to the second window. False when it is not for that window.
+priv fn aux_takes(mut p: Platform, e: RawEvent) -> bool needs { Sdl } {
+    if p.aux.window == 0 || window_of(e) != p.aux.id { return false }
+    p.aux.work = true
+    aux_event(mut p.aux, decode(e), p.ui_scale)
+    true
+}
+
+priv fn aux_event(mut a: Aux, e: Event, k: f32) {
+    match e {
+        .CloseRequested => a.closed = true
+        .MouseLeft => a.input.mouse_pos = core.v2(-1.0, -1.0)
+        .Wheel { x, y, precise, .. } => a.input.scroll = a.input.scroll.add(scroll_points(x, y, precise))
+        .Text(_) => ()
+        _ => apply(mut a.input, e, k)
+    }
+}

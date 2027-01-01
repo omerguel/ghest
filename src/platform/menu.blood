@@ -1,0 +1,124 @@
+/// The menu bar.
+///
+/// macOS: an item with only a shortcut acts like that key press. SDL sees every key down
+/// before AppKit matches the shortcuts of the menu, so a shortcut from the keyboard reaches
+/// the app once, and a click on the item gives the same press to poll_input. An item with a
+/// command goes to poll_menu_command. An item with a selector goes along the responder chain
+/// of AppKit.
+///
+/// Windows: no menu bar. A shortcut reaches the app as that key press. An item with a
+/// selector and a shortcut does the action of the selector. An item with only a command has
+/// no way in.
+namespace platform
+
+pub struct MenuItem {
+    /// "" is a separator.
+    pub title: str = ""
+    pub key: core.Key = core.Key.None
+    pub mods: std.Flags<core.Modifier> = std.Flags.empty()
+    /// > 0: poll_menu_command returns it.
+    pub command: u32 = 0
+    /// Action of AppKit, for example "performMiniaturize:".
+    pub selector: str = ""
+    /// The Services submenu of the system.
+    pub services: bool = false
+    /// Grey, for an item with a command or a shortcut.
+    pub disabled: bool = false
+}
+
+@derive(Copy, Eq, std.Enum)
+pub enum MenuRole { None, Window, Help }
+
+/// The first menu is the app menu; macOS shows the app name as its title.
+pub struct Menu {
+    pub title: str
+    pub role: MenuRole = MenuRole.None
+    pub items: Vec<MenuItem>
+}
+
+/// What a menu item of AppKit carries as its tag, a number.
+@derive(Copy, Eq)
+priv struct MenuTag {
+    key: core.Key
+    mods: std.Flags<core.Modifier>
+    command: u32
+    disabled: bool
+}
+
+/// Bits: key 0-7, modifiers 8-11, disabled 12, command 32-63.
+priv fn pack_tag(i: MenuItem) -> u64 {
+    i.key.index() | (i.mods.bits() << 8) | (if i.disabled { 1 << 12 } else { 0 }) | (i.command.to_u64() << 32)
+}
+
+priv fn unpack_tag(bits: u64) -> MenuTag {
+    MenuTag { key: core.Key.at(bits & 255) ?? .None, mods: std.Flags.from_bits_truncate((bits >> 8) & 15), command: (bits >> 32).to_u32(), disabled: bits & (1 << 12) != 0 }
+}
+
+/// Replaces the menu bar.
+pub fn Platform.set_menu_bar(mut p: Platform, menus: [Menu]) needs { Native } {
+    if std.os.target() is .Windows {
+        p.actions = []
+        for m in menus {
+            for i in m.items { if i.selector != "" && i.key != .None { p.actions.push(i.clone()) } }
+        }
+    } else if p.window != 0 {
+        mac_set_menu_bar(mut p, menus)
+    }
+}
+
+/// The next command of a clicked menu item, oldest first.
+pub fn Platform.poll_menu_command(mut p: Platform) -> Option<u32> {
+    try p.commands.remove(0)
+}
+
+/// Windows: F11 and the shortcuts of the items with a selector.
+priv const KEY_F11: u32 = 0x4000_0044
+
+/// The selector that a key press does on Windows, "" = none.
+priv fn key_action(actions: [MenuItem], key: u32, mods: std.Flags<core.Modifier>) -> str {
+    if key == KEY_F11 && mods.is_empty() { return "toggleFullScreen:" }
+    let k = map_key(key)
+    if k != .None { for i in actions { if i.key == k && i.mods == mods { return i.selector.clone() } } }
+    ""
+}
+
+/// Windows: does the action of a shortcut, if it has one. The app gets the key press too.
+priv fn menu_key(p: Platform, key: u32, mods: std.Flags<core.Modifier>) needs { Native } {
+    if p.window == 0 { return }
+    let action = key_action(p.actions, key, mods)
+    if action == "terminate:" || action == "performClose:" {
+        let e = RawEvent { kind: QUIT_EVENT }
+        Sdl.push(mut e)
+    } else if action == "performMiniaturize:" || action == "hide:" {
+        Sdl.minimize_window(p.window)
+    } else if action == "performZoom:" {
+        toggle_maximized(p.window)
+    } else if action == "toggleFullScreen:" {
+        Sdl.set_fullscreen(p.window, !p.is_fullscreen())
+    }
+}
+
+/// The key equivalent of AppKit for a key.
+priv fn key_equivalent(k: core.Key) -> str {
+    let i = k.index()
+    let a = core.Key.A.index()
+    if i >= a && i < a + 26 { return "abcdefghijklmnopqrstuvwxyz"[i - a..i - a + 1] }
+    let zero = core.Key.Num0.index()
+    if i >= zero && i < zero + 10 { return "0123456789"[i - zero..i - zero + 1] }
+    match k {
+        .Comma => ","
+        .Period => "."
+        .Slash => "/"
+        .Apostrophe => "'"
+        .Minus => "-"
+        .Equals => "="
+        .LeftBracket => "["
+        .RightBracket => "]"
+        .Backslash => "\\"
+        .Space => " "
+        .Enter => "\r"
+        .Tab => "\t"
+        .Escape => "\u{1b}"
+        _ => ""
+    }
+}

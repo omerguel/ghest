@@ -1,0 +1,6 @@
+/// The build tool of Ghest for macOS and Windows: `blood run build.main -- help`.
+Package {
+    name: "build"
+    entry: "build.main"
+    test_caps: [.Fs, .Env]
+}

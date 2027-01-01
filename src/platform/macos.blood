@@ -1,0 +1,444 @@
+/// The AppKit part of the window.
+namespace platform
+
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct Cls { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct Sel { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct CgPoint { x: f64, y: f64 }
+
+@target(os: "macos")
+priv shareable extern service Cocoa {
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(p: u64) = "objc_autoreleasePoolPop"
+    fn retain(o: Obj) = "objc_retain"
+    fn release(o: Obj) = "objc_release"
+    fn selector(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn class_of(o: Obj) -> Cls = "object_getClass"
+    fn find_class(name: std.ffi.CStr) -> Option<Cls> = "objc_lookUpClass"
+    fn new_class(parent: Cls, name: std.ffi.CStr, extra: u64) -> Cls = "objc_allocateClassPair"
+    fn register_class(c: Cls) = "objc_registerClassPair"
+    fn add_action(c: Cls, s: Sel, f: std.ffi.CFn<fn(u64, u64, u64)>, types: std.ffi.CStr) = "class_addMethod"
+    fn add_check(c: Cls, s: Sel, f: std.ffi.CFn<fn(u64, u64, u64) -> bool>, types: std.ffi.CStr) = "class_addMethod"
+    fn replace_check(c: Cls, s: Sel, f: std.ffi.CFn<fn(u64, u64) -> bool>, types: std.ffi.CStr) = "class_replaceMethod"
+    @c_symbol("ghest_menu_click") fn menu_click_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("ghest_menu_valid") fn menu_valid_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> bool>
+    @c_symbol("ghest_no_window_drag") fn no_window_drag_fn() -> std.ffi.CFn<fn(u64, u64) -> bool>
+    @c_symbol("ghest_event_watch") fn event_watch_fn() -> std.ffi.CFn<fn(u64, u64) -> bool>
+    @c_symbol("ghest_quit_signal") fn quit_signal_fn() -> std.ffi.CFn<fn(u64)>
+
+    // Signals.
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn find_symbol(lib: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn new_queue(name: std.ffi.CStr, attributes: u64) -> u64 = "dispatch_queue_create"
+    fn new_source(kind: u64, handle: u64, mask: u64, queue: u64) -> u64 = "dispatch_source_create"
+    fn set_source_handler(source: u64, f: std.ffi.CFn<fn(u64)>) = "dispatch_source_set_event_handler_f"
+    fn resume(source: u64) = "dispatch_resume"
+    fn exit_now(code: i32) = "_exit"
+
+    @objc_class("NSObject") fn object_cls() -> Cls
+    @objc("alloc") fn alloc(c: Cls) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    @objc_class("NSString") fn string_cls() -> Cls
+    @objc("stringWithUTF8String:") fn string(c: Cls, s: std.ffi.CStr) -> Obj
+    @objc("isEqualToString:") fn equals(a: Obj, b: Obj) -> bool
+    @objc("caseInsensitiveCompare:") fn compare(a: Obj, b: Obj) -> i64
+    @objc("count") fn count(a: Obj) -> u64
+    @objc("objectAtIndex:") fn at(a: Obj, i: u64) -> Obj
+
+    @objc_class("NSApplication") fn app_cls() -> Cls
+    @objc("sharedApplication") fn shared_app(c: Cls) -> Obj
+    @objc("setActivationPolicy:") fn set_policy(app: Obj, v: i64)
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, others: bool)
+    @objc("currentEvent") fn current_event(app: Obj) -> Option<Obj>
+    @objc("postEvent:atStart:") fn post_event(app: Obj, e: Obj, first: bool)
+    @objc("setMainMenu:") fn set_main_menu(app: Obj, m: Obj)
+    @objc("setServicesMenu:") fn set_services_menu(app: Obj, m: Obj)
+    @objc("setWindowsMenu:") fn set_windows_menu(app: Obj, m: Obj)
+    @objc("setHelpMenu:") fn set_help_menu(app: Obj, m: Obj)
+
+    @objc_class("NSEvent") fn event_cls() -> Cls
+    @objc("type") fn event_type(e: Obj) -> u64
+    @objc("hasPreciseScrollingDeltas") fn precise(e: Obj) -> bool
+    @objc("momentumPhase") fn momentum(e: Obj) -> u64
+    @objc("clickCount") fn clicks(e: Obj) -> i64
+    @objc("locationInWindow") fn location(e: Obj) -> CgPoint
+    @objc("timestamp") fn timestamp(e: Obj) -> f64
+    @objc("charactersIgnoringModifiers") fn key_text(e: Obj) -> Option<Obj>
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    fn mouse_event(c: Cls, kind: u64, move at: CgPoint, mods: u64, time: f64, window: i64, context: u64, number: i64, clicks: i64, pressure: f32) -> Option<Obj>
+
+    @objc_class("NSMenu") fn menu_cls() -> Cls
+    @objc("initWithTitle:") fn init_menu(m: Obj, title: Obj) -> Obj
+    @objc("addItem:") fn add_item(m: Obj, i: Obj)
+    @objc_class("NSMenuItem") fn item_cls() -> Cls
+    @objc("separatorItem") fn separator(c: Cls) -> Obj
+    @objc("initWithTitle:action:keyEquivalent:") fn init_item(i: Obj, title: Obj, action: u64, key: Obj) -> Obj
+    @objc("setKeyEquivalentModifierMask:") fn set_mods(i: Obj, mask: u64)
+    @objc("keyEquivalent") fn item_key(i: Obj) -> Obj
+    @objc("setSubmenu:") fn set_submenu(i: Obj, m: Obj)
+    @objc("setAction:") fn set_action(i: Obj, s: Sel)
+    @objc("setTarget:") fn set_target(i: Obj, t: Obj)
+    @objc("setTag:") fn set_tag(i: Obj, v: u64)
+    @objc("tag") fn tag(i: Obj) -> u64
+    @objc("setEnabled:") fn set_enabled(i: Obj, on: bool)
+
+    @objc_class("NSWindow") fn window_cls() -> Cls
+    @objc("setAllowsAutomaticWindowTabbing:") fn set_tabbing(c: Cls, on: bool)
+    @objc("styleMask") fn style(w: Obj) -> u64
+    @objc("setStyleMask:") fn set_style(w: Obj, v: u64)
+    @objc("setTitlebarAppearsTransparent:") fn set_clear_titlebar(w: Obj, on: bool)
+    @objc("setTitleVisibility:") fn set_title_visibility(w: Obj, v: i64)
+    @objc("setTitlebarSeparatorStyle:") fn set_separator(w: Obj, v: i64)
+    @objc("setToolbar:") fn set_toolbar(w: Obj, t: Obj)
+    @objc("setToolbarStyle:") fn set_toolbar_style(w: Obj, v: i64)
+    @objc_class("NSToolbar") fn toolbar_cls() -> Cls
+    @objc("initWithIdentifier:") fn init_toolbar(t: Obj, id: Obj) -> Obj
+    @objc("setAllowsUserCustomization:") fn set_customization(t: Obj, on: bool)
+    @objc("contentView") fn content_view(w: Obj) -> Option<Obj>
+    @objc("setMovable:") fn set_movable(w: Obj, on: bool)
+    @objc("standardWindowButton:") fn window_button(w: Obj, i: u64) -> Option<Obj>
+    @objc("setHidden:") fn set_hidden(v: Obj, on: bool)
+    @objc("performWindowDragWithEvent:") fn drag_window(w: Obj, e: Obj)
+    @objc("windowNumber") fn window_number(w: Obj) -> i64
+    @objc("performZoom:") fn zoom(w: Obj, sender: u64)
+    @objc("performMiniaturize:") fn miniaturize(w: Obj, sender: u64)
+    @objc("setFrameAutosaveName:") fn set_frame_name(w: Obj, name: Obj)
+    @objc_class("NSAppearance") fn appearance_cls() -> Cls
+    @objc("appearanceNamed:") fn appearance(c: Cls, name: Obj) -> Option<Obj>
+    @objc("setAppearance:") fn set_appearance(w: Obj, a: Obj)
+
+    @objc("screen") fn screen_of(w: Obj) -> Option<Obj>
+    @objc_class("NSScreen") fn screen_cls() -> Cls
+    @objc("mainScreen") fn main_screen(c: Cls) -> Option<Obj>
+    @objc("maximumExtendedDynamicRangeColorComponentValue") fn headroom(s: Obj) -> f64
+    @objc("maximumPotentialExtendedDynamicRangeColorComponentValue") fn max_headroom(s: Obj) -> f64
+
+    @objc_class("NSUserDefaults") fn defaults_cls() -> Cls
+    @objc("standardUserDefaults") fn defaults(c: Cls) -> Obj
+    @objc("stringForKey:") fn string_for(d: Obj, key: Obj) -> Option<Obj>
+    @objc_class("NSProcessInfo") fn process_cls() -> Cls
+    @objc("processInfo") fn process(c: Cls) -> Obj
+    @objc("beginActivityWithOptions:reason:") fn begin_activity(p: Obj, options: u64, reason: Obj) -> Obj
+
+    @objc_class("NSBundle") fn bundle_cls() -> Cls
+    @objc("mainBundle") fn main_bundle(c: Cls) -> Obj
+    @objc("bundleIdentifier") fn bundle_id(b: Obj) -> Option<Obj>
+    @objc_class("NSRunningApplication") fn running_cls() -> Cls
+    @objc("runningApplicationsWithBundleIdentifier:") fn running(c: Cls, id: Obj) -> Obj
+    @objc("currentApplication") fn running_self(c: Cls) -> Obj
+    @objc("processIdentifier") fn pid(a: Obj) -> i32
+    @objc("activateWithOptions:") fn activate_app(a: Obj, options: u64) -> bool
+}
+
+// NSEventType
+priv const LEFT_MOUSE_DOWN: u64 = 1
+priv const LEFT_MOUSE_UP: u64 = 2
+priv const KEY_DOWN: u64 = 10
+priv const SCROLL_WHEEL: u64 = 22
+
+priv const FULL_SIZE_CONTENT: u64 = 1 << 15
+
+priv fn ns_app() -> Obj needs { Cocoa } { Cocoa.shared_app(Cocoa.app_cls()) }
+
+/// An NSString, autoreleased.
+priv fn ns_string(s: str) -> Obj needs { Cocoa } { provide { std.mem.Arena } { Cocoa.string(Cocoa.string_cls(), c_str(s)) } }
+
+/// The NSWindow of an SDL window.
+priv fn ns_window(window: u64) -> Option<Obj> needs { Sdl } {
+    let w = Sdl.pointer_property(Sdl.properties(window), c"SDL.window.cocoa.window", 0)
+    if w == 0 { .None } else { .Some(Obj { raw: w }) }
+}
+
+/// The unified title bar and the Metal layer.
+priv fn mac_window_created(mut p: Platform, width: i32, height: i32) -> bool needs { Native } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    mac_dark_appearance(p.window)
+    if ns_window(p.window) is .Some(w) {
+        mac_full_size_content(p.window)
+        Cocoa.set_clear_titlebar(w, true)
+        // NSWindowTitleHidden
+        Cocoa.set_title_visibility(w, 1)
+        let bar = Cocoa.init_toolbar(Cocoa.alloc(Cocoa.toolbar_cls()), ns_string("ghest"))
+        Cocoa.set_customization(bar, false)
+        Cocoa.set_toolbar(w, bar)
+        Cocoa.release(bar)
+        // NSWindowToolbarStyleUnifiedCompact, NSTitlebarSeparatorStyleNone
+        Cocoa.set_toolbar_style(w, 4)
+        Cocoa.set_separator(w, 1)
+
+        // SDL's view says YES so that SDL hit tests can drag; that would also drag the
+        // window from our buttons in the title row.
+        if Cocoa.content_view(w) is .Some(v) {
+            Cocoa.replace_check(Cocoa.class_of(v), Cocoa.selector(c"mouseDownCanMoveWindow"), Cocoa.no_window_drag_fn(), c"c@:")
+        }
+        // The title bar view of AppKit drags the window from the app widgets too. Not
+        // movable, so only title_row_mouse_down moves it, and only for free space.
+        Cocoa.set_movable(w, false)
+    }
+    // The content now fills the title bar area too.
+    Sdl.set_size(p.window, width, height)
+    Sdl.add_event_watch(Cocoa.event_watch_fn(), p.shared_at)
+    p.view_ = Sdl.metal_view(p.window)
+    p.surface = Sdl.metal_layer(p.view_)
+    p.surface != 0
+}
+
+/// Dark title bar and window chrome.
+priv fn mac_dark_appearance(window: u64) needs { Sdl, Cocoa } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    if ns_window(window) is .Some(w) {
+        if Cocoa.appearance(Cocoa.appearance_cls(), ns_string("NSAppearanceNameDarkAqua")) is .Some(a) { Cocoa.set_appearance(w, a) }
+    }
+}
+
+/// SDL sets the style mask again after full screen.
+priv fn mac_full_size_content(window: u64) needs { Sdl, Cocoa } {
+    if ns_window(window) is .Some(w) {
+        let mask = Cocoa.style(w)
+        if mask & FULL_SIZE_CONTENT == 0 { Cocoa.set_style(w, mask | FULL_SIZE_CONTENT) }
+    }
+}
+
+priv fn mac_buttons_visible(window: u64, visible: bool) needs { Sdl, Cocoa } {
+    if ns_window(window) is .Some(w) {
+        for i in 0..3 { if Cocoa.window_button(w, i) is .Some(b) { Cocoa.set_hidden(b, !visible) } }
+    }
+}
+
+/// A bare binary started from a terminal does not come to the front by itself.
+priv fn mac_come_to_front() needs { Cocoa } {
+    let app = ns_app()
+    // NSApplicationActivationPolicyRegular
+    Cocoa.set_policy(app, 0)
+    Cocoa.activate(app, true)
+}
+
+/// Saves the window frame in the user defaults under name and restores it now.
+priv fn mac_remember_frame(window: u64, name: str) needs { Sdl, Cocoa } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    if ns_window(window) is .Some(w) { Cocoa.set_frame_name(w, ns_string(name)) }
+}
+
+priv fn mac_hdr(window: u64) -> Hdr needs { Sdl, Cocoa } {
+    let .Some(w) = ns_window(window) else { return Hdr {} }
+    // A hidden window has no screen.
+    let s = Cocoa.screen_of(w) ?? Cocoa.main_screen(Cocoa.screen_cls()) ?? return Hdr {}
+    Hdr { headroom: Cocoa.headroom(s).to_f32().max(1.0), max_headroom: Cocoa.max_headroom(s).to_f32().max(1.0) }
+}
+
+priv fn mac_no_app_nap() needs { Cocoa } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    // NSActivityUserInitiated | NSActivityLatencyCritical
+    Cocoa.retain(Cocoa.begin_activity(Cocoa.process(Cocoa.process_cls()), 0x00ff_ffff | 0xff_0000_0000, ns_string("benchmark")))
+}
+
+/// A bare binary has no bundle id and always gets false.
+priv fn mac_activate_running_instance() -> bool needs { Cocoa } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    let .Some(id) = Cocoa.bundle_id(Cocoa.main_bundle(Cocoa.bundle_cls())) else { return false }
+    let apps = Cocoa.running(Cocoa.running_cls(), id)
+    let me = Cocoa.pid(Cocoa.running_self(Cocoa.running_cls()))
+    for i in 0..Cocoa.count(apps) {
+        let other = Cocoa.at(apps, i)
+        // NSApplicationActivateAllWindows
+        if Cocoa.pid(other) != me { return Cocoa.activate_app(other, 1) }
+    }
+    false
+}
+
+/// Runs inside SDL_PushEvent, on the thread that pushed the event. NSApp.currentEvent is
+/// then the event that made this SDL event. Events of the mouse come from the main thread.
+@target(os: "macos")
+@c_fn("ghest_event_watch")
+priv fn event_watch(user: u64, event: u64) -> bool {
+    provide { Sdl, Cocoa } {
+        let kind: u32 = 0
+        Sdl.load_u32(mut kind, event, 4)
+        if kind == WHEEL_EVENT || kind == BUTTON_DOWN_EVENT {
+            let e = RawEvent {}
+            Sdl.load_event(mut e, event, std.mem.size_of<RawEvent>())
+            let s = load_shared(user)
+            if kind == WHEEL_EVENT { mark_wheel(event) } else if s.aux_id == 0 || window_of(e) != s.aux_id { title_row_mouse_down(e, s) }
+        }
+    }
+    true
+}
+
+/// Writes what SDL does not say about a wheel event into its reserved field, see decode.
+priv fn mark_wheel(event: u64) needs { Sdl, Cocoa } {
+    let mark: u32 = 0
+    if Cocoa.current_event(ns_app()) is .Some(e) {
+        if Cocoa.event_type(e) == SCROLL_WHEEL {
+            mark = WHEEL_MARK
+            if Cocoa.precise(e) { mark |= WHEEL_PRECISE }
+            if Cocoa.momentum(e) != 0 { mark |= WHEEL_MOMENTUM }
+        }
+    }
+    // SDL_CommonEvent.reserved. SDL does not clear it.
+    Sdl.store_u32(event + 4, mut mark, 4)
+}
+
+/// A press in free space of the title row moves the window or does the double click action.
+priv fn title_row_mouse_down(e: RawEvent, s: Shared) needs { Sdl, Cocoa } {
+    if byte(e, 24) != BUTTON_LEFT || !row_drags(s, core.v2(float(e, 28), float(e, 32)), s.ui_scale) { return }
+    let app = ns_app()
+    let .Some(w) = ns_window(s.window) else { return }
+    let .Some(press) = Cocoa.current_event(app) else { return }
+    if Cocoa.event_type(press) != LEFT_MOUSE_DOWN { return }
+    if Cocoa.clicks(press) == 2 {
+        title_double_click(w)
+    } else {
+        // Movable only during this drag, see mac_window_created.
+        Cocoa.set_movable(w, true)
+        Cocoa.drag_window(w, press)
+        Cocoa.set_movable(w, false)
+    }
+    // The window server keeps the mouse up of a drag; without one SDL would think the
+    // button stays down.
+    if Cocoa.mouse_event(Cocoa.event_cls(), LEFT_MOUSE_UP, Cocoa.location(press), 0, Cocoa.timestamp(press), Cocoa.window_number(w), 0, 0, 1, 0.0) is .Some(up) {
+        Cocoa.post_event(app, up, false)
+    }
+}
+
+/// The system setting "double-click a window's title bar to": zoom, minimize or nothing.
+priv fn title_double_click(w: Obj) needs { Cocoa } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    if Cocoa.string_for(Cocoa.defaults(Cocoa.defaults_cls()), Cocoa.string(Cocoa.string_cls(), c"AppleActionOnDoubleClick")) is .Some(action) {
+        if Cocoa.equals(action, Cocoa.string(Cocoa.string_cls(), c"Minimize")) {
+            Cocoa.miniaturize(w, 0)
+            return
+        }
+        if Cocoa.equals(action, Cocoa.string(Cocoa.string_cls(), c"None")) { return }
+    }
+    Cocoa.zoom(w, 0)
+}
+
+@target(os: "macos")
+@c_fn("ghest_no_window_drag")
+priv fn no_window_drag(this: u64, cmd: u64) -> bool { false }
+
+priv fn mac_set_menu_bar(mut p: Platform, menus: [Menu]) needs { Native } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    if p.menu_target == 0 { p.menu_target = new_menu_target().raw }
+    let app = ns_app()
+    let bar = Cocoa.init(Cocoa.alloc(Cocoa.menu_cls()))
+    for m in menus {
+        let menu = new_menu(m.title)
+        for i in m.items { add_menu_item(menu, i, Obj { raw: p.menu_target }) }
+        match m.role {
+            .None => ()
+            .Window => Cocoa.set_windows_menu(app, menu)
+            .Help => Cocoa.set_help_menu(app, menu)
+        }
+        let top = new_menu_item(m.title, "")
+        Cocoa.set_submenu(top, menu)
+        Cocoa.add_item(bar, top)
+        Cocoa.release(top)
+        Cocoa.release(menu)
+    }
+    Cocoa.set_main_menu(app, bar)
+    Cocoa.release(bar)
+    // No "Show Tab Bar" items in a single window app.
+    Cocoa.set_tabbing(Cocoa.window_cls(), false)
+}
+
+priv fn new_menu(title: str) -> Obj needs { Cocoa } { Cocoa.init_menu(Cocoa.alloc(Cocoa.menu_cls()), ns_string(title)) }
+
+priv fn new_menu_item(title: str, key: str) -> Obj needs { Cocoa } {
+    Cocoa.init_item(Cocoa.alloc(Cocoa.item_cls()), ns_string(title), 0, ns_string(key))
+}
+
+priv fn add_menu_item(menu: Obj, i: MenuItem, target: Obj) needs { Cocoa } {
+    if i.title == "" {
+        Cocoa.add_item(menu, Cocoa.separator(Cocoa.item_cls()))
+        return
+    }
+    let item = new_menu_item(i.title, key_equivalent(i.key))
+    Cocoa.set_mods(item, ns_modifiers(i.mods))
+    if i.services {
+        let services = new_menu(i.title)
+        Cocoa.set_submenu(item, services)
+        Cocoa.set_services_menu(ns_app(), services)
+        Cocoa.release(services)
+    } else if i.selector != "" {
+        provide { std.mem.Arena } { Cocoa.set_action(item, Cocoa.selector(c_str(i.selector))) }
+    } else if i.command > 0 || i.key != .None {
+        Cocoa.set_tag(item, pack_tag(i))
+        Cocoa.set_target(item, target)
+        Cocoa.set_action(item, Cocoa.selector(c"ghestMenuItem:"))
+    }
+    // No action: AppKit shows the item disabled.
+    if i.disabled { Cocoa.set_enabled(item, false) }
+    Cocoa.add_item(menu, item)
+    Cocoa.release(item)
+}
+
+/// NSEventModifierFlags
+priv fn ns_modifiers(m: std.Flags<core.Modifier>) -> u64 {
+    let f: u64 = 0
+    if m.contains(.Shift) { f |= 1 << 17 }
+    if m.contains(.Ctrl) { f |= 1 << 18 }
+    if m.contains(.Alt) { f |= 1 << 19 }
+    if m.contains(.Cmd) { f |= 1 << 20 }
+    f
+}
+
+/// The object that gets the clicks of our menu items. Menu items do not keep it alive.
+priv fn new_menu_target() -> Obj needs { Cocoa } {
+    let cls = match Cocoa.find_class(c"GhestMenuTarget") {
+        .Some(c) => c
+        .None => {
+            let c = Cocoa.new_class(Cocoa.object_cls(), c"GhestMenuTarget", 0)
+            Cocoa.add_action(c, Cocoa.selector(c"ghestMenuItem:"), Cocoa.menu_click_fn(), c"v@:@")
+            // AppKit asks the target before it shows an item; this keeps disabled items grey.
+            Cocoa.add_check(c, Cocoa.selector(c"validateMenuItem:"), Cocoa.menu_valid_fn(), c"B@:@")
+            Cocoa.register_class(c)
+            c
+        }
+    }
+    Cocoa.init(Cocoa.alloc(cls))
+}
+
+@target(os: "macos")
+@c_fn("ghest_menu_valid")
+priv fn menu_valid(this: u64, cmd: u64, item: u64) -> bool {
+    provide { Cocoa } { !unpack_tag(Cocoa.tag(Obj { raw: item })).disabled }
+}
+
+@target(os: "macos")
+@c_fn("ghest_menu_click")
+priv fn menu_click(this: u64, cmd: u64, item: u64) {
+    provide { Sdl, Cocoa } {
+        let bits = Cocoa.tag(Obj { raw: item })
+        // Typed on the keyboard: SDL has already sent this key down.
+        if unpack_tag(bits).key != .None && typed(Obj { raw: item }) { return }
+        let e = user_event(MENU_EVENT, 0, bits, 0)
+        Sdl.push(mut e)
+    }
+}
+
+/// Whether the current event is the shortcut of the menu item, typed on the keyboard.
+priv fn typed(item: Obj) -> bool needs { Cocoa } {
+    let .Some(e) = Cocoa.current_event(ns_app()) else { return false }
+    if Cocoa.event_type(e) != KEY_DOWN { return false }
+    let .Some(text) = Cocoa.key_text(e) else { return false }
+    Cocoa.compare(text, Cocoa.item_key(item)) == 0
+}

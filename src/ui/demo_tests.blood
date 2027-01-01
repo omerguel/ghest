@@ -1,0 +1,211 @@
+namespace ui
+
+// A develop window with all kinds of widgets, for the layer caches.
+
+priv struct Demo {
+    params: core.EditParams = core.EditParams.defaults(true)
+    bins: Vec<[u32; 256]> = []
+    band: core.HslBand = core.HslBand.Orange
+    basic_on: bool = true
+    hsl_on: bool = true
+    grade_on: bool = true
+    wb: u64 = 0
+    view: u64 = 0
+    selected: u64 = 2
+    ratings: [u64; 24] = [0; 24]
+    tool: u64 = 0
+}
+
+priv fn hump(x: f32, c: f32, w: f32, a: f32) -> f32 { a * exp32(-((x - c) * (x - c)) / (2.0 * w * w)) }
+
+priv fn Demo.new() -> Demo {
+    let d = Demo {}
+    let p = d.params
+    p.temperature = 5600.0
+    p.exposure = 0.35
+    p.contrast = 12.0
+    p.highlights = -38.0
+    p.shadows = 24.0
+    p.vibrance = 15.0
+    p.curve_rgb.count = 4
+    p.curve_rgb.points[1] = core.v2(0.25, 0.20)
+    p.curve_rgb.points[2] = core.v2(0.72, 0.80)
+    p.curve_rgb.points[3] = core.v2(1.0, 1.0)
+    p.grade_shadows = core.GradeWheel { hue: 215.0, saturation: 22.0 }
+    p.grade_highlights = core.GradeWheel { hue: 42.0, saturation: 30.0 }
+    d.params = p
+    d.ratings[2] = 3
+    d.ratings[5] = 5
+    // A few overlapping humps per channel.
+    d.bins = Vec.filled(4, [0u32; 256])
+    for i in 0u64..256 {
+        let x = i.to_f32() / 255.0
+        let r = hump(x, 0.35, 0.12, 900.0) + hump(x, 0.78, 0.07, 500.0)
+        let g = hump(x, 0.42, 0.14, 1000.0) + hump(x, 0.70, 0.08, 380.0)
+        let b = hump(x, 0.30, 0.10, 760.0) + hump(x, 0.58, 0.09, 520.0)
+        d.bins[0][i] = (r + 20.0).to_u32()
+        d.bins[1][i] = (g + 20.0).to_u32()
+        d.bins[2][i] = (b + 20.0).to_u32()
+        d.bins[3][i] = (r * 0.3 + g * 0.59 + b * 0.11 + 20.0).to_u32()
+    }
+    d
+}
+
+/// The full window: image area, tool strip, right panel, filmstrip.
+priv fn demo_frame(mut u: Ui, mut d: Demo) needs { Host } {
+    u.begin()
+    let win = u.window_rect()
+    u.draw_rect(win, u.theme.bg)
+    let rest = win
+    let top = cut_top(mut rest, 40.0)
+    u.draw_rect(top, u.theme.panel)
+    u.draw_hline(top.x, top.x + top.w, top.y + top.h - u.px(), u.theme.separator)
+    u.set_next_rect(core.rect(top.x + (top.w - 180.0) / 2.0, top.y + 8.0, 180.0, 24.0))
+    u.tabs("view", ["Library", "Develop"], mut d.view)
+    let strip = cut_bottom(mut rest, 112.0)
+    let panel = cut_right(mut rest, 300.0)
+    demo_filmstrip(mut u, mut d, strip)
+    demo_panel(mut u, mut d, panel)
+
+    let tools = cut_bottom(mut rest, 44.0)
+    u.layout_push(inset(rest, 28.0, 24.0))
+    let h = u.layout_remaining().h
+    let _ = u.image(core.TextureId { id: 1 }, core.v2(6000.0, 4000.0), height: h, radius: 2.0)
+    let _ = u.layout_pop()
+    u.layout_push(tools, pad: core.v2((tools.w - 5.0 * 30.0 - 4.0 * 6.0) / 2.0, 8.0))
+    u.row(28.0, [.Fixed(30.0), .Fixed(30.0), .Fixed(30.0), .Fixed(30.0), .Fixed(30.0)])
+    let icons: [Icon; 5] = [.Crop, .Rotate, .Split, .Zoom, .Folder]
+    let names: [str; 5] = ["Crop", "Rotate", "Compare", "Zoom", "Open"]
+    for i in 0u64..5 {
+        if u.icon_button(names[i], icons[i], selected: d.tool == i) { d.tool = i }
+        u.tooltip(names[i])
+    }
+    let _ = u.layout_pop()
+    finish(mut u)
+}
+
+priv fn demo_filmstrip(mut u: Ui, mut d: Demo, r: core.Rect) {
+    u.draw_rect(r, u.theme.panel)
+    u.draw_hline(r.x, r.x + r.w, r.y, u.theme.separator)
+    for i in 0u64..24 {
+        let cell = core.rect(r.x + 10.0 + i.to_f32() * 124.0, r.y + 8.0, 118.0, 96.0)
+        if cell.x > r.x + r.w { break }
+        let res = u.thumb_cell(i, cell, Thumb {
+            texture: core.TextureId { id: 2 + i.to_u32() }
+            image_size: if i % 3 == 1 { core.v2(4000.0, 6000.0) } else { core.v2(6000.0, 4000.0) }
+            selected: d.selected == i
+            rating: d.ratings[i]
+            flag: if i == 2 { .Pick } else if i == 4 { .Reject } else { .None }
+        })
+        if res.clicked { d.selected = i }
+        if res.rating is .Some(n) { d.ratings[i] = n }
+    }
+}
+
+priv const WB_TEMP: [core.Color; 3] = [
+    core.Color { r: 0.33, g: 0.52, b: 0.86, a: 1.0 },
+    core.Color { r: 0.82, g: 0.82, b: 0.80, a: 1.0 },
+    core.Color { r: 0.90, g: 0.76, b: 0.32, a: 1.0 },
+]
+
+priv fn demo_panel(mut u: Ui, mut d: Demo, r: core.Rect) needs { Host } {
+    u.draw_rect(r, u.theme.panel)
+    u.draw_vline(r.x, r.y, r.y + r.h, u.theme.separator)
+    let rest = r
+    let top = cut_top(mut rest, 132.0)
+    u.layout_push(top, pad: core.v2(10.0, 10.0))
+    let _ = u.histogram(.Some(d.bins), 112.0)
+    let _ = u.layout_pop()
+
+    u.scroll_begin("panel", rest)
+    if u.section_begin("Basic", enabled: .Some(d.basic_on)) {
+        u.dropdown("wb", ["As Shot", "Auto", "Daylight", "Cloudy", "Shade", "Tungsten", "Custom"], mut d.wb)
+        u.space(4.0)
+        u.slider("Temp", mut d.params.temperature, 2000.0, 12000.0, default: 5500.0, gradient: .Some(WB_TEMP))
+        u.slider("Tint", mut d.params.tint, -150.0, 150.0)
+        u.space(10.0)
+        u.slider("Exposure", mut d.params.exposure, -5.0, 5.0, decimals: 2)
+        u.slider("Contrast", mut d.params.contrast, -100.0, 100.0)
+        u.slider("Highlights", mut d.params.highlights, -100.0, 100.0)
+        u.slider("Shadows", mut d.params.shadows, -100.0, 100.0)
+        u.section_end()
+    }
+    if u.section_hit.eye { d.basic_on = !d.basic_on }
+    if u.section_begin("Curve") {
+        u.curve_editor(
+            "curve", mut d.params.curve_rgb, mut d.params.curve_r, mut d.params.curve_g, mut d.params.curve_b,
+            bins: .Some(d.bins),
+        )
+        u.section_end()
+    }
+    if u.section_begin("Color", enabled: .Some(d.hsl_on)) {
+        u.hsl_band_picker("band", mut d.band)
+        u.space(4.0)
+        let i = d.band.index()
+        let hue = HSL_BAND_HUES[i]
+        let stops = [hsv_to_rgb(hue - 30.0, 0.6, 0.85), hsv_to_rgb(hue, 0.6, 0.85), hsv_to_rgb(hue + 30.0, 0.6, 0.85)]
+        u.slider("Hue", mut d.params.hsl[i].hue, -100.0, 100.0, gradient: .Some(stops))
+        u.section_end()
+    }
+    if u.section_begin("Grading", enabled: .Some(d.grade_on)) {
+        let cw = (u.layout_width() - 4.0 * u.theme.spacing) / 3.0
+        u.row(cw + 34.0, [.Fill, .Fill, .Fill])
+        u.color_wheel("Shadows", mut d.params.grade_shadows)
+        u.color_wheel("Midtones", mut d.params.grade_midtones)
+        u.color_wheel("Highlights", mut d.params.grade_highlights)
+        u.space(6.0)
+        u.slider("Blending", mut d.params.grade_blending, 0.0, 100.0, default: 50.0)
+        u.section_end()
+    }
+    if u.section_begin("Detail", closed: true) {
+        u.slider("Sharpen", mut d.params.sharpen_amount, 0.0, 150.0, default: 40.0)
+        u.section_end()
+    }
+    u.scroll_end()
+}
+
+/// Hash of each layer by its id.
+priv fn layers_of(dl: core.DrawList) -> Map<u64, u64> {
+    let m: Map<u64, u64> = Map.new()
+    for c in dl.cmds {
+        if c is .LayerBegin(b) { m.insert(b.id, b.hash) }
+    }
+    m
+}
+
+priv fn changed_layers(a: Map<u64, u64>, b: Map<u64, u64>) -> u64 {
+    let n: u64 = 0
+    for id in a.keys_view() {
+        if a.get_view(id) != b.get_view(id) { n += 1 }
+    }
+    n
+}
+
+test "a change invalidates only the layers that show it" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let d = Demo.new()
+        for _ in 0u64..2 { demo_frame(mut u, mut d) }
+        let a = layers_of(u.dl)
+        demo_frame(mut u, mut d)
+        let b = layers_of(u.dl)
+        assert a.len() > 3 && changed_layers(a, b) == 0
+        d.params.exposure = 1.25
+        demo_frame(mut u, mut d)
+        assert changed_layers(b, layers_of(u.dl)) == 2 // the section and the scroll view
+
+        let clips: i64 = 0
+        let layers: i64 = 0
+        for c in u.dl.cmds {
+            match c {
+                .ClipPush(_) => { clips += 1 }
+                .ClipPop => { clips -= 1 }
+                .LayerBegin(_) => { layers += 1 }
+                .LayerEnd => { layers -= 1 }
+                _ => {}
+            }
+            assert clips >= 0 && layers >= 0
+        }
+        assert clips == 0 && layers == 0
+    }
+}

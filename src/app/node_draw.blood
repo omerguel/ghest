@@ -1,0 +1,344 @@
+/// Drawing of the node canvas: the dots of the ground, wires, Source and Output, cards with their
+/// pictures, names and pins. The buttons on the canvas are here too.
+namespace app
+
+/// The zoom below which the canvas has no text.
+const NODE_TEXT_ZOOM: f32 = 0.45
+
+/// What node k changes, in the order of the panels, its masks first.
+fn node_changes(p: core.EditParams, k: u64) -> str {
+    if !p.graph.has(k) || p.graph.nodes[k].kind != .Grade { return "" }
+    let text = if p.graph.nodes[k].key != .None || node_mask_group(p, k) is .Some(_) { "Mask" } else { "" }
+    for name in catalog.grade_labels(p.node_grade(k)) { text = if text.is_empty() { name.clone() } else { "$text, $name" } }
+    text
+}
+
+/// The mask group that shows as the overlay of node k: its own, else the key source's.
+fn node_mask_group(p: core.EditParams, k: u64) -> Option<u64> {
+    for i in 0..p.mask_count {
+        let g = p.mask_groups[i]
+        if g.node == k && (g.count > 0 || g.whole) { return .Some(i) }
+    }
+    if p.graph.has(k) && p.graph.nodes[k].key is .Node(s) {
+        for i in 0..p.mask_count {
+            let g = p.mask_groups[i]
+            if g.node == s && (g.count > 0 || g.whole) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// A dot grid that moves with the view.
+fn draw_canvas_dots(mut a: App, area: core.Rect) {
+    let v = a.nodes.view
+    let step = 44.0 * v.scale
+    while step < 30.0 { step *= 2.0 }
+    let c = a.ui.theme.separator.fade(0.75)
+    let first = core.v2(v.offset.x - (v.offset.x / step).floor() * step, v.offset.y - (v.offset.y / step).floor() * step)
+    let y = area.y + first.y
+    while y < area.bottom() {
+        let x = area.x + first.x
+        while x < area.right() {
+            a.ui.draw_circle(core.v2(x, y), 0.8, c)
+            x += step
+        }
+        y += step
+    }
+}
+
+fn draw_canvas_wires(mut a: App, area: core.Rect, order: Vec<u64>) needs { AppSys } {
+    let g = a.nodes.shown
+    let th = a.ui.theme
+    let v = a.nodes.view
+    let w = (1.75 * v.scale).clamp(1.25, 3.0)
+    let drag = a.nodes.drag
+    let active = a.edit.params.node
+    // The wires with a mark come last, over the others.
+    for marked in [false, true] {
+        for item in graph_wires(g) {
+            // The wire that is taken off an input pin is not there while it moves.
+            if drag.kind == .Wire && drag.moved && drag.orig_pin == .Some(item.pin) { continue }
+            let selected = a.nodes.selected_wire == .Some(item.pin) || drag.kind == .Card && drag.moved && drag.insert == .Some(item.pin)
+            let hover = a.nodes.hover_wire == .Some(item.pin)
+            if marked != (selected || hover) { continue }
+            let .Some(pts) = wire_path(g, v, area, item) else { continue }
+            let key = item.pin is .Key(_)
+            let base = if key { th.pin_key } else { th.wire }
+            let col = if selected { th.accent } else if hover { th.text_strong } else if !wire_reaches(item, order) { th.inset.lerp(base, 0.4) } else { base }
+            // The wires of the active node are brighter.
+            if !marked && !key && order.contains(active) && (item.from == .Node(active) || item.pin is .Image(k, _) && k == active) { col = th.wire.lerp(th.text, 0.45) }
+            a.ui.draw_polyline(pts, if marked { w + 0.5 } else { w }, col)
+        }
+    }
+    // The wire that the mouse drags.
+    if drag.kind == .Wire && drag.moved {
+        let key = drag_is_key(drag)
+        if wire_start(g, drag.from, if key { .Key(0) } else { .Image(0, 0) }) is .Some(p0w) {
+            let p0 = v.screen(area, p0w)
+            let p1 = if drag.insert is .Some(t) && pin_point(g, t) is .Some(tw) { v.screen(area, tw) } else { a.ui.input.mouse_pos }
+            let col = if drag.insert is .Some(_) { th.accent } else if key { th.pin_key } else { th.text }
+            a.ui.draw_polyline(loose_wire_points(p0, p1, v.scale), w + 0.5, col)
+            a.ui.draw_circle(p1, (4.0 * v.scale).clamp(2.5, 7.0), col)
+        }
+    }
+}
+
+/// The + in the middle of the wire below the mouse.
+fn draw_wire_button(mut a: App, area: core.Rect) needs { AppSys } {
+    let .Some(pin) = a.nodes.hover_wire else { return }
+    let g = a.nodes.shown
+    if g.len() == core.MAX_NODES { return }
+    let .Some(pts) = wire_path(g, a.nodes.view, area, WireItem { pin, from: g.wire(pin) }) else { return }
+    let c = polyline_middle(pts)
+    let r = core.rect(c.x - 9.0, c.y - 9.0, 18.0, 18.0)
+    a.nodes.buttons.push(r)
+    let ia = a.ui.interact(a.ui.id("wire add"), r)
+    draw_plus(mut a.ui, c, 9.0, ia.hovered)
+    a.ui.tooltip("Add Node")
+    if ia.clicked {
+        a.nodes.hover_wire = .None
+        a.node_add_on_wire(pin)
+    }
+}
+
+fn draw_plus(mut u: ui.Ui, c: core.Vec2, r: f32, hot: bool) {
+    let th = u.theme
+    u.draw_circle(c, r + 2.0, th.inset)
+    u.draw_circle(c, r, if hot { th.accent } else { th.text })
+    u.draw_icon(.Plus, core.rect(c.x - r * 0.72, c.y - r * 0.72, r * 1.44, r * 1.44), th.text_on_accent, 1.5)
+}
+
+/// Source and Output.
+fn draw_canvas_anchors(mut a: App, area: core.Rect) needs { AppSys } {
+    let g = a.nodes.shown
+    let th = a.ui.theme
+    let v = a.nodes.view
+    let anc = graph_anchors(g)
+    let drag = a.nodes.drag
+    let size = th.font_size_small * v.scale
+    let over = drag.kind == .Wire && drag.insert == .Some(.Output)
+    for (name, r0, lit) in [("Source", source_rect(anc), false), ("Output", output_rect(anc), over)] {
+        let r = v.rect(area, r0)
+        a.ui.draw_rect(r, th.raised, radius: r.h / 2.0, border: if lit { 1.5 } else { a.ui.px() }, border_color: if lit { th.accent } else { th.separator })
+        if v.scale >= NODE_TEXT_ZOOM { a.ui.draw_text_rect(name, r, th.text_dim, align: .Center, size: size) }
+    }
+    let add = a.nodes.hover_pin == .Some(.Output(.Source, false)) && drag.kind == .None && g.len() < core.MAX_NODES
+    if add { draw_plus(mut a.ui, v.screen(area, anc.source), 8.0, true) } else { draw_pin(mut a.ui, v.screen(area, anc.source), v.scale, th.pin_image, 1.0) }
+    draw_pin(mut a.ui, v.screen(area, anc.output), v.scale, if over { th.accent } else { th.pin_image }, 1.0)
+}
+
+/// A pin with a ring of the ground around it. show: 0 = not there, 1 = there.
+fn draw_pin(mut u: ui.Ui, c: core.Vec2, scale: f32, color: core.Color, show: f32) {
+    if show <= 0.0 { return }
+    let r = (4.0 * scale).clamp(2.5, 7.0) * show
+    u.draw_circle(c, r + (1.75 * scale).clamp(1.0, 2.5), u.theme.inset)
+    u.draw_circle(c, r, color)
+}
+
+/// Draws a card: body, picture or inputs, name row and pins.
+fn draw_node_card(mut a: App, k: u64, area: core.Rect, order: Vec<u64>) needs { AppSys } {
+    let g = a.nodes.shown
+    let n = g.nodes[k]
+    let th = a.ui.theme
+    let v = a.nodes.view
+    let grow = a.nodes.grow[k]
+    let whole = v.rect(area, node_rect(n))
+    if whole.intersect(ui.inset(area, -20.0, -20.0)).w <= 0.0 { return }
+    a.ui.push_id("card")
+    a.ui.push_id(k)
+    defer a.ui.pop_id()
+    defer a.ui.pop_id()
+    // A new card grows to its size.
+    let sc = v.scale * (0.86 + 0.14 * grow)
+    let c = whole.center()
+    let (w, h) = (whole.w * sc / v.scale, whole.h * sc / v.scale)
+    let r = core.rect(c.x - w / 2.0, c.y - h / 2.0, w, h)
+    if grow < 1.0 { a.ui.layer_begin("new", ui.inset(r, -14.0, -14.0), grow) }
+
+    let drag = a.nodes.drag
+    let selected = a.edit.params.node == k
+    let dim = !order.contains(k)
+    let moving = drag.kind == .Card && drag.moved && drag.slot == k
+    let hover = drag.kind == .None && (a.nodes.hover_card == .Some(k) || a.nodes.hover_pin is .Some(p) && pin_is_of(p, k))
+    let hf = a.ui.animate("hover", if hover { 1.0 } else { 0.0 })
+    let rad = CARD_RADIUS * sc
+    if v.scale >= NODE_TEXT_ZOOM { a.ui.draw_shadow(r, rad, if moving { 1.6 } else { 0.9 }) }
+    let target = drag.kind == .Wire && drag.insert is .Some(t) && input_is_of(t, k)
+    a.ui.draw_rect(r, th.raised.lerp(th.raised_hover, hf), radius: rad, border: a.ui.px(), border_color: th.separator)
+    match n.kind {
+        .Grade => a.draw_grade_card(k, r, sc, dim, hover)
+        .Parallel => draw_mixer_glyph(mut a.ui, ui.center_square(r, 18.0 * sc), if dim { th.text_disabled } else { th.text_dim.lerp(th.text, hf) })
+        .Layer => a.draw_layer_card(k, r, sc, dim)
+    }
+    if selected || target { a.ui.draw_frame(ui.inset(r, -1.5, -1.5), th.accent, radius: rad + 1.5, width: 2.0) }
+    a.draw_card_pins(k, area, hf)
+    if grow < 1.0 { a.ui.layer_end() }
+}
+
+/// Picture, number, name and the eye of a grade node.
+fn App.draw_grade_card(mut a: App, k: u64, r: core.Rect, sc: f32, dim: bool, hover: bool) needs { AppSys } {
+    let th = a.ui.theme
+    let n = a.nodes.shown.nodes[k]
+    let pad = CARD_PAD * sc
+    let pic = core.rect(r.x + pad, r.y + pad, r.w - 2.0 * pad, CARD_PIC_H * sc)
+    let rad = (CARD_RADIUS - CARD_PAD) * sc
+    a.ui.draw_rect(pic, th.inset, radius: rad)
+    let alpha = if n.off { 0.25 } else if dim { 0.4 } else { 1.0 }
+    if a.nodes.node_picture(k) is .Some(im) { im.draw(mut a.ui, pic, .Fill, rad, alpha) }
+    a.ui.draw_frame(pic, core.WHITE.fade(0.07), radius: rad)
+    if a.nodes.view.scale < NODE_TEXT_ZOOM { return }
+
+    let foot = core.rect(r.x + 9.0 * sc, r.bottom() - CARD_FOOT * sc, r.w - 18.0 * sc, CARD_FOOT * sc)
+    let selected = a.edit.params.node == k
+    // The eye turns the node off and on.
+    if hover || n.off {
+        let cell = ui.cut_right(mut foot, 20.0 * sc)
+        let hit = core.rect(cell.x, cell.y, cell.w, cell.h)
+        a.nodes.buttons.push(hit)
+        let id = a.ui.id("eye")
+        let ia = a.ui.interact(id, hit)
+        let h = a.ui.hover_fade(id, ia.hovered)
+        a.ui.draw_icon(if n.off { .EyeOff } else { .Eye }, ui.center_square(hit, 13.0 * sc), th.text_dim.lerp(th.text_strong, h))
+        a.ui.tooltip(if n.off { "Enable" } else { "Bypass" })
+        if ia.clicked { a.node_toggle_off(k) }
+    } else if n.amount < 100.0 {
+        let text = "${n.amount.round().to_i64()}"
+        let size = th.font_size_small * sc
+        let cell = ui.cut_right(mut foot, a.ui.measure(text, size: size).x + 6.0 * sc)
+        a.ui.draw_text_rect(text, cell, th.text_faint, align: .Right, size: size)
+    }
+
+    let size = th.font_size_small * sc
+    let number = "${a.nodes.shown.number(k)}"
+    let nw = a.ui.measure(number, size: size).x
+    a.ui.draw_text_rect(number, core.rect(foot.x, foot.y, nw + 2.0, foot.h), if dim || n.off { th.text_disabled } else { th.text_faint }, size: size)
+    let name = core.rect(foot.x + nw + 6.0 * sc, foot.y, foot.w - nw - 6.0 * sc, foot.h)
+    if a.nodes.renaming == .Some(k) {
+        a.draw_node_rename(k, name, size)
+        return
+    }
+    let title = n.title()
+    let text = if title.is_empty() { node_changes(a.edit.params, k) } else { title }
+    let col = if n.off || dim { th.text_disabled } else if selected { th.text_strong } else { th.text_label }
+    a.ui.draw_text_rect(a.ui.fit_text(text, name.w, size: size), name, col, size: size)
+}
+
+/// The name field of a card.
+fn App.draw_node_rename(mut a: App, k: u64, r: core.Rect, size: f32) needs { AppSys } {
+    if a.nodes.rename_focus {
+        // Wait for the release of the press that started the rename: it must not commit.
+        if a.ui.input.mouse_pressed.contains(.Left) || a.ui.input.mouse_pressed.contains(.Right) { return }
+        a.ui.set_focus("name")
+        a.nodes.rename_focus = false
+    }
+    let fid = a.ui.id("name")
+    let res = a.ui.text_edit(fid, mut a.nodes.rename_text, core.rect(r.x - 2.0, r.y, r.w.max(20.0) + 2.0, r.h.max(size * 1.4)), frame: false, size: size)
+    if res.submitted || res.cancelled {
+        let name = a.nodes.rename_text.clone()
+        a.nodes.renaming = .None
+        if res.submitted { a.node_rename(k, name) }
+    }
+}
+
+/// The name row of a Layer mixer and one row for each input, with its blend mode.
+fn App.draw_layer_card(mut a: App, k: u64, r: core.Rect, sc: f32, dim: bool) needs { AppSys } {
+    if a.nodes.view.scale < NODE_TEXT_ZOOM { return }
+    let th = a.ui.theme
+    let n = a.nodes.shown.nodes[k]
+    let size = th.font_size_small * sc
+    let selected = a.edit.params.node == k
+    let head = core.rect(r.x + 9.0 * sc, r.y + 2.0 * sc, r.w - 14.0 * sc, LAYER_HEAD * sc)
+    let number = "${a.nodes.shown.number(k)}"
+    let nw = a.ui.measure(number, size: size).x
+    a.ui.draw_text_rect(number, core.rect(head.x, head.y, nw + 2.0, head.h), if dim { th.text_disabled } else { th.text_faint }, size: size)
+    let name = core.rect(head.x + nw + 6.0 * sc, head.y, head.w - nw - 6.0 * sc, head.h)
+    if a.nodes.renaming == .Some(k) {
+        a.draw_node_rename(k, name, size)
+    } else {
+        let title = n.title()
+        let col = if n.off || dim { th.text_disabled } else if selected { th.text_strong } else { th.text_label }
+        a.ui.draw_text_rect(a.ui.fit_text(if title.is_empty() { "Layer" } else { title }, name.w, size: size), name, col, size: size)
+    }
+    a.ui.draw_rect(core.rect(r.x + 6.0 * sc, r.y + (LAYER_HEAD + 2.0) * sc, r.w - 12.0 * sc, a.ui.px()), th.separator)
+    for i in 0..n.count {
+        let row = core.rect(r.x + 4.0 * sc, r.y + (LAYER_HEAD + MIXER_PAD + i.to_f32() * MIXER_ROW) * sc, r.w - 8.0 * sc, MIXER_ROW * sc)
+        let text = ui.inset(row, 6.0 * sc, 0.0)
+        // The first input is below all others: it has no blend mode.
+        if i == 0 {
+            a.ui.draw_text_rect("Base", text, th.text_disabled, size: size)
+            continue
+        }
+        a.nodes.buttons.push(row)
+        let id = ui.sub_id(a.ui.id("blend"), i)
+        let ia = a.ui.interact(id, row)
+        let h = a.ui.hover_fade(id, ia.hovered || ia.active)
+        if h > 0.0 { a.ui.draw_rect(ui.inset(row, 0.0, sc), th.raised_active.lerp(th.separator, 0.5).fade(h), radius: 4.0 * sc) }
+        let col = (if dim { th.text_disabled } else { th.text_dim }).lerp(th.text_strong, h)
+        a.ui.draw_text_rect(a.ui.fit_text(blend_label(n.blend[i]), text.w - 12.0 * sc, size: size), text, col, size: size)
+        a.ui.draw_icon(.ChevronDown, core.rect(text.right() - 9.0 * sc, text.center().y - 4.5 * sc, 9.0 * sc, 9.0 * sc), th.text_faint.lerp(th.text, h))
+        if ia.clicked {
+            a.nodes.menu = NodeMenu.Blend(k, i)
+            a.ui.popup_open(NODE_BLEND_MENU, core.v2(row.x, row.bottom() + 2.0), owner: row)
+        }
+    }
+}
+
+/// The pins of a card. The mask pins are there when they have a wire, below the mouse and while a
+/// mask wire moves.
+fn App.draw_card_pins(mut a: App, k: u64, area: core.Rect, hover: f32) needs { AppSys } {
+    let g = a.nodes.shown
+    let v = a.nodes.view
+    let th = a.ui.theme
+    let drag = a.nodes.drag
+    let wiring = drag.kind == .Wire && drag.moved
+    for i in 0..g.nodes[k].count {
+        let pin = core.Pin.Image(k, i)
+        let .Some(w) = pin_point(g, pin) else { continue }
+        let hot = drag.insert == .Some(pin) && wiring || a.nodes.hover_pin == .Some(.Input(pin))
+        let c = if hot && wiring { th.accent } else if hot { th.text_strong } else if g.wire(pin) == .None { th.wire } else { th.pin_image }
+        draw_pin(mut a.ui, v.screen(area, w), v.scale, c, 1.0)
+    }
+    if g.nodes[k].kind == .Grade {
+        let show = if wiring { if drag_is_key(drag) { 1.0 } else { 0.0 } } else { hover }
+        let used = g.list().any({ n => g.nodes[n].key == .Node(k) })
+        if pin_point(g, .Key(k)) is .Some(w) {
+            let c = if wiring && drag.insert == .Some(.Key(k)) { th.accent } else { th.pin_key }
+            draw_pin(mut a.ui, v.screen(area, w), v.scale, c, if g.nodes[k].key != .None { 1.0 } else { show })
+        }
+        if wire_start(g, .Node(k), .Key(0)) is .Some(w) { draw_pin(mut a.ui, v.screen(area, w), v.scale, th.pin_key, if used { 1.0 } else { show }) }
+    }
+    // The output is a + below the mouse: a click adds a node, a drag pulls a wire.
+    let .Some(out) = wire_start(g, .Node(k), .Image(0, 0)) else { return }
+    let p = v.screen(area, out)
+    if hover > 0.5 && drag.kind == .None && g.len() < core.MAX_NODES {
+        draw_plus(mut a.ui, p, 8.0, a.nodes.hover_pin == .Some(.Output(.Node(k), false)))
+    } else {
+        draw_pin(mut a.ui, p, v.scale, if g.readers(k).is_empty() { th.wire } else { th.pin_image }, 1.0)
+    }
+}
+
+/// Whether the pin below the mouse is one of card k.
+fn pin_is_of(h: PinHit, k: u64) -> bool {
+    match h {
+        .Input(p) => input_is_of(p, k)
+        .Output(w, _) => w == .Node(k)
+    }
+}
+
+fn input_is_of(p: core.Pin, k: u64) -> bool {
+    match p {
+        .Image(n, _) => n == k
+        .Key(n) => n == k
+        .Output => false
+    }
+}
+
+/// All cards of the graph. The active card and a dragged card draw last.
+fn draw_canvas_cards(mut a: App, area: core.Rect, order: Vec<u64>) needs { AppSys } {
+    let list = a.nodes.shown.list()
+    let active = a.edit.params.node
+    let dragged = if a.nodes.drag.kind == .Card && a.nodes.drag.moved { a.nodes.drag.slot } else { core.MAX_NODES }
+    for k in list { if k != active && k != dragged { draw_node_card(mut a, k, area, order) } }
+    if list.contains(active) && active != dragged { draw_node_card(mut a, active, area, order) }
+    if list.contains(dragged) { draw_node_card(mut a, dragged, area, order) }
+}

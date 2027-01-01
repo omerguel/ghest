@@ -1,0 +1,259 @@
+{
+  "stock_id": "ilford_multigrade_fb_warmtone",
+  "name": "Ilford MULTIGRADE FB Warmtone",
+  "maker": "Ilford (HARMAN technology)",
+  "documents": [
+    {
+      "title": "ILFORD Technical Information MULTIGRADE FB WARMTONE (4 pages; PDF dated 2013-10-30)",
+      "url": "https://www.darkroomdave.com/wp-content/uploads/2018/06/Multigrade_FB_Warmtone_tech_sheet.pdf",
+      "revision": "2013 copy",
+      "pages": [
+        1,
+        2
+      ]
+    },
+    {
+      "title": "ILFORD Technical Information 'Contrast control for ILFORD MULTIGRADE variable contrast papers'",
+      "url": "https://www.ilfordphoto.com/wp/wp-content/uploads/2017/03/Contrast-control-for-Ilford-Multigrade.pdf",
+      "revision": "2010-04",
+      "pages": [
+        3
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF: each grade is one path (5 in the 00-3 panel, 2 in the 4-5 panel); axes from the grid lines (0.5 per grid step; labels 1-4 and 1.0/2.0 checked on a render); spectral sensitivity from the vector wedge spectrogram outline",
+  "log_h_axis": "RELATIVE log exposure (printed 'Relative log exposure'); 0.0 = left frame line. Both panels use the same relative scale as printed; whether the two panels share an exposure origin is not stated.",
+  "log_h_ref": null,
+  "densitometry": "reflection density (visual, type not stated)",
+  "facts": {
+    "grades": {
+      "00": {
+        "iso_r": 170,
+        "iso_p": 100,
+        "iso_r_read_from_curve": 169.7,
+        "dmin_read": 0.01,
+        "dmax_read": 2.226
+      },
+      "0": {
+        "iso_r": 160,
+        "iso_p": 100,
+        "iso_r_read_from_curve": 139.6,
+        "dmin_read": 0.018,
+        "dmax_read": 2.228
+      },
+      "1": {
+        "iso_r": 130,
+        "iso_p": 100,
+        "iso_r_read_from_curve": 125.5,
+        "dmin_read": 0.003,
+        "dmax_read": 2.222
+      },
+      "2": {
+        "iso_r": 110,
+        "iso_p": 100,
+        "iso_r_read_from_curve": 102.6,
+        "dmin_read": -0.001,
+        "dmax_read": 2.217
+      },
+      "3": {
+        "iso_r": 90,
+        "iso_p": 100,
+        "iso_r_read_from_curve": 84.7,
+        "dmin_read": -0.001,
+        "dmax_read": 2.223
+      },
+      "4": {
+        "iso_r": 70,
+        "iso_p": 50,
+        "iso_r_read_from_curve": 66.2,
+        "dmin_read": -0.0,
+        "dmax_read": 2.232
+      },
+      "5": {
+        "iso_r": 50,
+        "iso_p": 50,
+        "iso_r_read_from_curve": 49.2,
+        "dmin_read": -0.0,
+        "dmax_read": 2.232
+      }
+    },
+    "unfiltered": {
+      "iso_r": 110,
+      "iso_p": 200
+    },
+    "filters": {
+      "source": "ILFORD Technical Information 'Contrast control' (Apr 2010) p3; same values in MULTIGRADE IV RC sheet (1996) p4",
+      "single_filter": {
+        "columns": [
+          "Durst (max 170M)",
+          "Durst (max 130M)",
+          "Kodak",
+          "Meopta"
+        ],
+        "00": [
+          "150Y",
+          "120Y",
+          "199Y",
+          "150Y"
+        ],
+        "0": [
+          "90Y",
+          "70Y",
+          "90Y",
+          "90Y"
+        ],
+        "0.5": [
+          "70Y",
+          "50Y",
+          "70Y",
+          "70Y"
+        ],
+        "1": [
+          "55Y",
+          "40Y",
+          "50Y",
+          "55Y"
+        ],
+        "1.5": [
+          "30Y",
+          "25Y",
+          "30Y",
+          "30Y"
+        ],
+        "2": [
+          "0",
+          "0",
+          "0",
+          "0"
+        ],
+        "2.5": [
+          "20M",
+          "10M",
+          "5M",
+          "20M"
+        ],
+        "3": [
+          "45M",
+          "30M",
+          "25M",
+          "40M"
+        ],
+        "3.5": [
+          "65M",
+          "50M",
+          "50M",
+          "65M"
+        ],
+        "4": [
+          "100M",
+          "75M",
+          "80M",
+          "85M"
+        ],
+        "4.5": [
+          "140M",
+          "120M",
+          "140M",
+          "200M"
+        ],
+        "5": [
+          "170M",
+          "130M",
+          "199M",
+          null
+        ],
+        "note": "single filter settings need new exposure times when contrast is changed; Durst 170M at grade 5 is marked * on the sheet"
+      },
+      "dual_filter": {
+        "columns": [
+          "Durst (max 170M)",
+          "Durst (max 130M)",
+          "Kodak",
+          "Leitz Focomat V35"
+        ],
+        "00": [
+          "115Y/0M",
+          "120Y/0M",
+          "162Y/0M",
+          "135Y/6M"
+        ],
+        "0": [
+          "100Y/5M",
+          "88Y/6M",
+          "90Y/0M",
+          "105Y/12M"
+        ],
+        "0.5": [
+          "88Y/7M",
+          "78Y/8M",
+          "78Y/5M",
+          "77Y/11M"
+        ],
+        "1": [
+          "75Y/10M",
+          "64Y/12M",
+          "68Y/10M",
+          "67Y/17M"
+        ],
+        "1.5": [
+          "65Y/15M",
+          "53Y/17M",
+          "49Y/23M",
+          "52Y/28M"
+        ],
+        "2": [
+          "52Y/20M",
+          "45Y/24M",
+          "41Y/32M",
+          "39Y/43M"
+        ],
+        "2.5": [
+          "42Y/28M",
+          "35Y/31M",
+          "32Y/42M",
+          "32Y/51M"
+        ],
+        "3": [
+          "34Y/45M",
+          "24Y/42M",
+          "23Y/56M",
+          "23Y/62M"
+        ],
+        "3.5": [
+          "27Y/60M",
+          "17Y/53M",
+          "15Y/75M",
+          "14Y/79M"
+        ],
+        "4": [
+          "17Y/76M",
+          "10Y/69M",
+          "6Y/102M",
+          "10Y/95M"
+        ],
+        "4.5": [
+          "10Y/105M",
+          "6Y/89M",
+          "0Y/150M",
+          "15Y/154M"
+        ],
+        "5": [
+          "0Y/170M",
+          "0Y/130M",
+          null,
+          "0Y/200M"
+        ],
+        "note": "dual filtration keeps exposure more constant; Kodak column has no grade 5 equivalent"
+      },
+      "hand_filters": "MULTIGRADE filters 00-5 in half steps; exposure for filters 00-3.5 the same, 4-5 double (FB Warmtone sheet; RC sheet: 4-5 'increased exposure')"
+    },
+    "dmax": 2.23,
+    "base": "255 g/m2 fibre base, double weight; warm white base",
+    "image_tone": "warm black image tone on a warm white base (sheet p1); warmest with MULTIGRADE or BROMOPHEN developer and washing at least 30 min; hardening fixer gives a cooler tone",
+    "surfaces": "1K glossy, 24K semi-matt",
+    "development": "curves: MULTIGRADE developer 1+9, 2 min, 20 C; image appears after about 35 s",
+    "spectral_sensitivity_peak_nm": 522.8,
+    "other": "ISO speed P: 100 for filters 00-3, 50 for 4 and 5 (the speed row prints '100 ---- 100 50 50'). Exposure for filters 00-3.5 is the same, for 4-5 double. Paper base tint as a number is not printed."
+  },
+  "notes": "Official ilfordphoto.com URL (https://www.ilfordphoto.com/amfile/file/download/file/1881/product/741/, Jul 2018 per search snippet) returns a Cloudflare challenge to scripts; used the copy on darkroomdave.com (PDF 2013) and checked the same text against the older freestylephoto.com copy (https://www.freestylephoto.com/pdf/product_pdfs/ilford/Ilford_MGIVFBWT.pdf, 2010): ISO R / P tables identical. Curves p2: 'MULTIGRADE FB WARMTONE glossy paper exposed through filters 00, 0, 1, 2, 3, 4 and 5'. Grade identity: each path's ISO range read from the curve orders the grades, and matches the label leaders (upper panel labels 3, 2, 1, 0, 00 at D 2.04 point to log H 2.78/2.90/3.09/3.33/3.58; read 2.78/2.90/3.09/3.32/3.58); in the lower panel the leader '5 ---- 4' crosses both curves; the steeper (smaller range) curve, on the left, is 5. ISO ranges read from the curves (Dmin+0.04 to 0.9 Dmax) are 170/140/126/103/85/66/49 vs printed 170/160/130/110/90/70/50. Density zero: the curves start on the D=0 line, so density is probably above base (not stated). sensitivity.csv: 'Wedge spectrogram to tungsten light (2850K)', unfiltered paper; no y scale printed, so S = outline height above the frame bottom normalised to 1.0 at the peak (not a calibrated log sensitivity); there is a single outline (no separate emulsion curves)."
+}

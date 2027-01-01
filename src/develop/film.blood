@@ -1,0 +1,472 @@
+/// Film emulation in the develop pipeline (docs/film/DESIGN.md). With EditParams.film.enabled the canvas goes through the
+/// scene edits (develop_scene), the film engine (stages 3-11), then the develop pass reads the film result and applies
+/// curves, HSL, grading, vignette and the output transform.
+namespace develop
+
+/// Coarse inputs of one source: the scene-referred analysis proxy and the engine's coarse field built from it.
+pub struct FilmCoarse {
+    pub field: film.Coarse = film.Coarse {}
+    pub scene: mtl.Texture = mtl.Texture.none()
+    pub scene_key: u64 = 0
+    /// Input of the frame analysis, when it differs from scene.
+    pub analysis: mtl.Texture = mtl.Texture.none()
+    pub analysis_key: u64 = 0
+    /// Long edge of the coarse field; 0 = analysis size.
+    pub max_size: u64 = 0
+}
+
+pub fn FilmCoarse.release(mut c: FilmCoarse) needs { mtl.Gpu } {
+    c.field.release()
+    release_texture(mut c.scene)
+    release_texture(mut c.analysis)
+    c = FilmCoarse {}
+}
+
+/// Film renders for p now. wait = false: false while the engine still starts (the view shows the photo without film
+/// until then; the load worker wakes the app). Exports and thumbnails wait for it.
+pub fn Develop.film_active(mut d: Develop, p: core.EditParams, wait: bool) -> bool needs { film.Films } { d.passes.film_active(p, wait) }
+
+/// Develop.film_active for a caller that borrows a source.
+pub fn Passes.film_active(mut x: Passes, p: core.EditParams, wait: bool) -> bool needs { film.Films } {
+    p.film.enabled && x.film.acquire(wait) && film.resolve(p.film) is .Some(_)
+}
+
+/// Scene light the white balance corrects for, in kelvin.
+priv fn Source.scene_kelvin(s: Source, p: core.EditParams) -> f32 {
+    let base: f32 = if s.is_raw && s.as_shot_temp > 0.0 { s.as_shot_temp } else { 6500.0 }
+    if p.temperature == 0.0 { return base }
+    if s.is_raw { return p.temperature }
+    let mired = 1.0e6 / base.to_f64() - p.temperature.to_f64() * 1.1
+    (1.0e6 / mired.max(40.0)).to_f32()
+}
+
+/// Film µm per px at a scale of the frame.
+pub fn film_um_per_px(p: core.EditParams, g: Geometry, scale: f32) -> f32 { film.format_um(p.film.format) / (g.oriented.x.max(g.oriented.y) * scale) }
+
+/// Margin of an export tile.
+pub fn film_margin(p: core.EditParams, g: Geometry, scale: f32) -> i64 needs { film.Films } { std.num.max(CANVAS_MARGIN, film.margin_px(p.film, film_um_per_px(p, g, scale)).to_i64()) }
+
+@derive(Copy)
+pub struct FilmOptions {
+    /// The render of the view: the stage hook runs, and the caches of the source are used.
+    pub view: bool = false
+    /// The result goes to a file: full precision, no caches.
+    pub exporting: bool = false
+    /// Per pixel spectral kernels.
+    pub reference: bool = false
+    /// EDR headroom of the display (1 = SDR, exports).
+    pub headroom: f32 = 1.0
+    /// The progressive render of the view, see encode_film.
+    pub split: bool = false
+    /// The canvas was built in this call.
+    pub heavy: bool = false
+}
+
+priv fn Source.film_frame(s: Source, p: core.EditParams, g: Geometry, r: Region, coarse_size: [u64; 2], input: FilmInput, o: FilmOptions) -> film.Frame {
+    let (frame_from_canvas, anchor) = r.canvas_affine()
+    // The film passes take affine maps: the warp's tangent at the frame center (lens and transform bend the rest).
+    let c2o = g.oriented_from_frame.tangent(g.frame.scale(0.5)).mul(frame_from_canvas)
+    let origin = g.oriented_from_frame.mul(frame_from_canvas.to_proj()).apply(core.Vec2 {}).scale(r.scale)
+    let meter = s.film_meter()
+    let bordered = g.image.x > 0.0
+    let border_origin = core.Vec2 {}
+    if bordered {
+        // The border goes around the cropped image: its frame is the crop.
+        let org = if r.anchored { core.Vec2 {} } else { core.v2(r.origin[0].to_f32(), r.origin[1].to_f32()) }
+        border_origin = org.sub(g.border_lo.scale(r.scale))
+    }
+    if r.anchored {
+        // The film passes add canvas px to these origins: whole 1/256 px plus
+        // the integer anchor keep every sum exact, so regions agree bit for bit.
+        let a = core.v2(anchor[0].to_f32(), anchor[1].to_f32())
+        origin = quantize_px(origin).add(a)
+        border_origin = quantize_px(border_origin).add(a)
+    }
+    let seed = s.film_seed ^ p.film.grain_seed
+    film.Frame {
+        geometry: film.FilmGeometry { um_per_px: film_um_per_px(p, g, r.scale), origin_px: origin.to_array(), scale: r.scale, frame_px: g.oriented.to_array(), seed }
+        border: if bordered { film.FilmGeometry { origin_px: border_origin.to_array(), scale: r.scale, frame_px: g.image.to_array(), seed } } else { film.FilmGeometry {} }
+        c2p: anchored_rows(affine_scale(core.v2(1.0 / g.oriented.x, 1.0 / g.oriented.y), core.Vec2 {}).mul(c2o), anchor)
+        anchored: r.anchored
+        coarse_um: film.format_um(p.film.format) / std.num.max(std.num.max(coarse_size[0], coarse_size[1]), 1).to_f32()
+        shutter_s: s.shutter_s
+        scene_kelvin: s.scene_kelvin(p)
+        camera_wb: s.camera_wb
+        // Keep the bounded input exposure in the print target too, otherwise the
+        // frame meter cancels it when analysing the prepared scene.
+        meter_y: meter.y * 2.0f32.pow(input.ev)
+        meter_key: meter.key
+        exporting: o.exporting
+        reference: o.reference
+        hdr_headroom: o.headroom
+    }
+}
+
+priv fn quantize_px(v: core.Vec2) -> core.Vec2 { core.v2((v.x * 256.0).round() / 256.0, (v.y * 256.0).round() / 256.0) }
+
+/// Which scene a key is for.
+@derive(Copy, Eq)
+priv enum SceneOf {
+    /// The input of the film on the canvas.
+    Canvas
+    /// The coarse proxy: it has no Texture (fine detail).
+    Coarse
+    /// The coarse proxy of the frame analysis, see lab_params.
+    Lab
+}
+
+/// Key of the scene parameters that change the scene-referred input of the film: all that fill_develop reads for
+/// Target.film = .Scene. Coarse and Lab give the same key when the edit has nothing that the lab does not see: then the
+/// analysis shares the texture of the scene.
+priv fn Source.scene_key(s: Source, p: core.EditParams, g: Geometry, input: FilmInput, dodge: Dodge, of: SceneOf) -> u64 {
+    let k = core.HASH_SEED
+    let lab = of == .Lab
+    if !lab { core.hash_mix(mut k, dodge) } else { core.hash_mix(mut k, Dodge {}) }
+    core.hash_mix(mut k, s.id)
+    core.hash_mix(mut k, s.analysis.key)
+    core.hash_mix(mut k, s.look)
+    mix_f32(mut k, [s.baseline_ev, s.meter_ev, s.scene_pts[0], s.scene_pts[1], s.scene_pts[2]])
+    core.hash_mix(mut k, input.wb)
+    core.hash_mix(mut k, input.ev)
+    let wb: [f32; 2] = if lab && p.film.balance == .AsShot { [0.0; 2] } else { [p.temperature, p.tint] }
+    mix_f32(mut k, wb)
+    let tone: [f32; 9] = if lab { [0.0; 9] } else { [p.exposure, p.contrast, p.contrast_pivot, p.highlights, p.shadows, p.whites, p.blacks, p.clarity, p.dehaze] }
+    mix_f32(mut k, tone)
+    // The matrices of the calibration and the camera, the contrast of the look.
+    mix_f32(mut k, [p.calib_red_hue, p.calib_red_sat, p.calib_green_hue, p.calib_green_sat, p.calib_blue_hue, p.calib_blue_sat, p.profile_amount])
+    core.hash_mix(mut k, p.profile_look)
+    core.hash_mix(mut k, p.camera_profile_id)
+    // The color shift of the lens is in the canvas. The proxy has none: a change of it must not redo the coarse field.
+    let lens = g.lens
+    lens.ca = [0.0; 2]
+    lens.prof.tca = [[0.0; 3]; 2]
+    lens.mix_into(mut k)
+    // encode_coarse_scene gives the proxy the positions of the canvas.
+    core.hash_mix(mut k, g.oriented_from_frame)
+    mix_f32(mut k, [p.lens_vignette, p.lens_vignette_midpoint])
+    mix_defringe(mut k, p)
+    core.hash_mix(mut k, p.lens_profile_ca)
+    let texture: f32 = if of == .Canvas { p.texture } else { 0.0 }
+    core.hash_mix(mut k, texture)
+    // Without masks the revision of the brush has no effect.
+    if !lab && p.mask_count > 0 {
+        mix_masks(mut k, p)
+        core.hash_mix(mut k, s.brush.ai_rev)
+    }
+    k
+}
+
+/// Edit params of the frame analysis input: no user exposure, tone or local contrast; as-shot white balance unless the
+/// Film balance keeps the scene light (then the temperature is the light the film saw). Local adjustments are not part of
+/// the lab's view either.
+priv fn lab_params(p: core.EditParams) -> core.EditParams {
+    let q = p
+    q.exposure = 0.0
+    q.contrast = 0.0
+    q.contrast_pivot = 0.0
+    q.highlights = 0.0
+    q.shadows = 0.0
+    q.whites = 0.0
+    q.blacks = 0.0
+    q.clarity = 0.0
+    q.dehaze = 0.0
+    q.texture = 0.0
+    q.mask_count = 0
+    if p.film.balance == .AsShot {
+        q.temperature = 0.0
+        q.tint = 0.0
+    }
+    q
+}
+
+/// Output of the film.
+@derive(Copy)
+pub struct RegionResult {
+    /// The film result (canvas sized), none() without film or when it cannot run.
+    pub film: mtl.Texture = mtl.Texture.none()
+    /// A split render stopped: call again next frame with the same inputs.
+    pub pending: bool = false
+}
+
+/// Runs the film chain on canvas c. luts and fc belong to the caller. cmd changes when StageHook gives a new command
+/// buffer.
+///
+/// split (the view's progressive render): one large part per call. When the canvas was built (heavy) or the tables of a
+/// new stock, when the coarse field was built, or when film stages 3-6 ran, the call stops there with pending; the next
+/// call with the same inputs goes on from the caches. A render then takes at most 4 calls. Anchored regions (the zoomed
+/// view, larger kernels) take smaller parts: a new canvas goes on with the scene pass, and stages 3-4, 5-6 and 7-8 stop
+/// apart (at most 6 calls).
+pub fn Passes.encode_film(mut x: Passes, cams: [CameraProfile], mut cmd: mtl.CommandBuffer, s: Source, p: core.EditParams, g: Geometry, mut c: Canvas, r: Region, mut luts: film.Luts, mut fc: FilmCoarse, o: FilmOptions) -> RegionResult needs { Host } {
+    // The lab's grade choice for B&W prints acts like the Grade control: every stage and key below sees the chosen
+    // grade. Amount is mixed in the develop pass: no film stage sees it.
+    let fp = p.film
+    fp.bw_grade = s.film_auto_grade(p.film)
+    fp.amount = 1.0
+    // A smaller coarse field reads a mip level of the proxy.
+    let full = s.analysis.size
+    let csz = full
+    let level: u64 = 0
+    while fc.max_size > 0 && std.num.max(csz[0], csz[1]) > fc.max_size && level + 1 < mip_levels(full[0], full[1], 5) {
+        level += 1
+        csz = [std.num.max(full[0] >> level, 1), std.num.max(full[1] >> level, 1)]
+    }
+    let input = s.film_input_of(p)
+    let frame = s.film_frame(p, g, r, csz, input, o)
+    let tables = luts.tables.keys
+    let builds = x.film.coarse_builds
+    if !x.film.prepare(cmd, mut luts, fp, frame) { return RegionResult {} }
+    // A new canvas, or new stock tables or 3D LUTs: the coarse field waits a call.
+    let fine = o.split && r.anchored
+    let new_tables = false
+    for k in [film.LutKind.Prepare, film.LutKind.Print, film.LutKind.Viewed, film.LutKind.Scan] { if tables[k.index()] != luts.tables.key(k) { new_tables = true } }
+    if o.split && (new_tables || (o.heavy && !fine)) { return RegionResult { pending: true } }
+    if o.view { cmd = StageHook.stage_end(cmd, .FilmTables) }
+
+    // Coarse scene: the analysis proxy of the whole oriented frame through the scene edits.
+    let dodge = s.film_dodge(p.film)
+    let skey = s.scene_key(p, g, input, dodge, .Canvas)
+    let ckey = s.scene_key(p, g, input, dodge, .Coarse)
+    let coarse = CoarseScene { size: csz, level, input, dodge }
+    if fc.scene.is_none() || texture_size(fc.scene) != csz || fc.scene_key != ckey {
+        fc.scene_key = ckey
+        ensure_texture(mut fc.scene, csz[0], csz[1], .RGBA16Float)
+        x.encode_coarse_scene(cams, cmd, s, p, g, c, coarse, fc.scene)
+    }
+    // The lab analyses the negative as the camera exposed it: the frame
+    // analysis reads the scene without the user's exposure and tone (and,
+    // with the As Shot balance, without the WB edit), so these act on top of
+    // the lab correction instead of being corrected away.
+    let akey = s.scene_key(p, g, input, dodge, .Lab)
+    let analysis = fc.scene
+    if akey != ckey {
+        if fc.analysis.is_none() || texture_size(fc.analysis) != csz || fc.analysis_key != akey {
+            fc.analysis_key = akey
+            ensure_texture(mut fc.analysis, csz[0], csz[1], .RGBA16Float)
+            let q = lab_params(p)
+            x.encode_coarse_scene(cams, cmd, s, q, g, c, CoarseScene { dodge: Dodge {}, ..coarse }, fc.analysis)
+        }
+        analysis = fc.analysis
+    } else if !fc.analysis.is_none() {
+        release_texture(mut fc.analysis)
+        fc.analysis_key = 0
+    }
+    if o.view { cmd = StageHook.stage_end(cmd, .FilmScene) }
+    x.film.encode_coarse(cmd, luts, mut fc.field, film.CoarseInput { scene: fc.scene, scene_key: ckey, analysis, analysis_key: akey }, fp, frame)
+    if o.view { cmd = StageHook.stage_end(cmd, .FilmField) }
+
+    let noise = s.canvas_noise(r)
+    let noisy = noise != [0.0; 2]
+    let skin = film_skin_ratio(p.film)
+    if since(p.film, 5) && s.skin_mask.is_none() { skin = 0.0 }
+    let key = c.detail_key
+    core.hash_mix(mut key, c.texture_key)
+    core.hash_mix(mut key, skey)
+    core.hash_mix(mut key, fp)
+    core.hash_mix(mut key, r)
+    core.hash_mix(mut key, frame)
+    core.hash_mix(mut key, luts.key())
+    core.hash_mix(mut key, fc.field.key)
+    core.hash_mix(mut key, s.film_seed)
+    core.hash_mix(mut key, skin)
+    let restore = noisy || skin > 0.0
+    if !o.exporting && key == c.film_key && !c.film.out.is_none() { return RegionResult { film: if restore { c.film_res } else { c.film.out } } }
+    if o.split && x.film.coarse_builds != builds { return RegionResult { pending: true } }
+
+    c.film.ensure(c.size, o.exporting)
+    let d = x.fill_develop(cams, s, p, g, c, r, Target { film: .Scene, input, dodge })
+    // The scene pass reruns only when its input changes (the film engine then
+    // skips the stages a film control does not reach).
+    let sk = c.detail_key
+    core.hash_mix(mut sk, c.texture_key)
+    core.hash_mix(mut sk, s.analysis.key)
+    core.hash_mix(mut sk, std.hash.xxh64(mtl.raw_bytes(d.u), 0))
+    if p.mask_count > 0 {
+        core.hash_mix(mut sk, std.hash.xxh64(mtl.raw_slice(d.masks.v), 0))
+        core.hash_mix(mut sk, p.brush_rev)
+        core.hash_mix(mut sk, s.brush.ai_rev)
+    }
+    if o.exporting || sk != c.film.scene_key {
+        if noisy { c.encode_film_base(x.kernels, cmd, noise, r.scale) }
+        x.encode_scene(cmd, s, if noisy { c.film_in } else { c.color }, if c.has_texture { c.ab_texture } else { mtl.Texture.none() }, c.film.scene, d)
+        c.film.scene_key = if o.exporting { 0 } else { sk }
+        // Fine parts: the new canvas and its scene pass are this call's part.
+        if fine && o.heavy { return RegionResult { pending: true } }
+    }
+    let out = x.film.encode(cmd, luts, mut c.film, fc.field, fp, frame, film.EncodeOptions { split: o.split, split34: fine })
+    if out.is_none() { return RegionResult { pending: o.split } }
+    if restore { out = c.encode_film_restore(x.kernels, cams, cmd, s, p, g, r, out, noise, input, skin) }
+    c.film_key = key
+    RegionResult { film: out }
+}
+
+/// The edit has this pipeline version or a later one (0: an edit made now).
+pub fn since(p: core.FilmParams, version: u32) -> bool { p.pipeline_version == 0 || p.pipeline_version >= version }
+
+// Film base. Sensor noise is not part of the scene the film saw. Through the
+// film's per-layer curves and interlayer effects luminance noise turns into
+// colour noise and bends the mean colour of noisy dark colours (a high ISO
+// brown went 6 a* b* warmer), and colour noise doubles (a* b* on a print at
+// the same lightness). So the film develops the canvas without its noise
+// (develop.metal film_base: a sigma filter on the luminance at the noise of
+// the source, noise.blood, and the low resolution chroma at
+// FILM_CHROMA_RADIUS where the noise is a visible share of the pixel), and the
+// noise goes back onto the film result at gain 1, as film-off shows it, and
+// never more in display light than film-off shows it (film_restore). A clean
+// source has no visible noise: its base is the canvas.
+/// Photo px.
+priv const FILM_CHROMA_RADIUS: f32 = 16.0
+
+pub fn film_chroma_factor(scale: f32) -> u64 { chroma_factor(FILM_CHROMA_RADIUS * scale) }
+
+/// Noise of the source at the canvas: sigma^2 = x Y + y. Resampling to canvas scale (canvas px per decoded source px:
+/// scale * unit) < 1 averages 1 / scale^2 pixels.
+priv fn Source.canvas_noise(s: Source, r: Region) -> [f32; 2] {
+    let f = (r.scale * s.unit).min(1.0)
+    [s.noise[0] * f * f, s.noise[1] * f * f]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct FilmBaseUniforms { lo_scale: [f32; 2], noise: [f32; 2] }
+
+/// film_in: the film input, color without its noise. Only with a noise profile.
+priv fn Canvas.encode_film_base(mut c: Canvas, k: Kernels, cmd: mtl.CommandBuffer, noise: [f32; 2], scale: f32) needs { mtl.Gpu } {
+    let size = c.size
+    let factor = film_chroma_factor(scale)
+    let lo = low_size(size, factor)
+    for i in 0..c.film_lo.len() { ensure_texture(mut c.film_lo[i], lo[0], lo[1], .RGBA16Float) }
+    ensure_texture(mut c.film_in, size[0], size[1], .RGBA16Float)
+    let enc = cmd.compute()
+    encode_low_chroma(k, enc, c.color, c.film_lo[0], c.film_lo[1], lo, factor)
+    enc.texture(c.color, 0)
+    enc.texture(c.film_lo[1], 1)
+    enc.texture(c.film_in, 2)
+    enc.value(FilmBaseUniforms { lo_scale: [lo[0].to_f32() / size[0].to_f32(), lo[1].to_f32() / size[1].to_f32()], noise }, 0)
+    k.dispatch(enc, .FilmBase, size[0], size[1])
+    enc.end()
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct FilmRestoreUniforms {
+    floor: f32
+    off_gain: f32
+    /// 1 = restore the noise (base = film_in).
+    noise: f32
+    /// Lab skin handling: chroma ratio cap, 0 = off (film_skin_ratio).
+    skin: f32
+    /// Canvas -> scene white balance (rows).
+    wb: [[f32; 4]; 3]
+    /// Rec.2020 -> OkLab LMS (rows).
+    lms: [[f32; 4]; 3]
+    /// OkLab LMS -> Rec.2020 (rows).
+    rgb: [[f32; 4]; 3]
+    /// Hue drift limit, person matte (0 or 1), v6 soft chroma shoulder (0 or 1).
+    skin_hue: [f32; 4] = [0.0; 4]
+}
+
+/// film_res: the film result with the noise of color over film_in, and the lab's skin handling.
+priv fn Canvas.encode_film_restore(mut c: Canvas, k: Kernels, cams: [CameraProfile], cmd: mtl.CommandBuffer, s: Source, p: core.EditParams, g: Geometry, r: Region, out: mtl.Texture, noise: [f32; 2], input: FilmInput, skin: f32) -> mtl.Texture needs { mtl.Gpu } {
+    let i = out.info()
+    let size = [i.width, i.height]
+    let noisy = noise != [0.0; 2]
+    ensure_texture(mut c.film_res, size[0], size[1], i.format)
+    let lms = OKLAB_M1.mul(from_rec2020(.SRGB))
+    let u = FilmRestoreUniforms {
+        floor: 2.0 * noise[1].sqrt()
+        off_gain: 2.0f32.pow(p.exposure + s.baseline_ev + s.look.exposure)
+        noise: if noisy { 1.0 } else { 0.0 }
+        skin
+        wb: input.wb.mul(white_balance(p, s.is_raw, s.as_shot_temp)).mul(calibration_matrix(p)).mul(s.camera_matrix(cams, p)).rows()
+        lms: lms.rows()
+        rgb: lms.inverse().rows()
+    }
+    if since(p.film, 5) {
+        u.skin_hue[0] = 5.0
+        // v6: broader skin coverage inside the person matte and a smooth
+        // chroma shoulder. Earlier edits keep their existing rendering.
+        if since(p.film, 6) { u.skin_hue[2] = 1.0 }
+        if skin > 0.0 && !s.skin_mask.is_none() {
+            ensure_texture(mut c.skin_gate, size[0], size[1], .RGBA16Float)
+            let (frame_from_canvas, anchor) = r.canvas_affine()
+            let w = Warp { proj: g.oriented_from_frame.mul(frame_from_canvas.to_proj()), lens: g.lens, src: g.src_from_oriented }
+            let m = s.resample_uniforms(w, size, 1.0, anchor)
+            // A scalar matte follows distortion and perspective, with no colour fringing.
+            m.lens_ca[1] = 0.0
+            m.lens_ca[2] = 0.0
+            m.lens_pt = [[0.0; 4]; 2]
+            let enc = cmd.compute()
+            encode_resample(k, enc, s.skin_mask, c.skin_gate, m)
+            enc.end()
+            u.skin_hue[1] = 1.0
+        }
+    }
+    let enc = cmd.compute()
+    enc.texture(out, 0)
+    enc.texture(c.color, 1)
+    enc.texture(if noisy { c.film_in } else { c.color }, 2)
+    enc.texture(c.film_res, 3)
+    enc.texture(if u.skin_hue[1] > 0.0 { c.skin_gate } else { c.color }, 4)
+    enc.value(u, 0)
+    k.dispatch(enc, .FilmRestore, size[0], size[1])
+    enc.end()
+    c.film_res
+}
+
+/// The proxy of the whole frame as film input.
+@derive(Copy)
+priv struct CoarseScene {
+    size: [u64; 2]
+    /// Mip level of the analysis proxy.
+    level: u64
+    input: FilmInput
+    dodge: Dodge
+}
+
+/// The analysis proxy (mip level) of the whole oriented frame through the scene edits of p.
+priv fn Passes.encode_coarse_scene(mut x: Passes, cams: [CameraProfile], cmd: mtl.CommandBuffer, s: Source, p: core.EditParams, g: Geometry, c: Canvas, k: CoarseScene, dst: mtl.Texture) needs { mtl.Gpu, CubeFiles, film.Films } {
+    let r = Region { scale: k.size[0].to_f32() / s.oriented_size(p).x, size: [k.size[0].to_i64(), k.size[1].to_i64()] }
+    let d = x.fill_develop(cams, s, p, g, c, r, Target { film: .Scene, input: k.input, dodge: k.dodge })
+    d.u.c2p = affine_scale(core.v2(1.0 / k.size[0].to_f32(), 1.0 / k.size[1].to_f32()), core.Vec2 {}).rows()
+    d.u.set(.Texture, false)
+    let src = s.analysis.proxy
+    if k.level > 0 { src = mtl.Gpu.new_texture_view(src, .RGBA16Float, .D2, k.level, 1, 0, 1) }
+    x.encode_scene(cmd, s, src, mtl.Texture.none(), dst, d)
+    if k.level > 0 { src.release() }
+}
+
+/// Develops src into dst for the film: the scene edits only.
+priv fn Passes.encode_scene(mut x: Passes, cmd: mtl.CommandBuffer, s: Source, src: mtl.Texture, ab_texture: mtl.Texture, dst: mtl.Texture, d: DevelopInput) needs { mtl.Gpu } {
+    let enc = cmd.compute()
+    enc.texture(src, 0)
+    enc.texture(s.analysis.ab_local, 1)
+    enc.texture(s.analysis.ab_clarity, 2)
+    enc.texture(s.analysis.ab_dehaze, 3)
+    enc.texture(x.texture_or_dummy(ab_texture), 4)
+    enc.texture(dst, 5)
+    // Local mean of the dodge.
+    enc.texture(s.analysis.pyramid[LOCAL_LEVEL], 6)
+    enc.texture(x.texture_or_dummy(s.brush.atlas), 7)
+    enc.sampler(x.kernels.sampler, 0)
+    x.bind_uniforms(enc, d)
+    enc.buffer(s.analysis.airlight, 1)
+    let size = texture_size(dst)
+    x.kernels.dispatch(enc, if d.u.has(.Anchored) { .DevelopSceneAnchored } else { .DevelopScene }, size[0], size[1])
+    enc.end()
+}
+
+/// Default grain seed of a source when the app gives none.
+pub fn Source.metadata_seed(s: Source, meta: core.PhotoMetadata) -> u32 {
+    // The photo's size, not the decoded one: a preview grains like the original.
+    let size = if meta.full_width > 0 { [meta.full_width, meta.full_height] } else { [s.full_w, s.full_h] }
+    if (size[0] < size[1]) != (s.full_w < s.full_h) { size = [size[1], size[0]] }
+    let h = std.hash.Fnv64.new()
+    h.update(mtl.raw_bytes(PhotoSeed { size, time: meta.capture_time.to_u64(), exposure: [meta.iso, meta.shutter_s, meta.aperture, meta.focal_mm] }))
+    let k = h.finish()
+    (k ^ (k >> 32)).to_u32()
+}
+
+/// The bytes of the seed. Saved edits depend on them.
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct PhotoSeed { size: [u64; 2], time: u64, exposure: [f32; 4] }

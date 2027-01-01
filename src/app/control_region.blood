@@ -1,0 +1,654 @@
+/// Control request "region_mask": a mask from a depth range, the skin of the people, the color of vegetation, or a raster
+/// of the client. The result is a brush component with a base tile (core.BrushStore), so it is saved with the edit and
+/// works with undo and export like brush strokes.
+///
+///   photo        path or id, default: the current photo
+///   target       depth, skin, vegetation or raster
+///   range        [lo, hi] in 0..1 (depth: 0 far, 1 near)
+///   data, width, height   raster: gray bytes in base64. upright: its rows are those of the upright photo (EXIF
+///                orientation applied, no crop); default: the stored rows
+///   feather      0..100
+///   refine       (or guided) 0..1, a boolean or a percentage
+///   invert, name, adjust, revision
+///   group        index of a mask that gets the component
+///   op           add, subtract or intersect
+///   new          add it also when the edit has an equal component
+///   allow_empty  keep a mask that selects nothing
+///
+/// Skin is the person matte times a skin color weight. Each face that the face model finds gives the skin color of its
+/// person: the hue, the saturation and the brightness between the eyes and the mouth. Without a usable face a general skin
+/// color rule is used. A color rule alone also selects wood, sand and brick, so there is no skin without a person.
+namespace app
+
+@derive(Copy, Eq, std.Enum)
+enum RegionTarget { Depth, Skin, Vegetation, Raster }
+
+fn RegionTarget.key(t: RegionTarget) -> str {
+    match t {
+        .Depth => "depth"
+        .Skin => "skin"
+        .Vegetation => "vegetation"
+        .Raster => "raster"
+    }
+}
+
+/// The name of a new mask.
+priv fn RegionTarget.label(t: RegionTarget) -> str {
+    match t {
+        .Depth => "Depth Range"
+        .Skin => "Skin"
+        .Vegetation => "Vegetation"
+        .Raster => "Raster Mask"
+    }
+}
+
+/// Gray bytes of the client.
+struct Raster { data: Vec<u8> = [], w: u64 = 0, h: u64 = 0, upright: bool = false }
+
+/// One mask build: all that it needs, for a worker.
+pub struct RegionJob {
+    path: str
+    target: RegionTarget
+    /// Tile size (stored rows).
+    cw: u64
+    ch: u64
+    turn: core.Orientation
+    range: [f32; 2]
+    feather: f32
+    refine: f32
+    invert: bool
+    raster: Raster
+    /// AI cache files.
+    depth_file: str
+    people_file: str
+}
+
+/// The end of a RegionJob.
+pub struct RegionTile {
+    /// Stored rows.
+    data: Vec<u8>
+    w: u64
+    h: u64
+    /// Skin: the faces that gave a skin color.
+    faces: u64 = 0
+}
+
+// The mask
+
+/// 0 at e0 and below, 1 at e1 and above.
+priv fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 <= e0 { return if x >= e1 { 1.0 } else { 0.0 } }
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Gray bytes at dw x dh, 0..1, bilinear.
+priv fn resample_gray(src: [u8], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(dw * dh)
+    for y in 0..dh {
+        let fy = ((y.to_f32() + 0.5) * sh.to_f32() / dh.to_f32() - 0.5).clamp(0.0, (sh - 1).to_f32())
+        let y0 = fy.to_u64()
+        let y1 = std.num.min(y0 + 1, sh - 1)
+        let ty = fy - y0.to_f32()
+        for x in 0..dw {
+            let fx = ((x.to_f32() + 0.5) * sw.to_f32() / dw.to_f32() - 0.5).clamp(0.0, (sw - 1).to_f32())
+            let x0 = fx.to_u64()
+            let x1 = std.num.min(x0 + 1, sw - 1)
+            let tx = fx - x0.to_f32()
+            let a = src[y0 * sw + x0].to_f32()
+            let b = src[y0 * sw + x1].to_f32()
+            let c = src[y1 * sw + x0].to_f32()
+            let d = src[y1 * sw + x1].to_f32()
+            let top = a + (b - a) * tx
+            let bottom = c + (d - c) * tx
+            out.push((top + (bottom - top) * ty) / 255.0)
+        }
+    }
+    out
+}
+
+/// The box average of n values that are step apart from at, each from the texels within radius.
+priv fn average_line(src: [f32], mut dst: [f32], at: u64, step: u64, n: u64, radius: u64) {
+    let acc: f64 = 0.0
+    for i in 0..std.num.min(radius + 1, n) { acc += src[at + i * step].to_f64() }
+    for i in 0..n {
+        let lo = i.saturating_sub(radius)
+        let hi = std.num.min(i + radius, n - 1)
+        dst[at + i * step] = (acc / (hi - lo + 1).to_f64()).to_f32()
+        if i >= radius { acc -= src[at + (i - radius) * step].to_f64() }
+        if i + radius + 1 < n { acc += src[at + (i + radius + 1) * step].to_f64() }
+    }
+}
+
+priv fn box_blur(mut p: Vec<f32>, w: u64, h: u64, radius: u64) {
+    if radius == 0 || w == 0 || h == 0 { return }
+    let r = std.num.min(radius, std.num.max(w, h))
+    let tmp: Vec<f32> = Vec.filled(w * h, 0.0)
+    for y in 0..h { average_line(p, mut tmp.items.slice_mut(0, w * h), y * w, 1, w, r) }
+    for x in 0..w { average_line(tmp, mut p.items.slice_mut(0, w * h), x, w, h, r) }
+}
+
+/// Moves the edges of the mask to those of the photo. strength: 0 = off, 1 = full.
+priv fn refine_mask(mut mask: Vec<f32>, rgb: [f32], w: u64, h: u64, strength: f32, eps: f32) {
+    let n = w * h
+    if strength <= 0.0 || rgb.len() != n * 3 { return }
+    let guide: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { guide.push((0.2126 * rgb[i * 3] + 0.7152 * rgb[i * 3 + 1] + 0.0722 * rgb[i * 3 + 2]).clamp(0.0, 1.0)) }
+    let part = strength < 0.999
+    let old = if part { mask.clone() } else { [] }
+    let radius = std.num.max(std.num.max(w, h) / 128, 2)
+    ai.guided_filter(guide, mut mask.items.slice_mut(0, n), w, h, radius, eps)
+    for i in 0..n { mask[i] = (if part { old[i] + (mask[i] - old[i]) * strength } else { mask[i] }).clamp(0.0, 1.0) }
+}
+
+/// Hue in degrees, saturation and value (HSV) of sRGB values.
+priv fn hue_sat(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let top = r.max(g.max(b))
+    let d = top - r.min(g.min(b))
+    let hue: f32 = 0.0
+    if d > 0.00001 {
+        if top == r {
+            hue = 60.0 * ((g - b) / d)
+            if hue < 0.0 { hue += 360.0 }
+        } else if top == g {
+            hue = 60.0 * ((b - r) / d + 2.0)
+        } else {
+            hue = 60.0 * ((r - g) / d + 4.0)
+        }
+    }
+    (hue, if top > 0.00001 { d / top } else { 0.0 }, top)
+}
+
+/// Degrees between two hues.
+priv fn hue_distance(hue: f32, center: f32) -> f32 {
+    let d = (hue - center).abs()
+    if d > 180.0 { 360.0 - d } else { d }
+}
+
+/// The general skin color rule: weight 0..1 of sRGB values. Used when no face gives the color of the person.
+priv fn skin_rule(r: f32, g: f32, b: f32) -> f32 {
+    let (hue, sat, value) = hue_sat(r, g, b)
+    let w_h = 1.0 - smooth(26.0, 44.0, hue_distance(hue, 24.0))
+    let w_s = smooth(0.05, 0.16, sat) * (1.0 - smooth(0.62, 0.85, sat))
+    let w_v = smooth(0.10, 0.28, value)
+    let cr = 0.5 * r - 0.4187 * g - 0.0813 * b + 0.5
+    let cb = -0.1687 * r - 0.3313 * g + 0.5 * b + 0.5
+    let w_cr = smooth(0.52, 0.57, cr) * (1.0 - smooth(0.66, 0.72, cr))
+    let w_cb = smooth(0.30, 0.36, cb) * (1.0 - smooth(0.49, 0.53, cb))
+    let w_rg = smooth(-0.02, 0.06, r - g)
+    (w_h * w_s * w_v * w_cr * w_cb * w_rg).clamp(0.0, 1.0)
+}
+
+priv fn vegetation_rule(r: f32, g: f32, b: f32) -> f32 {
+    let (hue, sat, value) = hue_sat(r, g, b)
+    let w_h = 1.0 - smooth(38.0, 62.0, hue_distance(hue, 112.0))
+    let w_s = smooth(0.12, 0.30, sat)
+    let w_v = smooth(0.06, 0.18, value)
+    let w_g = smooth(-0.02, 0.06, g - r) * smooth(0.0, 0.06, g - b)
+    let w_ex = smooth(0.01, 0.10, 2.0 * g - r - b)
+    (w_h * w_s * w_v * w_g * w_ex).clamp(0.0, 1.0)
+}
+
+// Skin
+
+/// The skin color of one person, from the face. The color is the chromaticity of linear RGB, (r, g) from the white point:
+/// it does not change with the exposure of the pixel, so skin in light and in shade is one small cluster. The cluster is
+/// wider along the line to white (highlights, shade) than across it (the hue), so it has a spread for each direction.
+@derive(Copy)
+priv struct SkinColor {
+    /// Median chromaticity of the face.
+    center: core.Vec2
+    /// Unit vector from white to the center.
+    along: core.Vec2
+    /// Along it and across it.
+    spread: [f32; 2]
+    /// Median linear luma.
+    luma: f32
+}
+
+/// Steps of the table from sRGB codes to linear light.
+priv const SKIN_LUT: u64 = 4096
+/// Least spread along and across: the skin of a body is less even than the middle of its face.
+priv const SKIN_SPREAD_MIN: [f32; 2] = [0.014, 0.007]
+/// Full weight within this many spreads of the center.
+priv const SKIN_IN: f32 = 2.0
+/// No weight from this many spreads on.
+priv const SKIN_OUT: f32 = 3.5
+
+/// Chromaticity of linear RGB, (r, g) from the white point, and the luma. None: black.
+priv fn chroma(c: [f32; 3]) -> Option<(core.Vec2, f32)> {
+    let sum = c[0] + c[1] + c[2]
+    if sum < 0.0001 { return .None }
+    .Some((core.v2(c[0] / sum - 1.0 / 3.0, c[1] / sum - 1.0 / 3.0), 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]))
+}
+
+priv fn median(move v: Vec<f32>) -> f32 {
+    let n = v.len()
+    if n == 0 { return 0.0 }
+    std.slice.sort_f32(mut v.items.slice_mut(0, n))
+    v[n / 2]
+}
+
+/// The skin color of a face: the pixels between the eyes and the mouth that are in the person matte and not dark (brows,
+/// glasses, a beard). The median is taken twice: the second time of the pixels near the first, so the eyes and the lips do
+/// not move it. None when too few pixels agree (a hand or a camera over the face).
+priv fn face_color(lin: [[f32; 3]], matte: [u8], w: u64, h: u64, f: ai.Face) -> Option<SkinColor> {
+    let e1 = core.v2(f.lm[0], f.lm[1])
+    let e2 = core.v2(f.lm[2], f.lm[3])
+    let nose = core.v2(f.lm[4], f.lm[5])
+    let m1 = core.v2(f.lm[6], f.lm[7])
+    let m2 = core.v2(f.lm[8], f.lm[9])
+    let sum = e1.add(e2).add(nose).add(m1).add(m2)
+    let mid = core.v2(sum.x / 5.0, sum.y / 5.0)
+    let mouth = core.v2((m1.x + m2.x) / 2.0, (m1.y + m2.y) / 2.0)
+    let eyes = core.v2((e1.x + e2.x) / 2.0, (e1.y + e2.y) / 2.0)
+    let rx = (0.55 * e2.sub(e1).length()).max(2.0)
+    let ry = (0.5 * mouth.sub(eyes).length()).max(2.0)
+    let x0 = std.num.max((mid.x - rx).to_i64(), 0)
+    let x1 = std.num.min((mid.x + rx).to_i64() + 1, w.to_i64() - 1)
+    let y0 = std.num.max((mid.y - ry).to_i64(), 0)
+    let y1 = std.num.min((mid.y + ry).to_i64() + 1, h.to_i64() - 1)
+    let samples: Vec<(core.Vec2, f32)> = []
+    let total: u64 = 0
+    for y in y0..y1 + 1 {
+        for x in x0..x1 + 1 {
+            let dx = (x.to_f32() + 0.5 - mid.x) / rx
+            let dy = (y.to_f32() + 0.5 - mid.y) / ry
+            if dx * dx + dy * dy > 1.0 { continue }
+            total += 1
+            let i = y.to_u64() * w + x.to_u64()
+            if matte[i] >= 128 && chroma(lin[i]) is .Some(s) { samples.push(s) }
+        }
+    }
+    if samples.len() < 12 { return .None }
+    let lumas = [s.1 for s in samples]
+    std.slice.sort_f32(mut lumas.items.slice_mut(0, lumas.len()))
+    let bright = 0.3 * lumas[lumas.len() * 9 / 10]
+
+    // First median: all pixels that are not dark.
+    let lit = [s for s in samples if s.1 >= bright]
+    if lit.len() < 12 { return .None }
+    let first = core.v2(median([s.0.x for s in lit]), median([s.0.y for s in lit]))
+    let reach = (0.6 * first.length()).max(0.04)
+
+    // Second median: the pixels near the first.
+    let near = [s for s in lit if s.0.sub(first).length() <= reach]
+    if near.len() < std.num.max(total / 5, 12) { return .None }
+    let center = core.v2(median([s.0.x for s in near]), median([s.0.y for s in near]))
+    let luma = median([s.1 for s in near])
+    if luma <= 0.0 { return .None }
+    let dist = center.length()
+    let along = if dist > 0.001 { core.v2(center.x / dist, center.y / dist) } else { core.v2(1.0, 0.0) }
+    let across = core.v2(-along.y, along.x)
+    let d1 = median([s.0.sub(center).dot(along).abs() for s in near])
+    let d2 = median([s.0.sub(center).dot(across).abs() for s in near])
+    .Some(SkinColor { center, along, spread: [(1.4826 * d1).max(SKIN_SPREAD_MIN[0]), (1.4826 * d2).max(SKIN_SPREAD_MIN[1])], luma })
+}
+
+/// The person matte times the color weight of each pixel, and the number of faces that gave a skin color.
+priv fn skin_mask(rgb: [f32], matte: [u8], faces: [ai.Face], w: u64, h: u64) -> (Vec<f32>, u64) {
+    let n = w * h
+    // Linear light with a small blur: the chromaticity of a dark pixel is noise, and skin is smooth. The edges come back
+    // with the refinement.
+    let steps = (SKIN_LUT - 1).to_f64()
+    let lut: Vec<f32> = Vec.with_capacity(SKIN_LUT)
+    for i in 0..SKIN_LUT {
+        let v = i.to_f64() / steps
+        lut.push((if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }).to_f32())
+    }
+    let lin: Vec<[f32; 3]> = Vec.filled(n, [0.0; 3])
+    let radius = std.num.max(std.num.max(w, h) / 400, 1)
+    for k in 0..3 {
+        let plane = [lut[(rgb[i * 3 + k].clamp(0.0, 1.0) * steps.to_f32() + 0.5).to_u64()] for i in 0..n]
+        box_blur(mut plane, w, h, radius)
+        for i in 0..n { lin[i][k] = plane[i] }
+    }
+
+    let colors: Vec<SkinColor> = []
+    for f in faces { if face_color(lin, matte, w, h, f) is .Some(c) { colors.push(c) } }
+    let mask: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        // The rim of the matte is a mix of the person and what is behind: no color to judge.
+        let person = smooth(0.4, 0.8, matte[i].to_f32() / 255.0)
+        let weight: f32 = 0.0
+        if person > 0.0 {
+            if colors.is_empty() {
+                weight = skin_rule(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2])
+            } else if chroma(lin[i]) is .Some((c, luma)) {
+                for s in colors { weight = weight.max(s.weight(c, luma)) }
+            }
+        }
+        mask.push((weight * person).clamp(0.0, 1.0))
+    }
+    (move mask, colors.len())
+}
+
+priv fn SkinColor.weight(s: SkinColor, c: core.Vec2, luma: f32) -> f32 {
+    let d = c.sub(s.center)
+    let da = d.dot(s.along) / s.spread[0]
+    let dc = d.dot(core.v2(-s.along.y, s.along.x)) / s.spread[1]
+    (1.0 - smooth(SKIN_IN, SKIN_OUT, (da * da + dc * dc).sqrt())) * smooth(0.15, 0.30, luma / s.luma)
+}
+
+// The build
+
+/// The map of a model for the upright photo: from its cache file, else from the model (it then goes to the cache).
+priv fn RegionJob.model_map(j: RegionJob, k: ai.Kind, file: str, rgb: [f32], w: u64, h: u64) -> Vec<u8> needs { JobSys } fails { Refused } {
+    if (try std.sys.Fs.read(file)) is .Ok(tile) && tile.len() == j.cw * j.ch { return develop.upright_mask(tile, j.cw, j.ch, j.turn) }
+    if !ai.Models.available() { fail Refused { text: "AI inference is not available (ONNX Runtime is missing)" } }
+    if !ai.Models.present(k) { fail Refused { text: "model is not installed and no cached map exists" } }
+    let map = (try ai.mask(k, rgb, w, h)).ok() ?? []
+    if map.is_empty() || map.len() != w * h { fail Refused { text: "inference failed (model or runtime error)" } }
+    let _ = try std.sys.Fs.write_atomic(file, develop.stored_mask(map, j.cw, j.ch, j.turn))
+    map
+}
+
+fn RegionJob.run(j: RegionJob) -> RegionTile needs { JobSys } fails { Refused } {
+    let (w, h) = develop.upright_size(j.cw, j.ch, j.turn)
+    let n = w * h
+    // The upright photo: for the color rules, the models and the refinement.
+    let needs_rgb = j.target == .Skin || j.target == .Vegetation || j.refine > 0.0 || (j.target == .Depth && file_size(j.depth_file) != .Some(j.cw * j.ch))
+    let rgb: Vec<f32> = []
+    if needs_rgb {
+        let photo = decode.load_sync(j.path, .Preview, 1024, false)
+        if photo.error.is_some() || photo.image.width == 0 || photo.image.pixels.is_empty() { fail Refused { text: "cannot decode the photo" } }
+        rgb = develop.model_rgb_upright(photo.image, j.cw, j.ch, j.turn).rgb
+        if rgb.len() != n * 3 { fail Refused { text: "cannot decode the photo" } }
+    }
+    let blur = (j.feather / 100.0 * std.num.min(w, h).to_f32() * 0.02).round().to_u64()
+
+    let faces: u64 = 0
+    let mask: Vec<f32> = match j.target {
+        .Depth => {
+            let depth = j.model_map(.Depth, j.depth_file, rgb, w, h)?
+            let m = depth_mask(depth, j.range, j.feather)
+            refine_mask(mut m, rgb, w, h, j.refine, 0.01)
+            m
+        }
+        .Skin => {
+            let matte = j.model_map(.People, j.people_file, rgb, w, h)?
+            let found = (try ai.detect_faces(rgb, w, h)).ok() ?? []
+            let (m, used) = skin_mask(rgb, matte, found, w, h)
+            faces = used
+            box_blur(mut m, w, h, blur)
+            refine_mask(mut m, rgb, w, h, j.refine, 0.0001)
+            m
+        }
+        .Vegetation => {
+            let m = [vegetation_rule(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]) for i in 0..n]
+            box_blur(mut m, w, h, blur)
+            refine_mask(mut m, rgb, w, h, j.refine, 0.0001)
+            m
+        }
+        .Raster => {
+            let m = j.raster_mask(w, h)
+            box_blur(mut m, w, h, blur)
+            refine_mask(mut m, rgb, w, h, j.refine, 0.0001)
+            m
+        }
+    }
+    let up = [((if j.invert { 1.0 - v } else { v }) * 255.0 + 0.5).clamp(0.0, 255.0).to_u8() for v in mask]
+    RegionTile { data: develop.stored_mask(up, j.cw, j.ch, j.turn), w: j.cw, h: j.ch, faces }
+}
+
+/// Near and far limits on a depth map. feather is the softness of the two ends; an end at 0 or 1 is open.
+priv fn depth_mask(depth: [u8], range: [f32; 2], feather: f32) -> Vec<f32> {
+    let soft = (feather / 100.0 * 0.5).max(0.001)
+    let out: Vec<f32> = Vec.with_capacity(depth.len())
+    for v in depth {
+        let d = v.to_f32() / 255.0
+        let near: f32 = if range[0] <= 0.0 { 1.0 } else { smooth(range[0] - soft, range[0] + soft, d) }
+        let far: f32 = if range[1] >= 1.0 { 1.0 } else { 1.0 - smooth(range[1] - soft, range[1] + soft, d) }
+        out.push(near * far)
+    }
+    out
+}
+
+/// The raster of the client at the upright size w x h.
+priv fn RegionJob.raster_mask(j: RegionJob, w: u64, h: u64) -> Vec<f32> {
+    let r = j.raster
+    if r.upright { return resample_gray(r.data, r.w, r.h, w, h) }
+    let stored = resample_gray(r.data, r.w, r.h, j.cw, j.ch)
+    let out: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = develop.upright_to_stored(x, y, j.cw, j.ch, j.turn)
+            out.push(stored[sy * j.cw + sx])
+        }
+    }
+    out
+}
+
+fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) { .Some(s.len) } else { .None } }
+
+// The request
+
+priv struct RegionRequest {
+    target: RegionTarget
+    range: [f32; 2] = [0.0, 1.0]
+    feather: f32 = 0.0
+    refine: f32 = 0.0
+    invert: bool = false
+    force_new: bool = false
+    allow_empty: bool = false
+    op: core.MaskOp = core.MaskOp.Add
+    group: Option<u64> = .None
+    /// "": the label of the target.
+    name: str = ""
+    adjust: LocalPatch = LocalPatch {}
+    raster: Raster = Raster {}
+}
+
+priv fn region_request(p: std.json.Value) -> RegionRequest fails { Refused } {
+    let .Some(want) = param_text(p, "target") else { fail Refused { text: "missing target" } }
+    let targets = [t for t in RegionTarget.values() if t.key() == plain_name(want)]
+    if targets.is_empty() { fail Refused { text: "unknown target ${catalog.quoted(want)} (use depth, skin, vegetation or raster)" } }
+    let r = RegionRequest { target: targets[0] }
+    if p.get_view("feather") is .Some(v) {
+        let .Some(x) = json_finite(v) else { fail Refused { text: "feather: expected a finite number" } }
+        r.feather = x.to_f32()
+        if r.feather < 0.0 || r.feather > 100.0 { fail Refused { text: "feather: outside [0, 100]" } }
+    }
+    r.name = trimmed(text_in(p, "name", "name: expected a string")? ?? "")
+    if r.name.len() >= core.MASK_NAME_LEN { fail Refused { text: "mask name exceeds 23 bytes" } }
+    r.invert = flag_in(p, "invert", "invert: expected a boolean")? ?? false
+    r.force_new = flag_in(p, "new", "new: expected a boolean")? ?? false
+    r.allow_empty = flag_in(p, "allow_empty", "allow_empty: expected a boolean")? ?? false
+    if flag_in(p, "upright", "upright: expected a boolean")? is .Some(on) {
+        if r.target != .Raster { fail Refused { text: "upright only applies to raster" } }
+        r.raster.upright = on
+    }
+    if text_in(p, "op", "op: expected a string")? is .Some(op) { r.op = blend_op(op)? }
+    if int_in(p, "group", 0, std.i64.MAX, "group: expected a mask index")? is .Some(g) { r.group = .Some(g.to_u64()) }
+    if p.get_view("range") is .Some(v) {
+        if r.target != .Depth { fail Refused { text: "range only applies to depth" } }
+        r.range = depth_range(v)?
+    } else if r.target == .Depth {
+        fail Refused { text: "depth target needs range [lo, hi] in 0..1" }
+    }
+    r.adjust = adjust_in(p)?
+    r.refine = refine_in(p)? ?? (if r.target == .Raster { 0.0 } else { 1.0 })
+    if r.target == .Raster { raster_in(p, mut r.raster)? }
+    r
+}
+
+priv fn depth_range(v: std.json.Value) -> [f32; 2] fails { Refused } {
+    let items = json_items(v) ?? []
+    if items.len() != 2 { fail Refused { text: "range: expected [lo, hi]" } }
+    let (.Some(a), .Some(b)) = (json_finite(items[0]), json_finite(items[1])) else { fail Refused { text: "range: expected finite numbers" } }
+    let lo = a.to_f32()
+    let hi = b.to_f32()
+    if lo < 0.0 || lo > 1.0 || hi < 0.0 || hi > 1.0 { fail Refused { text: "range: values must be in 0..1" } }
+    if lo > hi { fail Refused { text: "range: lo must be <= hi" } }
+    [lo, hi]
+}
+
+/// "refine" or "guided": a boolean, 0..1, or a percentage above 1. None: the request has none.
+priv fn refine_in(p: std.json.Value) -> Option<f32> fails { Refused } {
+    let out: Option<f32> = .None
+    for key in ["refine", "guided"] {
+        let .Some(v) = p.get_view(key) else { continue }
+        if out.is_some() { fail Refused { text: "use refine or guided, not both" } }
+        if v.as_bool() is .Some(on) {
+            out = .Some(if on { 1.0 } else { 0.0 })
+        } else if json_finite(v) is .Some(n) {
+            let x = n.to_f32()
+            if x < 0.0 || x > 100.0 { fail Refused { text: "$key: outside [0, 100]" } }
+            out = .Some(if x <= 1.0 { x } else { x / 100.0 })
+        } else {
+            fail Refused { text: "$key: expected a boolean or number" }
+        }
+    }
+    out
+}
+
+/// "data", "width" and "height".
+priv fn raster_in(p: std.json.Value, mut r: Raster) fails { Refused } {
+    if p.get_view("data").is_none() { fail Refused { text: "raster target needs data (base64 grayscale bytes)" } }
+    let text = param_name(p, "data")
+    if text.is_empty() { fail Refused { text: "raster data must be a non-empty base64 string" } }
+    let w = param_int(p, "width") ?? 0
+    let h = param_int(p, "height") ?? 0
+    if w <= 0 || h <= 0 { fail Refused { text: "raster needs positive width and height" } }
+    if w > 16384 || h > 16384 || w * h > 16_000_000 { fail Refused { text: "raster is too large" } }
+    r.w = w.to_u64()
+    r.h = h.to_u64()
+    r.data = base64_bytes(text) ?? []
+    if r.data.is_empty() { fail Refused { text: "raster data is not valid base64" } }
+    if r.data.len() != r.w * r.h { fail Refused { text: "raster data needs width*height grayscale bytes (${r.w * r.h}), got ${r.data.len()}" } }
+}
+
+/// The bytes of a base64 text. The "=" at its end may be missing, and what is left after the last whole byte is not read,
+/// as in the Odin version.
+priv fn base64_bytes(text: str) -> Option<Vec<u8>> {
+    let b = std.bytes.of_str(text)
+    let pad: u64 = if text.ends_with("==") { 2 } else if text.ends_with("=") { 1 } else { 0 }
+    let size = (b.len() * 6 / 8).saturating_sub(pad)
+    let used = size / 3 * 4 + (if size % 3 == 0 { 0 } else { size % 3 + 1 })
+    let digits = b[0..used]
+    if digits.any({ c => !std.text.is_ascii_alnum(c) && c != '+' && c != '/' }) { return .None }
+    (try std.enc.base64_decode_vec_with(digits, .Standard, .Lenient)).ok()
+}
+
+fn App.control_region(mut a: App, p: std.json.Value) -> Option<str> needs { AppSys } fails { Refused } {
+    if a.control_working() { return .None }
+    let r = region_request(p)?
+    let t = a.control_target(p)?
+    let id = t.id
+    let .Some(photo) = a.cat.photo(id) else { fail Refused { text: "photo not found" } }
+    if photo.missing || !file_exists(photo.path) { fail Refused { text: "photo file is missing" } }
+    let path = photo.path.clone()
+    let depth_file = a.cat.ai_mask_path(photo, ai.Kind.Depth.name())
+    let people_file = a.cat.ai_mask_path(photo, ai.Kind.People.name())
+    if r.target == .Depth && !file_exists(depth_file) && !(ai.Models.available() && ai.Models.present(.Depth)) {
+        fail Refused { text: "model not installed: ${ai.Kind.Depth.name()} (the models method downloads it), and no cached depth map exists" }
+    }
+    if r.group is .Some(g) {
+        if g >= t.cur.mask_count { fail Refused { text: "mask group $g not found" } }
+    } else if t.cur.mask_count >= core.MAX_MASK_GROUPS {
+        fail Refused { text: "too many masks (max ${core.MAX_MASK_GROUPS})" }
+    }
+
+    a.control_activate(t)?
+    let src = if a.viewer.photo == id && !a.viewer.src.is_none() { a.viewer.src } else { a.sources_ready_src(id, false) }
+    if src.is_none() { return a.control_loading()? }
+    let .Some(s) = a.dev.source(src) else { return a.control_loading("photo source is not ready; try again")? }
+    let (cw, ch) = s.brush_content_size()
+    let turn = s.orientation
+
+    let tile = match move a.control_take_work()? {
+        .Running => return .None
+        .Done(.Region(tile)) => move tile
+        .Idle | .Done(_) => {
+            a.control_start_work(.Region(RegionJob {
+                path, target: r.target, cw, ch, turn, range: r.range, feather: r.feather, refine: r.refine, invert: r.invert, raster: move r.raster, depth_file, people_file
+            }))
+            return .None
+        }
+    }
+    // The photo on screen can change while the work runs: the tile must fit it.
+    if tile.w != cw || tile.h != ch || tile.data.len() != cw * ch { fail Refused { text: "photo changed while the mask was built; try again" } }
+    let cur = t.cur
+    let stats = a.mask_stats(src, cur, tile.data, cw, ch)
+    // What it selects, before the inversion.
+    let selected = if r.invert { a.mask_stats(src, cur, tile.data, cw, ch, true) } else { stats }
+    if selected.is_empty() && !r.allow_empty {
+        let what = match r.target {
+            .Depth => "depth in this range"
+            .Skin => "person"
+            .Vegetation => "vegetation"
+            .Raster => "selection"
+        }
+        fail Refused { text: "no $what found in this photo: the mask selects nothing (coverage ${decimal(selected.coverage, 2)} %)" }
+    }
+
+    // An equal component is given back, not added a second time.
+    let _ = a.cat.brush_ensure(id)
+    let found: Option<(u64, u64, u32)> = if r.force_new { .None } else { a.find_region(id, cur, r.op, r.group, tile) }
+    let np = cur
+    let made = (r.group ?? cur.mask_count, 0u64, 0u32)
+    let step = ""
+    if found is .Some(at) {
+        made = at
+        let g = np.mask_groups[at.0]
+        if !r.name.is_empty() { g.set_title(r.name) }
+        np.mask_groups[at.0] = g
+        step = "Adjust ${g.title()}"
+    } else {
+        let g = core.MaskGroup { visible: true, amount: 100.0 }
+        if r.group is .Some(i) {
+            g = cur.mask_groups[i]
+            if g.count >= core.MAX_MASK_COMPONENTS { fail Refused { text: "mask group $i is full" } }
+        } else {
+            np.mask_count += 1
+            g.set_title(r.target.label())
+        }
+        if !r.name.is_empty() { g.set_title(r.name) }
+        // A base tile under an id that is never used again.
+        let uid: u32 = 0
+        let stored = false
+        let _ = a.cat.brushes.modify(id) { mut st =>
+            uid = st.new_id()
+            stored = st.set_tile(uid, cw, ch, tile.data)
+        }
+        if !stored { fail Refused { text: "cannot store region mask tile" } }
+        made = (made.0, g.count, uid)
+        g.masks[g.count] = core.Mask { kind: .Brush, op: r.op, visible: true, amount: 100.0, uid }
+        g.count += 1
+        np.mask_groups[made.0] = g
+        step = if r.name.is_empty() { "Add ${r.target.label()}" } else { r.name.clone() }
+    }
+    let (gi, ki, uid) = made
+    r.adjust.apply(mut np.mask_groups[gi].adjust)
+    let changed = np != cur
+    if changed { a.control_commit(id, np, step) }
+    a.select_component(gi, ki)
+    a.masks.collapsed[gi] = false
+    a.redraw()
+
+    let b = "{\"mask\": {\"group\": $gi, \"component\": $ki, \"kind\": \"brush\", \"target\": \"${r.target.key()}\", \"name\": ${json_text(np.mask_groups[gi].title())}"
+    b.push(", \"uid\": $uid, \"op\": \"${blend_key(r.op)}\", \"invert\": ${r.invert}, \"existing\": ${found.is_some()}")
+    b.push(", \"refine\": ${catalog.f32_text(r.refine)}, \"feather\": ${catalog.f32_text(r.feather)}")
+    if r.target == .Depth { b.push(", \"range\": ${json_pair(r.range)}") }
+    if r.target == .Skin { b.push(", \"faces\": ${tile.faces}") }
+    b.push(", \"width\": $cw, \"height\": $ch${stats.members()}}, ")
+    let detail = a.control.detail
+    b.push(a.state_members(id, changed, detail, .Some(cur)))
+    .Some(b)
+}
+
+/// The mask, the place in it and the uid of a brush component with this tile: in the mask only, else in any mask that has
+/// just this component.
+priv fn App.find_region(a: App, id: catalog.PhotoId, p: core.EditParams, op: core.MaskOp, only: Option<u64>, tile: RegionTile) -> Option<(u64, u64, u32)> {
+    let .Some(st) = a.cat.brush(id) else { return .None }
+    for i in 0..p.mask_count {
+        let g = p.mask_groups[i]
+        if only is .Some(o) && i != o || only.is_none() && g.count != 1 { continue }
+        for k in 0..g.count {
+            let m = g.masks[k]
+            if m.kind != .Brush || m.op != op || m.invert { continue }
+            if st.tiles.any({ t => t.uid == m.uid && t.w == tile.w && t.h == tile.h && t.data == tile.data }) { return .Some((i, k, m.uid)) }
+        }
+    }
+    .None
+}

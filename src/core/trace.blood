@@ -1,0 +1,247 @@
+/// Time spans of the app for the Performance window: what each thread and the GPU
+/// did and when. Off by default; then a scope costs one atomic load.
+///
+/// A lane is one line of the timeline. The main thread and the GPU have their own
+/// group. A worker scope takes the first free lane of its group and gives it back
+/// at the end, so a group shows as many lanes as jobs ran at the same time. Scopes
+/// inside a scope go one level deeper on the same lane.
+namespace core
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum SpanKind { Interface, Paint, Photo, Film, Decode, Files, Ai, Wait }
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum SpanGroup {
+    Main
+    Gpu
+    Decode
+    Files
+    Ai
+    Work
+    /// Points in time: start = end.
+    Mark
+}
+
+pub const MAX_LANES: u64 = 16
+pub const MAX_DEPTH: u64 = 8
+
+pub struct Span {
+    /// Nanoseconds, see now().
+    pub start: i64 = 0
+    pub end: i64 = 0
+    /// When the job was requested, 0 = unknown.
+    pub queued: i64 = 0
+    /// App frame (Main and Gpu).
+    pub frame: u64 = 0
+    pub name: str = ""
+    /// File name beside the name.
+    pub detail: str = ""
+    pub kind: SpanKind = SpanKind.Interface
+    pub group: SpanGroup = SpanGroup.Main
+    pub lane: u64 = 0
+    pub depth: u64 = 0
+    /// Of a file that it read, 0 = none.
+    pub bytes: u64 = 0
+}
+
+/// An open span. 0 when tracing was off at its start.
+@derive(Copy, Eq, Default)
+pub struct Scope { priv id: u64 = 0 }
+
+/// For GPU work that belongs to no frame.
+pub const NO_FRAME: u64 = 0xffff_ffff_ffff_ffff
+pub const NO_SCOPE: Scope = Scope {}
+
+/// Nanoseconds of the clock that Metal uses for GPU times.
+@inline
+pub fn now() -> i64 { std.perf.now_ns().to_i64() }
+
+/// Open a scope with begin or part and close it on every path:
+/// `let s = core.Trace.part("Unpack")`, then `defer core.Trace.end(s)`.
+pub shareable service Trace {
+    fn active() -> bool
+    fn set_active(on: bool)
+    /// The app frame that Main spans belong to from now on.
+    fn set_frame(frame: u64)
+    /// path: the file name of it shows beside the name. queued: 0 = unknown.
+    fn begin(group: SpanGroup, kind: SpanKind, name: str, path: str, queued: i64) -> Scope
+    /// A part of the scope that is open on this thread; nothing outside of one.
+    fn part(name: str) -> Scope
+    /// A part that is work of another kind than its scope.
+    fn part_as(kind: SpanKind, name: str) -> Scope
+    fn end(s: Scope)
+    /// Ends a scope whose name and kind are known only now.
+    fn end_as(s: Scope, kind: SpanKind, name: str)
+    /// The innermost open scope of this thread read n bytes of a file.
+    fn bytes(n: u64)
+    /// A finished part of the open scope, from start (not before the scope) to now.
+    fn record(kind: SpanKind, name: str, start: i64)
+    /// GPU work of a frame, in seconds of the GPU clock. Work that overlaps goes on
+    /// its own lane.
+    fn gpu(kind: SpanKind, name: str, start: f64, end: f64, frame: u64)
+    fn mark(name: str, path: str)
+    /// The spans finished since the last call, in the order they ended.
+    fn take() -> Vec<Span>
+}
+
+/// Spans not taken yet. More than this means that nobody reads them.
+const MAX_PENDING: u64 = 65536
+
+/// The open spans of one thread, outermost first.
+@derive(Default)
+struct ThreadSpans { ids: Vec<u64> = [], open: Vec<Span> = [] }
+
+struct TraceState {
+    on: bool = false
+    next: u64 = 0
+    frame: u64 = 0
+    threads: Map<u64, ThreadSpans> = Map.new()
+    spans: Vec<Span> = []
+    /// Lanes in use, by group.
+    busy: [u32; 7] = [0; 7]
+    gpu_end: [i64; 16] = [0; 16]
+}
+
+priv fn TraceState.push(mut st: TraceState, move sp: Span) {
+    if st.on && st.spans.len() < MAX_PENDING { st.spans.push(move sp) }
+}
+
+priv fn TraceState.open(mut st: TraceState, group: Option<SpanGroup>, kind: Option<SpanKind>, name: str, path: str, queued: i64) -> Scope {
+    let tid = std.perf.thread_id()
+    let slot = st.threads.ensure_default(tid)
+    let depth: u64 = 0
+    let sp = Span { name: name.clone(), detail: file_name(path), queued, frame: st.frame }
+    if st.threads.get_view(tid) is .Some(t) {
+        depth = t.open.len()
+        if depth > 0 {
+            sp.group = t.open[0].group
+            sp.lane = t.open[0].lane
+            sp.kind = t.open[depth - 1].kind
+        }
+    }
+    if depth >= MAX_DEPTH { return Scope {} }
+    if depth == 0 {
+        let .Some(g) = group else { return Scope {} }
+        sp.group = g
+        if g != .Main {
+            for i in 0..MAX_LANES {
+                if st.busy[g.index()] & (1u32 << i.to_u32()) == 0 {
+                    st.busy[g.index()] |= 1u32 << i.to_u32()
+                    sp.lane = i
+                    break
+                }
+            }
+        }
+    }
+    if kind is .Some(k) { sp.kind = k }
+    sp.depth = depth
+    sp.start = now()
+    st.next += 1
+    let id = st.next
+    let threads = st.threads.values_view_mut()
+    threads[slot].ids.push(id)
+    threads[slot].open.push(move sp)
+    Scope { id }
+}
+
+priv fn TraceState.close(mut st: TraceState, s: Scope, kind: Option<SpanKind>, name: str) {
+    let end = now()
+    let done: Vec<Span> = []
+    if st.threads.index_of_opt(std.perf.thread_id()) is .Some(slot) {
+        let threads = st.threads.values_view_mut()
+        // Scopes that are still open inside this one end with it.
+        if threads[slot].ids.contains(s.id) {
+            while (try threads[slot].ids.pop()).ok() is .Some(id) {
+                if (try threads[slot].open.pop()).ok() is .Some(sp) { if id == s.id { done.push(move sp) } }
+                if id == s.id { break }
+            }
+        }
+    }
+    for sp in move done {
+        let span = Span { end, ..sp }
+        if kind is .Some(k) {
+            span.kind = k
+            span.name = name.clone()
+        }
+        if span.depth == 0 && span.group != .Main { st.busy[span.group.index()] &= ~(1u32 << span.lane.to_u32()) }
+        st.push(move span)
+    }
+}
+
+pub layer Trace.Live: Trace {
+    let on: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let state: std.sync.Mutex<TraceState> = std.sync.Mutex.new(TraceState {})
+    fn active() -> bool { on.load(.Relaxed) }
+    fn set_active(on_: bool) {
+        on.store(on_, .Relaxed)
+        state.with { mut st =>
+            st.on = on_
+            if !on_ {
+                st.spans = []
+                st.threads = Map.new()
+                st.busy = [0; 7]
+            }
+        }
+    }
+    fn set_frame(frame: u64) { if on.load(.Relaxed) { state.with { mut st => { st.frame = frame } } } }
+    fn begin(group: SpanGroup, kind: SpanKind, name: str, path: str, queued: i64) -> Scope {
+        if !on.load(.Relaxed) { return Scope {} }
+        state.with { mut st => st.open(.Some(group), .Some(kind), name, path, queued) }
+    }
+    fn part(name: str) -> Scope {
+        if !on.load(.Relaxed) { return Scope {} }
+        state.with { mut st => st.open(.None, .None, name, "", 0) }
+    }
+    fn part_as(kind: SpanKind, name: str) -> Scope {
+        if !on.load(.Relaxed) { return Scope {} }
+        state.with { mut st => st.open(.None, .Some(kind), name, "", 0) }
+    }
+    fn end(s: Scope) { if s.id != 0 { state.with { mut st => st.close(s, .None, "") } } }
+    fn end_as(s: Scope, kind: SpanKind, name: str) { if s.id != 0 { state.with { mut st => st.close(s, .Some(kind), name) } } }
+    fn bytes(n: u64) {
+        if !on.load(.Relaxed) { return }
+        state.with { mut st =>
+            if st.threads.index_of_opt(std.perf.thread_id()) is .Some(slot) {
+                let threads = st.threads.values_view_mut()
+                let k = threads[slot].open.len()
+                if k > 0 { threads[slot].open[k - 1].bytes += n }
+            }
+        }
+    }
+    fn record(kind: SpanKind, name: str, start: i64) {
+        if !on.load(.Relaxed) { return }
+        state.with { mut st =>
+            let s = st.open(.None, .Some(kind), name, "", 0)
+            if s.id != 0 {
+                if st.threads.index_of_opt(std.perf.thread_id()) is .Some(slot) {
+                    let threads = st.threads.values_view_mut()
+                    let i = threads[slot].open.len() - 1
+                    threads[slot].open[i].start = std.num.max(start, threads[slot].open[i - 1].start)
+                }
+                st.close(s, .None, "")
+            }
+        }
+    }
+    fn gpu(kind: SpanKind, name: str, start: f64, end: f64, frame: u64) {
+        if !on.load(.Relaxed) || end <= start { return }
+        state.with { mut st =>
+            let sp = Span { start: (start * 1.0e9).to_i64(), end: (end * 1.0e9).to_i64(), name: name.clone(), kind, group: .Gpu, frame }
+            for i in 0..MAX_LANES {
+                if st.gpu_end[i] <= sp.start + 1000 {
+                    sp.lane = i
+                    st.gpu_end[i] = sp.end
+                    break
+                }
+            }
+            st.push(move sp)
+        }
+    }
+    fn mark(name: str, path: str) {
+        if !on.load(.Relaxed) { return }
+        state.with { mut st =>
+            let t = now()
+            st.push(Span { start: t, end: t, name: name.clone(), detail: file_name(path), group: .Mark })
+        }
+    }
+    fn take() -> Vec<Span> { state.with { mut st => std.mem.take(mut st.spans) } }
+}

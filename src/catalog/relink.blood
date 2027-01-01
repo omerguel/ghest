@@ -1,0 +1,90 @@
+/// Photo records that move to other files: relink a missing photo, relink a folder by relative
+/// path, and move or rename a folder on disk. The id of a photo comes from its path, so the
+/// edit, thumbnail, history and collections move with the id.
+namespace catalog
+
+/// Makes the photo a record of new_path (a file that exists). The edit and thumbnail files are
+/// renamed. Virtual copies follow their master. Returns the new id. .None when there is no such
+/// photo or another photo has the new path.
+pub fn Catalog.relink_photo(mut c: Catalog, id: PhotoId, new_path: str) -> Option<PhotoId> needs { std.sys.Fs, Writer } {
+    let i = c.at(id)?
+    if !c.photos[i].master.is_none() { return .None }
+    let path = native_path(new_path)
+    let nid = photo_id_from_path(path)
+    if nid != id {
+        if c.at(nid).is_some() { return .None }
+        move_sidecar(c.edit_sidecar_path(id), c.edit_sidecar_path(nid))
+        move_sidecar(c.history_path(id), c.history_path(nid))
+        move_sidecar(c.thumb_cache_path(id), c.thumb_cache_path(nid))
+        if c.histories.remove(id) is .Some(h) { c.histories.insert(nid, move h) }
+        if c.brushes.remove(id) is .Some(s) { c.brushes.insert(nid, move s) }
+        for col in mut c.collections { for k in 0..col.ids.len() { if col.ids[k] == id { col.ids[k] = nid } } }
+        c.index.remove(id)
+        c.index.insert(nid, i)
+    }
+    let source = source_for_path(c, path)
+    for p in mut c.photos {
+        if p.id != id && p.master != id { continue }
+        if p.master.is_none() { p.id = nid } else { p.master = nid }
+        p.path = path.clone()
+        p.source = source
+        p.missing = false
+    }
+    c.name_rank_valid = false
+    c.mark_user()
+    .Some(nid)
+}
+
+/// Relinks the photos under old_root to the same relative paths under new_root, where the
+/// files exist. Returns the number of photos relinked.
+pub fn Catalog.relink_folder(mut c: Catalog, old_root: str, new_root: str) -> u64 needs { std.sys.Fs, Writer } {
+    let from = trim_seps(native_path(old_root))
+    let to = trim_seps(native_path(new_root))
+    let moves: Vec<(PhotoId, str)> = []
+    for p in c.photos {
+        if !p.master.is_none() || !under(p.path, from) { continue }
+        let path = core.clean_path("$to/${p.path[from.len()..]}")
+        if path_exists(path) { moves.push((p.id, move path)) }
+    }
+    let n: u64 = 0
+    for m in moves { if c.relink_photo(m.0, m.1).is_some() { n += 1 } }
+    n
+}
+
+/// Moves a folder on disk to new_path (which must not exist) and the photos and sources under
+/// it. False when the folder could not move.
+pub fn Catalog.move_folder(mut c: Catalog, old_path: str, new_path: str) -> bool needs { std.sys.Fs, Writer, Scanner } {
+    let from = trim_seps(native_path(old_path))
+    let to = trim_seps(native_path(new_path))
+    if from.is_empty() || to.is_empty() || path_exists(to) || !rename_replace(from, to) { return false }
+    let _ = c.relink_folder(from, to)
+    for i in 0..c.sources.len() {
+        if !under(c.sources[i].path, from) { continue }
+        c.sources[i].path = core.clean_path("$to/${c.sources[i].path[from.len()..]}")
+        c.sources[i].folders.clear()
+        c.rescan(i)
+    }
+    c.mark_dirty()
+    true
+}
+
+/// Index of the source that holds path (the deepest one), -1 = none.
+priv fn source_for_path(c: Catalog, path: str) -> i64 {
+    let best: i64 = -1
+    let best_len: u64 = 0
+    for i in 0..c.sources.len() {
+        let root: view str = c.sources[i].path
+        if under(path, root) && root.len() > best_len {
+            best = i.to_i64()
+            best_len = root.len()
+        }
+    }
+    best
+}
+
+/// Renames a sidecar or thumbnail to the name of the new id, over an old file of that id.
+priv fn move_sidecar(from: str, to: str) needs { std.sys.Fs, Writer } {
+    // A queued save of from lands first.
+    Writer.wait()
+    if path_exists(from) { let _ = rename_replace(from, to) }
+}

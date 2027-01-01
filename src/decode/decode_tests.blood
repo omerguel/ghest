@@ -1,0 +1,988 @@
+/// The decoder on photos that are made here.
+namespace decode
+
+priv bundle TestHost = {
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, core.Trace.Live,
+    HookTest.Live, Demosaic.Off, Live,
+}
+
+priv bundle TestSys = { Load, Pool, Hooks }
+
+/// Counts the calls of Hooks. It can stop the jobs at the end of their decode.
+priv shareable service HookTest {
+    fn decoded() -> u64
+    fn wakes() -> u64
+    /// post_decode waits until go.
+    fn hold()
+    fn go(jobs: u64)
+}
+
+priv layer HookTest.Live: HookTest, Hooks {
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let woken: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let held: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let gate: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn post_decode(mut _img: core.PixelBuffer, mut meta: core.PhotoMetadata, path: str) {
+        // The app writes its analysis into the metadata.
+        meta.lens = path.clone()
+        let _ = done.fetch_add(1, .SeqCst)
+        if held.load(.SeqCst) { gate.acquire(1) }
+    }
+    fn wake() { let _ = woken.fetch_add(1, .SeqCst) }
+    fn decoded() -> u64 { done.load(.SeqCst) }
+    fn wakes() -> u64 { woken.load(.SeqCst) }
+    fn hold() { held.store(true, .SeqCst) }
+    fn go(jobs: u64) {
+        held.store(false, .SeqCst)
+        gate.release(jobs)
+    }
+}
+
+/// All decode workers. A test forks it and ends it with Pool.close.
+priv fn workers() needs { TestSys } {
+    scope {
+        let ws: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..thread_count() { ws.push_linear(fork { worker(false) }) }
+        for _ in 0..URGENT_THREADS { ws.push_linear(fork { worker(true) }) }
+        ws.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+const TEST_WAIT: i64 = 60_000_000_000
+
+/// The next n results, or what came in 60 s.
+priv fn wait_results(n: u64) -> Vec<Decoded> needs { TestSys } {
+    let out: Vec<Decoded> = []
+    let end = core.now() + TEST_WAIT
+    while out.len() < n && core.now() < end {
+        out.append_move(Pool.poll())
+        std.sys.Clock.sleep(std.time.nanos(20000))
+    }
+    out
+}
+
+/// False: jobs still run after 60 s.
+priv fn wait_idle() -> bool needs { TestSys } {
+    let end = core.now() + TEST_WAIT
+    while Pool.pending_count() > 0 {
+        if core.now() > end { return false }
+        std.sys.Clock.sleep(std.time.nanos(20000))
+    }
+    true
+}
+
+/// A TIFF entry with its values as bytes.
+priv struct Tag { id: u64, kind: u64, count: u64, data: std.bytes.Bytes }
+
+priv fn tag_u8(id: u64, v: [u8]) -> Tag { Tag { id, kind: 1, count: v.len(), data: std.bytes.Bytes.from_vec(v.to_vec()) } }
+
+priv fn tag_text(id: u64, s: str) -> Tag {
+    let data = std.bytes.Bytes.with_capacity(32)
+    data.push_str(s)
+    data.push_byte(0)
+    Tag { id, kind: 2, count: data.len(), data: move data }
+}
+
+priv fn tag_u16(id: u64, v: [u64]) -> Tag {
+    let data = std.bytes.Bytes.with_capacity(8)
+    for x in v { data.push_u16_le(x.to_u16()) }
+    Tag { id, kind: 3, count: v.len(), data: move data }
+}
+
+priv fn tag_u32(id: u64, v: [u64]) -> Tag {
+    let data = std.bytes.Bytes.with_capacity(8)
+    for x in v { data.push_u32_le(x.to_u32()) }
+    Tag { id, kind: 4, count: v.len(), data: move data }
+}
+
+/// Signed ten-thousandths.
+priv fn tag_ratio(id: u64, v: [i32]) -> Tag {
+    let data = std.bytes.Bytes.with_capacity(72)
+    for x in v {
+        data.push_u32_le(x.to_u32())
+        data.push_u32_le(10000)
+    }
+    Tag { id, kind: 10, count: v.len(), data: move data }
+}
+
+/// The IFD at file offset `at`, then the values that do not fit in it.
+priv fn ifd_bytes(tags: [Tag], at: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let more = std.bytes.Bytes.with_capacity(256)
+    let after = at + 2 + tags.len() * 12 + 4
+    out.push_u16_le(tags.len().to_u16())
+    for t in tags {
+        out.push_u16_le(t.id.to_u16())
+        out.push_u16_le(t.kind.to_u16())
+        out.push_u32_le(t.count.to_u32())
+        if t.data.len() <= 4 {
+            out.push_bytes(t.data)
+            for _ in t.data.len()..4 { out.push_byte(0) }
+        } else {
+            out.push_u32_le((after + more.len()).to_u32())
+            more.push_bytes(t.data)
+            if more.len() % 2 == 1 { more.push_byte(0) }
+        }
+    }
+    out.push_u32_le(0)
+    out.push_bytes(more)
+    out
+}
+
+/// make_dng.py: 16-bit RGGB without compression, six color bars over a gray ramp.
+priv fn test_dng(w: u64, h: u64) -> Vec<u8> {
+    let bars: [[f64; 3]; 6] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 1.0]]
+    let out = std.bytes.Bytes.with_capacity(w * h * 2 + 1024)
+    let strip: u64 = 0
+    // The first round finds the place of the pixels.
+    for _ in 0..2 {
+        let tags: Vec<Tag> = [
+            tag_u32(254, [0]), tag_u32(256, [w]), tag_u32(257, [h]), tag_u16(258, [16]), tag_u16(259, [1]), tag_u16(262, [32803]),
+            tag_text(271, "Ghest"), tag_text(272, "Synthetic CFA"), tag_u32(273, [strip]), tag_u16(274, [1]), tag_u16(277, [1]),
+            tag_u32(278, [h]), tag_u32(279, [w * h * 2]), tag_u16(284, [1]), tag_u16(33421, [2, 2]), tag_u8(33422, [0, 1, 1, 2]),
+            tag_u8(50706, [1, 4, 0, 0]), tag_u8(50707, [1, 1, 0, 0]), tag_text(50708, "Ghest Synthetic CFA"), tag_u16(50714, [512]), tag_u16(50717, [16383]),
+            // XYZ (D65) -> camera = XYZ -> linear sRGB.
+            tag_ratio(50721, [32406, -15372, -4986, -9689, 18758, 415, 557, -2040, 10570]),
+            tag_ratio(50728, [10000, 10000, 10000]), tag_u16(50778, [21]),
+        ]
+        out.clear()
+        out.push_bytes(b"II*\x00\x08\x00\x00\x00")
+        out.push_bytes(ifd_bytes(tags, 8))
+        strip = out.len()
+    }
+    for y in 0..h {
+        let level = 0.05 + 0.4 * (y.to_f64() / (h - 1).to_f64())
+        for x in 0..w { out.push_u16_le(512 + (bars[x * 6 / w][(y & 1) + (x & 1)] * level * 15871.0).to_u16()) }
+    }
+    out.into_vec()
+}
+
+@derive(Copy, Eq, std.Enum)
+priv enum ArwKind {
+    Plain
+    Lossy
+    /// With two code tables.
+    Tiles
+    /// With the one code table that the cameras write.
+    CameraTiles
+}
+
+priv fn ArwKind.has_tiles(k: ArwKind) -> bool { k is .Tiles | .CameraTiles }
+
+const ARW_TILE: u64 = 256
+
+/// Raw values of the test ARW: a ramp with noise, greens twice as bright, one corner clipped.
+priv fn arw_value(x: u64, y: u64, w: u64, h: u64) -> u64 {
+    if x >= w || y >= h { return 0 }
+    if x > w * 3 / 4 && y < h / 4 { return 16300 }
+    512 + (x * 9 + y * 5) % 9000 / (2 - ((x + y) & 1)) + (x * 7919 + y * 104729) / 8 % 60
+}
+
+/// ARW2 blocks of all rows. The blocks of the clipped corner have one place for both extremes.
+priv fn arw2_bytes(w: u64, h: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(w * h)
+    for y in 0..h {
+        for block in 0..w / 16 {
+            let v: [u64; 16] = [0; 16]
+            let top: u64 = 0
+            let low: u64 = 0
+            for i in 0..16 {
+                v[i] = std.num.min(arw_value(block / 2 * 32 + block % 2 + i * 2, y, w, h) / 8, 2047)
+                if v[i] > v[top] { top = i }
+                if v[i] < v[low] { low = i }
+            }
+            let shift: u64 = 0
+            while shift < 4 && 0x80u64 << shift <= v[top] - v[low] { shift += 1 }
+            let lo = v[top] | v[low] << 11 | top << 22 | low << 26
+            let hi: u64 = 0
+            let bit: u64 = 30
+            for i in 0..16 {
+                if i == top || i == low || bit > 121 { continue }
+                let d = std.num.min((v[i] - v[low]) >> shift, 127)
+                if bit < 64 { lo |= d << bit }
+                if bit > 57 { hi |= if bit < 64 { d >> (64 - bit) } else { d << (bit - 64) } }
+                bit += 7
+            }
+            out.push_u64_le(lo)
+            out.push_u64_le(hi)
+        }
+    }
+    out
+}
+
+/// Codes of a DHT segment: 16 counts, then the symbols.
+const HUFF_SHORT: [u8] = b"\x00\x00\x00\x00\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"
+const HUFF_LONG: [u8] = b"\x00\x01\x05\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x04\x05\x03\x06\x02\x07\x01\x00\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+const HUFF_CAMERA: [u8] = b"\x00\x01\x04\x02\x03\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x07\x08\x06\x05\x09\x04\x0a\x03\x0b\x02\x00\x01\x0c\x0d\x0e"
+
+/// Code and length of each symbol.
+priv fn huff_codes(dht: [u8]) -> [(u64, u64); 17] {
+    let out: [(u64, u64); 17] = [(0, 0); 17]
+    let code: u64 = 0
+    let at: u64 = 16
+    for len in 1u64..17 {
+        for _ in 0..dht[len - 1] {
+            out[dht[at].to_u64()] = (code, len)
+            code += 1
+            at += 1
+        }
+        code <<= 1
+    }
+    out
+}
+
+/// The entropy data of a JPEG: the high bits first, a zero byte after each 0xFF.
+priv struct BitWriter { buf: u64 = 0, count: u64 = 0, out: std.bytes.Bytes }
+
+priv fn BitWriter.put(mut b: BitWriter, v: u64, n: u64) {
+    b.buf = b.buf << n | v
+    b.count += n
+    while b.count >= 8 {
+        b.count -= 8
+        let byte = (b.buf >> b.count & 0xFF).to_u8()
+        b.out.push_byte(byte)
+        if byte == 0xFF { b.out.push_byte(0) }
+    }
+    b.buf &= (1u64 << b.count) - 1
+}
+
+/// A Sony tile: lossless JPEG of 2 x 2 blocks. The last of the Huffman tables is for all the
+/// components from its number on.
+priv fn tile_jpeg(tables: [[u8]], left: u64, top: u64, w: u64, h: u64) -> std.bytes.Bytes {
+    let half = (ARW_TILE / 2).to_u16()
+    let out = std.bytes.Bytes.with_capacity(ARW_TILE * ARW_TILE * 2)
+    out.push_bytes(b"\xff\xd8\xff\xc3\x00\x14\x0e")
+    out.push_u16_be(half)
+    out.push_u16_be(half)
+    out.push_bytes(b"\x04\x00\x11\x00\x01\x11\x00\x02\x11\x00\x03\x11\x00")
+    for i in 0..tables.len() {
+        let dht = tables[i]
+        out.push_bytes(b"\xff\xc4")
+        out.push_u16_be((dht.len() + 3).to_u16())
+        out.push_byte(i.to_u8())
+        out.push_bytes(dht)
+    }
+    out.push_bytes(b"\xff\xda\x00\x0e\x04\x00\x00\x01\x10\x02\x10\x03\x10\x01\x00\x00")
+    let codes = [huff_codes(t) for t in tables]
+    let b = BitWriter { out: move out }
+    let first: [i64; 4] = [1 << 13; 4]
+    for y in 0..ARW_TILE / 2 {
+        let p = first
+        for x in 0..ARW_TILE / 2 {
+            for c in 0..4 {
+                let v = arw_value(left + x * 2 + (c & 1), top + y * 2 + (c >> 1), w, h).to_i64()
+                let d = v - p[c]
+                p[c] = v
+                let size: u64 = 0
+                while d.abs() >> size.to_i64() > 0 { size += 1 }
+                let (code, len) = codes[std.num.min(c, codes.len() - 1)][size]
+                b.put(code, len)
+                if size > 0 { b.put((if d > 0 { d } else { d + (1i64 << size.to_i64()) - 1 }).to_u64(), size) }
+            }
+            if x == 0 { first = p }
+        }
+    }
+    if b.count > 0 { b.put((1u64 << (8 - b.count)) - 1, 8 - b.count) }
+    b.out.push_bytes(b"\xff\xd9")
+    b.out
+}
+
+/// A raw file of a Sony camera that LibRaw knows.
+priv fn test_arw(kind: ArwKind, w: u64, h: u64) -> Vec<u8> {
+    let data: Vec<std.bytes.Bytes> = []
+    match kind {
+        .Plain => {
+            let d = std.bytes.Bytes.with_capacity(w * h * 2)
+            for y in 0..h { for x in 0..w { d.push_u16_le(arw_value(x, y, w, h).to_u16()) } }
+            data.push(move d)
+        }
+        .Lossy => data.push(arw2_bytes(w, h))
+        _ => {
+            let tables: Vec<[u8]> = if kind == .Tiles { [HUFF_SHORT, HUFF_LONG] } else { [HUFF_CAMERA] }
+            for i in 0..chunks_of(w, ARW_TILE) * chunks_of(h, ARW_TILE) {
+                data.push(tile_jpeg(tables, i % chunks_of(w, ARW_TILE) * ARW_TILE, i / chunks_of(w, ARW_TILE) * ARW_TILE, w, h))
+            }
+        }
+    }
+    let sizes: Vec<u64> = [d.len() for d in data]
+    let out = std.bytes.Bytes.with_capacity(w * h * 2)
+    let start: u64 = 0
+    let sub: u64 = 0
+    // The first round finds the places of the second IFD and of the data.
+    for _ in 0..2 {
+        let places: Vec<u64> = []
+        let at = start
+        for n in sizes {
+            places.push(at)
+            at += n
+        }
+        let main: Vec<Tag> = [
+            tag_u32(0xFE, [1]), tag_u16(0x103, [6]), tag_text(0x10F, "SONY"), tag_text(0x110, "ILCE-7M4"), tag_u16(0x112, [1]),
+            tag_text(0x132, "2024:05:06 07:08:09"), tag_u32(0x14A, [sub]),
+        ]
+        let raw: Vec<Tag> = [tag_u32(0x100, [w]), tag_u32(0x101, [h]), tag_u16(0x102, [if kind == .Plain { 16 } else { 14 }])]
+        raw.push(tag_u16(0x103, [match kind { .Plain => 1, .Lossy => SONY_ARW2, _ => SONY_TILES }]))
+        raw.push(tag_u16(0x106, [32803]))
+        if !kind.has_tiles() { raw.push(tag_u32(0x111, places)) }
+        raw.push(tag_u16(0x115, [1]))
+        if !kind.has_tiles() {
+            raw.push(tag_u32(0x116, [h]))
+            raw.push(tag_u32(0x117, sizes))
+        }
+        raw.push(tag_u16(0x11C, [1]))
+        if kind.has_tiles() {
+            raw.push(tag_u16(0x142, [ARW_TILE]))
+            raw.push(tag_u16(0x143, [ARW_TILE]))
+            raw.push(tag_u32(0x144, places))
+            raw.push(tag_u32(0x145, sizes))
+        }
+        if kind == .Lossy { raw.push(tag_u16(0x7010, [8000, 10400, 12900, 14100])) }
+        // Black, white balance (RGGB), white.
+        raw.push(tag_u16(0x7310, [512, 512, 512, 512]))
+        raw.push(tag_u16(0x7313, [2288, 1024, 1024, 1632]))
+        raw.push(tag_u16(0x787F, [16300, 16300, 16300]))
+        raw.push(tag_u16(0x828D, [2, 2]))
+        raw.push(tag_u8(0x828E, [0, 1, 1, 2]))
+        out.clear()
+        out.push_bytes(b"II*\x00\x08\x00\x00\x00")
+        out.push_bytes(ifd_bytes(main, 8))
+        sub = out.len()
+        out.push_bytes(ifd_bytes(raw, sub))
+        start = out.len()
+    }
+    for d in data { out.push_bytes(d) }
+    out.into_vec()
+}
+
+/// A color ramp, RGB8.
+priv fn test_ramp(w: u64, h: u64) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for i in 0..w * h { for v in [i % w * 255 / w, i / w * 255 / h, 90] { px.push(v.to_u8()) } }
+    px
+}
+
+priv fn test_jpeg(w: u64, h: u64) -> Vec<u8> needs { Turbo, Plat } { encode_jpeg_rgb8(test_ramp(w, h), w, h, .{}) ?? [] }
+
+priv fn png_chunk(mut out: std.bytes.Bytes, kind: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let from = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32(out.view_range(from, out.len())))
+}
+
+priv fn test_png(w: u64, h: u64) -> Vec<u8> { png_file(w, h, 8, 2, test_ramp(w, h)) }
+
+/// A PNG without compression. kind: 0 gray, 2 RGB, 4 gray and alpha, 6 RGBA. px: its rows, 16 bits with the high byte first.
+priv fn png_file(w: u64, h: u64, bits: u64, kind: u64, px: [u8]) -> Vec<u8> {
+    let line = px.len() / h
+    let rows = std.bytes.Bytes.with_capacity(px.len() + h)
+    for y in 0..h {
+        rows.push_byte(0)
+        rows.push_bytes(px[y * line..(y + 1) * line])
+    }
+    let z = std.bytes.Bytes.with_capacity(rows.len() + 1024)
+    z.push_bytes(b"\x78\x01")
+    let at: u64 = 0
+    while at < rows.len() {
+        let n = std.num.min(rows.len() - at, 65535)
+        z.push_byte(if at + n == rows.len() { 1 } else { 0 })
+        z.push_u16_le(n.to_u16())
+        z.push_u16_le((65535 - n).to_u16())
+        z.push_bytes(rows.view_range(at, at + n))
+        at += n
+    }
+    z.push_u32_be(std.compress.deflate.adler32(rows))
+    let head = std.bytes.Bytes.with_capacity(13)
+    head.push_u32_be(w.to_u32())
+    head.push_u32_be(h.to_u32())
+    head.push_byte(bits.to_u8())
+    head.push_byte(kind.to_u8())
+    head.push_bytes(b"\x00\x00\x00")
+    let out = std.bytes.Bytes.with_capacity(z.len() + 64)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    png_chunk(mut out, b"IHDR", head)
+    png_chunk(mut out, b"IDAT", z)
+    png_chunk(mut out, b"IEND", b"")
+    out.into_vec()
+}
+
+/// A JPEG, a PNG and a DNG in dir, then the same files with names in other scripts.
+priv fn test_photos(dir: str) -> Vec<str> needs { std.sys.Fs, Turbo, Plat } fails { std.sys.IoError } {
+    let other = "$dir/写真 Ελ ğş 🎞"
+    std.sys.Fs.make_dir_all(other)?
+    let out: Vec<str> = [
+        "$dir/a.jpg", "$dir/b.PNG", "$dir/c.dng",
+        "$other/фото テスト 😀.jpg", "$other/صورة कल.png", "$other/한글 Ünïcode.dng",
+    ]
+    let data: [Vec<u8>; 3] = [test_jpeg(1000, 750), test_png(400, 300), test_dng(600, 400)]
+    for i in 0..6 { std.sys.Fs.write(out[i], data[i % 3])? }
+    out
+}
+
+/// The sizes of the photos of test_photos.
+const PHOTO_SIZES: [(u64, u64); 3] = [(1000, 750), (400, 300), (600, 400)]
+
+test "each kind of file in each size, with names in all scripts" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let paths = test_photos(dir.path())?
+        for i in 0..6 {
+            let path = paths[i].clone()
+            let (w, h) = PHOTO_SIZES[i % 3]
+            let meta = read_metadata(path) ?? core.PhotoMetadata {}
+            assert is_supported(path) && meta.full_width == w && meta.full_height == h
+            for kind in [RequestKind.Thumbnail, RequestKind.Preview, RequestKind.Full] {
+                let max: u64 = match kind { .Thumbnail => 256, .Preview => 2048, .Full => 0 }
+                let r = load_sync(path, kind, max, true)
+                let (ow, oh) = fit_size(w, h, max)
+                assert r.error.is_none() && r.image.width == ow && r.image.height == oh && r.image.pixels.len() == ow * oh * 4
+                assert r.image.is_raw == (i % 3 == 2) && r.cache == .None && r.kind == kind && r.path == path
+                assert r.metadata.full_width == w && r.metadata.lens == path
+                // The two copies of a photo give the same picture.
+                if i < 3 { assert load_sync(paths[i + 3], kind, max, false).image.pixels == r.image.pixels }
+            }
+        }
+        assert load_sync(paths[0], .Full, 0, false).metadata.lens == ""
+        assert load_sync("${dir.path()}/none.jpg", .Full, 0, true).error == .Some(.NotFound)
+        std.sys.Fs.write("${dir.path()}/text.png", b"no picture".to_vec())?
+        assert load_sync("${dir.path()}/text.png", .Full, 0, true).error.is_some()
+        std.sys.Fs.write("${dir.path()}/text.txt", b"no picture".to_vec())?
+        assert load_sync("${dir.path()}/text.txt", .Full, 0, true).error == .Some(.Unsupported)
+    }
+}
+
+/// 32 x 16, the left half red and the right half blue. From sips: the image has a rotation of 90 degrees.
+const HEIC_FILE: str = "AAAAJGZ0eXBoZWljAAAAAG1pZjFNaVBybWlhZk1pSEJoZWljAAABw21ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAADnBpdG0AAAAAAAEAAAA4aWluZgAAAAAAAgAAABVpbmZlAgAAAAABAABodmMxAAAAABVpbmZlAgAAAQACAABFeGlmAAAAABppcmVmAAAAAAAAAA5jZHNjAAIAAQABAAAA5mlwcnAAAADFaXBjbwAAABNjb2xybmNseAACAAIABoAAAAAMY2xsaQDLAEAAAAAUaXNwZQAAAAAAAAAgAAAAEAAAAAlpcm90AwAAABBwaXhpAAAAAAMICAgAAABxaHZjQwEDcAAAALAAAAAAAB7wAPz9+PgAAAsDoAABABdAAQwB//8DcAAAAwCwAAADAAADAB5wJKEAAQAjQgEBA3AAAAMAsAAAAwAAAwAeoBQgQcCDDOIe5FlU3AgIGAKiAAEACUQBwGPLIQFMkAAAABlpcG1hAAAAAAAAAAEAAQaBAgMFhoQAAAAsaWxvYwAAAABEAAACAAEAAAABAAAB9wAAAEIAAgAAAAEAAAH3AAAAAAAAAAFtZGF0AAAAAAAAAFIAAAA+KAGvo03f0v/4rY/1T3/Gaxn9A6R26C/nN//8reP/onsbFn9MqodXaSyTqegvbJcR/9msPVm/toF0S2aqw4A="
+/// The same picture without loss.
+const WEBP_FILE: str = "UklGRiYAAABXRUJQVlA4TBoAAAAvH8ADABASEHeM8P+arN0D+R7S/Z8Aypr/Ag=="
+
+/// A gray TIFF without compression.
+priv fn gray_tiff(w: u64, h: u64, bits: u64, zero_is_white: bool, px: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(px.len() + 256)
+    out.push_bytes(b"II*\x00")
+    out.push_u32_le((8 + px.len()).to_u32())
+    out.push_bytes(px)
+    let tags: [Tag; 9] = [
+        tag_u32(0x100, [w]), tag_u32(0x101, [h]), tag_u16(0x102, [bits]), tag_u16(0x103, [1])
+        tag_u16(0x106, [if zero_is_white { 0 } else { 1 }]), tag_u32(0x111, [8]), tag_u16(0x115, [1]), tag_u32(0x116, [h])
+        tag_u32(0x117, [px.len()])
+    ]
+    out.push_bytes(ifd_bytes(tags, out.len()))
+    out.into_vec()
+}
+
+test "the decoder of the system gives the values of the file" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (w, h) = (37u64, 11u64)
+        for bits in [8u64, 16] {
+            for (kind, channels) in [(0u64, 1u64), (2, 3), (4, 2), (6, 4)] {
+                let px: Vec<u8> = []
+                let want: Vec<u16> = []
+                for i in 0..w * h {
+                    let v: [u16; 4] = [0; 4]
+                    for c in 0..channels {
+                        let x = (i * 7919 + c * 20011) & 65535
+                        if bits == 16 { px.push((x >> 8).to_u8()) }
+                        px.push((x & 255).to_u8())
+                        v[c] = if bits == 16 { x.to_u16() } else { ((x & 255) * 257).to_u16() }
+                    }
+                    let gray = channels < 3
+                    for c in 0..3 { want.push(v[if gray { 0 } else { c }]) }
+                    want.push(if channels & 1 == 0 { v[channels - 1] } else { 65535 })
+                }
+                let path = "${dir.path()}/a.png"
+                std.sys.Fs.write(path, png_file(w, h, bits, kind, px))?
+                let r = load_sync(path, .Full, 0, false)
+                assert r.error.is_none() && r.image.width == w && r.image.height == h && r.image.pixels == want
+                // Each value of a smaller picture is between the ones that it is made from.
+                let small = load_sync(path, .Thumbnail, 16, false)
+                assert small.error.is_none() && small.image.width == 16 && small.image.pixels.len() == 16 * small.image.height * 4
+            }
+            // No range or curve: 0 stays 0 and the largest value stays 65535.
+            for white in [false, true] {
+                let px: Vec<u8> = []
+                for i in 0..w * h { for _ in 0..bits / 8 { px.push((i % 256).to_u8()) } }
+                let path = "${dir.path()}/a.tif"
+                std.sys.Fs.write(path, gray_tiff(w, h, bits, white, px))?
+                let r = load_sync(path, .Full, 0, false)
+                assert r.error.is_none() && r.metadata.full_width == w
+                for i in 0..w * h {
+                    let v = (i % 256 * 257).to_u16()
+                    assert r.image.pixels[i * 4 + 1] == (if white { 65535 - v } else { v }) && r.image.pixels[i * 4 + 3] == 65535
+                }
+            }
+        }
+    }
+}
+
+test "a HEIC and a WebP file" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        for (name, text) in [("a.heic", HEIC_FILE), ("a.webp", WEBP_FILE), ("other.png", WEBP_FILE), ("other.heic", WEBP_FILE), ("other.jpg", WEBP_FILE)] {
+            let path = "${dir.path()}/$name"
+            std.sys.Fs.write(path, std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?)?
+            let r = load_sync(path, .Full, 0, false)
+            assert r.error.is_none() && r.image.width == 32 && r.image.height == 16 && r.image.transfer == .SRGB && r.image.primaries == .SRGB
+            assert r.metadata.full_width == 32 && r.metadata.orientation == (if name == "a.heic" { .Rotate90CW } else { .Normal })
+            for (x, color) in [(4u64, [200i64, 40, 30]), (28, [30, 60, 210])] {
+                for c in 0..3 {
+                    let d = (r.image.pixels[(8 * 32 + x) * 4 + c] / 257).to_i64() - color[c]
+                    assert d.abs() <= (if text == HEIC_FILE { 6 } else { 0 })
+                }
+            }
+            let small = load_sync(path, .Thumbnail, 16, false)
+            assert small.error.is_none() && small.image.width == 16 && small.image.height == 8
+        }
+    }
+}
+
+test "a file that is not complete" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let heic = std.enc.base64_decode_vec(std.bytes.of_str(HEIC_FILE), .Standard)?
+        for (name, data) in [("a.heic", heic.slice(0, heic.len() * 9 / 10)), ("empty.png", []), ("empty.heic", [])] {
+            let path = "${dir.path()}/$name"
+            std.sys.Fs.write(path, data)?
+            for kind in [RequestKind.Thumbnail, .Full] { assert load_sync(path, kind, 256, false).error == .Some(.DecodeFailed) }
+        }
+        assert load_sync("${dir.path()}/none.png", .Full, 0, false).error == .Some(.NotFound)
+        // A picture that ends too early shows the rows that it has.
+        let png = test_png(400, 300)
+        std.sys.Fs.write("${dir.path()}/a.png", png.slice(0, png.len() / 2))?
+        let r = load_sync("${dir.path()}/a.png", .Full, 0, false)
+        assert r.error.is_none() && r.image.pixels[(100 * 400 + 200) * 4] == 127 * 257
+    }
+}
+
+test "a JPEG without loss" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let px = test_ramp(300, 200)
+        let path = "${dir.path()}/a.jpg"
+        std.sys.Fs.write(path, encode_jpeg_rgb8(px, 300, 200, .{ lossless: true }) ?? [])?
+        let r = load_sync(path, .Full, 0, false)
+        assert r.error.is_none() && r.image.width == 300 && r.image.height == 200
+        for i in 0..300u64 * 200 { for c in 0..3 { assert r.image.pixels[i * 4 + c] == px[i * 3 + c].to_u16() * 257 } }
+        let small = load_sync(path, .Thumbnail, 64, false)
+        assert small.error.is_none() && small.image.width == 64
+    }
+}
+
+test "the preview comes before the full picture" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/a.dng"
+        std.sys.Fs.write(path, test_dng(1200, 800))?
+        scope {
+            let ws = fork { workers() }
+            for batch in [false, true] {
+                if batch { Pool.batch_begin() }
+                let full = Pool.request(path, .Full, 0, 0, .{})
+                let preview = Pool.request(path, .Preview, 2048, 0, .{})
+                if batch { Pool.batch_end() }
+                let r = wait_results(2)
+                assert r.len() == 2 && r[0].id == preview && r[0].kind == .Preview && r[1].id == full && r[1].kind == .Full
+                assert r[0].error.is_none() && r[1].error.is_none() && Pool.pending_count() == 0
+            }
+            // The full result does not wait for a preview that is canceled.
+            HookTest.hold()
+            let before = HookTest.decoded()
+            let full = Pool.request(path, .Full, 0, 0, .{})
+            let preview = Pool.request(path, .Preview, 2048, 0, .{})
+            let end = core.now() + TEST_WAIT
+            while HookTest.decoded() < before + 2 && core.now() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+            Pool.cancel(preview)
+            HookTest.go(2)
+            let r = wait_results(1)
+            assert r.len() == 1 && r[0].id == full && wait_idle() && Pool.poll().is_empty()
+            Pool.close()
+            std.tasks.Task.join_ok(move ws)
+        }
+    }
+}
+
+test "a canceled job gives no result" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/a.dng"
+        std.sys.Fs.write(path, test_dng(1200, 800))?
+        scope {
+            let ws = fork { workers() }
+            for ms in [5i64, 50, 150] {
+                let id = Pool.request(path, .Full, 0, 0, .{})
+                std.sys.Clock.sleep(std.time.millis(ms))
+                Pool.cancel(id)
+                assert wait_idle()
+                // A result only when the job ended before the cancel.
+                for r in Pool.poll() { assert r.error.is_none() && r.image.width == 1200 }
+            }
+            // Canceled at the end of its decode.
+            HookTest.hold()
+            let before = HookTest.decoded()
+            let id = Pool.request(path, .Thumbnail, 256, 0, .{})
+            let end = core.now() + TEST_WAIT
+            while HookTest.decoded() == before && core.now() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+            Pool.cancel(id)
+            HookTest.go(1)
+            assert wait_idle() && Pool.poll().is_empty()
+            // Canceled in the queue.
+            Pool.batch_begin()
+            let ids: Vec<JobId> = [Pool.request(path, .Full, 0, -1, .{}) for _ in 0..8]
+            assert Pool.pending_count() == 8
+            for i in ids { Pool.cancel(i) }
+            Pool.batch_end()
+            assert Pool.pending_count() == 0 && Pool.poll().is_empty()
+            Pool.close()
+            std.tasks.Task.join_ok(move ws)
+        }
+        // A closed pool takes no more jobs.
+        let _ = Pool.request(path, .Full, 0, 0, .{})
+        assert Pool.pending_count() == 0
+    }
+}
+
+test "a folder of thumbnails" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let paths = test_photos(dir.path())?
+        scope {
+            let ws = fork { workers() }
+            let ids: Vec<JobId> = [Pool.request(paths[i % 6], .Thumbnail, 256, 0, .{ file_analysis: i % 2 == 0 }) for i in 0u64..60]
+            let got = wait_results(60)
+            assert got.len() == 60 && got.all({ r => r.error.is_none() && r.wait_ms >= 0.0 && r.decode_ms > 0.0 })
+            for i in 0..60 {
+                let .Some(r) = got.find({ r => r.id == ids[i] }) else { continue }
+                assert r.path == paths[i % 6] && std.num.max(r.image.width, r.image.height) == 256
+                assert r.metadata.lens == (if i % 2 == 0 { r.path.clone() } else { "" })
+            }
+            assert HookTest.decoded() == 60 && HookTest.wakes() > 0 && HookTest.wakes() <= 60
+            Pool.close()
+            std.tasks.Task.join_ok(move ws)
+        }
+    }
+}
+
+test "urgent jobs have their own workers" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/a.jpg"
+        std.sys.Fs.write(path, test_jpeg(300, 200))?
+        scope {
+            let ws = fork { workers() }
+            HookTest.hold()
+            let n = thread_count()
+            for _ in 0..n { let _ = Pool.request(path, .Thumbnail, 64, 0, .{}) }
+            let end = core.now() + TEST_WAIT
+            while HookTest.decoded() < n && core.now() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+            // All normal workers are busy now.
+            let late = Pool.request(path, .Thumbnail, 64, 0, .{})
+            let low = Pool.request(path, .Thumbnail, 65, 10, .{})
+            let urgent = Pool.request(path, .Thumbnail, 66, URGENT_PRIORITY, .{})
+            while HookTest.decoded() < n + 1 && core.now() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+            // A job that becomes urgent does not wait for a normal worker.
+            Pool.set_priority(low, URGENT_PRIORITY + 1)
+            while HookTest.decoded() < n + 2 && core.now() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+            assert HookTest.decoded() == n + 2 && Pool.pending_count() == n + 3 && Pool.poll().is_empty()
+            HookTest.go(n + 2)
+            let r = wait_results(n + 3)
+            assert r.len() == n + 3 && r.any({ x => x.id == urgent }) && r.any({ x => x.id == low }) && r.any({ x => x.id == late })
+            Pool.close()
+            std.tasks.Task.join_ok(move ws)
+        }
+    }
+}
+
+test "no job waits for a worker that sleeps" {
+    provide { TestHost } {
+        scope {
+            let ws = fork { workers() }
+            // An urgent worker that finds nothing must not take the wake-up of a normal one.
+            for i in 0i64..3000 {
+                let id = Pool.request("/no/such/file.jpg", .Preview, 100, i % 3 * 45, .{})
+                let r = wait_results(1)
+                assert r.len() == 1 && r[0].id == id && r[0].error == .Some(.NotFound) && r[0].path == "/no/such/file.jpg"
+            }
+            Pool.close()
+            std.tasks.Task.join_ok(move ws)
+        }
+    }
+}
+
+/// One job without the pool. libraw_only: not with the fast path of Sony files.
+priv fn test_job(path: str, kind: RequestKind, max_size: u64, cache: str, libraw_only: bool) -> Decoded needs { Load, Hooks } {
+    let job = Job { path: path.clone(), cache: cache.clone(), kind, max_size, flags: Plat.flags_new(0), gpu_raw: kind == .Full, libraw_only }
+    let w = worker_new()
+    let r = run_job(job, mut w)
+    worker_close(w)
+    Plat.flags_free(job.flags)
+    r
+}
+
+/// How many values differ, and the largest difference.
+priv fn differences(a: [u16], b: [u16]) -> (u64, i64) {
+    if a.len() != b.len() || a.len() == 0 { return (std.u64.MAX, 65535) }
+    let n: u64 = 0
+    let worst: i64 = 0
+    for i in 0..a.len() {
+        let d = (a[i].to_i64() - b[i].to_i64()).abs()
+        if d > 0 { n += 1 }
+        worst = std.num.max(worst, d)
+    }
+    (n, worst)
+}
+
+test "the fast path of Sony files gives the values of LibRaw" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/a.arw"
+        // Not a multiple of the tiles.
+        let w: u64 = 672
+        let h: u64 = 418
+        for kind in ArwKind.values() {
+            let file = test_arw(kind, w, h)
+            std.sys.Fs.write(path, file)?
+            // Our own decoder knows the layout.
+            if kind == .Lossy {
+                let t = sony_tiles_find(file, w, h, SONY_ARW2) ?? SonyTiles {}
+                assert t.strip_size == w * h
+            }
+            let w0 = worker_new()
+            let flags = Plat.flags_new(0)
+            assert sony_load(Job { path: path.clone(), kind: .Preview, max_size: 300, flags }, mut w0, w0.raw) == kind.has_tiles()
+            Plat.flags_free(flags)
+            worker_close(w0)
+            if kind.has_tiles() {
+                let t = sony_tiles_find(file, w, h, SONY_TILES) ?? SonyTiles {}
+                assert t.count == 6 && t.cols == 3
+                let s = tile_state()
+                let out: Vec<u16> = Vec.filled(ARW_TILE * ARW_TILE, 0)
+                for i in 0..t.count {
+                    let (at, size) = sony_tile_data(file, t, i)
+                    assert tile_decode(t, file.view_of()[at..at + size], mut s, mut out.items.slice_mut(0, ARW_TILE * ARW_TILE))
+                    let wrong: u64 = 0
+                    for k in 0..out.len() {
+                        if out[k].to_u64() != arw_value(i % 3 * ARW_TILE + k % ARW_TILE, i / 3 * ARW_TILE + k / ARW_TILE, w, h) { wrong += 1 }
+                    }
+                    assert wrong == 0
+                    // A tile that is cut in its data is still a picture, one that is cut in its header is not.
+                    assert !tile_decode(t, file.view_of()[at..at + 60], mut s, mut out.items.slice_mut(0, ARW_TILE * ARW_TILE))
+                }
+                // Two at a time: the same values, also for a tile that is cut in its data.
+                let size = ARW_TILE * ARW_TILE
+                let (one, two, single) = (Vec.filled(size, 0u16), Vec.filled(size, 0u16), Vec.filled(size, 0u16))
+                for cut in [0u64, 9000] {
+                    let (at0, n0) = sony_tile_data(file, t, 0)
+                    let (at1, n1) = sony_tile_data(file, t, 1)
+                    let d0 = file.view_of()[at0..at0 + n0 - cut]
+                    let d1 = file.view_of()[at1..at1 + n1]
+                    let ok = tiles_decode(t, d0, d1, mut s, mut one.items.slice_mut(0, size), mut two.items.slice_mut(0, size))
+                    assert s.codes.is_empty() == (kind == .Tiles)
+                    assert ok == tile_decode(t, d0, mut s, mut single.items.slice_mut(0, size))
+                    if ok { assert single == one }
+                    assert ok == (cut == 0)
+                    if !ok { continue }
+                    assert tile_decode(t, d1, mut s, mut single.items.slice_mut(0, size)) && single == two
+                    assert !tiles_decode(t, d0, d1[0..60], mut s, mut one.items.slice_mut(0, size), mut two.items.slice_mut(0, size))
+                }
+            }
+            let half = test_job(path, .Preview, 300, "", false)
+            let half_libraw = test_job(path, .Preview, 300, "", true)
+            assert half.error.is_none() && half.image.width == 336 && half.image.height == 209 && half.metadata.camera_model == "ILCE-7M4"
+            let (_, worst) = differences(half.image.pixels, half_libraw.image.pixels)
+            assert worst <= 1 && half.image.scale_ev == half_libraw.image.scale_ev && half.metadata.cam_mul == half_libraw.metadata.cam_mul
+            let full = test_job(path, .Full, 0, "", false)
+            let full_libraw = test_job(path, .Full, 0, "", true)
+            assert full.error.is_none() && full.gpu_raw && full.raw.width == w && full.raw.height == h
+            assert differences(full.raw.bayer, full_libraw.raw.bayer) == (0, 0)
+            assert full.raw.filters == full_libraw.raw.filters && full.raw.pre_mul == full_libraw.raw.pre_mul && full.raw.rgb_cam == full_libraw.raw.rgb_cam
+            assert full.image.scale_ev == full_libraw.image.scale_ev
+            // A small thumbnail and a file that is cut.
+            let thumb = test_job(path, .Thumbnail, 100, "", false)
+            assert thumb.error.is_none() && thumb.image.width == 100 && differences(thumb.image.pixels, test_job(path, .Thumbnail, 100, "", true).image.pixels).1 <= 1
+            std.sys.Fs.write(path, file.view_of()[0..file.len() / 2].to_vec())?
+            let cut = test_job(path, .Preview, 300, "", false)
+            let cut_libraw = test_job(path, .Preview, 300, "", true)
+            assert cut.error == cut_libraw.error && cut.image.width == cut_libraw.image.width
+        }
+    }
+}
+
+/// Demosaic of the tests: the value of the pixel in all colors.
+priv layer Demosaic.Gray: Demosaic {
+    fn available() -> bool { true }
+    fn run(raw: RawGpu, mut out: [u16]) -> bool {
+        if out.len() != raw.width * raw.height * 4 { return false }
+        for i in 0..out.len() { out[i] = if i % 4 == 3 { 65535 } else { raw.bayer[i / 4] } }
+        true
+    }
+}
+
+test "a preview that needs more than half size uses the demosaic of the app" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/a.arw"
+        std.sys.Fs.write(path, test_arw(.Lossy, 640, 400))?
+        provide { Demosaic.Gray } {
+            let bayer = test_job(path, .Full, 0, "", false)
+            let r = test_job(path, .Preview, 640, "", false)
+            assert r.error.is_none() && r.image.width == 640 && r.image.height == 400 && !r.gpu_raw && r.image.is_raw
+            for i in [0u64, 1, 640, 641, 255999] { assert r.image.pixels[i * 4 + 1] == bayer.raw.bayer[i] && r.image.pixels[i * 4 + 3] == 65535 }
+            // Smaller: the result of the demosaic goes through the box filter.
+            let small = test_job(path, .Thumbnail, 400, "", false)
+            assert small.error.is_none() && small.image.width == 400 && small.image.height == 250 && small.image.pixels[3] == 65535
+        }
+    }
+}
+
+test "preview files" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cache = "${dir.path()}/x.gpv"
+        for raw in [false, true] {
+            let path = if raw { "${dir.path()}/a.dng" } else { "${dir.path()}/a.jpg" }
+            std.sys.Fs.write(path, if raw { test_dng(1200, 800) } else { test_jpeg(1200, 800) })?
+            let _ = try std.sys.Fs.remove(cache)
+            let first = test_job(path, .Preview, 600, cache, false)
+            assert first.error.is_none() && first.cache == .Miss && first.image.width == 600
+            assert write_preview(cache, first, 600)
+            let again = test_job(path, .Preview, 600, cache, false)
+            assert again.cache == .Hit && again.image.width == 600 && again.image.height == 400 && again.image.is_raw == raw
+            assert again.image.scale_ev == first.image.scale_ev && again.metadata.full_width == 1200 && again.metadata.full_height == 800
+            // JPEG of quality 95: near the original, more loss at the color edges of the raw.
+            let sum: u64 = 0
+            for i in 0..again.image.pixels.len() { sum += (again.image.pixels[i].to_i64() - first.image.pixels[i].to_i64()).abs().to_u64() }
+            assert sum / again.image.pixels.len() < 400
+            let thumb = test_job(path, .Thumbnail, 128, cache, false)
+            assert thumb.cache == .Hit && thumb.image.width == 128 && thumb.image.height == 85
+            // Too small for the request, or broken: the original.
+            assert test_job(path, .Preview, 1000, cache, false).cache == .Miss
+            let file = std.sys.Fs.read(cache)?
+            std.sys.Fs.write(cache, file.view_of()[0..file.len() * 3 / 4].to_vec())?
+            let broken = test_job(path, .Preview, 600, cache, false)
+            assert broken.cache == .Miss && broken.error.is_none() && broken.image.pixels == first.image.pixels
+        }
+    }
+}
+
+/// JPEG with the chroma of a camera: 0 = 4:4:4, 2 = 4:2:0.
+priv fn camera_jpeg(w: u64, h: u64, sampling: i32) -> Vec<u8> needs { Turbo, Plat } {
+    let tj = Turbo.new(TJINIT_COMPRESS)
+    defer Turbo.destroy(tj)
+    let _ = Turbo.set(tj, TJPARAM_SUBSAMP, sampling)
+    let _ = Turbo.set(tj, TJPARAM_QUALITY, 90)
+    let at: u64 = 0
+    let size: u64 = 0
+    let _ = Turbo.compress8(tj, test_ramp(w, h), w.to_i32(), (w * 3).to_i32(), h.to_i32(), TJPF_RGB, mut at, mut size)
+    take_jpeg(at, size)
+}
+
+/// One job with a full resolution file and no preview file.
+priv fn full_job(path: str, kind: RequestKind, max_size: u64, full: str) -> Decoded needs { Load, Hooks } {
+    let job = Job { path: path.clone(), full: full.clone(), kind, max_size, flags: Plat.flags_new(0) }
+    let w = worker_new()
+    let r = run_job(job, mut w)
+    worker_close(w)
+    Plat.flags_free(job.flags)
+    r
+}
+
+/// Writes the full resolution file of a photo as the background does.
+priv fn fill_file(cache: str, path: str) -> bool needs { Load, Hooks } fails { std.sys.IoError } {
+    let job = Job { path: path.clone(), kind: .Full, max_size: 0, flags: Plat.flags_new(0), gpu_raw: true, fill: true }
+    let w = worker_new()
+    let r = run_job(job, mut w)
+    worker_close(w)
+    Plat.flags_free(job.flags)
+    let .Some(d) = full_data(move r) else { return false }
+    write_full(cache, d) && std.sys.Fs.read(cache)?.len() >= d.bytes()
+}
+
+test "full resolution files" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cache = "${dir.path()}/x.gfl"
+        let arw = "${dir.path()}/a.arw"
+        std.sys.Fs.write(arw, test_arw(.Lossy, 672, 418))?
+        let first = test_job(arw, .Full, 0, cache, false)
+        assert first.cache == .Miss && first.gpu_raw && fill_file(cache, arw)?
+        let again = test_job(arw, .Full, 0, cache, false)
+        assert again.cache == .Hit && again.gpu_raw && !full_cacheable(again)
+        assert again.raw.bayer == first.raw.bayer && again.raw.filters == first.raw.filters && again.raw.pre_mul == first.raw.pre_mul && again.raw.rgb_cam == first.raw.rgb_cam
+        assert again.image.scale_ev == first.image.scale_ev && again.image.primaries == first.image.primaries && again.metadata.full_width == 672
+
+        assert full_job(arw, .Preview, 336, cache).cache == .None
+        provide { Demosaic.Gray } {
+            let small = full_job(arw, .Preview, 336, cache)
+            assert small.cache == .Full && !small.gpu_raw && small.image.is_raw && small.image.width == 336 && small.image.height == 209 && small.metadata.full_width == 672
+        }
+
+        // Small photos decode fast enough.
+        let jpg = "${dir.path()}/a.jpg"
+        std.sys.Fs.write(jpg, test_jpeg(200, 100))?
+        assert !fill_file(cache, jpg)? && !full_cacheable(test_job(jpg, .Full, 0, "", false))
+        std.sys.Fs.write(jpg, camera_jpeg(4240, 2832, 2))?
+        let large = test_job(jpg, .Full, 0, "none", false)
+        assert full_cacheable(large) && fill_file(cache, jpg)?
+        assert test_job(jpg, .Full, 0, cache, false).image.pixels == large.image.pixels
+        // A preview from it: the size and nearly the values of the one from the original.
+        let small = test_job(jpg, .Preview, 1000, "", false)
+        let fast = full_job(jpg, .Preview, 1000, cache)
+        assert fast.cache == .Full && !fast.has_exif() && (fast.image.width, fast.image.height) == (small.image.width, small.image.height)
+        assert differences(fast.image.pixels, small.image.pixels).1 <= 257
+        assert full_job(jpg, .Thumbnail, 300, cache).image.width == 300
+        for (w, h, sampling) in [(1203u64, 2101u64, 2i32), (640, 2048, 0), (330, 90, 2)] {
+            let file = camera_jpeg(w, h, sampling)
+            std.sys.Fs.write(jpg, file.clone())?
+            let whole = test_job(jpg, .Full, 0, "", false)
+            let data = FullData { head: FullHeader { width: w.to_u32(), height: h.to_u32() }, jpeg: move file }
+            assert write_full(cache, data)
+            let strips = test_job(jpg, .Full, 0, cache, false)
+            assert strips.cache == .Hit && strips.image.width == w && strips.image.height == h && strips.image.pixels == whole.image.pixels
+            // A file that is cut: the original.
+            let size = std.sys.Fs.read(cache)?
+            std.sys.Fs.write(cache, size.view_of()[0..size.len() - 9].to_vec())?
+            let cut = test_job(jpg, .Full, 0, cache, false)
+            assert cut.cache == .Miss && cut.image.pixels == whole.image.pixels
+        }
+    }
+}
+
+test "a JPEG with a cut header does not change the next one" {
+    provide { TestHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let good = "${dir.path()}/a.jpg"
+        let bad = "${dir.path()}/b.jpg"
+        let file = test_jpeg(200, 100)
+        std.sys.Fs.write(good, file)?
+        // Everything before the scan.
+        let header = std.bytes.rfind(file, b"\xff\xda") ?? 0
+        std.sys.Fs.write(bad, file.view_of()[0..header].to_vec())?
+        let w = worker_new()
+        for _ in 0..2 {
+            for (path, ok) in [(bad.clone(), false), (good.clone(), true)] {
+                let job = Job { path: path.clone(), kind: .Full, max_size: 0, flags: Plat.flags_new(0) }
+                let r = run_job(job, mut w)
+                Plat.flags_free(job.flags)
+                assert r.error.is_none() == ok && r.image.width == (if ok { 200 } else { 0 })
+            }
+        }
+        worker_close(w)
+    }
+}

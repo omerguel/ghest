@@ -1,0 +1,177 @@
+/// Filter and sort of the library.
+namespace catalog
+
+/// The photos that match, in sort order. mut: a sort by name builds the name rank.
+pub fn Catalog.query(mut c: Catalog, filter: Filter, sort: Sort) -> Vec<PhotoId> {
+    let idx: Vec<u32> = Vec.with_capacity(c.photos.len())
+    if filter.collection is .User(ci) {
+        if c.collections.get_view(ci) is .Some(col) {
+            for id in col.ids { if c.at(id) is .Some(i) && matches(c, c.photos[i], filter) { idx.push(i.to_u32()) } }
+        }
+        // Custom is the order of the collection.
+        if sort.key != .Custom { sort_indices(mut c, mut idx, sort) }
+    } else {
+        for i in 0..c.photos.len() { if matches(c, c.photos[i], filter) { idx.push(i.to_u32()) } }
+        let key = if sort.key == .Custom { SortKey.CaptureTime } else { sort.key }
+        sort_indices(mut c, mut idx, Sort { key, descending: sort.descending })
+    }
+    [c.photos[i].id for i in idx]
+}
+
+/// Number of matching photos, without a sort.
+pub fn Catalog.count(c: Catalog, filter: Filter) -> u64 {
+    let n: u64 = 0
+    if filter.collection is .User(ci) {
+        if c.collections.get_view(ci) is .Some(col) {
+            for id in col.ids { if c.at(id) is .Some(i) && matches(c, c.photos[i], filter) { n += 1 } }
+        }
+        return n
+    }
+    for p in c.photos { if matches(c, p, filter) { n += 1 } }
+    n
+}
+
+priv fn matches(c: Catalog, p: Photo, f: Filter) -> bool {
+    if p.missing && !f.include_missing { return false }
+    if hidden_by_stack(c, p) { return false }
+    let in_collection = match f.collection {
+        .Builtin(s) => match s {
+            .All => true
+            .Edited => p.has_edits
+            .Picks => p.flag == .Pick
+            .LastImport => p.import_seq == c.import_seq && c.import_seq != 0
+            .Duplicates => p.dup
+        }
+        .Smart(i) => i < c.smart.len() && smart_match(p, c.smart[i])
+        .User(_) => true
+    }
+    if !in_collection || p.rating < f.min_rating { return false }
+    if !f.flags.is_empty() && !f.flags.contains(p.flag) { return false }
+    if !f.labels.is_empty() && !f.labels.contains(p.label) { return false }
+    if !f.types.is_empty() && !f.types.contains(p.kind) { return false }
+    if !f.folder.is_empty() && !under(p.folder(), f.folder) { return false }
+    if !f.camera.is_empty() && (!p.has_meta || !std.text.eq_ignore_ascii_case(camera_name(p.meta), f.camera)) { return false }
+    if !f.lens.is_empty() && (!p.has_meta || lens_name(p.meta) != f.lens) { return false }
+    if !f.tag.is_empty() && !c.has_tag(p.id, f.tag) { return false }
+    if f.person != 0 && !c.faces.photo_has_person(p.path, f.person) { return false }
+    if !f.keyword.is_empty() && !p.has_keyword(f.keyword) { return false }
+    f.text.is_empty() || has_text(c, p, f.text)
+}
+
+priv fn has_text(c: Catalog, p: Photo, text: str) -> bool {
+    if contains_fold(p.name(), text) || contains_fold(p.info.title, text) || contains_fold(p.info.caption, text) { return true }
+    for k in p.info.keywords { if contains_fold(k, text) { return true } }
+    if p.has_meta && (contains_fold(p.meta.camera_model, text) || contains_fold(p.meta.camera_make, text) || contains_fold(p.meta.lens, text)) { return true }
+    c.photo_tags(p.id) is .Some(tags) && tags.any({ t => contains_fold(t, text) })
+}
+
+@derive(Copy, Eq, Ord)
+priv struct SortItem { key: i64, idx: u32 }
+
+priv fn sort_indices(mut c: Catalog, mut idx: Vec<u32>, sort: Sort) {
+    if sort.key == .FileName { ensure_name_rank(mut c) }
+    // Sort (key, index) pairs; the index keeps the order stable.
+    let items: Vec<SortItem> = Vec.with_capacity(idx.len())
+    for i in idx {
+        let key = match sort.key {
+            .CaptureTime => {
+                let t = c.photos[i].capture_time()
+                if t != 0 { t.wrapping_mul(1_000_000_000) } else { c.photos[i].mtime }
+            }
+            .Rating => c.photos[i].rating.to_i64()
+            .FileSize => c.photos[i].size
+            .Import => c.photos[i].import_seq.to_i64()
+            .Custom => 0
+            .FileName => c.name_rank[i].to_i64()
+        }
+        items.push(SortItem { key, idx: i })
+    }
+    items.sort_unstable()
+    if sort.descending { items.reverse() }
+    for n in 0..items.len() { idx[n] = items[n].idx }
+}
+
+@derive(Copy)
+priv struct NameItem { prefix: u64, idx: u32 }
+
+/// Rank of each photo in natural file name order. Built again after photos are added or
+/// removed, so a sort by name costs the same as a sort by a number.
+priv fn ensure_name_rank(mut c: Catalog) {
+    let n = c.photos.len()
+    if c.name_rank_valid && c.name_rank.len() == n { return }
+    let items: Vec<NameItem> = [NameItem { prefix: name_prefix_key(c.photos[i].name()), idx: i.to_u32() } for i in 0..n]
+    items.sort_unstable_by { a, b =>
+        if a.prefix != b.prefix { return a.prefix.cmp(b.prefix) }
+        let o = compare_natural(c.photos[a.idx].name(), c.photos[b.idx].name())
+        if o == .Equal { a.idx.cmp(b.idx) } else { o }
+    }
+    c.name_rank = Vec.filled(n, 0)
+    for rank in 0..n { c.name_rank[items[rank].idx] = rank.to_u32() }
+    c.name_rank_valid = true
+}
+
+/// First 8 bytes of the name in lower case, cut at the first digit (which becomes '0'). The
+/// order of this key agrees with compare_natural; equal keys need the full compare.
+priv fn name_prefix_key(name: [u8]) -> u64 {
+    let k: u64 = 0
+    let n: u64 = 0
+    while n < name.len() && n < 8 {
+        let ch = name[n]
+        n += 1
+        if std.text.is_ascii_digit(ch) {
+            k = k << 8 | 0x30
+            break
+        }
+        k = k << 8 | lower(ch).to_u64()
+    }
+    if n == 0 { 0 } else { k << (64 - 8 * n) }
+}
+
+@inline
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c | 0x20 } else { c } }
+
+/// sub is in s; ignores the case of ASCII letters.
+priv fn contains_fold(s: [u8], sub: [u8]) -> bool {
+    let n = sub.len()
+    if n == 0 { return true }
+    if n > s.len() { return false }
+    let first = lower(sub[0])
+    for i in 0..=s.len() - n {
+        if lower(s[i]) != first { continue }
+        let j: u64 = 1
+        while j < n && lower(s[i + j]) == lower(sub[j]) { j += 1 }
+        if j == n { return true }
+    }
+    false
+}
+
+/// Compare that ignores case and reads digits as numbers ("IMG_2" < "IMG_10").
+priv fn compare_natural(a: [u8], b: [u8]) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let ca = a[i]
+        let cb = b[j]
+        if std.text.is_ascii_digit(ca) && std.text.is_ascii_digit(cb) {
+            let si = i
+            let sj = j
+            while i < a.len() && a[i] == '0' { i += 1 }
+            while j < b.len() && b[j] == '0' { j += 1 }
+            let ni = i
+            let nj = j
+            while i < a.len() && std.text.is_ascii_digit(a[i]) { i += 1 }
+            while j < b.len() && std.text.is_ascii_digit(b[j]) { j += 1 }
+            if i - ni != j - nj { return (i - ni).cmp(j - nj) }
+            for k in 0..i - ni { if a[ni + k] != b[nj + k] { return a[ni + k].cmp(b[nj + k]) } }
+            // Fewer leading zeros first.
+            if i - si != j - sj { return (i - si).cmp(j - sj) }
+            continue
+        }
+        let la = lower(ca)
+        let lb = lower(cb)
+        if la != lb { return la.cmp(lb) }
+        i += 1
+        j += 1
+    }
+    (a.len() - i).cmp(b.len() - j)
+}

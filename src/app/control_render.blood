@@ -1,0 +1,222 @@
+/// Control requests that give an image: "render" (the photo on screen in memory, also with a trial patch), "reference" (an
+/// image file that is not in the catalog) and "preview" (an image file of the current edit). They never change the edit,
+/// the history or the selection.
+namespace app
+
+/// An area [x, y, w, h] of the frame, 0..1. None: no such parameter.
+priv fn region_in(p: std.json.Value) -> Option<[f32; 4]> fails { Refused } {
+    let .Some(v) = p.get_view("region") else { return .None }
+    let items = json_items(v) ?? []
+    if items.len() != 4 { fail Refused { text: "region must be [x, y, w, h]" } }
+    let r: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let .Some(x) = json_finite(items[i]) else { fail Refused { text: "region must contain numbers" } }
+        r[i] = x.to_f32()
+    }
+    let (x, y, w, h) = (r[0], r[1], r[2], r[3])
+    if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0 || x + w > 1.000001 || y + h > 1.000001 {
+        fail Refused { text: "region must be inside [0, 1] with positive width and height" }
+    }
+    .Some([x, y, if x + w > 1.0 { 1.0 - x } else { w }, if y + h > 1.0 { 1.0 - y } else { h }])
+}
+
+/// render: photo (it must be the current one), max_size, region, format (rgb8 or jpeg), quality, before (the defaults
+/// instead of the edit), revision, patch or patches (a trial on a copy), mask (index of a mask to tint), clip.
+fn App.control_render(mut a: App, p: std.json.Value) -> Option<str> needs { AppSys } fails { Refused } {
+    let target = param_name(p, "photo")
+    let want = if target.is_empty() { a.current } else { a.resolve_photo(target)? }
+    let id = a.current
+    if id.is_none() { fail Refused { text: "no current photo" } }
+    if want != id { fail Refused { text: "photo is not current" } }
+    let .Some(photo) = a.cat.photo(id) else { fail Refused { text: "photo not found" } }
+    let is_raw = photo.kind.is_raw()
+    if a.module is .Library { fail Refused { text: "open the photo in Develop with select before rendering" } }
+    let src = a.viewer.src
+    if a.viewer.photo != id || src.is_none() { return a.control_loading()? }
+    // The embedded JPEG that a raw photo shows first ignores the white balance, and it changes under the client between
+    // two renders that it compares.
+    if !a.viewer.is_full() { return a.control_loading("full photo is still loading; try again")? }
+
+    let max_size: i64 = 1600
+    if p.get_view("max_size").is_some() {
+        let .Some(n) = param_int(p, "max_size") else { fail Refused { text: "max_size must be an integer" } }
+        if n < 16 || n > 4096 { fail Refused { text: "max_size must be 16..4096" } }
+        max_size = n
+    }
+    let o = develop.ControlExport { area: region_in(p)? }
+    let jpeg = if p.get_view("format").is_none() { false } else {
+        match param_name(p, "format") {
+            "rgb8" => false
+            "jpeg" | "jpg" => true
+            _ => fail Refused { text: "format must be rgb8 or jpeg" }
+        }
+    }
+    let quality = int_in(p, "quality", 1, 100, "quality must be 1..100")? ?? 85
+    let before = flag_in(p, "before", "before must be a boolean")? ?? false
+
+    let base = a.control_params(id)
+    let rev = a.control_revision(id, base)
+    if text_in(p, "revision", "revision must be a string")? is .Some(r) && r != rev { fail Refused { text: "revision conflict: photo has changed" } }
+    if before { base = a.cat.photo_defaults(id) }
+    if p.get_view("patch").is_some() || p.get_view("patches").is_some() { base = a.control_apply_patches(p, base, is_raw)? }
+
+    if p.get_view("mask").is_some() {
+        let .Some(n) = param_int(p, "mask") else { fail Refused { text: "mask must be an integer" } }
+        if n < 0 || n >= base.mask_count.to_i64() { fail Refused { text: "mask group out of range" } }
+        o.overlay = develop.Overlay { on: true, group: n.to_u64(), color: MASK_OVERLAY_COLORS[0] }
+    }
+    let clip = flag_in(p, "clip", "clip must be a boolean")? ?? false
+    let clipping = flag_in(p, "clipping", "clipping must be a boolean")? ?? false
+    o.clip = clip || clipping
+
+    if !a.ai_attach_masks(src, id, base) { return a.control_loading("AI mask is still loading or unavailable")? }
+    let img = a.control_image(src, id, base, max_size.to_u64(), o)
+    let head = ", \"photo\": ${a.photo_info(id)}, \"revision\": \"$rev\""
+    .Some(image_result(img, head, if jpeg { .Some(quality) } else { .None })?)
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    st is .Ok(s) && s.kind == .File
+}
+
+/// A photo in memory with an edit, as the source on screen can show it.
+priv fn App.control_image(mut a: App, src: develop.SourceId, id: catalog.PhotoId, p: core.EditParams, max_size: u64, o: develop.ControlExport) -> core.PixelBuffer needs { AppSys } {
+    let _ = a.cat.brush_ensure(id)
+    let shown = a.source_params(p)
+    a.dev.export_control(src, shown, a.cat.brush(id), max_size, o)
+}
+
+/// reference: path, max_size, stored (without the EXIF orientation). The image with the default look; it does not join
+/// the catalog.
+fn App.control_reference(mut a: App, p: std.json.Value) -> str needs { AppSys } fails { Refused } {
+    let path = param_name(p, "path")
+    if !std.path.is_abs_in(std.path.host_flavor(), path) || !catalog.is_supported(path) || !is_file(path) {
+        fail Refused { text: "expected an absolute path to a supported local photo" }
+    }
+    let edge = param_int(p, "max_size") ?? 768
+    if edge < 1 || edge > 4096 { fail Refused { text: "invalid reference size" } }
+    let photo = decode.load_sync(path, .Preview, edge.to_u64(), false)
+    if photo.error.is_some() || photo.image.pixels.is_empty() { fail Refused { text: "cannot decode reference" } }
+    // Segmentation rasters use the stored rows.
+    if p.get_view("stored") is .Some(v) && v.as_bool() == .Some(true) { photo.metadata.orientation = .Normal }
+    let cmd = a.aux_queue.commands()
+    let src = a.dev.set_source(cmd, photo.image, photo.metadata, .{ brush_colors: false })
+    cmd.commit()
+    cmd.wait()
+    if src.is_none() { fail Refused { text: "cannot load reference" } }
+    let img = a.dev.export_control(src, core.EditParams.defaults(photo.image.is_raw), .None, edge.to_u64(), develop.ControlExport {})
+    a.dev.release_source(src)
+    image_result(img, "", .None)?
+}
+
+/// The pixels as a result: base64 of 8-bit RGB, or of a JPEG file with this quality. head: more members, with their comma.
+priv fn image_result(img: core.PixelBuffer, head: str, jpeg: Option<i64>) -> str needs { decode.Load } fails { Refused } {
+    let n = img.width * img.height
+    if n == 0 || img.pixels.len() < n * 4 { fail Refused { text: "render failed" } }
+    let rgb: Vec<u8> = Vec.with_capacity(n * 3)
+    for i in 0..n { for k in 0..3 { rgb.push(((img.pixels[i * 4 + k].to_u32() + 128) / 257).to_u8()) } }
+    let format = "rgb8"
+    if jpeg is .Some(quality) {
+        let .Some(file) = decode.encode_jpeg_rgb8(rgb, img.width, img.height, .{ quality }) else { fail Refused { text: "cannot encode image" } }
+        rgb = move file
+        format = "jpeg"
+    }
+    "{\"width\": ${img.width}, \"height\": ${img.height}$head, \"format\": \"$format\", \"data\": \"${std.enc.base64_str(rgb, .Standard)}\"}"
+}
+
+// Image files
+
+/// An image file to write, for a worker.
+pub struct ExportFile {
+    photo: catalog.PhotoId
+    /// The file to write, then the file that was written.
+    path: str
+    img: core.PixelBuffer
+    settings: catalog.ExportSettings
+    width: u64
+    height: u64
+}
+
+fn ExportFile.run(move f: ExportFile) -> ExportFile needs { JobSys } fails { Refused } {
+    let .Some(path) = catalog.write_export(f.path, mut f.img, f.settings, .None) else { fail Refused { text: "cannot write the image file" } }
+    f.path = path
+    f.img = core.PixelBuffer {}
+    f
+}
+
+/// preview: path (default: a file in the cache folder), max_size (long edge, never larger than the photo), full (the full
+/// resolution), format (jpg or png, default: from the path), quality, overwrite (replaces the file at path). The GPU renders
+/// at once; the file is the work of the request.
+fn App.control_export(mut a: App, p: std.json.Value) -> Option<str> needs { AppSys } fails { Refused } {
+    // The end of the work comes first: the photo on screen can be another one by now, and the file exists.
+    match move a.control_take_work()? {
+        .Running => return .None
+        .Done(.Export(f)) => return .Some(a.export_result(f))
+        .Idle | .Done(_) => {}
+    }
+    let id = a.current
+    if id.is_none() { fail Refused { text: "no current photo" } }
+    let src = a.viewer.src
+    if a.viewer.photo != id || src.is_none() {
+        if a.module is .Library { a.activate_photo(id) }
+        return a.control_loading()?
+    }
+    // A file from the embedded JPEG that a raw photo shows first would not have the white balance of the edit.
+    if !a.viewer.is_full() { return a.control_loading("full photo is still loading; try again")? }
+
+    let overwrite = flag_in(p, "overwrite", "overwrite must be a boolean")? ?? false
+    let full = flag_in(p, "full", "full must be a boolean")? ?? false
+    let max_size = int_in(p, "max_size", 64, 65536, "max_size must be an integer from 64 to 65536")? ?? 1600
+    let quality = int_in(p, "quality", 1, 100, "quality must be 1..100")? ?? 85
+    let png: Option<bool> = .None
+    if param_text(p, "format") is .Some(format) {
+        png = .Some(match plain_name(format) {
+            "png" => true
+            "jpg" | "jpeg" => false
+            _ => fail Refused { text: "format must be jpg or png" }
+        })
+    }
+    let path = param_name(p, "path")
+    if path.is_empty() {
+        path = core.join_path(core.join_path(a.cat.dirs.cache, "agent"), "preview-${std.text.fmt_hex_u64(id.raw, 16)}${if png == .Some(true) { ".png" } else { ".jpg" }}")
+        overwrite = true
+    } else {
+        path = output_path(path)?
+        if png.is_none() {
+            png = .Some(match catalog.file_type_from_path(path) {
+                .Some(.PNG) => true
+                .Some(.JPEG) => false
+                _ => fail Refused { text: "output path must end in .jpg or .png" }
+            })
+        }
+    }
+    if a.cat.photo(catalog.photo_id_from_path(path)).is_some() { fail Refused { text: "refusing to write over a catalog photo" } }
+    // A file that the client names is replaced only on its word.
+    if !overwrite && file_exists(path) { fail Refused { text: "file exists: $path (give overwrite: true to replace it)" } }
+    // The same file has other spellings: through a link, or in another letter case.
+    if a.cat.is_photo_path(path) { fail Refused { text: "refusing to write over a catalog photo" } }
+    let dir = core.parent_path(path)
+    if !dir.is_empty() && !is_dir(dir) && (try std.sys.Fs.make_dir_all(dir)).is_err() && !is_dir(dir) { fail Refused { text: "cannot make the folder $dir" } }
+
+    let edit = a.edit.params.whole()
+    if !a.ai_attach_masks(src, id, edit) { return a.control_loading("AI mask is still loading or unavailable")? }
+    let img = a.control_image(src, id, edit, if full { 1 << 20 } else { max_size.to_u64() }, develop.ControlExport {})
+    if img.pixels.is_empty() { fail Refused { text: "render failed" } }
+    let settings = catalog.ExportSettings { format: if png == .Some(true) { .PNG8 } else { .JPEG }, jpeg_quality: quality, metadata: .None, overwrite: true }
+    a.control_start_work(.Export(ExportFile { photo: id, path, width: img.width, height: img.height, img: move img, settings }))
+    .None
+}
+
+/// The absolute path of a file that a client names.
+priv fn output_path(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    if std.path.is_abs_in(std.path.host_flavor(), path) { return core.clean_path(path) }
+    let .Ok(here) = try std.sys.Fs.resolve(".") else { fail Refused { text: "invalid output path" } }
+    core.clean_path(core.join_path(here, path))
+}
+
+priv fn App.export_result(a: App, f: ExportFile) -> str needs { std.sys.Fs } {
+    let bytes = if file_size(f.path) is .Some(n) { ", \"bytes\": $n" } else { "" }
+    let format = if f.settings.format == .JPEG { "jpeg" } else { "png" }
+    "{\"path\": ${json_text(f.path)}, \"width\": ${f.width}, \"height\": ${f.height}, \"format\": \"$format\"$bytes, \"photo\": ${a.photo_info(f.photo)}}"
+}

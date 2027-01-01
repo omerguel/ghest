@@ -1,0 +1,396 @@
+/// The frame loop: when a frame runs, what it does in which order, and its times.
+namespace app
+
+/// Painter numbers summed over finished frames, for offscreen runs.
+struct PaintStats {
+    frames: u64 = 0
+    skipped: u64 = 0
+    painted_frames: u64 = 0
+    tiles: u64 = 0
+    max_tiles: u64 = 0
+    /// Frames after which a window would not sleep.
+    awake: u64 = 0
+    /// Frames after which a window would sleep with a timer.
+    timed: u64 = 0
+    last: u64 = 0
+}
+
+priv const SAME_FRAMES: u64 = 3
+
+/// The parts of a frame, in their order.
+@derive(Copy, Eq, std.Enum)
+priv enum Phase { Catalog, Begin, Results, Sources, Decode, Io, Build, Track, Ui, Paint }
+
+/// Times of the frame that runs and of offscreen runs.
+pub struct RunStats {
+    /// Frame rate of offscreen runs (input time and GHEST_PACE).
+    pub pace_hz: f64 = 60.0
+    /// The script cannot run.
+    pub failed: bool = false
+    priv frame_ms: Vec<f32> = []
+    priv paint: PaintStats = PaintStats {}
+    /// End of the last phase.
+    priv last: i64 = 0
+    /// Milliseconds of each phase.
+    priv ms: [f32; 10] = [0.0; 10]
+    priv span: core.Scope = core.NO_SCOPE
+    /// Frames in a row that did not change the picture.
+    priv same: u64 = 0
+    priv title: str = ""
+}
+
+/// The loop until the window closes, the script ends or --frames is reached.
+pub fn App.run(mut a: App) needs { AppSys } {
+    if a.run.failed { return }
+    // GHEST_PACE=1: offscreen frames at 60 Hz like a window, so timers act as in use;
+    // GHEST_PACE=120: at that rate.
+    let pace_env = std.sys.Env.var_non_empty("GHEST_PACE")
+    let pace = a.headless && pace_env.is_some()
+    if parse_u64(pace_env ?? "") is .Some(hz) && hz > 1 { a.run.pace_hz = hz.to_f64() }
+    let start = core.now()
+    loop {
+        if pace {
+            let due = (a.frame.to_f64() * 1.0e9 / a.run.pace_hz).to_i64() - (core.now() - start)
+            if due > 0 { std.sys.Clock.sleep(std.time.nanos(due.to_u64())) }
+        }
+        // --frames is a smoke test: it never sleeps, so it always finishes. A live script runs a
+        // frame per display refresh, except in "idle".
+        if !a.headless && a.opts.frames == 0 && a.frame > 0 {
+            if !a.redraw_asked && !a.ui_busy() && (!a.live || a.script_idle()) { a.idle_wait() } else { a.refresh_wait() }
+        }
+        a.redraw_asked = false
+        // At most one presented frame waits for the display (gpu/pace.blood).
+        core.Trace.set_frame(a.frame)
+        let wait_start = core.now()
+        let span = core.Trace.begin(.Main, .Wait, "Display wait", "", 0)
+        a.gpu.wait_for_display()
+        core.Trace.end(span)
+        a.pace_ms = ms_since(wait_start).to_f32()
+        // The first event pump costs tens of ms (keyboard and window setup). A window that is
+        // not live can draw its first frame first; the events wait in the queue for the next one.
+        a.win.poll_input(mut a.ui.input, !(a.frame == 0 && !a.headless && !a.live))
+        a.gpu.input_read()
+        if a.live { a.script_live_input() }
+        if a.headless {
+            a.script_input()
+            // Offscreen points follow the interface scale, as the window does.
+            a.ui.input.window_size = core.v2(a.opts.size.x / a.ui_scale, a.opts.size.y / a.ui_scale)
+            a.ui.input.dpi_scale = a.opts.dpi * a.ui_scale
+        }
+        if a.ui.input.quit_requested { break }
+        if a.wake_at is .Some(at) && a.ui.input.time >= at { a.wake_at = .None }
+
+        a.run_frame()
+        a.perf_window_update()
+
+        if (a.headless || a.live) && a.script_done() { break }
+        if !a.headless && a.opts.frames > 0 && a.frame >= a.opts.frames { break }
+    }
+}
+
+/// Sleeps until the main window needs a frame. The Performance window draws from here meanwhile,
+/// so its input and updates make no main frames.
+priv fn App.idle_wait(mut a: App) needs { AppSys } {
+    let start = core.now()
+    let limit = a.next_timeout_ms()
+    loop {
+        let left = if limit is .Some(l) { std.num.max(l - ms_since(start).to_i64(), 0) } else { -1 }
+        if !a.perf_window_open() {
+            let _ = a.win.wait_events(left)
+            return
+        }
+        if a.perf_window_timeout_ms() is .Some(w) { left = if left < 0 { w.to_i64() } else { std.num.min(left, w.to_i64()) } }
+        let _ = a.win.wait_events(left)
+        let main_work = a.win.aux_poll()
+        let ms = ms_since(start)
+        a.perf_window_slept(ms)
+        if main_work || (limit is .Some(l) && ms >= l.to_f64()) { return }
+        a.perf_window_update()
+        if a.redraw_asked { return }
+    }
+}
+
+/// Frames the interface needs without new input. A widget that holds the mouse (a slider drag)
+/// changes only with input, so a held, still drag waits for events instead of running frames that
+/// change nothing; its timers (wake_in, Ui.request_wake) still end the wait.
+priv fn App.ui_busy(a: App) -> bool { a.ui.animating }
+
+/// Only a frame that changes the picture waits for the display. After some that do not, the loop
+/// waits here for an event, or it would run frames as fast as a core can. A render in parts has a
+/// few such frames, which run at once.
+priv fn App.refresh_wait(mut a: App) needs { AppSys } {
+    a.run.same = if a.gpu.frame_changed() { 0 } else { a.run.same + 1 }
+    if a.run.same <= SAME_FRAMES { return }
+    let hz = a.win.refresh_rate()
+    let _ = a.win.wait_events((1000.0 / (if hz > 1.0 { hz } else { 60.0 })).to_i64())
+}
+
+/// Milliseconds until the next frame without an event, None = only events.
+priv fn App.next_timeout_ms(a: App) -> Option<i64> needs { AppSys } {
+    let t: Option<i64> = .None
+    if a.wake_at is .Some(at) { t = sooner(t, ((at - a.ui.input.time) * 1000.0).to_i64() + 1) }
+    if a.ui.wake_in() is .Some(w) { t = sooner(t, (w * 1000.0).to_i64() + 1) }
+    // The scanner does not wake the main thread, and the progress of long jobs does not either.
+    if a.cat.scan_status().busy || a.merge_running() || a.enhance_running() { t = sooner(t, 100) }
+    t
+}
+
+priv fn sooner(t: Option<i64>, ms: i64) -> Option<i64> {
+    let m = std.num.max(ms, 0)
+    if t is .Some(x) && x < m { t } else { .Some(m) }
+}
+
+/// Ends a phase of the frame.
+priv fn App.phase_end(mut a: App, p: Phase) needs { core.Trace } {
+    let now = core.now()
+    a.run.ms[p.index()] = ((now - a.run.last).to_f64() / 1.0e6).to_f32()
+    a.run.last = now
+    if core.Trace.active() {
+        let (kind, title): (core.SpanKind, str) = match p {
+            .Catalog => (.Files, "Catalog")
+            .Begin => (.Wait, "GPU wait")
+            .Results => (.Files, "Results")
+            .Sources => (.Photo, "Sources")
+            .Decode => (.Photo, "Viewer")
+            .Io => (.Files, "Updates")
+            .Build => (.Interface, "Interface")
+            .Track => (.Files, "History")
+            .Ui => (.Interface, "Interface end")
+            .Paint => (.Paint, "Paint")
+        }
+        core.Trace.end_as(a.run.span, kind, title)
+        a.run.span = core.Trace.begin(.Main, kind, "", "", 0)
+    }
+}
+
+/// The times of the phases for the Performance window.
+priv fn App.perf_record(a: App, total: f32) -> PerfFrame {
+    let ms = a.run.ms
+    let sum: f32 = 0.0
+    for v in ms { sum += v }
+    let ui = ms[Phase.Build.index()] + ms[Phase.Ui.index()]
+    PerfFrame {
+        total, wait: ms[Phase.Begin.index()], ui, track: ms[Phase.Track.index()], pace: a.pace_ms, draw_cmds: a.ui.dl.cmds.len()
+        before_ui: ms[Phase.Catalog.index()] + ms[Phase.Results.index()] + ms[Phase.Sources.index()] + ms[Phase.Decode.index()] + ms[Phase.Io.index()]
+        // end_frame has no phase.
+        paint: ms[Phase.Paint.index()] + (total - sum).max(0.0)
+    }
+}
+
+/// One frame.
+priv fn App.run_frame(mut a: App) needs { AppSys } {
+    let start = core.now()
+    // The built-in layouts depend on the window size.
+    if a.frame == 0 { a.dock_load() }
+    a.run.last = start
+    let whole = core.Trace.begin(.Main, .Interface, "Frame", "", 0)
+    a.run.span = core.Trace.begin(.Main, .Files, "", "", 0)
+    Io.set_frame(a.frame)
+    let dpi = a.ui.input.dpi_scale
+    Texts.set_dpi_scale(dpi)
+    a.cursor = .Arrow
+    // The catalog saves a moment after the last change.
+    if !a.ui.input.keys_pressed.is_empty() || !a.ui.input.mouse_pressed.is_empty() { a.wake_in(1.2) }
+
+    let dropped = std.mem.take(mut a.ui.input.dropped_paths)
+    a.open_dropped(dropped)
+    a.menu_update()
+    if a.win.poll_dialog() is .Some(res) { a.dialog_result(res) }
+    if a.win.take_focus_gained() {
+        a.editor_check_files()
+        let _ = a.cat.rescan_if_changed()
+    }
+    a.cat.update()
+    a.follow_moved_photos()
+    if a.cat.luts_dirty_gen != a.luts_gen { a.folders_update() }
+    a.import_update()
+    a.update_query()
+    a.control_poll()
+    a.phase_end(.Catalog)
+
+    let size = if a.headless { core.v2(a.opts.size.x * a.opts.dpi, a.opts.size.y * a.opts.dpi) } else { a.win.drawable_size() }
+    a.cmd = a.gpu.begin_frame(size, dpi)
+    a.gprof_frame_begin()
+    a.phase_end(.Begin)
+
+    for r in move decode.Pool.poll() {
+        if a.sources_on_decode(move r) is .Some(r) && a.export_on_decode(move r) is .Some(r) { let _ = a.thumb_on_decode(move r) }
+    }
+    a.phase_end(.Results)
+    a.sources_update()
+    a.phase_end(.Sources)
+    a.viewer_pick()
+    a.phase_end(.Decode)
+    for r in move Io.poll() { a.io_result(move r) }
+    a.jobs_update()
+    a.cold_update()
+    a.ai_update()
+    if a.module is .Develop { a.ai_sync() }
+    a.export_update()
+    a.enhance_update()
+    a.faces_update()
+    let span = core.Trace.begin(.Main, .Photo, "Thumbnails", "", 0)
+    a.thumbs_update()
+    core.Trace.end(span)
+    let span = core.Trace.begin(.Main, .Film, "Film previews", "", 0)
+    a.film_previews_update()
+    a.detail_update()
+    core.Trace.end(span)
+    a.nodes_update()
+    a.gprof_split(.Pre)
+    a.phase_end(.Io)
+
+    a.ui.begin()
+    a.handle_shortcuts()
+    a.build_ui()
+    a.sources_next()
+    a.lut_overlays()
+    a.phase_end(.Build)
+    if a.module is .Develop { a.edit_track() }
+    a.phase_end(.Track)
+    a.ui.end()
+    a.prefs_update()
+    a.editor_prefs_update()
+    a.auto_import_prefs_update()
+    if a.headless {
+        a.debug_diff_frame()
+        a.debug_order_frame()
+    }
+    a.phase_end(.Ui)
+
+    Texts.flush(a.cmd)
+    a.gprof_split(.Ui)
+    a.gpu.render_draw_list(a.ui.dl)
+    a.phase_end(.Paint)
+    a.gpu.end_frame()
+    core.Trace.end_as(a.run.span, .Paint, "Submit")
+    a.cmd = mtl.CommandBuffer.none()
+    core.Trace.end(whole)
+
+    let ms = ms_since(start).to_f32()
+    a.gprof_frame_end(ms)
+    if a.headless {
+        a.run.frame_ms.push(ms)
+        if ms > 16.0 { a.print_slow_frame(ms) }
+        a.paint_stats_add()
+    }
+    if a.perf.on { let f = a.perf_record(ms); a.perf_frame(f) }
+    let shot = a.script_shot()
+    if shot != "" { a.save_screenshot(shot) }
+    if !a.headless { a.update_window() }
+    a.frame += 1
+}
+
+priv fn App.dialog_result(mut a: App, res: platform.DialogResult) needs { AppSys } {
+    if !a.lut_dialog_result(res) && !a.preset_dialog_result(res) {
+        if a.lib.dialog != .None {
+            a.library_dialog_result(res)
+        } else if !res.canceled && !res.error && !res.paths.is_empty() {
+            if a.export.pick_folder { a.export.folder = res.paths[0].clone() } else { for p in res.paths { a.open_path(p) } }
+        }
+    }
+    a.export.pick_folder = false
+}
+
+priv fn App.io_result(mut a: App, move r: IoResult) needs { AppSys } {
+    match move r {
+        .Thumb(t) => a.thumb_on_io(move t)
+        .Metadata(m) => if m.viewer { a.sources_on_meta(move m) } else { a.thumb_on_meta(move m) }
+        .Sample(s) => a.sources_on_sample(move s)
+        .Export { id, path } => a.export_on_io(id, path)
+        .Preview { id, wrote, dropped } => a.sources_on_warm(id, wrote, dropped)
+        .Full { id, bytes, dropped } => a.sources_on_full(id, bytes, dropped)
+        .Caches { previews, full, full_budget } => a.sources_on_caches(previews, full, full_budget)
+        .LutImport { path, lut } => a.lut_on_import(path, move lut)
+        .LutRefs { ids, luts, stale } => a.lut_on_photos(ids, luts, stale)
+        .LutLoad { lut, table } => a.lut_on_load(lut, table)
+        .Done => {}
+    }
+}
+
+/// What the window shows outside the frame: cursor, title, buttons.
+priv fn App.update_window(mut a: App) needs { AppSys } {
+    if a.frame == 0 { a.win.show_window() }
+    a.win.set_cursor(a.cursor)
+    a.win.set_title_row(a.title_h() * ease(a.top_t), a.title_claims)
+    let show = a.top_t > 0.5
+    if show != a.buttons_shown {
+        a.buttons_shown = show
+        a.win.set_window_buttons_visible(show)
+    }
+    let title = if a.title != "" && !a.current.is_none() { a.title.clone() } else { "Ghest" }
+    if title != a.run.title {
+        a.win.set_title(title)
+        a.run.title = move title
+    }
+}
+
+// Numbers of offscreen runs
+
+pub fn App.paint_stats_add(mut a: App) needs { AppSys } {
+    let st = a.gpu.stats()
+    if a.redraw_asked || a.ui.wants_redraw() { a.run.paint.awake += 1 } else if a.next_timeout_ms().is_some() { a.run.paint.timed += 1 }
+    if st.frame == 0 || st.frame == a.run.paint.last { return }
+    a.run.paint.last = st.frame
+    a.run.paint.frames += 1
+    if st.skipped { a.run.paint.skipped += 1 }
+    if st.tiles_painted > 0 { a.run.paint.painted_frames += 1 }
+    a.run.paint.tiles += st.tiles_painted
+    a.run.paint.max_tiles = std.num.max(a.run.paint.max_tiles, st.tiles_painted)
+}
+
+/// Prints and resets the painter numbers (script command "stats").
+pub fn App.print_paint_stats(mut a: App, label: str) needs { std.sys.Stdio } {
+    let p = std.mem.replace(mut a.run.paint, PaintStats { last: a.run.paint.last })
+    say("painter $label: frames ${p.frames}  skipped ${p.skipped}  frames with paint ${p.painted_frames}  tiles ${p.tiles}  max tiles ${p.max_tiles}  awake ${p.awake}  timed ${p.timed}")
+}
+
+pub fn RunStats.print_frames(r: RunStats) needs { std.sys.Stdio } {
+    let n = r.frame_ms.len()
+    if n == 0 { return }
+    let sorted = r.frame_ms.clone()
+    sorted.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    let sum: f32 = 0.0
+    let slow: u64 = 0
+    for v in sorted {
+        sum += v
+        if v > 16.0 { slow += 1 }
+    }
+    say("frames $n  avg ${two_digits(sum / n.to_f32())} ms  p95 ${two_digits(sorted[n * 95 / 100])} ms  max ${two_digits(sorted[n - 1])} ms  over 16 ms: $slow")
+}
+
+priv fn two_digits(v: f32) -> str { std.text.fmt_f64_fixed(v.to_f64(), 2) }
+
+priv fn App.print_slow_frame(a: App, total: f32) needs { std.sys.Stdio } {
+    let b = "slow frame ${a.frame}: ${one_digit(total.to_f64())} ms"
+    for p in Phase.values() { b.push("  ${p.name()} ${one_digit(a.run.ms[p.index()].to_f64())}") }
+    say(b)
+}
+
+pub fn App.save_screenshot(mut a: App, path: str) needs { AppSys } {
+    let size = a.ui.input.window_size
+    let scale = a.ui.input.dpi_scale
+    save_draw_list(mut a.gpu, a.ui.dl, a.ui.theme.bg, path, size, scale)
+}
+
+/// Draws the list into a PNG file.
+pub fn save_draw_list(mut g: gpu.Renderer, dl: core.DrawList, bg: core.Color, path: str, size: core.Vec2, scale: f32) needs { mtl.Gpu, std.sys.Fs, std.sys.Stdio } {
+    let w = (size.x * scale).to_u64()
+    let h = (size.y * scale).to_u64()
+    let tex = g.render_to_texture(dl, w, h, scale, bg)
+    if tex.is_none() {
+        std.sys.Stdio.eprintln("screenshot failed")
+        return
+    }
+    let px = g.read_texture_rgba8(tex)
+    g.destroy_texture(tex)
+    if write_png(path, move px, w, h) { say("screenshot: $path") } else { std.sys.Stdio.eprintln("cannot write $path") }
+}
+
+/// Writes RGBA pixels as a PNG file and makes its folder.
+pub fn write_png(path: str, move px: Vec<u8>, w: u64, h: u64) -> bool needs { std.sys.Fs } {
+    let .Ok(data) = try image.png.encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }) else { return false }
+    let dir = core.parent_path(path)
+    if dir != "" { let _ = try std.sys.Fs.make_dir_all(dir) }
+    (try std.sys.Fs.write_atomic(path, data)).is_ok()
+}

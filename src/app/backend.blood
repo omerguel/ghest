@@ -1,0 +1,31 @@
+/// Textures that hold a copy of a develop render, and reads from one.
+namespace app
+
+/// A private texture for copy_view_texture.
+pub fn view_copy_texture(w: u64, h: u64) -> mtl.Texture needs { mtl.Gpu } {
+    mtl.Gpu.new_texture(mtl.TextureDesc { format: .RGBA16Float, width: w, height: h })
+}
+
+pub fn copy_view_texture(cmd: mtl.CommandBuffer, src: mtl.Texture, dst: mtl.Texture, w: u64, h: u64) needs { mtl.Gpu } {
+    let e = cmd.blit()
+    e.copy_region(src, mtl.Region { w, h }, dst, 0, 0)
+    e.end()
+}
+
+/// Linear RGB of a region of a half float texture. Commits cmd and waits for it.
+pub fn read_linear_region(cmd: mtl.CommandBuffer, tex: mtl.Texture, x: u64, y: u64, w: u64, h: u64) -> Vec<[f32; 3]> needs { mtl.Gpu } {
+    let buf = mtl.Gpu.new_buffer(w * h * 8, .Shared)
+    let e = cmd.blit()
+    e.to_buffer(tex, mtl.Region { x, y, w, h }, buf, 0, w * 8)
+    e.end()
+    cmd.commit()
+    cmd.wait()
+    let halves = buf.to_u16(0, w * h * 4)
+    buf.release()
+    let out: Vec<[f32; 3]> = Vec.with_capacity(w * h)
+    for i in 0..w * h {
+        let q = i * 4
+        out.push([std.f16.from_bits(halves[q]).to_f32(), std.f16.from_bits(halves[q + 1]).to_f32(), std.f16.from_bits(halves[q + 2]).to_f32()])
+    }
+    out
+}

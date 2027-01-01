@@ -1,0 +1,144 @@
+/// Minimal ICC v4 display profiles (matrix and tone curve) for systems without the color
+/// profiles at hand.
+namespace catalog
+
+priv fn put_tag4(mut w: std.bytes.Bytes, s: str) { w.push_str(s) }
+
+priv fn put_s15f16(mut w: std.bytes.Bytes, v: f64) { w.push_u32_be((v * 65536.0).round().to_i32().to_u32()) }
+
+priv fn pad4(mut w: std.bytes.Bytes) { while w.len() % 4 != 0 { w.push_byte(0) } }
+
+/// text: ASCII only.
+priv fn put_mluc(mut w: std.bytes.Bytes, text: str) {
+    put_tag4(mut w, "mluc")
+    w.push_u32_be(0)
+    // Records, record size.
+    w.push_u32_be(1)
+    w.push_u32_be(12)
+    put_tag4(mut w, "enUS")
+    w.push_u32_be((text.len() * 2).to_u32())
+    w.push_u32_be(28)
+    for i in 0..text.len() { w.push_u16_be(text.byte(i).to_u16()) }
+}
+
+priv fn put_xyz(mut w: std.bytes.Bytes, v: [f64; 3]) {
+    put_tag4(mut w, "XYZ ")
+    w.push_u32_be(0)
+    for x in v { put_s15f16(mut w, x) }
+}
+
+/// Name of the profile in ICC and PNG files.
+pub fn export_profile_name(cs: ExportColorSpace) -> str {
+    match cs {
+        .SRGB => "sRGB"
+        .DisplayP3 => "Display P3"
+        .AdobeRGB => "Adobe RGB (1998)"
+        .ProPhoto => "ProPhoto RGB"
+    }
+}
+
+// Colorants (columns of the RGB to PCS XYZ D50 matrix, Bradford adapted).
+priv const ICC_SRGB: [[f64; 3]; 3] = [
+    [0.4360413, 0.2224845, 0.0139202],
+    [0.3851129, 0.7169051, 0.0970672],
+    [0.1430458, 0.0606104, 0.7139126],
+]
+priv const ICC_P3: [[f64; 3]; 3] = [
+    [0.5151187, 0.2411892, -0.0010505],
+    [0.2919778, 0.6922441, 0.0418791],
+    [0.1571035, 0.0665668, 0.7840713],
+]
+priv const ICC_ADOBE: [[f64; 3]; 3] = [
+    [0.6097559, 0.3111242, 0.0194811],
+    [0.2052401, 0.6256560, 0.0608902],
+    [0.1492240, 0.0632197, 0.7448387],
+]
+/// ROMM RGB, native D50.
+priv const ICC_PROPHOTO: [[f64; 3]; 3] = [
+    [0.7977, 0.2880, 0.0000],
+    [0.1352, 0.7119, 0.0000],
+    [0.0313, 0.0001, 0.8249],
+]
+/// Bradford D65 to D50.
+priv const ICC_CHAD: [f64; 9] = [
+    1.0478860, 0.0229188, -0.0502161,
+    0.0295818, 0.9904835, -0.0170787,
+    -0.0092519, 0.0150726, 0.7516781,
+]
+priv const ICC_D50: [f64; 3] = [0.9642, 1.0, 0.8249]
+
+/// v4 display profile with D50-adapted colorants.
+pub fn build_icc_profile(cs: ExportColorSpace) -> Vec<u8> {
+    let colorants = match cs {
+        .SRGB => ICC_SRGB
+        .DisplayP3 => ICC_P3
+        .AdobeRGB => ICC_ADOBE
+        .ProPhoto => ICC_PROPHOTO
+    }
+    // Decoding curve (device to linear): parametric type 0 (power) or 3 (power with a linear
+    // toe), see the ICC spec.
+    let kind: u16 = if cs == .AdobeRGB { 0 } else { 3 }
+    let curve: Vec<f64> = match cs {
+        .SRGB | .DisplayP3 => [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]
+        .AdobeRGB => [563.0 / 256.0]
+        .ProPhoto => [1.8, 1.0, 0.0, 1.0 / 16.0, 1.0 / 32.0]
+    }
+    let names: [str; 10] = ["desc", "cprt", "wtpt", "chad", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"]
+    // Offset and size of each tag; the three TRC tags share one curve.
+    let at: [u32; 10] = [0; 10]
+    let size: [u32; 10] = [0; 10]
+
+    let w = std.bytes.Bytes.with_capacity(1024)
+    for _ in 0..128 + 4 + names.len() * 12 { w.push_byte(0) }
+    for i in 0..8 {
+        pad4(mut w)
+        let start = w.len()
+        match i {
+            0 => put_mluc(mut w, export_profile_name(cs))
+            1 => put_mluc(mut w, "No copyright, use freely")
+            2 => put_xyz(mut w, ICC_D50)
+            3 => {
+                put_tag4(mut w, "sf32")
+                w.push_u32_be(0)
+                for v in ICC_CHAD { put_s15f16(mut w, v) }
+            }
+            4 | 5 | 6 => put_xyz(mut w, colorants[i - 4])
+            _ => {
+                put_tag4(mut w, "para")
+                w.push_u32_be(0)
+                w.push_u16_be(kind)
+                w.push_u16_be(0)
+                for v in curve { put_s15f16(mut w, v) }
+            }
+        }
+        at[i] = start.to_u32()
+        size[i] = (w.len() - start).to_u32()
+    }
+    for i in 8..10 {
+        at[i] = at[7]
+        size[i] = size[7]
+    }
+    pad4(mut w)
+
+    let head = std.bytes.Bytes.with_capacity(132 + names.len() * 12)
+    head.push_u32_be(w.len().to_u32())
+    head.push_u32_be(0)
+    // Version 4.3.
+    head.push_u32_be(0x0430_0000)
+    head.push_str("mntrRGB XYZ ")
+    while head.len() < 36 { head.push_byte(0) }
+    head.push_str("acsp")
+    // Rendering intent 0 (perceptual) at 64, PCS illuminant at 68.
+    while head.len() < 68 { head.push_byte(0) }
+    for v in ICC_D50 { put_s15f16(mut head, v) }
+    while head.len() < 128 { head.push_byte(0) }
+    head.push_u32_be(names.len().to_u32())
+    for i in 0..names.len() {
+        put_tag4(mut head, names[i])
+        head.push_u32_be(at[i])
+        head.push_u32_be(size[i])
+    }
+    let out = w.into_vec()
+    std.slice.copy_from(mut out.items.slice_mut(0, head.len()), head.view_of())
+    out
+}

@@ -1,0 +1,185 @@
+namespace ui
+
+// Vector icons drawn from lines, rects and polylines on a 16x16 design grid.
+// Stroke widths round to whole device pixels so they stay crisp at 1x and 2x.
+
+@derive(Copy, Eq, std.Enum)
+pub enum Icon {
+    None
+    ChevronRight
+    ChevronDown
+    ChevronLeft
+    ChevronUp
+    Eye
+    EyeOff
+    Star
+    StarFilled
+    Flag
+    Reject
+    Rotate
+    Crop
+    Split
+    Zoom
+    Folder
+    Plus
+    Minus
+    Close
+    Check
+    Revert
+}
+
+// -0.35 pi and 1.25 pi, rounded once.
+priv const ROTATE_FROM: f32 = -1.0995574287564276
+priv const ROTATE_TO: f32 = 3.9269908169872414
+
+/// Maps the design grid to points.
+@derive(Copy)
+priv struct IconPen {
+    origin: core.Vec2
+    /// Points per design unit.
+    k: f32
+    width: f32
+    color: core.Color
+}
+
+priv fn IconPen.at(p: IconPen, x: f32, y: f32) -> core.Vec2 { core.v2(p.origin.x + x * p.k, p.origin.y + y * p.k) }
+
+priv fn IconPen.rect(p: IconPen, x: f32, y: f32, w: f32, h: f32) -> core.Rect {
+    let o = p.at(x, y)
+    core.rect(o.x, o.y, w * p.k, h * p.k)
+}
+
+priv fn IconPen.line(p: IconPen, mut u: Ui, x0: f32, y0: f32, x1: f32, y1: f32) {
+    u.draw_line(p.at(x0, y0), p.at(x1, y1), p.width, p.color)
+}
+
+/// A polyline through points of the design grid.
+priv fn IconPen.poly(p: IconPen, mut u: Ui, pts: [core.Vec2]) {
+    let out: Vec<core.Vec2> = Vec.with_capacity(pts.len())
+    for v in pts { out.push(p.at(v.x, v.y)) }
+    u.draw_polyline(out, p.width, p.color)
+}
+
+priv fn IconPen.arc(p: IconPen, c: core.Vec2, r: f32, a0: f32, a1: f32, n: u64) -> Vec<core.Vec2> {
+    let out: Vec<core.Vec2> = Vec.with_capacity(n + 1)
+    for i in 0..n + 1 {
+        let d = unit(a0 + (a1 - a0) * i.to_f32() / n.to_f32())
+        out.push(p.at(c.x + d.x * r, c.y + d.y * r))
+    }
+    out
+}
+
+priv fn IconPen.star(p: IconPen) -> Vec<core.Vec2> {
+    let out: Vec<core.Vec2> = Vec.with_capacity(11)
+    for i in 0u64..10 {
+        let d = unit(-PI / 2.0 + i.to_f32() * PI / 5.0)
+        let r: f32 = if i % 2 == 0 { 7.2 } else { 3.0 }
+        out.push(p.at(8.0 + d.x * r, 8.6 + d.y * r))
+    }
+    out
+}
+
+/// The icon, as large as fits in r. stroke 0 = the stroke of the theme.
+pub fn Ui.draw_icon(mut u: Ui, icon: Icon, r: core.Rect, color: core.Color, stroke: f32 = 0.0) {
+    let s = r.w.min(r.h)
+    if icon == .None || s <= 0.0 || !u.visible(r) { return }
+    let sq = center_square(r, s)
+    let width = stroke_width(u, if stroke > 0.0 { stroke } else { u.theme.icon_stroke })
+    let p = IconPen { origin: core.v2(u.snap(sq.x), u.snap(sq.y)), k: s / 16.0, width, color }
+    match icon {
+        .None => (),
+        .ChevronRight => u.draw_chevron(sq.center(), s, 0.0, color, width),
+        .ChevronDown => u.draw_chevron(sq.center(), s, 90.0, color, width),
+        .ChevronLeft => u.draw_chevron(sq.center(), s, 180.0, color, width),
+        .ChevronUp => u.draw_chevron(sq.center(), s, 270.0, color, width),
+        .Eye | .EyeOff => {
+            let top: Vec<core.Vec2> = Vec.with_capacity(33)
+            for i in 0u64..32 {
+                let t = (i % 16).to_f32() / 16.0
+                let d = 4.6 * sin32(PI * t)
+                top.push(if i < 16 { p.at(1.5 + 13.0 * t, 8.0 - d) } else { p.at(14.5 - 13.0 * t, 8.0 + d) })
+            }
+            let first = top[0]
+            top.push(first)
+            u.draw_polyline(top, width, color)
+            u.draw_circle(p.at(8.0, 8.0), 2.2 * p.k, color)
+            if icon == .EyeOff { p.line(mut u, 2.5, 13.5, 13.5, 2.5) }
+        }
+        .Star => {
+            let pts = p.star()
+            let first = pts[0]
+            pts.push(first)
+            u.draw_polyline(pts, width, color)
+        }
+        .StarFilled => u.fill_polygon(p.star(), color),
+        .Flag => {
+            p.line(mut u, 4.0, 1.5, 4.0, 14.5)
+            u.fill_polygon([p.at(4.0, 2.0), p.at(13.0, 2.0), p.at(10.6, 5.25), p.at(13.0, 8.5), p.at(4.0, 8.5)], color)
+        }
+        .Reject => {
+            p.line(mut u, 4.0, 4.0, 12.0, 12.0)
+            p.line(mut u, 12.0, 4.0, 4.0, 12.0)
+            u.draw_circle(p.at(8.0, 8.0), 6.5 * p.k, core.CLEAR, border: width, border_color: color)
+        }
+        .Rotate => {
+            let arc = p.arc(core.v2(8.0, 8.5), 5.5, ROTATE_FROM, ROTATE_TO, 20)
+            u.draw_polyline(arc, width, color)
+            let tip = arc[0].sub(p.origin)
+            p.poly(mut u, [core.v2(9.4, 1.6), core.v2(tip.x / p.k, tip.y / p.k), core.v2(14.2, 4.6)])
+        }
+        .Crop => {
+            p.poly(mut u, [core.v2(4.5, 1.5), core.v2(4.5, 11.5), core.v2(14.5, 11.5)])
+            p.poly(mut u, [core.v2(1.5, 4.5), core.v2(11.5, 4.5), core.v2(11.5, 14.5)])
+        }
+        .Split => {
+            u.draw_rect(p.rect(2.0, 3.0, 12.0, 10.0), core.CLEAR, radius: 1.5 * p.k, border: width, border_color: color)
+            u.draw_rect(p.rect(2.0, 3.0, 6.0, 10.0), color.fade(0.45), radius: 1.5 * p.k)
+            p.line(mut u, 8.0, 1.5, 8.0, 14.5)
+        }
+        .Zoom => {
+            u.draw_circle(p.at(7.0, 7.0), 4.6 * p.k, core.CLEAR, border: width, border_color: color)
+            p.line(mut u, 10.4, 10.4, 14.2, 14.2)
+        }
+        .Folder => p.poly(mut u, [
+            core.v2(1.5, 4.0), core.v2(6.0, 4.0), core.v2(7.5, 5.6), core.v2(14.5, 5.6),
+            core.v2(14.5, 13.0), core.v2(1.5, 13.0), core.v2(1.5, 4.0),
+        ]),
+        .Plus => {
+            p.line(mut u, 8.0, 3.0, 8.0, 13.0)
+            p.line(mut u, 3.0, 8.0, 13.0, 8.0)
+        }
+        .Minus => p.line(mut u, 3.0, 8.0, 13.0, 8.0),
+        .Close => {
+            p.line(mut u, 4.0, 4.0, 12.0, 12.0)
+            p.line(mut u, 12.0, 4.0, 4.0, 12.0)
+        }
+        .Check => p.poly(mut u, [core.v2(3.0, 8.5), core.v2(6.5, 12.0), core.v2(13.0, 4.5)]),
+        .Revert => {
+            // Counter-clockwise arrow: arc from the top round to the left, head at the top.
+            u.draw_polyline(p.arc(core.v2(8.0, 8.75), 5.5, -PI / 2.0, PI, 24), width, color)
+            p.poly(mut u, [core.v2(9.6, 0.9), core.v2(7.0, 3.25), core.v2(9.6, 5.6)])
+        }
+    }
+}
+
+/// w in whole device pixels, at least one.
+priv fn stroke_width(u: Ui, w: f32) -> f32 { (w * u.scale).round().max(1.0) / u.scale }
+
+/// Chevron pointing right, rotated by angle_deg clockwise (90 = down). width 0 = the
+/// stroke of the theme. Used directly for the animated section chevron.
+pub fn Ui.draw_chevron(mut u: Ui, c: core.Vec2, size: f32, angle_deg: f32, color: core.Color, width: f32 = 0.0) {
+    let k = size / 16.0
+    let a = angle_deg * PI / 180.0
+    let ca = cos32(a)
+    let sa = sin32(a)
+    let w = if width > 0.0 { width } else { stroke_width(u, u.theme.icon_stroke) }
+    u.draw_polyline([
+        chevron_point(c, -1.6 * k, -3.6 * k, ca, sa),
+        chevron_point(c, 2.0 * k, 0.0 * k, ca, sa),
+        chevron_point(c, -1.6 * k, 3.6 * k, ca, sa),
+    ], w, color)
+}
+
+priv fn chevron_point(c: core.Vec2, x: f32, y: f32, ca: f32, sa: f32) -> core.Vec2 {
+    core.v2(c.x + (x * ca - y * sa), c.y + (x * sa + y * ca))
+}

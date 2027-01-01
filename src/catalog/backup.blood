@@ -1,0 +1,112 @@
+/// Catalog backups: copies of catalog.bin, edits and presets in support/backups/<yyyy-mm-dd>.
+/// The newest BACKUP_KEEP folders stay.
+namespace catalog
+
+pub const BACKUP_KEEP: u64 = 5
+
+@derive(Copy, Eq, std.Enum)
+pub enum BackupEvery {
+    @std.Name(text: "Never") Never
+    @std.Name(text: "Daily") Daily
+    @std.Name(text: "Weekly") Weekly
+}
+
+priv fn Catalog.backups_dir(c: Catalog) -> str { core.join_path(c.dirs.support, "backups") }
+
+/// Copies the catalog after a flush, when the newest backup is older than the interval. True
+/// when a backup was made.
+pub fn Catalog.backup_catalog(mut c: Catalog, every: BackupEvery) -> bool needs { std.sys.Fs, std.sys.Clock, Writer } {
+    if every is .Never || !c.flush() { return false }
+    let root = c.backups_dir()
+    let _ = try std.sys.Fs.make_dir_all(root)
+    let today = std.sys.Clock.wall().ns.div_floor(86_400_000_000_000)
+    let name: str = ""
+    std.time.push_date(mut name, std.time.civil_from_days(today))
+    let newest = newest_backup(root)
+    if every is .Daily && newest == name { return false }
+    if every is .Weekly && backup_day(newest) is .Some(day) && today - day < 7 { return false }
+    let dst = core.join_path(root, name)
+    if path_exists(dst) { return false }
+    let _ = try std.sys.Fs.make_dir_all(dst)
+    if !copy_file(c.catalog_path(), core.join_path(dst, "catalog.bin")) {
+        let _ = try std.sys.Fs.remove_tree(dst)
+        return false
+    }
+    copy_files(c.dirs.edits, core.join_path(dst, "edits"), false)
+    copy_files(c.dirs.presets, core.join_path(dst, "presets"), false)
+    // The list only: cubes never change and can be 58 MB each. A restore keeps the cubes on disk.
+    let luts = core.join_path(dst, "luts")
+    let _ = try std.sys.Fs.make_dir_all(luts)
+    let _ = copy_file(core.join_path(c.dirs.luts, "manifest.json"), core.join_path(luts, "manifest.json"))
+    prune_backups(root)
+    true
+}
+
+/// True when a backup folder exists.
+pub fn Catalog.has_backup(c: Catalog) -> bool needs { std.sys.Fs } { !newest_backup(c.backups_dir()).is_empty() }
+
+/// Replaces catalog.bin with the newest backup and opens the catalog again. Edits missing from
+/// the library are copied back too. False when there is no backup or its catalog does not read;
+/// then the catalog stays as it is. The workers go on.
+pub fn Catalog.restore_latest_backup(mut c: Catalog) -> bool needs { core.Sys, Writer, Scanner, Native } {
+    let name = newest_backup(c.backups_dir())
+    if name.is_empty() { return false }
+    let src = core.join_path(c.backups_dir(), name)
+    let .Ok(data) = try std.sys.Fs.read(core.join_path(src, "catalog.bin")) else { return false }
+    // A queued save of the catalog must not land over the restored file.
+    Writer.wait()
+    if !write_file_atomic(c.catalog_path(), data) { return false }
+    // The copy just written is the catalog: do not save over it.
+    c.dirty = false
+    Scanner.clear()
+    let .Ok(fresh) = try Catalog.open(c.root_override) else { return false }
+    c = move fresh
+    copy_files(core.join_path(src, "edits"), c.dirs.edits, true)
+    let manifest = core.join_path(c.dirs.luts, "manifest.json")
+    if !path_exists(manifest) && copy_file("$src/luts/manifest.json", manifest) { c.luts_load() }
+    true
+}
+
+/// Name of the newest backup folder (dates sort as text), "" when there is none.
+priv fn newest_backup(root: str) -> str needs { std.sys.Fs } {
+    let best: str = ""
+    for name in move list_dirs(root) { if name.len() == 10 && name > best && std.text.count(name, "-") == 2 { best = name } }
+    best
+}
+
+/// Days since 1970 of a backup folder (yyyy-mm-dd).
+priv fn backup_day(name: str) -> Option<i64> {
+    let .Ok(d) = try std.time.parse_date(name) else { return .None }
+    .Some(std.time.days_from_civil(d))
+}
+
+/// Keeps the newest BACKUP_KEEP backup folders.
+priv fn prune_backups(root: str) needs { std.sys.Fs } {
+    let names = list_dirs(root)
+    names.sort()
+    for i in 0..std.num.max(names.len(), BACKUP_KEEP) - BACKUP_KEEP { let _ = try std.sys.Fs.remove_tree(core.join_path(root, names[i])) }
+}
+
+priv fn list_dirs(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(entries) = try std.sys.Fs.list(root) else { return out }
+    for e in move entries { if e.kind == .Dir { out.push(e.name) } }
+    out
+}
+
+priv fn copy_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read(from) else { return false }
+    write_file(to, data)
+}
+
+/// Copies the files of a folder (not subfolders). With only_missing, files that are at the
+/// target stay.
+priv fn copy_files(from: str, to: str, only_missing: bool) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(from) else { return }
+    let _ = try std.sys.Fs.make_dir_all(to)
+    for e in entries {
+        if e.kind != .File { continue }
+        let dst = core.join_path(to, e.name)
+        if !only_missing || !path_exists(dst) { let _ = copy_file(core.join_path(from, e.name), dst) }
+    }
+}

@@ -1,0 +1,620 @@
+/// Fast path of Sony raws (ARW). The Preview and the Full job of a photo run at the same time;
+/// both need the same sensor values, so one of them reads and unpacks the file and the other
+/// waits for it (frame_acquire).
+///
+/// LibRaw reads the metadata and says what the values mean. The work after that is a table
+/// lookup per pixel (black level, white balance, 16-bit clip) and, for half size, one matrix;
+/// LibRaw does it on one core with an 8 byte per pixel frame in between (0.8 s for 61 MP). The
+/// math here is the one of LibRaw's dcraw_process (raw2image_ex, adjust_maximum, scale_colors,
+/// pre_interpolate, blend_highlights, convert_to_rgb) and gives the same values; the test "fast
+/// raw path" compares them.
+namespace decode
+
+@derive(Copy, Eq)
+priv enum FrameState {
+    Loading
+    Ready
+    /// The loading job stopped: a waiting one loads again.
+    Canceled
+    /// Not a file of this path.
+    Other
+}
+
+priv struct RawFrame {
+    /// Owns the raw values.
+    lr: RawHandle = RawHandle { raw: 0 }
+    /// The first visible pixel, see Raw.load.
+    at: u64 = 0
+    /// In pixels.
+    pitch: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    /// Second green = 3.
+    filters: u32 = 0
+    /// 4 x 65536: raw value -> scaled value of a color.
+    lut: Vec<u16> = []
+    pre_mul: [f32; 3] = [0.0; 3]
+    rgb_cam: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    scale_ev: f32 = 0.0
+}
+
+priv struct FrameEntry {
+    id: u64
+    path: str
+    refs: u64 = 1
+    state: FrameState = FrameState.Loading
+    frame: RawFrame = RawFrame {}
+}
+
+/// The unpacked frames that jobs share.
+pub shareable service Frames {
+    /// Adds a user to the frame of a path. True: it is new, the caller loads it.
+    priv fn join(path: str) -> (u64, bool)
+    /// Waits until a frame is loaded. The user stays only when there is one; else the state tells why not.
+    priv fn wait(id: u64, job: Flags) -> (FrameState, Option<RawFrame>)
+    /// The result of the caller that loads. Ready: it stays a user, else it leaves.
+    priv fn loaded(id: u64, state: FrameState, f: RawFrame)
+    priv fn leave(id: u64)
+}
+
+priv struct FramesState { list: Vec<FrameEntry> = [], next_id: u64 = 0 }
+
+priv fn FramesState.find(st: FramesState, id: u64) -> Option<u64> { st.list.find_index({ e => e.id == id }) }
+
+/// Drops a user. Returns the frame when it was the last one.
+priv fn FramesState.unref(mut st: FramesState, id: u64) -> RawHandle {
+    let .Some(i) = st.find(id) else { return RawHandle { raw: 0 } }
+    st.list[i].refs -= 1
+    if st.list[i].refs > 0 { return RawHandle { raw: 0 } }
+    let lr = st.list[i].frame.lr
+    let _ = try st.list.swap_remove(i)
+    lr
+}
+
+pub layer Frames.Live: Frames needs { Plat, Raw } {
+    let state: std.sync.Mutex<FramesState> = std.sync.Mutex.new(FramesState {})
+    let gate: core.Gate = core.Gate.new()
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    defer core.drop_bell(move bell)
+
+    fn join(path: str) -> (u64, bool) {
+        state.with { mut st =>
+            // New jobs must not find a frame that never gets ready.
+            let found = st.list.find_index({ e => (e.state == .Loading || e.state == .Ready) && e.path == path })
+            if found is .Some(i) {
+                st.list[i].refs += 1
+                (st.list[i].id, false)
+            } else {
+                st.next_id += 1
+                st.list.push(FrameEntry { id: st.next_id, path: path.clone() })
+                (st.next_id, true)
+            }
+        }
+    }
+    fn wait(id: u64, job: Flags) -> (FrameState, Option<RawFrame>) {
+        loop {
+            let s = state.with { mut st =>
+                let s = if st.find(id) is .Some(i) { st.list[i].state } else { FrameState.Other }
+                if s == .Loading { gate.enter() }
+                s
+            }
+            if s == .Loading {
+                gate.park(bell, 5)
+                if Plat.canceled(job) == 0 { continue }
+            }
+            if s == .Ready && Plat.canceled(job) == 0 {
+                let f = state.with { mut st => if st.find(id) is .Some(i) { Option.Some(st.list[i].frame.clone()) } else { Option.None } }
+                return (.Ready, move f)
+            }
+            let lr = state.with { mut st => st.unref(id) }
+            if lr.raw != 0 { Raw.close(lr) }
+            return (s, .None)
+        }
+    }
+    fn loaded(id: u64, s: FrameState, f: RawFrame) {
+        let lr = state.with { mut st =>
+            if st.find(id) is .Some(i) {
+                st.list[i].state = s
+                if s == .Ready { st.list[i].frame = f.clone() }
+            }
+            gate.wake(bell)
+            if s == .Ready { RawHandle { raw: 0 } } else { st.unref(id) }
+        }
+        // Not the frame of anybody.
+        if s != .Ready && f.lr.raw != 0 { Raw.close(f.lr) }
+        if lr.raw != 0 { Raw.close(lr) }
+    }
+    fn leave(id: u64) {
+        let lr = state.with { mut st => st.unref(id) }
+        if lr.raw != 0 { Raw.close(lr) }
+    }
+}
+
+priv fn raw_threads(t: Job) -> u64 needs { Plat } { if (t.kind == .Full && !t.fill) || is_urgent(t.flags) { full_decode_threads() } else { 2 } }
+
+/// The unpacked frame of a file, shared with other jobs of it. None: the caller uses LibRaw
+/// (another camera or layout, a broken file) or the job is canceled. End with Frames.leave.
+priv fn frame_acquire(t: Job, mut w: Worker) -> Option<(u64, RawFrame)> needs { Load } {
+    loop {
+        let (id, mine) = Frames.join(t.path)
+        if mine {
+            let f = RawFrame {}
+            let ok = frame_load(t, mut w, mut f)
+            Frames.loaded(id, if ok { FrameState.Ready } else if is_canceled(t.flags) { FrameState.Canceled } else { FrameState.Other }, f)
+            return if ok { .Some((id, move f)) } else { .None }
+        }
+        let s = core.Trace.part_as(.Wait, "Same file")
+        let (state, found) = Frames.wait(id, t.flags)
+        core.Trace.end(s)
+        if found is .Some(f) { return .Some((id, f.clone())) }
+        if state != .Canceled || is_canceled(t.flags) { return .None }
+    }
+}
+
+priv fn frame_load(t: Job, mut w: Worker, mut f: RawFrame) -> bool needs { Load } {
+    let lr = Raw.new()
+    if lr.raw == 0 { return false }
+    f.lr = lr
+    let tiles = sony_load(t, mut w, lr)
+    if !tiles {
+        if is_canceled(t.flags) || (try read_file_reuse(mut w.file, t.path, .Some(t.flags))).is_err() { return false }
+        if Raw.open(lr, w.file) != LIBRAW_SUCCESS { return false }
+    }
+
+    let i = RawInfo {}
+    Raw.info(lr, mut i)
+    if !std.bytes.eq(until_zero(i.normalized_make), b"Sony") || i.colors != 3 || i.filters <= 1000 || i.is_foveon != 0 || i.dng_version != 0 { return false }
+    // The same 2 x 2 cell everywhere.
+    if i.filters != (i.filters & 0xFF).wrapping_mul(0x01010101) { return false }
+    if !tiles {
+        let arw2 = raw_decoder_is(lr, b"sony_arw2_load_raw()")
+        if !arw2 && !raw_decoder_is(lr, SONY_TILE_DECODER) && !raw_decoder_is(lr, b"unpacked_load_raw()") { return false }
+        let s = core.Trace.part("Unpack")
+        let ok = frame_unpack(t, w, lr, i, arw2)
+        core.Trace.end(s)
+        if !ok { return false }
+    }
+    !is_canceled(t.flags) && frame_scale(mut f, raw_threads(t))
+}
+
+const SONY_TILE_DECODER: [u8] = b"sony_ljpeg_load_raw()"
+
+priv fn raw_decoder_is(lr: RawHandle, want: [u8]) -> bool needs { Raw } {
+    let name: [u8; 64] = [0; 64]
+    let n = Raw.decoder(lr, mut name).to_u64()
+    std.bytes.eq(name[0..n], want)
+}
+
+/// All that LibRaw needs of a Sony file to know its layout, with the place of each tile.
+const SONY_HEAD: u64 = 1 << 20
+
+/// Opens and unpacks a file with Sony tiles into lr, which knows only the start of the file. The
+/// large JPEG between that and the tiles is not read. False: another file, or a broken one, and lr
+/// is as new.
+priv fn sony_load(t: Job, mut w: Worker, lr: RawHandle) -> bool needs { Load } {
+    if t.libraw_only || !has_ext(t.path, ".arw") { return false }
+    let .Ok(f) = try std.sys.Fs.open(t.path, .Read) else { return false }
+    let device: u64 = 0
+    let size: u64 = 0
+    if (try std.sys.Fs.stat_fd(f)) is .Ok(st) {
+        size = st.len
+        device = disk_of(st, t.path)
+    }
+    w.file.clear()
+    let ok = size > 0 && read_blocks(f, 0, std.num.min(size, SONY_HEAD), device, mut w.file, .Some(t.flags)) && sony_unpack(t, w, lr, f, device, size)
+    // The job reads the file again when this is false, and keeps its turn.
+    if ok || is_canceled(t.flags) { Disks.turn_end(device, t.flags) }
+    std.sys.Fs.close_quiet(move f)
+    if !ok { Raw.recycle(lr) }
+    ok
+}
+
+priv fn sony_unpack(t: Job, w: Worker, lr: RawHandle, f: std.os.Fd, device: u64, size: u64) -> bool needs { Load } {
+    let head = w.file.view_of()
+    let .Some(tiles) = sony_tiles_find(head, 0, 0, SONY_TILES) else { return false }
+    let blocks = tile_blocks(tiles, head, size)
+    if blocks.is_empty() || Raw.open(lr, head[0..std.num.min(head.len(), blocks[0].at)]) != LIBRAW_SUCCESS || !raw_decoder_is(lr, SONY_TILE_DECODER) { return false }
+    // LibRaw finds no tiles in the start of the file: it only allocates the frame and does its
+    // bookkeeping.
+    if Raw.unpack(lr, t.flags, 1) != LIBRAW_SUCCESS { return false }
+    let i = RawInfo {}
+    Raw.info(lr, mut i)
+    if i.has_raw == 0 || i.raw_width.to_i64() != tiles.raw_w.to_i64() || i.raw_height.to_i64() != tiles.raw_h.to_i64() || i.raw_pitch.to_i64() < tiles.raw_w.to_i64() * 2 { return false }
+    let work = TileWork { tiles, places: [sony_tile_data(head, tiles, k) for k in 0..tiles.count], lr, pitch: i.raw_pitch.to_u64() / 2, job: t.flags }
+    tiles_load(f, device, work, move blocks, raw_threads(t))
+}
+
+/// The raw values into the frame of LibRaw, with our own decoder where it knows the layout.
+priv fn frame_unpack(t: Job, w: Worker, lr: RawHandle, i: RawInfo, arw2: bool) -> bool needs { Load } {
+    let raw_w = std.num.max(i.raw_width, 0).to_u64()
+    let raw_h = std.num.max(i.raw_height, 0).to_u64()
+    let after = RawInfo {}
+    if arw2 {
+        if sony_tiles_find(w.file, raw_w, raw_h, SONY_ARW2) is .Some(strip) {
+            if Raw.unpack_no_rows(lr) != LIBRAW_SUCCESS { return false }
+            Raw.info(lr, mut after)
+            return after.has_raw != 0 && sony_arw2_decode(w.file, strip, lr, after.raw_pitch.to_u64() / 2, t.flags, raw_threads(t))
+        }
+    }
+    Raw.unpack(lr, t.flags, 1) == LIBRAW_SUCCESS
+}
+
+/// Black level, white level and white balance of the frame -> f.lut.
+priv fn frame_scale(mut f: RawFrame, threads: u64) -> bool needs { std.tasks.Tasks, core.Trace, Raw } {
+    let s = core.Trace.part("Levels")
+    defer core.Trace.end(s)
+    let i = RawInfo {}
+    Raw.info(f.lr, mut i)
+    if i.has_raw == 0 || i.raw_pitch <= 0 || i.raw_pitch % 2 != 0 { return false }
+    f.w = i.width.to_u64()
+    f.h = i.height.to_u64()
+    f.pitch = i.raw_pitch.to_u64() / 2
+    let left = i.left.to_u64()
+    let top = i.top.to_u64()
+    let raw_w = i.raw_width.to_u64()
+    if f.w < 16 || f.h < 16 || left + f.w > raw_w || top + f.h > i.raw_height.to_u64() || raw_w > f.pitch { return false }
+    f.at = top * f.pitch + left
+    f.filters = i.filters
+
+    // adjust_bl
+    let black: [u64; 4] = [0; 4]
+    for c in 0..4 { black[c] = i.cblack[c].to_u64() }
+    let rows = i.cblack[4].to_u64()
+    let cols = i.cblack[5].to_u64()
+    if (rows == 1 || rows == 2) && (cols == 1 || cols == 2) {
+        for c in 0..4 { black[bayer_color(f.filters, c / 2, c % 2)] += i.cblack[6 + c / 2 % rows * cols + c % 2 % cols].to_u64() }
+    } else if rows != 0 && cols != 0 {
+        return false
+    }
+    let common = std.num.min(std.num.min(black[0], black[1]), std.num.min(black[2], black[3]))
+    let base = i.black.to_u64() + common
+    for c in 0..4 {
+        black[c] = black[c] - common + base
+        if black[c] > 65535 { return false }
+    }
+
+    let mul = i.cam_mul
+    if !(mul[0] > 0.00001) || !(mul[2] > 0.00001) { return false }
+    if i.as_shot_wb_applied != 0 || i.has_white != 0 { return false }
+
+    // adjust_maximum: the largest value of the frame, when it is near the white level.
+    let at = f.at
+    let pitch = f.pitch
+    let w = f.w
+    let h = f.h
+    let lr = f.lr
+    let peaks = std.tasks.for_n_bounded(chunks_of(h, FRAME_ROWS), std.num.clamp(threads, 1, 16)) { k =>
+        frame_peak(lr, at, pitch, w, k * FRAME_ROWS, std.num.min((k + 1) * FRAME_ROWS, h))
+    }
+    let peak: u64 = 0
+    for c in 0..4 {
+        let top_value: u64 = 0
+        for p in peaks { top_value = std.num.max(top_value, p[c].to_u64()) }
+        let b = black[bayer_color(f.filters, c / 2, c % 2)]
+        if top_value > b { peak = std.num.max(peak, top_value - b) }
+    }
+    if peak == 0 { return false }
+    let maximum = i.maximum.to_u64()
+    if maximum <= base { return false }
+    maximum -= base
+    let thr = i.adjust_maximum_thr
+    if thr >= 0.00001 {
+        if thr > 0.99999 { thr = 0.75 }
+        if peak < maximum && peak.to_f32() > maximum.to_f32() * thr { maximum = peak }
+    }
+
+    // scale_colors
+    if mul[1] == 0.0 { mul[1] = 1.0 }
+    if mul[3] == 0.0 { mul[3] = mul[1] }
+    let top_mul = mul[0].max(mul[1]).max(mul[2].max(mul[3]))
+    if !(top_mul > 0.00001) { return false }
+    f.lut = Vec.filled(4 * 65536, 0)
+    for c in 0..4 {
+        mul[c] /= top_mul
+        let k = mul[c] * 65535.0 / maximum.to_f32()
+        let from = black[c]
+        let lut = c * 65536
+        for v in from + 1..65536 { f.lut[lut + v] = ((v - from).to_f32() * k).min(65535.0).to_u16() }
+    }
+    f.pre_mul = [mul[0], mul[1], mul[2]]
+    f.scale_ev = raw_scale_ev(mul)
+    f.rgb_cam = matrix3(i.rgb_cam)
+    true
+}
+
+/// Rows of a chunk of parallel work.
+const FRAME_ROWS: u64 = 64
+
+/// The largest value at each place of the 2 x 2 cell in the rows first..end.
+priv fn frame_peak(lr: RawHandle, at: u64, pitch: u64, w: u64, first: u64, end: u64) -> [u16; 4] needs { Raw } {
+    let out: [u16; 4] = [0; 4]
+    let row: Vec<u16> = Vec.filled(w, 0)
+    for y in first..end {
+        Raw.load(lr, at + y * pitch, mut row.items.slice_mut(0, w))
+        let (even, odd) = row_peak(row)
+        let c = (y & 1) * 2
+        out[c] = std.num.max(out[c], even)
+        out[c + 1] = std.num.max(out[c + 1], odd)
+    }
+    out
+}
+
+/// The largest value in the even and in the odd columns.
+priv fn row_peak(row: [u16]) -> (u16, u16) {
+    let w = row.len()
+    let acc = std.simd.u16x16.splat(0)
+    let x: u64 = 0
+    while x + 16 <= w {
+        // max(acc, v)
+        let v = std.simd.u16x16.load_slice(row, x)
+        acc = std.simd.u16x16.sat_add(std.simd.u16x16.sat_sub(acc, v), v)
+        x += 16
+    }
+    let lanes = std.simd.u16x16.to_array(acc)
+    let out: [u16; 2] = [0; 2]
+    for i in 0..16 { out[i & 1] = std.num.max(out[i & 1], lanes[i]) }
+    while x < w {
+        out[x & 1] = std.num.max(out[x & 1], row[x])
+        x += 1
+    }
+    (out[0], out[1])
+}
+
+/// The table of a color.
+priv fn lut_of(luts: [u16], c: u64) -> [u16] from { luts } { luts[c * 65536..c * 65536 + 65536] }
+
+priv fn frame_lut(f: RawFrame, c: u64) -> [u16] from { f } { lut_of(f.lut.view_of(), c) }
+
+/// The scaled Bayer frame with the greens as one color.
+priv fn frame_bayer(t: Job, f: RawFrame) -> RawGpu needs { Load } fails { DecodeError } {
+    let s = core.Trace.part("Scale")
+    defer core.Trace.end(s)
+    let n = f.w * f.h
+    let bayer: Vec<u16> = Vec.filled(n, 0)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let job = t.flags
+    provide { Narrow(raw_threads(t)) } {
+        std.tasks.par_for_chunks_mut(mut bayer.items.slice_mut(0, n), FRAME_ROWS * f.w) { k, mut band =>
+            if is_canceled(job) {
+                stop.store(true, .Relaxed)
+            } else {
+                let row: Vec<u16> = Vec.filled(f.w, 0)
+                for i in 0..band.len() / f.w {
+                    let y = k * FRAME_ROWS + i
+                    Raw.load(f.lr, f.at + y * f.pitch, mut row.items.slice_mut(0, f.w))
+                    scale_row(frame_lut(f, bayer_color(f.filters, y, 0)), frame_lut(f, bayer_color(f.filters, y, 1)), row, mut band[i * f.w..i * f.w + f.w])
+                }
+            }
+        }
+    }
+    if stop.load(.Relaxed) { fail .Canceled }
+    RawGpu {
+        bayer: move bayer, width: f.w, height: f.h
+        filters: f.filters & ~((f.filters & 0x55555555) << 1)
+        pre_mul: f.pre_mul, rgb_cam: f.rgb_cam
+    }
+}
+
+priv fn scale_row(even: [u16], odd: [u16], src: [u16], mut dst: [u16]) {
+    let n = dst.len()
+    assert src.len() == n && even.len() == 65536 && odd.len() == 65536
+    let x: u64 = 0
+    while x + 1 < n {
+        dst[x] = even[src[x].to_u64()]
+        dst[x + 1] = odd[src[x + 1].to_u64()]
+        x += 2
+    }
+    if x < n { dst[x] = even[src[x].to_u64()] }
+}
+
+const PROPHOTO_RGB: [[f64; 3]; 3] = [[0.529317, 0.330092, 0.140588], [0.098368, 0.873465, 0.028169], [0.016879, 0.117663, 0.865457]]
+
+priv fn raw_half_size(w: u64, h: u64) -> (u64, u64) { ((w + 1) >> 1, (h + 1) >> 1) }
+
+@derive(Copy)
+priv struct HalfColor {
+    /// Color at (0,0) (0,1) (1,0) (1,1) of the cell.
+    cell: [u64; 4]
+    clip: f32
+    /// Scaled camera values -> linear ProPhoto.
+    out: [[f32; 3]; 3]
+}
+
+/// A frame in half size: one pixel per 2 x 2 cell, highlight blend, linear ProPhoto.
+@derive(Copy)
+priv struct HalfFrame {
+    lr: RawHandle
+    /// Of RawFrame.
+    at: u64
+    pitch: u64
+    w: u64
+    h: u64
+    lut: [u16]
+    color: HalfColor
+}
+
+priv fn RawFrame.half(f: RawFrame) -> HalfFrame from { f } {
+    let p = HalfColor { cell: [0; 4], clip: 65535.0, out: [[0.0; 3]; 3] }
+    for m in f.pre_mul { p.clip = p.clip.min((65535.0 * m).trunc()) }
+    for i in 0..4 { p.cell[i] = bayer_color(f.filters, i / 2, i % 2) }
+    for i in 0..3 { for j in 0..3 { for k in 0..3 { p.out[i][j] += (PROPHOTO_RGB[i][k] * f.rgb_cam[k][j].to_f64()).to_f32() } } }
+    HalfFrame { lr: f.lr, at: f.at, pitch: f.pitch, w: f.w, h: f.h, lut: f.lut.view_of(), color: p }
+}
+
+/// Row y of the half size. cells: room for the raw values of its two rows, as long as dst; what a
+/// frame does not have there is 0.
+priv fn half_image_row(f: HalfFrame, y: u64, mut cells: [u16], mut dst: [u16]) needs { Raw } {
+    let n = dst.len() / 2
+    assert cells.len() == n * 2 && f.w <= n
+    Raw.load(f.lr, f.at + y * 2 * f.pitch, mut cells[0..f.w])
+    if y * 2 + 1 < f.h { Raw.load(f.lr, f.at + (y * 2 + 1) * f.pitch, mut cells[n..n + f.w]) } else { std.slice.fill(mut cells[n..n * 2], 0) }
+    half_row(f.lut, f.color, cells[0..n], cells[n..n * 2], mut dst)
+}
+
+/// The whole frame in half size.
+priv fn frame_half(t: Job, f: RawFrame, mut dst: [u16]) -> bool needs { Load } {
+    let (w, _) = raw_half_size(f.w, f.h)
+    let half = f.half()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let job = t.flags
+    provide { Narrow(raw_threads(t)) } {
+        std.tasks.par_for_chunks_mut(mut dst, 32 * w * 4) { k, mut band =>
+            if is_canceled(job) {
+                stop.store(true, .Relaxed)
+            } else {
+                let cells: Vec<u16> = Vec.filled(w * 4, 0)
+                for i in 0..band.len() / (w * 4) { half_image_row(half, k * 32 + i, mut cells.items.slice_mut(0, w * 4), mut band[i * w * 4..(i + 1) * w * 4]) }
+            }
+        }
+    }
+    !stop.load(.Relaxed)
+}
+
+/// r0, r1: the raw values of both rows of the cells, two for each pixel of dst.
+priv fn half_row(luts: [u16], p: HalfColor, r0: [u16], r1: [u16], mut dst: [u16]) {
+    let w = dst.len() / 4
+    assert r0.len() == w * 2 && r1.len() == w * 2 && luts.len() == 4 * 65536
+    let lut: [[u16]; 4] = [lut_of(luts, p.cell[0]), lut_of(luts, p.cell[1]), lut_of(luts, p.cell[2]), lut_of(luts, p.cell[3])]
+    let o = p.out
+    for x in 0..w {
+        let v: [u32; 4] = [0; 4]
+        v[p.cell[0] & 3] = lut[0][r0[x * 2].to_u64()].to_u32()
+        v[p.cell[1] & 3] = lut[1][r0[x * 2 + 1].to_u64()].to_u32()
+        v[p.cell[2] & 3] = lut[2][r1[x * 2].to_u64()].to_u32()
+        v[p.cell[3] & 3] = lut[3][r1[x * 2 + 1].to_u64()].to_u32()
+        let c: [f32; 3] = [v[0].to_f32(), ((v[1] + v[3]) >> 1).to_f32(), v[2].to_f32()]
+        if c[0] > p.clip || c[1] > p.clip || c[2] > p.clip { c = blend_highlight(c, p.clip) }
+        for i in 0..3 {
+            let s = std.f32.fma(o[i][2], c[2], std.f32.fma(o[i][1], c[1], o[i][0] * c[0]))
+            dst[x * 4 + i] = s.clamp(0.0, 65535.0).to_u16()
+        }
+        dst[x * 4 + 3] = 65535
+    }
+}
+
+const SQRT3: f32 = 1.7320508
+
+@inline
+priv fn blend_lab(c: [f32; 3]) -> [f32; 3] {
+    [c[0] + c[1] + c[2], (SQRT3 * c[0]).trunc() + (- SQRT3 * c[1]).trunc(), - c[0] - c[1] + 2.0 * c[2]]
+}
+
+/// LibRaw's blend_highlights for one pixel of three colors.
+priv fn blend_highlight(cam: [f32; 3], clip: f32) -> [f32; 3] {
+    let a = blend_lab(cam)
+    let b = blend_lab([cam[0].min(clip), cam[1].min(clip), cam[2].min(clip)])
+    let sa = std.f32.fma(a[2], a[2], a[1] * a[1])
+    let sb = std.f32.fma(b[2], b[2], b[1] * b[1])
+    let k: f32 = if sa > 0.0 { (sb / sa).sqrt() } else { 0.0 }
+    let u = a[1] * k
+    let v = a[2] * k
+    let h: f32 = 0.8660254
+    let out: [f32; 3] = [
+        std.f32.fma(-0.5, v, std.f32.fma(h, u, a[0])),
+        std.f32.fma(-0.5, v, std.f32.fma(- h, u, a[0])),
+        a[0] + v,
+    ]
+    for i in 0..3 { out[i] = (out[i] / 3.0).trunc().clamp(0.0, 65535.0) }
+    out
+}
+
+/// decode_raw through the shared frame. False: use LibRaw.
+priv fn raw_frame_decode(t: Job, mut w: Worker, mut r: Decoded) -> bool needs { Load } fails { DecodeError } {
+    if t.libraw_only || !has_ext(t.path, ".arw") { return false }
+    // Exports keep the demosaic on the CPU.
+    if t.kind == .Full && !t.gpu_raw { return false }
+    let found = frame_acquire(t, mut w)
+    if found is .Some(x) {
+        let (id, f) = x
+        defer Frames.leave(id)
+        raw_metadata(f.lr, mut r.metadata)
+        if std.num.max(f.w, f.h) > RAW_GPU_MAX_EDGE { return false }
+        return frame_decode(t, f, mut r)?
+    }
+    if is_canceled(t.flags) { fail .Canceled }
+    false
+}
+
+priv fn frame_decode(t: Job, f: RawFrame, mut r: Decoded) -> bool needs { Load } fails { DecodeError } {
+    let img = core.PixelBuffer { width: f.w, height: f.h, transfer: .Linear, primaries: .ProPhoto, is_raw: true, scale_ev: f.scale_ev }
+    if t.kind == .Full {
+        r.raw = frame_bayer(t, f)?
+        r.gpu_raw = true
+        r.image = move img
+        return true
+    }
+    let half = raw_half(t.max_size, f.w, f.h) && !(t.best && Demosaic.available())
+    if !half && !Demosaic.available() { return false }
+    let (w, h) = if half { raw_half_size(f.w, f.h) } else { (f.w, f.h) }
+    let size = if t.best { mip_fit(w, h, t.max_size) } else { output_size(t, w, h) }
+    if half {
+        let s = core.Trace.part("Half size")
+        let n = size.0 * size.1 * 4
+        let px: Vec<u16> = Vec.filled(n, 0)
+        let ok = if size == (w, h) { frame_half(t, f, mut px.items.slice_mut(0, n)) } else {
+            box_resize(.Half(f.half()), w, h, mut px.items.slice_mut(0, n), size.0, size.1, .Some(t.flags), raw_threads(t))
+        }
+        core.Trace.end(s)
+        if !ok { fail .Canceled }
+        set_opaque(mut px.items.slice_mut(0, n))
+        img.width = size.0
+        img.height = size.1
+        img.pixels = move px
+        r.image = move img
+        return true
+    }
+    let n = w * h * 4
+    let px: Vec<u16> = Vec.filled(n, 0)
+    let raw = frame_bayer(t, f)?
+    if is_canceled(t.flags) { fail .Canceled }
+    let s = core.Trace.part("Demosaic")
+    let ok = Demosaic.run(raw, mut px.items.slice_mut(0, n))
+    core.Trace.end(s)
+    if !ok { return false }
+    img.width = w
+    img.height = h
+    if !scale_to(t, mut img, move px, size) { fail .Canceled }
+    r.image = move img
+    true
+}
+
+test "peak of a row" {
+    let row: Vec<u16> = [((i * 7919) % 60000).to_u16() for i in 0..77]
+    let want: [u16; 2] = [0; 2]
+    for i in 0..77 { want[i & 1] = std.num.max(want[i & 1], row[i]) }
+    assert row_peak(row) == (want[0], want[1])
+    assert row_peak([5, 65535, 9]) == (9, 65535)
+}
+
+test "a frame has one loader and closes after its last user" {
+    provide { Plat, Raw, Frames.Live } {
+        let job = Plat.flags_new(0)
+        let (a, first) = Frames.join("x.arw")
+        let (b, second) = Frames.join("x.arw")
+        assert first && !second && a == b
+        Frames.loaded(a, .Ready, RawFrame { lr: Raw.new(), w: 7 })
+        let (state, f) = Frames.wait(b, job)
+        assert state == .Ready && (f ?? RawFrame {}).w == 7
+        Frames.leave(a)
+        // The frame is still there for a new job.
+        let (c, third) = Frames.join("x.arw")
+        assert !third && c == a
+        Frames.leave(b)
+        Frames.leave(c)
+        let (d, fourth) = Frames.join("x.arw")
+        assert fourth && d != a
+        // Not a Sony raw: all others go to LibRaw.
+        let (e, _) = Frames.join("x.arw")
+        Frames.loaded(d, .Other, RawFrame {})
+        let (other, none) = Frames.wait(e, job)
+        assert other == .Other && none.is_none()
+        // A canceled job does not wait.
+        let (g, _) = Frames.join("x.arw")
+        let (i, _) = Frames.join("x.arw")
+        Plat.cancel(job)
+        let (loading, no) = Frames.wait(i, job)
+        assert loading == .Loading && no.is_none()
+        Frames.loaded(g, .Canceled, RawFrame {})
+        Plat.flags_free(job)
+    }
+}

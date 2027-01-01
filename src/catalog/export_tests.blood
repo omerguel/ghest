@@ -1,0 +1,235 @@
+/// Exports, on files of a temporary folder. The folders have names that are not Latin.
+namespace catalog
+
+/// Rows of the same pixels: value(x) for the three channels.
+priv fn gray_image(w: u64, h: u64, value: (u64) -> u16) -> core.PixelBuffer {
+    let px: Vec<u16> = Vec.with_capacity(w * h * 4)
+    for _ in 0..h { for x in 0..w {
+        let v = value(x)
+        for k in [v, v, v, 0xffff] { px.push(k) }
+    } }
+    core.PixelBuffer { width: w, height: h, pixels: move px, transfer: .SRGB }
+}
+
+/// A smooth ramp over a few 8-bit codes.
+priv fn ramp() -> core.PixelBuffer { gray_image(2048, 256, { x => (0x4000 + x * 0x0400 / 2048).to_u16() }) }
+
+priv fn photo_catalog(paths: [str]) -> Catalog {
+    let c = Catalog {}
+    for path in paths {
+        let id = PhotoId { raw: std.hash.fnv1a(path) }
+        c.index.insert(id, c.photos.len())
+        c.photos.push(Photo { id, path: path.clone() })
+    }
+    c
+}
+
+priv fn file_of(path: Option<str>) -> str { split_file(path ?? "").1 }
+
+priv fn has_bytes(data: [u8], part: [u8]) -> bool { std.bytes.find(data, 0, data.len(), part) < data.len() }
+
+test "export: sizes" {
+    let s = ExportSettings { size: .LongEdge, size_value: 2048.0 }
+    assert export_size(ExportSettings { size_value: 0.0 }, 6000, 4000) == (6000, 4000)
+    assert export_size(s, 6000, 4000) == (2048, 1365)
+    for (mode, value, height, enlarge, want) in [
+        (ExportSizeMode.ShortEdge, 1000.0f32, 0i64, false, (1500u64, 1000u64)), (.WidthHeight, 1200.0, 0, false, (1200, 800)),
+        (.WidthHeight, 0.0, 900, false, (1350, 900)), (.WidthHeight, 1200.0, 1000, false, (1200, 800)),
+        (.Megapixels, 6.0, 0, false, (3000, 2000)), (.Percent, 50.0, 0, false, (3000, 2000)),
+        (.Percent, 200.0, 0, false, (6000, 4000)), (.Percent, 200.0, 0, true, (12000, 8000)),
+    ] {
+        assert export_size(ExportSettings { size: mode, size_value: value, size_height: height, dont_enlarge: !enlarge }, 6000, 4000) == want
+    }
+}
+
+priv fn name_of(original: str, template: str, suffix: str) -> str needs { std.sys.Fs } {
+    export_file_name(ExportSettings { template: template.clone() }, Photo { path: original.clone() }, 1, suffix)
+}
+
+test "export: file names" {
+    provide { std.sys.SystemFs } {
+        for (original, template, suffix, want) in [
+            ("photo.dng", "", "", "photo.jpg"), ("写真 фото.dng", "", "", "写真 фото.jpg"), ("photo.dng", "{name} a/b:c", "", "photo a_b_c.jpg"),
+            ("photo.dng", "{name}", "-ghest", "photo-ghest.jpg"), ("photo.dng", "{none}", "", "{none}.jpg"), ("photo.dng", "{name}_{seq}", "", "photo_0001.jpg"),
+        ] { assert name_of(original, template, suffix) == want }
+        if std.os.target() is .Windows {
+            for (original, template, suffix, want) in [
+                ("photo.dng", "a\\b*c?d\"e<f>g|h", "", "a_b_c_d_e_f_g_h.jpg"),
+                // Names of devices stay files.
+                ("CON.dng", "", "", "_CON.jpg"), ("con.dng", "", "", "_con.jpg"), ("Nul.tar.dng", "", "", "_Nul.tar.jpg"),
+                ("aux .dng", "", "", "_aux.jpg"), ("PRN.dng", "", "-ghest", "_PRN-ghest.jpg"), ("COM1.dng", "", "", "_COM1.jpg"),
+                ("lpt9.dng", "", "", "_lpt9.jpg"), ("COM¹.dng", "", "", "_COM¹.jpg"), ("LPT³.dng", "", "", "_LPT³.jpg"),
+                ("photo.dng", "CONOUT$", "", "_CONOUT$.jpg"), ("photo.dng", "conin$", "", "_conin$.jpg"),
+                ("COM10.dng", "", "", "COM10.jpg"), ("LPT0.dng", "", "", "LPT0.jpg"), ("Console.dng", "", "", "Console.jpg"),
+                ("nullable.dng", "", "", "nullable.jpg"),
+                // Windows drops dots and spaces at the end of a name.
+                ("photo. .dng", "", "", "photo.jpg"), ("photo.dng", "{name}...", "-ghest", "photo-ghest.jpg"), ("photo.dng", " . ", "", "export.jpg"),
+            ] { assert name_of(original, template, suffix) == want }
+        }
+    }
+}
+
+priv fn icc_tag(icc: [u8], sig: str) -> [u8] from { icc } {
+    for i in 0..std.bytes.load_u32_be(icc, 128).to_u64() {
+        let at = 132 + i * 12
+        if icc[at..at + 4].eq(sig) {
+            let from = std.bytes.load_u32_be(icc, at + 4).to_u64()
+            return icc[from..from + std.bytes.load_u32_be(icc, at + 8).to_u64()]
+        }
+    }
+    icc[..0]
+}
+
+/// The s15Fixed16 number at a place is about x.
+priv fn is_near(b: [u8], at: u64, x: f64) -> bool { (std.bytes.load_u32_be(b, at).to_i32().to_f64() / 65536.0 - x).abs() < 1e-4 }
+
+test "export: color profiles" {
+    let adobe = build_icc_profile(.AdobeRGB)
+    assert adobe[36..40].eq(b"acsp") && std.bytes.load_u32_be(adobe, 0).to_u64() == adobe.len()
+    let red = icc_tag(adobe, "rXYZ")
+    assert red.len() == 20 && is_near(red, 8, 0.6097559) && is_near(red, 12, 0.3111242)
+    let gamma = icc_tag(adobe, "rTRC")
+    assert gamma.len() == 16 && std.bytes.load_u16_be(gamma, 8) == 0 && is_near(gamma, 12, 563.0 / 256.0)
+    let pro = build_icc_profile(.ProPhoto)
+    let curve = icc_tag(pro, "gTRC")
+    assert curve.len() == 32 && std.bytes.load_u16_be(curve, 8) == 3 && is_near(curve, 12, 1.8)
+    assert is_near(icc_tag(pro, "gXYZ"), 8, 0.1352)
+}
+
+test "export: the original is never written, and no file is replaced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, Native, decode.Native, text.Native } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let from = tmp.join("源 фото ğ")?
+        let to = tmp.join("出力 out")?
+        let link = tmp.join("link λ")?
+        std.sys.Fs.make_dir_all(from)?
+        std.sys.Fs.make_dir_all(to)?
+        std.sys.Fs.symlink(from, link)?
+        let src = "$from/photo.jpg"
+        let tiny: Vec<u8> = [(i % 256).to_u8() for i in 0..768u64]
+        let original = jpeg_encode(tiny, 16, 16, 90, false, []) ?? []
+        assert original.len() > 0
+        std.sys.Fs.write(src, original.clone())?
+        let hard = "$to/hard.jpg"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(hard))?
+        let buf = ramp()
+        let e = ExportSource { path: src.clone() }
+
+        // By its path, through a linked folder, a hard link, in other case and in other spellings.
+        for path in [src.clone(), "$link/photo.jpg", hard.clone(), "$from/PHOTO.JPG", "$from//photo.jpg", "$from/./photo.jpg"] {
+            for overwrite in [false, true] { assert write_export(path, mut buf, .{ overwrite }, .Some(e)).is_none() }
+        }
+        assert std.sys.Fs.read(src)? == original
+
+        let a = write_export("$to/a.jpg", mut buf, .{}, .Some(e)) ?? ""
+        let first = std.sys.Fs.read(a)?
+        assert a.ends_with("/a.jpg")
+        assert file_of(write_export("$to/a.jpg", mut buf, .{}, .Some(e))) == "a 2.jpg"
+        assert std.sys.Fs.read(a)? == first
+        // No temporary files stay.
+        assert std.sys.Fs.list(to)?.len() == 3
+        assert file_of(write_export("$to/a.jpg", mut buf, .{ overwrite: true }, .Some(e))) == "a.jpg"
+        assert std.sys.Fs.list(to)?.len() == 3 && std.sys.Fs.read(src)? == original
+        // A folder that does not exist: no file, no crash.
+        assert write_export("$to/none/a.jpg", mut buf, .{}, .Some(e)).is_none()
+
+        // Paths from the catalog.
+        let other = tmp.join("другой")?
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.Fs.write("$other/x.jpg", original.clone())?
+        let c = photo_catalog([src.clone(), "$other/x.jpg"])
+        let id = c.photos[0].id
+        for (dir, want) in [(from.clone(), "photo-ghest.jpg"), (link.clone(), "photo-ghest.jpg"), (to.clone(), "photo.jpg")] {
+            assert file_of(c.export_path(.{ output_dir: dir.clone() }, id, 1)) == want
+        }
+        // Overwrite never takes another photo of the catalog, also in another case of its name.
+        assert file_of(c.export_path(.{ output_dir: other.clone(), template: "x", overwrite: true }, id, 1)) == "x 2.jpg"
+        assert !path_exists("$other/X.JPG") || file_of(c.export_path(.{ output_dir: other.clone(), template: "X", overwrite: true }, id, 1)) == "X 2.jpg"
+        // For an external editor: next to the original.
+        assert c.export_path(.{ edit_in: true, format: .TIFF16 }, id, 1) == .Some("$from/photo-Edit.tif")
+        c.dirs.export = "$to/new/folder"
+        assert file_of(c.export_path(.{ template: "{seq}" }, id, 7)) == "0007.jpg" && is_dir(c.dirs.export)
+        assert c.export_path(.{}, PhotoId { raw: 1 }, 1).is_none()
+    }
+}
+
+test "export: files of each format" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, Native, decode.Native, text.Native } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let to = tmp.path()
+        let small = gray_image(60, 40, { x => (x * 1092).to_u16() })
+        for f in ExportFormat.values() { for cs in ExportColorSpace.values() {
+            let path = "$to/${f.index()}_${cs.index()}${export_extension(f)}"
+            assert write_export(path, mut small, .{ format: f, color_space: cs }, .None) == .Some(path.clone())
+            let magic: [u8] = match f {
+                .JPEG => b"\xff\xd8\xff"
+                .PNG8 | .PNG16 => b"\x89PNG\r\n\x1a\n"
+                .TIFF16 | .TIFF8 => b"II\x2a\x00"
+            }
+            assert std.bytes.starts_with(std.sys.Fs.read(path)?, magic)
+        } }
+
+        // Resolution, and the size of the TIFF pixels.
+        let _ = write_export("$to/dpi.png", mut small, .{ ppi: 300, format: .PNG16 }, .None)
+        assert has_bytes(std.sys.Fs.read("$to/dpi.png")?, b"pHYs\x00\x00\x2e\x23\x00\x00\x2e\x23\x01")
+        let _ = write_export("$to/dpi8.tif", mut small, .{ ppi: 300, format: .TIFF8 }, .None)
+        let _ = write_export("$to/dpi16.tif", mut small, .{ ppi: 300, format: .TIFF16 }, .None)
+        let t8 = std.sys.Fs.read("$to/dpi8.tif")?
+        assert std.sys.Fs.read("$to/dpi16.tif")?.len() - t8.len() == 60 * 40 * 3
+        let ifd = std.bytes.load_u32_le(t8, 4).to_u64()
+        for i in 0..std.bytes.load_u16_le(t8, ifd).to_u64() {
+            let at = ifd + 2 + i * 12
+            if std.bytes.load_u16_le(t8, at) == 282 { assert std.bytes.load_u32_le(t8, std.bytes.load_u32_le(t8, at + 8).to_u64()) == 300 }
+        }
+
+        // Metadata: "none" has no EXIF and no XMP, "copyright only" has no XMP.
+        let e = ExportSource { path: "$to/dpi8.tif" }
+        for (m, exif, xmp) in [(ExportMetadata.All, true, true), (.AllExceptCameraGPS, true, true), (.CopyrightOnly, true, false), (.None, false, false)] {
+            let path = write_export("$to/meta.jpg", mut small, .{ metadata: m, overwrite: true }, .Some(e)) ?? ""
+            let data = std.sys.Fs.read(path)?
+            assert has_bytes(data, b"Exif\x00\x00") == exif && has_bytes(data, b"xpacket") == xmp
+        }
+
+        // Size limit: half of the file at full quality.
+        let buf = ramp()
+        let full = std.sys.Fs.read(write_export("$to/full.jpg", mut buf, .{}, .None) ?? "")?
+        let kb = full.len() / 2048
+        let limited = std.sys.Fs.read(write_export("$to/limit.jpg", mut buf, .{ jpeg_limit_kb: kb.to_i64() }, .None) ?? "")?
+        assert limited.len() > 0 && limited.len() <= kb * 1024
+
+        // Banding: the mean of bands of 8 columns, where banding shows, against the 16-bit ramp.
+        let .Some(dec) = decode.decode_jpeg_rgb8(full) else { assert false; return }
+        assert dec.width == 2048 && dec.height == 256
+        for band in 0..256u64 {
+            let sum: u64 = 0
+            let want: f64 = 0.0
+            for x in band * 8..band * 8 + 8 {
+                want += buf.pixels[x * 4].to_f64() / 257.0 / 8.0
+                for y in 0..256u64 { sum += dec.px[(y * 2048 + x) * 3 + 1].to_u64() }
+            }
+            assert (sum.to_f64() / 2048.0 - want).abs() < 0.15
+        }
+    }
+}
+
+test "export: sharpening and watermark" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, Native, text.Native } {
+        // An edge overshoots on both sides.
+        let edge = gray_image(64, 4, { x => if x < 32 { 13107 } else { 52428 } })
+        sharpen_output(mut edge, 0.5)
+        assert edge.pixels[(2 * 64 + 31) * 4] < 13107 && edge.pixels[(2 * 64 + 32) * 4] > 52428
+        assert edge.pixels[0] == 13107
+
+        // The text is at the bottom right only.
+        let page = gray_image(1024, 512, { x => 32768 })
+        watermark_draw(mut page, .{ watermark: "Ghest", watermark_opacity: 100, watermark_pos: 8 })
+        let corner: u64 = 0
+        for y in 0..512u64 { for x in 0..1024u64 {
+            let v = page.pixels[(y * 1024 + x) * 4]
+            if x >= 512 && y >= 256 { if v > 60000 { corner += 1 } } else { assert v == 32768 }
+        } }
+        assert corner > 0
+    }
+}

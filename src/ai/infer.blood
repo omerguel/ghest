@@ -1,0 +1,391 @@
+/// The networks, the lock that all runs share, and the pre and post steps of the masks.
+/// A mask run takes the RGB guide of the photo at the mask size (0..1, row-major, 3 per
+/// px), runs the network on a model-size copy, resamples the result to the mask size and
+/// refines its edges against the guide (guided.blood). The result is one R8 mask.
+namespace ai
+
+/// The networks. The name is the id in ai_models.json and in the names of cache files.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Kind {
+    /// Salient object: U2-Net (u2netp).
+    @std.Name(text: "subject") Subject
+    /// Person alpha: MODNet.
+    @std.Name(text: "people") People
+    /// Relative inverse depth: Depth Anything V2 Small.
+    @std.Name(text: "depth") Depth
+    /// 4x upscaler: Real-ESRGAN general x4v3 (upscale.blood).
+    @std.Name(text: "superres") SuperRes
+    /// Faces and landmarks: YuNet (faces.blood).
+    @std.Name(text: "facedetect") FaceDetect
+    /// Face embedding: SFace (faces.blood).
+    @std.Name(text: "faceembed") FaceEmbed
+    /// Generative remove: LaMa (big-lama), see inpaint.blood.
+    @std.Name(text: "inpaint") Inpaint
+    /// Sky probability: U-2-Net trained on sky (skyseg).
+    @std.Name(text: "sky") Sky
+    /// Objects: MobileSAM image encoder (sam.blood).
+    @std.Name(text: "objects_encoder") SamEncoder
+    /// Objects: MobileSAM mask decoder, box prompts.
+    @std.Name(text: "objects_decoder") SamDecoder
+}
+
+/// File name of the model (ai_models.json holds the URL, the hash and the license).
+pub fn Kind.file(k: Kind) -> str {
+    match k {
+        .Subject => "u2netp.onnx"
+        .People => "modnet.onnx"
+        .Depth => "depth_anything_v2_small.onnx"
+        .SuperRes => "realesr_general_x4v3.onnx"
+        .FaceDetect => "yunet.onnx"
+        .FaceEmbed => "sface.onnx"
+        .Inpaint => "lama_fp32.onnx"
+        .Sky => "skyseg.onnx"
+        .SamEncoder => "mobilesam_encoder.onnx"
+        .SamDecoder => "mobilesam_decoder.onnx"
+    }
+}
+
+/// The asset of a model that ships with the app: it needs no download.
+pub fn Kind.bundled(k: Kind) -> Option<str> {
+    match k {
+        .FaceDetect => .Some("film/people/yunet.onnx")
+        .People => .Some("film/people/modnet.onnx")
+        _ => .None
+    }
+}
+
+/// The models of this run. load, run, run_all and sam work on any thread and wait for each
+/// other: one network runs at a time. The other calls do not wait for a run, so the
+/// interface may use them.
+pub shareable service Models {
+    /// True when the runtime loads and its environment is set up. Loads on the first call.
+    fn available() -> bool
+    /// Version of the loaded library, "" when it is missing.
+    fn runtime_version() -> str
+    /// Folder the model files live in (<support>/models). Set once by the app; this also
+    /// loads the registry.
+    fn set_dir(dir: str)
+    /// Where the file of a model belongs, "" before set_dir.
+    fn path(k: Kind) -> str
+    /// The registry entry of a model.
+    fn info(k: Kind) -> Option<ModelInfo>
+    /// True when the model ships with the app or its file has the registry size. This is
+    /// about the data, not about the runtime. The hash of a file is checked on its first load.
+    fn present(k: Kind) -> bool
+    /// True when the model is open. A status value: it can be one frame old.
+    fn loaded(k: Kind) -> bool
+    /// Closes the models that did not run for MODEL_IDLE. Returns the seconds until the
+    /// next model is due, -1 when no model is loaded. Cheap: the app calls it in each
+    /// frame. While a model runs it closes nothing.
+    fn unload_idle() -> f32
+    /// Opens a model, so that work before a run is not in vain.
+    fn load(k: Kind) fails { AiError }
+    /// Runs a network on its inputs, in model order, and returns the first output.
+    fn run(k: Kind, inputs: [Input]) -> Vec<f32> fails { AiError }
+    /// Runs a network and returns all outputs, in model order.
+    fn run_all(k: Kind, inputs: [Input]) -> Vec<Output> fails { AiError }
+    /// The mask logits of a prompt on an RGB photo, see sam.blood.
+    fn sam(rgb: [f32], w: u64, h: u64, prompt: SamPrompt) -> Vec<f32> fails { AiError }
+}
+
+/// A model that did not run for this time is closed (unload_idle): its session keeps the
+/// weights and the work memory (the remove model: about 1 GB). The next run opens it
+/// again, which takes 0.1 s for a mask model and some seconds for the remove model.
+pub const MODEL_IDLE: f64 = 300.0
+
+pub struct ModelOptions {
+    /// The only ONNX Runtime library to load; "": search it, "none": load none.
+    pub library: str = ""
+    /// Seconds a model stays open without a run.
+    pub idle: f64 = MODEL_IDLE
+}
+
+/// The options for tests: GHEST_ORT_PATH=<file> or none (the app without the library),
+/// GHEST_MODEL_IDLE=<seconds>.
+pub fn ModelOptions.from_env() -> ModelOptions needs { std.sys.Env } {
+    let o = ModelOptions { library: std.sys.Env.var("GHEST_ORT_PATH") ?? "" }
+    let idle = std.num.parse_f64(std.sys.Env.var("GHEST_MODEL_IDLE") ?? "") ?? 0.0
+    if idle > 0.0 { o.idle = idle }
+    o
+}
+
+/// The value of the runtime handle when there is no runtime; 0: not tried yet.
+priv const NO_RUNTIME: u64 = 1
+
+/// The folder and the registry.
+priv struct Setup { dir: str = "", models: Vec<ModelInfo> = [] }
+
+priv fn Setup.path(s: Setup, k: Kind) -> str { if s.dir.is_empty() { "" } else { core.join_path(s.dir, k.file()) } }
+
+priv fn Setup.info(s: Setup, k: Kind) -> Option<ModelInfo> {
+    for m in s.models { if m.id == k.name() { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn Setup.bytes(s: Setup, k: Kind) -> Option<u64> {
+    for m in s.models { if m.id == k.name() { return .Some(m.bytes) } }
+    .None
+}
+
+/// The open models. Read and written only under the run lock.
+priv struct Sessions {
+    /// Session handles by kind, 0 = not open.
+    open: [u64; 10] = [0; 10]
+    last_use: [i64; 10] = [0; 10]
+    /// The file had the registry hash at a load of this run: later loads do not hash it again.
+    verified: [bool; 10] = [false; 10]
+    /// The file that ships with the app did not open. No new try on each frame: start the
+    /// app again after a repair.
+    broken: [bool; 10] = [false; 10]
+    sam: SamCache = SamCache {}
+}
+
+/// The services that the live models use.
+pub bundle ModelSys = { Ort, core.Assets, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+/// The runtime handle, 0 when there is none. Loads the library on the first call.
+priv fn runtime(state: std.sync.Atomic<u64>, loading: std.sync.Mutex<()>, library: str) -> u64 needs { ModelSys } {
+    let rt = state.load(.Acquire)
+    if rt == 0 {
+        rt = loading.with { mut _ =>
+            let now = state.load(.Acquire)
+            if now == 0 {
+                now = load_runtime(library)
+                if now == 0 { now = NO_RUNTIME }
+                state.store(now, .Release)
+            }
+            now
+        }
+    }
+    if rt == NO_RUNTIME { 0 } else { rt }
+}
+
+/// The runtime handle for a run.
+priv fn need_runtime(state: std.sync.Atomic<u64>, loading: std.sync.Mutex<()>, library: str) -> u64 needs { ModelSys } fails { AiError } {
+    let rt = runtime(state, loading, library)
+    if rt == 0 { fail .NoRuntime }
+    rt
+}
+
+/// The path of the downloaded file of a model, when it has the registry size.
+priv fn model_file(setup: std.sync.Mutex<Setup>, k: Kind) -> Option<str> needs { std.sys.Fs } {
+    let (path, bytes) = setup.with { mut s => (s.path(k), s.bytes(k)) }
+    if path.is_empty() || bytes.is_none() || file_size(path) != bytes { return .None }
+    .Some(move path)
+}
+
+/// The session of a model; opens the model on its first use.
+priv fn Sessions.get(mut st: Sessions, rt: u64, k: Kind, setup: std.sync.Mutex<Setup>, open: std.sync.Atomic<u32>) -> u64 needs { ModelSys } fails { AiError } {
+    let i = k.index()
+    st.last_use[i] = core.now()
+    if st.open[i] != 0 { return st.open[i] }
+    if st.broken[i] { fail .NoModel }
+    if model_file(setup, k) is .Some(path) {
+        // The file is read one time: the hash check and the session use the same bytes,
+        // and the session does not keep them.
+        if (try std.sys.Fs.read(path)).ok() is .Some(data) {
+            let info = setup.with { mut s => s.info(k) } ?? ModelInfo {}
+            if !st.verified[i] && !bytes_match(data, info) {
+                // A corrupt file: the next use downloads it again.
+                let _ = try std.sys.Fs.remove(path)
+            } else {
+                st.verified[i] = true
+                if st.start(rt, k, data, open) { return st.open[i] }
+            }
+        }
+    }
+    let .Some(name) = k.bundled() else { fail .NoModel }
+    if (try core.Assets.read(name)).ok() is .Some(data) { if st.start(rt, k, data, open) { return st.open[i] } }
+    st.broken[i] = true
+    fail .NoModel
+}
+
+priv fn Sessions.start(mut st: Sessions, rt: u64, k: Kind, data: [u8], open: std.sync.Atomic<u32>) -> bool needs { Ort, std.sys.Stdio } {
+    let s = Ort.session(rt, data)
+    if s == 0 {
+        report(rt)
+        return false
+    }
+    st.open[k.index()] = s
+    let _ = open.fetch_or(1u32 << k.index().to_u32(), .Release)
+    true
+}
+
+priv fn Sessions.close(mut st: Sessions, k: Kind, open: std.sync.Atomic<u32>) needs { Ort } {
+    let i = k.index()
+    if st.open[i] == 0 { return }
+    Ort.session_free(st.open[i])
+    st.open[i] = 0
+    let _ = open.fetch_and(~(1u32 << i.to_u32()), .Release)
+    if k == .SamEncoder { st.sam = SamCache {} }
+}
+
+/// Closes the models that did not run for idle seconds, see Models.unload_idle.
+priv fn Sessions.unload(mut st: Sessions, idle: f64, open: std.sync.Atomic<u32>) -> f32 needs { Ort } {
+    let next: f32 = -1.0
+    for k in Kind.values() {
+        if st.open[k.index()] == 0 { continue }
+        let left = (idle - (core.now() - st.last_use[k.index()]).to_f64() / 1.0e9).to_f32()
+        if left <= 0.0 {
+            st.close(k, open)
+        } else if next < 0.0 || left < next {
+            next = left
+        }
+    }
+    next
+}
+
+/// Closes the models and the runtime at the end of the app. The library stays loaded.
+priv fn close_all(sessions: std.sync.Mutex<Sessions>, state: std.sync.Atomic<u64>, open: std.sync.Atomic<u32>) needs { Ort } {
+    let rt = state.load(.Acquire)
+    if rt == 0 || rt == NO_RUNTIME { return }
+    sessions.with { mut st => { for k in Kind.values() { st.close(k, open) } } }
+    Ort.free(rt)
+}
+
+pub layer Models.Live(o: ModelOptions): Models needs { ModelSys } {
+    let state: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let loading: std.sync.Mutex<()> = std.sync.Mutex.new(())
+    let setup: std.sync.Mutex<Setup> = std.sync.Mutex.new(Setup {})
+    let sessions: std.sync.Mutex<Sessions> = std.sync.Mutex.new(Sessions {})
+    /// The open models, one bit per kind.
+    let open: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    defer close_all(sessions, state, open)
+
+    fn available() -> bool { runtime(state, loading, o.library) != 0 }
+    fn runtime_version() -> str {
+        let rt = runtime(state, loading, o.library)
+        if rt == 0 { "" } else { Ort.version(rt).to_str() ?? "" }
+    }
+    fn set_dir(dir: str) {
+        let models = load_registry()
+        setup.with { mut s => { s = Setup { dir: dir.clone(), models: move models } } }
+    }
+    fn path(k: Kind) -> str { setup.with { mut s => s.path(k) } }
+    fn info(k: Kind) -> Option<ModelInfo> { setup.with { mut s => s.info(k) } }
+    fn present(k: Kind) -> bool { k.bundled().is_some() || model_file(setup, k).is_some() }
+    fn loaded(k: Kind) -> bool { open.load(.Relaxed) & (1u32 << k.index().to_u32()) != 0 }
+    fn unload_idle() -> f32 {
+        let rt = state.load(.Acquire)
+        if rt == 0 || rt == NO_RUNTIME { return -1.0 }
+        sessions.try_with({ mut st => st.unload(o.idle, open) }) ?? 1.0
+    }
+    fn load(k: Kind) fails { AiError } {
+        let rt = need_runtime(state, loading, o.library)?
+        let _ = sessions.with { mut st => st.get(rt, k, setup, open)? }
+    }
+    fn run(k: Kind, inputs: [Input]) -> Vec<f32> fails { AiError } {
+        let rt = need_runtime(state, loading, o.library)?
+        sessions.with { mut st =>
+            let s = st.get(rt, k, setup, open)?
+            run_first(rt, s, inputs)?
+        }
+    }
+    fn run_all(k: Kind, inputs: [Input]) -> Vec<Output> fails { AiError } {
+        let rt = need_runtime(state, loading, o.library)?
+        sessions.with { mut st =>
+            let s = st.get(rt, k, setup, open)?
+            run_session(rt, s, inputs, std.u64.MAX)?
+        }
+    }
+    fn sam(rgb: [f32], w: u64, h: u64, prompt: SamPrompt) -> Vec<f32> fails { AiError } {
+        let rt = need_runtime(state, loading, o.library)?
+        sessions.with { mut st =>
+            let encoder = st.get(rt, .SamEncoder, setup, open)?
+            let decoder = st.get(rt, .SamDecoder, setup, open)?
+            sam_logits(mut st.sam, rgb, w, h, prompt) { k, inputs => (try run_first(rt, if k == .SamEncoder { encoder } else { decoder }, inputs)).ok() }?
+        }
+    }
+}
+
+/// Runs the network of kind k on the guide (w x h RGB floats) and returns the refined
+/// mask (w x h, R8). Any thread. Loads the model on first use.
+pub fn mask(k: Kind, rgb: [f32], w: u64, h: u64) -> Vec<u8> needs { Models } fails { AiError } {
+    if !Models.available() { fail .NoRuntime }
+    if w < 2 || h < 2 || rgb.len() != w * h * 3 { fail .BadInput }
+    let values = match k {
+        .Subject => run_subject(rgb, w, h)?
+        .People => run_people(rgb, w, h)?
+        .Depth => run_depth(rgb, w, h)?
+        .Sky => run_sky(rgb, w, h)?
+        // Run by upscale, detect_faces, face_embed, inpaint and sam_mask.
+        .SuperRes | .FaceDetect | .FaceEmbed | .Inpaint | .SamEncoder | .SamDecoder => fail .BadInput
+    }
+    if k == .Depth { normalize_unit(mut values) }
+    refine(rgb, mut values, w, h, if k == .Depth { 1.0e-2 } else { 1.0e-4 })
+}
+
+/// Moves the edges of a mask (0..1) onto the photo and returns its 8-bit codes.
+priv fn refine(rgb: [f32], mut values: [f32], w: u64, h: u64, eps: f32) -> Vec<u8> {
+    guided_filter(luma(rgb, w * h), mut values, w, h, std.num.max(2, std.num.max(w, h) / 128), eps)
+    mask_codes(values)
+}
+
+priv const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406]
+priv const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225]
+
+/// Side of the U-2-Net input.
+priv const U2NET_SIZE: u64 = 320
+
+/// Runs a mask network on a planar input of w x h: the first w x h values of its output.
+priv fn run_plane(k: Kind, input: [f32], w: u64, h: u64) -> Vec<f32> needs { Models } fails { AiError } {
+    let shape: [i64; 4] = [1, 3, h.to_i64(), w.to_i64()]
+    let out = Models.run(k, [Input { data: input, shape }])?
+    if out.len() < w * h { fail .Failed }
+    out.truncate(w * h)
+    out
+}
+
+/// U2-Net: 320 x 320, scaled by its max, then ImageNet mean and std. The fused output
+/// (first) is min-max normalized. Result is at (w, h).
+priv fn run_subject(rgb: [f32], w: u64, h: u64) -> Vec<f32> needs { Models } fails { AiError } {
+    Models.load(.Subject)?
+    let small = resample(rgb, w, h, 3, U2NET_SIZE, U2NET_SIZE)
+    let top: f32 = 1.0e-6
+    for v in small { top = top.max(v) }
+    let input = planes(small, 3) { v, c => (v / top - IMAGENET_MEAN[c]) / IMAGENET_STD[c] }
+    let out = run_plane(.Subject, input, U2NET_SIZE, U2NET_SIZE)?
+    normalize_unit(mut out)
+    resample(out, U2NET_SIZE, U2NET_SIZE, 1, w, h)
+}
+
+/// skyseg (U-2-Net on sky): 320 x 320, ImageNet mean and std on 0..1 RGB. The first
+/// output is the sky probability already (sigmoid), resampled to (w, h).
+priv fn run_sky(rgb: [f32], w: u64, h: u64) -> Vec<f32> needs { Models } fails { AiError } {
+    Models.load(.Sky)?
+    let small = resample(rgb, w, h, 3, U2NET_SIZE, U2NET_SIZE)
+    let input = planes(small, 3) { v, c => (v - IMAGENET_MEAN[c]) / IMAGENET_STD[c] }
+    let out = run_plane(.Sky, input, U2NET_SIZE, U2NET_SIZE)?
+    resample(out, U2NET_SIZE, U2NET_SIZE, 1, w, h)
+}
+
+/// MODNet: short edge 512, both sides multiples of 32, values in -1..1. Output alpha at
+/// the input size, resampled to (w, h).
+priv fn run_people(rgb: [f32], w: u64, h: u64) -> Vec<f32> needs { Models } fails { AiError } {
+    Models.load(.People)?
+    let (tw, th) = fit_multiple(w, h, std.num.min(w, h), 512, 32)
+    let small = resample(rgb, w, h, 3, tw, th)
+    let input = planes(small, 3) { v, _ => (v - 0.5) / 0.5 }
+    let out = run_plane(.People, input, tw, th)?
+    resample(out, tw, th, 1, w, h)
+}
+
+/// Depth Anything V2: long edge 518, both sides multiples of 14, ImageNet mean and std.
+/// Output is relative inverse depth (near = large), resampled to (w, h).
+priv fn run_depth(rgb: [f32], w: u64, h: u64) -> Vec<f32> needs { Models } fails { AiError } {
+    Models.load(.Depth)?
+    let (tw, th) = fit_multiple(w, h, std.num.max(w, h), 518, 14)
+    let small = resample(rgb, w, h, 3, tw, th)
+    let input = planes(small, 3) { v, c => (v - IMAGENET_MEAN[c]) / IMAGENET_STD[c] }
+    let out = run_plane(.Depth, input, tw, th)?
+    resample(out, tw, th, 1, w, h)
+}
+
+/// Size with the given edge (the long or the short one) at target and both sides rounded
+/// to a multiple of step (at least step).
+priv fn fit_multiple(w: u64, h: u64, edge: u64, target: u64, step: u64) -> (u64, u64) {
+    let scale = target.to_f32() / edge.to_f32()
+    let w_ = (w.to_f32() * scale / step.to_f32()).round().to_u64() * step
+    let h_ = (h.to_f32() * scale / step.to_f32()).round().to_u64() * step
+    (std.num.max(step, w_), std.num.max(step, h_))
+}

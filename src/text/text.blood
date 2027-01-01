@@ -1,0 +1,283 @@
+/// Lines of text: measure, layout and caret positions. Sizes and positions are in points.
+namespace text
+
+/// Work since the start, for performance runs.
+@derive(Copy, Eq)
+pub struct Counts {
+    /// Lines that were not in the cache.
+    pub shaped: u64 = 0
+    /// New glyphs for the atlas.
+    pub rasterized: u64 = 0
+    /// Frames that rasterized glyphs.
+    pub flushes: u64 = 0
+}
+
+/// No candidate of this font is on the system.
+pub struct NoFont { pub font: core.FontId }
+
+/// The text engine. It is for one thread at a time.
+pub struct Text {
+    priv faces: Vec<Face> = []
+    /// Index: font * 2 + (1 for the Display design).
+    priv styles: [Style; 6] = [Style {}; 6]
+    priv tabular: [bool; 3] = [true; 3]
+    priv cache: ShapeCache = ShapeCache {}
+    priv atlas: Atlas = Atlas {}
+    priv dpi: f32 = 1.0
+    pub counts: Counts = Counts {}
+}
+
+/// Loads the fonts of the system and makes the atlas.
+pub fn Text.new() -> Text needs { std.sys.Env, Native, mtl.Gpu } fails { NoFont, mtl.GpuError } {
+    let t = Text {}
+    init(mut t) catch { e => {
+        t.release()
+        fail e
+    } }
+    t
+}
+
+priv fn init(mut t: Text) needs { std.sys.Env, Native, mtl.Gpu } fails { NoFont, mtl.GpuError } {
+    let fallbacks: Vec<u64> = []
+    for spec in fallback_fonts() {
+        if load_face(mut t.faces, spec) is .Some(i) { fallbacks.push(i) }
+    }
+    for font in core.FontId.values() {
+        for design in 0u64..2 {
+            let style = font.index() * 2 + design
+            let primary: Option<u64> = .None
+            for spec in style_fonts(style) {
+                if primary.is_none() { primary = load_face(mut t.faces, spec) }
+            }
+            let .Some(face) = primary else {
+                if design == 0 { fail NoFont { font } }
+                continue
+            }
+            let shaper = Native.shaper_new()
+            for i in fallbacks { if i != face { Native.shaper_push(shaper, t.faces[i].handle) } }
+            Native.shaper_push(shaper, t.faces[face].handle)
+            t.styles[style] = Style { shaper, primary: face }
+        }
+    }
+
+    let lib = mtl.Gpu.new_library("text")?
+    defer lib.release()
+    t.atlas.pipeline = mtl.Gpu.new_pipeline(lib, "rasterize_glyphs")?
+    t.atlas.texture = mtl.Gpu.new_texture(mtl.TextureDesc { format: .R8Unorm, width: ATLAS_SIZE, height: ATLAS_SIZE, write: true })
+    if t.atlas.texture.is_none() { fail mtl.GpuError { what: "text atlas: ${mtl.Gpu.problem()}" } }
+}
+
+/// Frees the fonts and the atlas. The renderer must not use the atlas after this.
+pub fn Text.release(mut t: Text) needs { Native, mtl.Gpu } {
+    for r in t.atlas.retired { r.buffer.release() }
+    if !t.atlas.texture.is_none() { t.atlas.texture.release() }
+    if !t.atlas.pipeline.is_none() { t.atlas.pipeline.release() }
+    for s in t.styles { if s.shaper != 0 { Native.shaper_free(s.shaper) } }
+    for f in t.faces { Native.face_close(f.handle) }
+    t = Text {}
+}
+
+/// Rasterizes the glyphs that are new since the last flush. Call it once in a frame, after the
+/// layout and before the pass that draws.
+pub fn Text.flush(mut t: Text, cmd: mtl.CommandBuffer) needs { mtl.Gpu } {
+    if !t.atlas.jobs.is_empty() { t.counts.flushes += 1 }
+    atlas_flush(mut t.atlas, cmd)
+}
+
+/// Glyphs rasterize at size * scale. A change resets the atlas.
+pub fn Text.set_dpi_scale(mut t: Text, scale: f32) {
+    if scale <= 0.0 || scale == t.dpi { return }
+    t.dpi = scale
+    atlas_reset(mut t.atlas)
+}
+
+pub fn Text.dpi_scale(t: Text) -> f32 { t.dpi }
+
+/// The coverage of all glyphs, R8Unorm. It is the same texture until release.
+pub fn Text.atlas_texture(t: Text) -> mtl.Texture { t.atlas.texture }
+
+/// Changes when the atlas resets (new scale or full atlas): the revision of core.DrawGlyphs, so
+/// that cached pixels with old glyphs are painted again.
+pub fn Text.atlas_generation(t: Text) -> u64 { t.atlas.generation }
+
+/// Tabular (fixed-width) digits. On by default for every font.
+pub fn Text.set_tabular_numbers(mut t: Text, font: core.FontId, on: bool) {
+    if t.tabular[font.index()] == on { return }
+    t.tabular[font.index()] = on
+    clear_cache(mut t.cache)
+}
+
+/// Display faces start at DISPLAY_MIN_SIZE.
+priv fn style_index(t: Text, font: core.FontId, size: f32) -> u64 {
+    let i = font.index() * 2
+    if size >= DISPLAY_MIN_SIZE && t.styles[i + 1].shaper != 0 { i + 1 } else { i }
+}
+
+/// Index of the primary face.
+priv fn face_index(t: Text, font: core.FontId, size: f32) -> u64 { t.styles[style_index(t, font, size)].primary }
+
+priv fn snap(t: Text, v: f32) -> f32 { (v * t.dpi).round() / t.dpi }
+
+/// Distance from the top of the text box to the baseline, pixel snapped.
+pub fn Text.ascent(t: Text, font: core.FontId, size: f32) -> f32 { snap(t, t.faces[face_index(t, font, size)].ascent * size) }
+
+pub fn Text.descent(t: Text, font: core.FontId, size: f32) -> f32 { t.faces[face_index(t, font, size)].descent * size }
+
+/// Height of the text box, pixel snapped.
+pub fn Text.line_height(t: Text, font: core.FontId, size: f32) -> f32 {
+    let i = face_index(t, font, size)
+    snap(t, (t.faces[i].ascent + t.faces[i].descent + t.faces[i].line_gap) * size)
+}
+
+/// Cap height (for optical vertical centering).
+pub fn Text.cap_height(t: Text, font: core.FontId, size: f32) -> f32 { t.faces[face_index(t, font, size)].cap_height * size }
+
+priv fn tracking(t: Text, font: core.FontId, size: f32) -> f32 {
+    if t.faces[face_index(t, font, size)].sf_tracking { sf_tracking(size) } else { 0.0 }
+}
+
+/// Size of the text box: advance width and line height.
+pub fn Text.measure(mut t: Text, font: core.FontId, size: f32, text: view str) -> core.Vec2 needs { Native } {
+    let height = t.line_height(font, size)
+    if text.is_empty() { return core.v2(0.0, height) }
+    let line = shape(mut t, style_index(t, font, size), text)
+    core.v2(width(t.cache.slots[line], size, tracking(t, font, size)), height)
+}
+
+priv fn width(s: Shaped, size: f32, track: f32) -> f32 {
+    let w = s.advance * size
+    for g in s.glyphs { if g.advance > 0.0 { w += track } }
+    w
+}
+
+/// Appends the glyphs of one line with the top left corner of its text box at pos.
+pub fn Text.layout(mut t: Text, font: core.FontId, size: f32, text: view str, pos: core.Vec2, mut out: Vec<core.GlyphQuad>) needs { Native } {
+    let _ = t.layout_ellipsis(font, size, text, pos, 0.0, mut out)
+}
+
+/// Like layout, but ends with "…" when the text is wider than max_width (> 0). True when it does.
+pub fn Text.layout_ellipsis(mut t: Text, font: core.FontId, size: f32, text: view str, pos: core.Vec2, max_width: f32, mut out: Vec<core.GlyphQuad>) -> bool needs { Native } {
+    if text.is_empty() { return false }
+    let style = style_index(t, font, size)
+    let line = shape(mut t, style, text)
+    let track = tracking(t, font, size)
+    let pen = Pen {
+        size,
+        size_q: (size * t.dpi * 4.0).round().clamp(1.0, 65535.0).to_u16(),
+        dpi: t.dpi,
+        x: pos.x * t.dpi,
+        baseline: ((pos.y + t.faces[t.styles[style].primary].ascent * size) * t.dpi).round(),
+    }
+
+    // Characters at or after cut are not drawn.
+    let cut = text.len()
+    let ellipsis: Option<u64> = .None
+    if max_width > 0.0 && width(t.cache.slots[line], size, track) > max_width {
+        let e = shape(mut t, style, "…")
+        ellipsis = .Some(e)
+        let limit = max_width - t.cache.slots[e].advance * size - track
+        let x: f32 = 0.0
+        for g in t.cache.slots[line].glyphs {
+            let step = if g.advance > 0.0 { track } else { 0.0 }
+            if x + g.advance * size + step > limit + 0.01 && g.cluster < cut { cut = g.cluster }
+            x += g.advance * size + step
+        }
+        while cut > 0 && text.byte(cut - 1) == ' ' { cut -= 1 }
+    }
+
+    // Tracking so far.
+    let shift: f32 = 0.0
+    let right_edge: f32 = 0.0
+    for i in 0..t.cache.slots[line].glyphs.len() {
+        let g = t.cache.slots[line].glyphs[i]
+        if g.cluster >= cut { continue }
+        draw_glyph(mut t, pen, g, (g.x * size + shift) * pen.dpi, mut out)
+        if g.advance > 0.0 { shift += track }
+        right_edge = right_edge.max(g.x * size + shift + g.advance * size)
+    }
+    let .Some(e) = ellipsis else { return false }
+    for i in 0..t.cache.slots[e].glyphs.len() {
+        let g = t.cache.slots[e].glyphs[i]
+        draw_glyph(mut t, pen, g, (right_edge + g.x * size) * pen.dpi, mut out)
+    }
+    true
+}
+
+/// Where a line is drawn. x and baseline are in pixels.
+@derive(Copy)
+priv struct Pen { size: f32, size_q: u16, dpi: f32, x: f32, baseline: f32 }
+
+/// x: pixels from the start of the line.
+priv fn draw_glyph(mut t: Text, pen: Pen, g: ShapedGlyph, x: f32, mut out: Vec<core.GlyphQuad>) needs { Native } {
+    // .notdef: no font has the glyph (for example a color emoji).
+    if g.id == 0 { return }
+    let at = pen.x + x + g.ox * pen.size * pen.dpi
+    let px = at.floor()
+    let sub = ((at - px) * SUBPIXEL_STEPS).round()
+    if sub == SUBPIXEL_STEPS {
+        px += 1.0
+        sub = 0.0
+    }
+    let py = pen.baseline - (g.oy * pen.size * pen.dpi).round()
+    let queued = t.atlas.jobs.len()
+    let cell = atlas_glyph(mut t.atlas, t.faces[g.face.to_u64()], g.face, g.id, pen.size_q, sub.to_u8())
+    if t.atlas.jobs.len() > queued { t.counts.rasterized += 1 }
+    let .Some(c) = cell else { return }
+    let inv = 1.0 / ATLAS_SIZE.to_f32()
+    out.push(core.GlyphQuad {
+        rect: core.rect((px + c.ox.to_f32()) / pen.dpi, (py + c.oy.to_f32()) / pen.dpi, c.w.to_f32() / pen.dpi, c.h.to_f32() / pen.dpi),
+        uv: core.rect(c.x.to_f32() * inv, c.y.to_f32() * inv, c.w.to_f32() * inv, c.h.to_f32() * inv),
+    })
+}
+
+/// Next caret stop after a cluster: the next cluster that has an advance.
+priv fn next_stop(s: Shaped, cluster: u64) -> u64 {
+    let best = s.text.len()
+    for g in s.glyphs { if g.cluster > cluster && g.advance > 0.0 && g.cluster < best { best = g.cluster } }
+    best
+}
+
+/// Distance of the caret from the start of the text for a byte index (LTR text).
+pub fn Text.caret_x(mut t: Text, font: core.FontId, size: f32, text: view str, at: u64) -> f32 needs { Native } {
+    if text.is_empty() || at == 0 { return 0.0 }
+    let line = shape(mut t, style_index(t, font, size), text)
+    let track = tracking(t, font, size)
+    let s: view Shaped = t.cache.slots[line]
+    if at < text.len() {
+        let shift: f32 = 0.0
+        for g in s.glyphs {
+            if g.advance <= 0.0 { continue }
+            let end = next_stop(s, g.cluster)
+            if g.cluster <= at && at < end {
+                // Inside a ligature: split the advance by bytes.
+                let part = (at - g.cluster).to_f32() / (end - g.cluster).to_f32()
+                return (g.x + g.advance * part) * size + shift
+            }
+            shift += track
+        }
+    }
+    width(s, size, track)
+}
+
+/// Byte index of the caret stop nearest to x (from the start of the text).
+pub fn Text.hit_test(mut t: Text, font: core.FontId, size: f32, text: view str, x: f32) -> u64 needs { Native } {
+    if text.is_empty() || x <= 0.0 { return 0 }
+    let line = shape(mut t, style_index(t, font, size), text)
+    let track = tracking(t, font, size)
+    let s: view Shaped = t.cache.slots[line]
+    let shift: f32 = 0.0
+    for g in s.glyphs {
+        if g.advance <= 0.0 { continue }
+        let left = g.x * size + shift
+        let right = left + g.advance * size + track
+        if x < right { return if x < (left + right) / 2.0 { g.cluster } else { next_stop(s, g.cluster) } }
+        shift += track
+    }
+    text.len()
+}
+
+/// The grapheme boundary after a byte index, for caret movement in text fields.
+pub fn grapheme_next(text: view str, at: u64) -> u64 { if at < text.len() { std.text.next_grapheme(text, at) } else { text.len() } }
+
+/// The grapheme boundary before a byte index.
+pub fn grapheme_prev(text: view str, at: u64) -> u64 { if at > 0 { std.text.prev_grapheme(text, std.num.min(at, text.len())) } else { 0 } }

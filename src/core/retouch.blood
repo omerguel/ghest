@@ -1,0 +1,66 @@
+/// Retouch spots (heal, clone, red eye and generative remove). Spots are few, so
+/// they live in EditParams as a fixed array: history, compare and presets copy
+/// them with the rest of the edit. Coordinates are stored normalized (decoded
+/// image, as the masks), so a spot stays on its content through crop, rotation,
+/// transform, lens correction and zoom.
+namespace core
+
+pub const MAX_SPOTS: u64 = 32
+/// Points of a heal stroke path.
+pub const STROKE_POINTS: u64 = 32
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum RetouchKind {
+    Heal
+    Clone
+    RedEye
+    /// Generative remove: the inpainted patch of the stroke (develop remove).
+    Remove
+}
+
+/// A circle on the photo, or a heal stroke. The source is the destination moved by source.
+@derive(Copy, Eq, Hash)
+pub struct RetouchSpot {
+    pub kind: RetouchKind = RetouchKind.Heal
+    /// Stored normalized.
+    pub center: [f32; 2] = [0.0; 2]
+    /// Fraction of the decoded long edge.
+    pub radius: f32 = 0.0
+    /// 0..100.
+    pub feather: f32 = 0.0
+    /// 0..100.
+    pub opacity: f32 = 0.0
+    /// Offset from center to the source circle, stored normalized.
+    pub source: [f32; 2] = [0.0; 2]
+    /// Red eye: correction radius, 0..100 of the radius.
+    pub pupil: f32 = 0.0
+    /// Red eye: 0..100.
+    pub darken: f32 = 0.0
+    /// Heal stroke: the path (stored normalized, the center is its centroid).
+    /// Fewer than two points = a circle spot.
+    pub path: [[f32; 2]; 32] = [[0.0; 2]; 32]
+    pub path_n: u64 = 0
+}
+
+/// Key of the generative remove patch of a spot: its stroke geometry (center,
+/// radius and path, stored units). The patch is cached under it, so a move or a
+/// resize asks the model again; the kind, feather and opacity do not change it.
+/// FNV-1a 64 of the little-endian bytes: patch files on disk have this name.
+pub fn RetouchSpot.remove_key(s: RetouchSpot) -> u64 {
+    let k: u64 = std.hash.FNV_BASIS
+    fnv_f32(mut k, s.center[0])
+    fnv_f32(mut k, s.center[1])
+    fnv_f32(mut k, s.radius)
+    fnv_f32(mut k, s.path_n.to_f32())
+    for i in 0..s.path_n {
+        fnv_f32(mut k, s.path[i][0])
+        fnv_f32(mut k, s.path[i][1])
+    }
+    k
+}
+
+/// Folds the four little-endian bytes of v into the FNV-1a 64 hash k.
+pub fn fnv_f32(mut k: u64, v: f32) {
+    let bits = v.to_bits()
+    for i in 0..4u32 { k = (k ^ ((bits >> (i * 8)) & 0xff).to_u64()).wrapping_mul(std.hash.FNV_PRIME) }
+}

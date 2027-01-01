@@ -1,0 +1,362 @@
+/// The tree of panels of the Develop workspace, without the app. A split holds two children, a
+/// leaf holds tabs. Each panel is in at most one leaf. The photo has a leaf of its own that cannot
+/// close: every split that holds it stores the size of its other child in points, so the photo
+/// takes the room that a window change gives.
+namespace app
+
+/// Between the cards of the panels.
+const DOCK_GAP: f32 = 3.0
+priv const FILMSTRIP_H: f32 = 66.0
+/// The presets leave before the photo gets narrower than this.
+priv const DOCK_CENTER_MIN_W: f32 = 480.0
+
+/// How a split shares its room.
+@derive(Copy)
+enum DockSize {
+    /// Part of child a, 0 to 1.
+    Ratio(f32)
+    /// Points of child a.
+    A(f32)
+    /// Points of child b.
+    B(f32)
+}
+
+@derive(Copy, Eq)
+enum DockSide { Left, Right, Top, Bottom }
+
+/// A split or a leaf. Links are indexes into the nodes of the tree.
+struct DockNode {
+    parent: Option<u64> = .None
+    /// The children a and b of a split, None for a leaf.
+    kids: Option<(u64, u64)> = .None
+    /// a is above b, else left of b.
+    vertical: bool = false
+    size: DockSize = DockSize.Ratio(0.5)
+    /// The panels of a leaf. A node without children and panels is free.
+    tabs: Vec<Panel> = []
+    active: u64 = 0
+    /// Set by solve.
+    shown: bool = false
+    rect: core.Rect = core.Rect {}
+}
+
+/// No nodes: a built-in layout that nobody used yet.
+struct DockTree {
+    nodes: Vec<DockNode> = []
+    root: u64 = 0
+}
+
+/// Which parts of the workspace show.
+@derive(Copy)
+struct DockView {
+    /// Full screen, or all panels hidden.
+    photo_only: bool = false
+    /// Tab: only the photo and the filmstrip.
+    no_sides: bool = false
+    /// The leaf with only Presets and History shows.
+    left: bool = true
+}
+
+@derive(Copy, Eq, std.Enum)
+enum DockBuiltin { Grade, Nodes, Edit }
+
+/// The tree of a built-in layout. A wide window has room for the nodes beside the photo.
+fn builtin_tree(k: DockBuiltin, win: core.Vec2) -> DockTree {
+    let wide = win.x >= 1900.0
+    let tall = win.y >= 1100.0
+    let t = DockTree {}
+    let photo = t.add_leaf([.Photo])
+    let film = t.add_leaf([.Filmstrip])
+    let center = t.add_split(true, .B(FILMSTRIP_H), photo, film)
+    match k {
+        .Grade => {
+            if wide {
+                let nodes = t.add_leaf([.Nodes])
+                center = t.add_split(false, .B((win.x * 0.24).max(480.0).min(900.0)), center, nodes)
+            }
+            let left = t.add_leaf([.Presets, .History])
+            center = t.add_split(false, .A(220.0), left, center)
+            let tools = t.add_leaf([.Basic, .Film, .Lut, .Effects, .Detail, .Optics, .Geometry])
+            let scopes = t.add_leaf([.Scopes])
+            let right = t.add_split(true, .A(if tall { 230.0 } else { 150.0 }), scopes, tools)
+            let top = t.add_split(false, .B(if wide { 400.0 } else { 330.0 }), center, right)
+            let wheels = t.add_leaf([.Wheels])
+            let curve = t.add_leaf([.Curve])
+            let mixer = t.add_leaf(if wide { [.Mixer, .Points, .Calibration] } else { [.Mixer, .Nodes, .Points, .Calibration] })
+            let colors = t.add_split(false, .Ratio(if wide { 0.46 } else { 0.44 }), curve, mixer)
+            let bottom = t.add_split(false, .Ratio(if wide { 0.44 } else { 0.46 }), wheels, colors)
+            t.root = t.add_split(true, .B(if tall { 340.0 } else { 264.0 }), top, bottom)
+        }
+        .Nodes => {
+            let tools = t.add_leaf([.Basic, .Wheels, .Curve, .Mixer, .Points, .Calibration, .Film, .Lut, .Effects, .Detail])
+            let scopes = t.add_leaf([.Scopes])
+            let right = t.add_split(true, .A(if tall { 230.0 } else { 140.0 }), scopes, tools)
+            let nodes = t.add_leaf([.Nodes])
+            // The node graph gets a wide place below the photo.
+            let left = t.add_split(true, .B(if tall { 430.0 } else { 340.0 }), center, nodes)
+            t.root = t.add_split(false, .B(if wide { 340.0 } else { 300.0 }), left, right)
+        }
+        .Edit => {
+            let presets = t.add_leaf([.Presets, .History])
+            let left = t.add_split(false, .A(248.0), presets, center)
+            let inspector = t.add_leaf([.Inspector])
+            t.root = t.add_split(false, .B(develop_inspector_width(win.x)), left, inspector)
+        }
+    }
+    t
+}
+
+/// Puts a node in the first free place.
+priv fn DockTree.add(mut t: DockTree, move n: DockNode) -> u64 {
+    let i = t.nodes.find_index({ x => x.kids.is_none() && x.tabs.is_empty() }) ?? t.nodes.len()
+    if i == t.nodes.len() { t.nodes.push(move n) } else { t.nodes[i] = move n }
+    i
+}
+
+fn DockTree.add_leaf(mut t: DockTree, tabs: Vec<Panel>, active: u64 = 0) -> u64 { t.add(DockNode { tabs: tabs.clone(), active }) }
+
+fn DockTree.add_split(mut t: DockTree, vertical: bool, size: DockSize, a: u64, b: u64) -> u64 {
+    let i = t.add(DockNode { vertical, size, kids: .Some((a, b)) })
+    t.nodes[a].parent = .Some(i)
+    t.nodes[b].parent = .Some(i)
+    i
+}
+
+/// The leaf and the tab of a panel.
+fn DockTree.find(t: DockTree, p: Panel) -> Option<(u64, u64)> {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].tabs.find_index({ x => x == p }) is .Some(k) { return .Some((i, k)) }
+    }
+    .None
+}
+
+fn DockTree.photo_leaf(t: DockTree) -> u64 {
+    match t.find(.Photo) {
+        .Some((i, _)) => i
+        .None => t.root
+    }
+}
+
+priv fn DockTree.holds_photo(t: DockTree, i: u64) -> bool {
+    match t.nodes[i].kids {
+        .Some((a, b)) => t.holds_photo(a) || t.holds_photo(b)
+        .None => t.nodes[i].tabs.contains(.Photo)
+    }
+}
+
+/// Node new takes the place of node old below parent.
+priv fn DockTree.replace(mut t: DockTree, parent: Option<u64>, old: u64, new: u64) {
+    t.nodes[new].parent = parent
+    let .Some(p) = parent else {
+        t.root = new
+        return
+    }
+    if t.nodes[p].kids is .Some((a, b)) { t.nodes[p].kids = .Some(if a == old { (new, b) } else { (a, new) }) }
+}
+
+/// Takes the panel out. An empty leaf goes, and its sibling takes the place of the split.
+fn DockTree.remove(mut t: DockTree, p: Panel) {
+    if p == .Photo { return }
+    let .Some((i, k)) = t.find(p) else { return }
+    t.nodes[i].tabs.retain({ x => x != p })
+    let left = t.nodes[i].tabs.len()
+    let active = t.nodes[i].active
+    if active > 0 && (active > k || active >= left) { t.nodes[i].active = active - 1 }
+    if left > 0 { return }
+    let .Some(parent) = t.nodes[i].parent else { return }
+    let .Some((a, b)) = t.nodes[parent].kids else { return }
+    let above = t.nodes[parent].parent
+    t.replace(above, parent, if a == i { b } else { a })
+    t.nodes[i] = DockNode {}
+    t.nodes[parent] = DockNode {}
+}
+
+/// Size a panel takes at a side of the photo.
+priv fn panel_wanted(p: Panel, vertical: bool) -> f32 {
+    if vertical { return match p { .Filmstrip => FILMSTRIP_H, .Scopes => 180.0, _ => 280.0 } }
+    match p {
+        .Presets | .History => 248.0
+        .Nodes | .Wheels => 480.0
+        _ => 340.0
+    }
+}
+
+priv fn extent(r: core.Rect, vertical: bool) -> f32 { if vertical { r.h } else { r.w } }
+
+/// Puts a new leaf with the panel at a side of node `at`.
+fn DockTree.insert_side(mut t: DockTree, at: u64, side: DockSide, p: Panel) {
+    let vertical = side == .Top || side == .Bottom
+    let first = side == .Left || side == .Top
+    let size = DockSize.Ratio(0.5)
+    if t.holds_photo(at) {
+        let v = panel_wanted(p, vertical).min(extent(t.nodes[at].rect, vertical) * 0.5)
+        size = if first { .A(v) } else { .B(v) }
+    }
+    let parent = t.nodes[at].parent
+    let leaf = t.add_leaf([p])
+    let split = if first { t.add_split(vertical, size, leaf, at) } else { t.add_split(vertical, size, at, leaf) }
+    t.replace(parent, at, split)
+}
+
+fn DockTree.insert_tab(mut t: DockTree, at: u64, p: Panel, index: u64) {
+    let k = std.num.min(index, t.nodes[at].tabs.len())
+    let _ = try t.nodes[at].tabs.insert(k, p)
+    t.nodes[at].active = k
+}
+
+/// Puts the panel behind the tabs of a leaf.
+fn DockTree.append_tab(mut t: DockTree, at: u64, p: Panel) {
+    let n = t.nodes[at].tabs.len()
+    t.insert_tab(at, p, n)
+}
+
+/// Adds a closed panel beside its kind.
+fn DockTree.open(mut t: DockTree, p: Panel) {
+    let root = t.root
+    match p {
+        .Filmstrip => {
+            let photo = t.photo_leaf()
+            t.insert_side(photo, .Bottom, p)
+        }
+        .Presets | .History => match t.find(if p == .Presets { .History } else { .Presets }) {
+            .Some((i, _)) => t.append_tab(i, p)
+            .None => t.insert_side(root, .Left, p)
+        }
+        _ => match t.host() {
+            .Some(i) => t.append_tab(i, p)
+            .None => t.insert_side(root, .Right, p)
+        }
+    }
+}
+
+/// After a change of the structure: a split with the photo in it keeps its other child in points,
+/// the others keep what they have.
+fn DockTree.normalize(mut t: DockTree, i: u64) {
+    let .Some((a, b)) = t.nodes[i].kids else { return }
+    let vertical = t.nodes[i].vertical
+    if t.holds_photo(a) {
+        if !(t.nodes[i].size is .B(_)) { t.nodes[i].size = .B(size_or_300(t.nodes[b].rect, vertical)) }
+    } else if t.holds_photo(b) {
+        if !(t.nodes[i].size is .A(_)) { t.nodes[i].size = .A(size_or_300(t.nodes[a].rect, vertical)) }
+    }
+    t.normalize(a)
+    t.normalize(b)
+}
+
+/// The rect is empty before the first solve.
+priv fn size_or_300(r: core.Rect, vertical: bool) -> f32 {
+    let v = extent(r, vertical)
+    if v > 0.0 { v } else { 300.0 }
+}
+
+/// The leaf for the tools and for a panel that opens: the inspector, else Basic, else the tallest
+/// one beside the photo.
+fn DockTree.host(t: DockTree) -> Option<u64> {
+    for p in [Panel.Inspector, Panel.Basic] { if t.find(p) is .Some((i, _)) { return .Some(i) } }
+    let best: Option<u64> = .None
+    let best_h: f32 = 200.0
+    for i in 0..t.nodes.len() {
+        let r = t.nodes[i].rect
+        if t.nodes[i].tabs.is_empty() || r.h <= best_h || r.w < 240.0 { continue }
+        if t.nodes[i].tabs[0] is .Photo | .Filmstrip | .Nodes { continue }
+        best = .Some(i)
+        best_h = r.h
+    }
+    best
+}
+
+/// The leaf has only Presets and History.
+fn DockNode.is_left(n: DockNode) -> bool { !n.tabs.is_empty() && n.tabs.all({ p => p is .Presets | .History }) }
+
+/// A leaf with only the filmstrip has no tab row.
+fn DockNode.is_film(n: DockNode) -> bool { n.tabs.len() == 1 && n.tabs[0] == .Filmstrip }
+
+priv fn DockTree.mark_shown(mut t: DockTree, i: u64, v: DockView) -> bool {
+    let shown = match t.nodes[i].kids {
+        .Some((a, b)) => {
+            let first = t.mark_shown(a, v)
+            t.mark_shown(b, v) || first
+        }
+        .None => {
+            let first = t.nodes[i].tabs[0]
+            first == .Photo || (!v.photo_only && (!v.no_sides || first == .Filmstrip) && (v.left || !t.nodes[i].is_left()))
+        }
+    }
+    t.nodes[i].shown = shown
+    shown
+}
+
+priv fn DockTree.min_size(t: DockTree, i: u64) -> core.Vec2 {
+    if !t.nodes[i].shown { return core.Vec2 {} }
+    let .Some((a, b)) = t.nodes[i].kids else {
+        if t.nodes[i].tabs[0] == .Photo { return core.v2(300.0, 220.0) }
+        return if t.nodes[i].is_film() { core.v2(120.0, 48.0) } else { core.v2(180.0, 90.0) }
+    }
+    let ma = t.min_size(a)
+    let mb = t.min_size(b)
+    if !t.nodes[a].shown { return mb }
+    if !t.nodes[b].shown { return ma }
+    if t.nodes[i].vertical { core.v2(ma.x.max(mb.x), ma.y + mb.y + DOCK_GAP) } else { core.v2(ma.x + mb.x + DOCK_GAP, ma.y.max(mb.y)) }
+}
+
+/// The room of a split without its gap, and the smallest and largest size of its child a.
+priv fn DockTree.limits(t: DockTree, i: u64, a: u64, b: u64) -> (f32, f32, f32) {
+    let vertical = t.nodes[i].vertical
+    let total = (extent(t.nodes[i].rect, vertical) - DOCK_GAP).max(0.0)
+    let ma = t.min_size(a)
+    let mb = t.min_size(b)
+    if vertical { (total, ma.y, total - mb.y) } else { (total, ma.x, total - mb.x) }
+}
+
+/// Child a of split i gets this size, as far as the panels allow it.
+fn DockTree.resize(mut t: DockTree, i: u64, a: u64, b: u64, size: f32) {
+    let (total, lo, hi) = t.limits(i, a, b)
+    let v = size.round().max(lo).min(hi.max(lo))
+    t.nodes[i].size = match t.nodes[i].size {
+        .Ratio(_) => .Ratio((v / total.max(1.0)).max(0.02).min(0.98))
+        .A(_) => .A(v)
+        .B(_) => .B(total - v)
+    }
+}
+
+priv fn DockTree.place(mut t: DockTree, i: u64, r: core.Rect) {
+    t.nodes[i].rect = r
+    let .Some((a, b)) = t.nodes[i].kids else { return }
+    if !t.nodes[a].shown { return t.place(b, r) }
+    if !t.nodes[b].shown { return t.place(a, r) }
+    let (total, lo, hi) = t.limits(i, a, b)
+    let size = match t.nodes[i].size {
+        .Ratio(v) => v * total
+        .A(v) => v
+        .B(v) => total - v
+    }
+    // Both do not fit: they share the room by their minimum sizes.
+    size = if lo > hi { total * lo / (lo + total - hi).max(1.0) } else { size.max(lo).min(hi) }
+    size = size.round()
+    let ra = r
+    let rb = r
+    if t.nodes[i].vertical {
+        ra.h = size
+        rb.y = r.y + size + DOCK_GAP
+        rb.h = (r.h - size - DOCK_GAP).max(0.0)
+    } else {
+        ra.w = size
+        rb.x = r.x + size + DOCK_GAP
+        rb.w = (r.w - size - DOCK_GAP).max(0.0)
+    }
+    t.place(a, ra)
+    t.place(b, rb)
+}
+
+/// Places all leaves in r. The presets leave when the photo gets too narrow.
+fn DockTree.solve(mut t: DockTree, r: core.Rect, view: DockView) {
+    let v = view
+    let area = if v.photo_only { r } else { ui.inset(r, DOCK_GAP, DOCK_GAP) }
+    let root = t.root
+    loop {
+        let _ = t.mark_shown(root, v)
+        t.place(root, area)
+        if !v.left || t.nodes[t.photo_leaf()].rect.w >= DOCK_CENTER_MIN_W { return }
+        v.left = false
+    }
+}

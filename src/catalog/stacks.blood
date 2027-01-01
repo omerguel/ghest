@@ -1,0 +1,113 @@
+/// Stacks group photos under one top photo. The top photo has its own id as stack, the others
+/// have the id of the top. A collapsed stack hides the photos below its top.
+namespace catalog
+
+/// Top photo of the stack of id, NO_PHOTO when it is not stacked.
+pub fn Catalog.stack_top(c: Catalog, id: PhotoId) -> PhotoId { if c.photo(id) is .Some(p) { p.stack } else { NO_PHOTO } }
+
+/// Photos of the stack with this top: the top first, then in catalog order.
+pub fn Catalog.stack_members(c: Catalog, top: PhotoId) -> Vec<PhotoId> {
+    if top.is_none() { return [] }
+    let out: Vec<PhotoId> = [top]
+    for p in c.photos { if p.stack == top && p.id != top { out.push(p.id) } }
+    out
+}
+
+/// Breaks up every stack that one of ids belongs to.
+priv fn dissolve_stacks(mut c: Catalog, ids: [PhotoId]) {
+    let tops: Set<PhotoId> = Set.new()
+    for id in ids {
+        let top = c.stack_top(id)
+        if !top.is_none() { tops.insert(top) }
+    }
+    if tops.is_empty() { return }
+    for p in mut c.photos {
+        if !p.stack.is_none() && tops.contains(p.stack) {
+            p.stack = NO_PHOTO
+            p.stack_collapsed = false
+        }
+    }
+}
+
+/// Groups ids into one stack with top on top. Stacks that the ids belong to are broken up
+/// first. Needs two or more photos.
+pub fn Catalog.stack_photos(mut c: Catalog, ids: [PhotoId], top: PhotoId) {
+    if ids.len() < 2 { return }
+    let first = if ids.any({ id => id == top }) { top } else { ids[0] }
+    dissolve_stacks(mut c, ids)
+    for id in ids {
+        let i = c.at(id) ?? continue
+        c.photos[i].stack = first
+        c.photos[i].stack_collapsed = false
+    }
+    c.mark_user()
+}
+
+/// Breaks up the stacks of ids.
+pub fn Catalog.unstack_photos(mut c: Catalog, ids: [PhotoId]) {
+    dissolve_stacks(mut c, ids)
+    c.mark_user()
+}
+
+/// Makes id the top of its stack. The collapse state stays with the stack.
+pub fn Catalog.stack_set_top(mut c: Catalog, id: PhotoId) {
+    let i = c.at(id) ?? return
+    let old = c.photos[i].stack
+    if old.is_none() || old == id { return }
+    let collapsed = false
+    if c.at(old) is .Some(o) { collapsed = std.mem.replace(mut c.photos[o].stack_collapsed, false) }
+    for p in mut c.photos { if p.stack == old { p.stack = id } }
+    c.photos[i].stack_collapsed = collapsed
+    c.mark_user()
+}
+
+/// Shows or hides the other photos of the stack of id.
+pub fn Catalog.stack_toggle_collapsed(mut c: Catalog, id: PhotoId) {
+    let i = c.at(c.stack_top(id)) ?? return
+    c.photos[i].stack_collapsed = !c.photos[i].stack_collapsed
+    c.mark_user()
+}
+
+/// Stacks ids by capture time: a new stack starts where the gap to the previous photo is more
+/// than gap_seconds. Returns the number of stacks made.
+pub fn Catalog.stack_by_time(mut c: Catalog, ids: [PhotoId], gap_seconds: i64) -> u64 {
+    let items: Vec<(i64, PhotoId)> = Vec.with_capacity(ids.len())
+    for id in ids { if c.photo(id) is .Some(p) && p.master.is_none() { items.push((p.capture_seconds(), id)) } }
+    items.sort_by { a, b => a.0.cmp(b.0) }
+    let made: u64 = 0
+    let start: u64 = 0
+    for i in 1..=items.len() {
+        if i < items.len() && items[i].0 - items[i - 1].0 <= gap_seconds { continue }
+        if i - start >= 2 {
+            let group: Vec<PhotoId> = [items[k].1 for k in start..i]
+            c.stack_photos(group, group[0])
+            made += 1
+        }
+        start = i
+    }
+    made
+}
+
+/// Drops stack links to photos that are gone, and stacks of one photo.
+priv fn stack_repair(mut c: Catalog) {
+    let sizes = c.stack_sizes()
+    for i in 0..c.photos.len() {
+        let top = c.photos[i].stack
+        if top.is_none() || (c.at(top).is_some() && (sizes.lookup(top) ?? 0) >= 2) { continue }
+        c.photos[i].stack = NO_PHOTO
+        c.photos[i].stack_collapsed = false
+    }
+}
+
+/// True when the photo is hidden by a collapsed stack.
+priv fn hidden_by_stack(c: Catalog, p: Photo) -> bool {
+    if p.stack.is_none() || p.stack == p.id { return false }
+    c.photo(p.stack) is .Some(top) && top.stack_collapsed
+}
+
+/// Photos in each stack, by top photo (the top counts too).
+pub fn Catalog.stack_sizes(c: Catalog) -> Map<PhotoId, u64> {
+    let out: Map<PhotoId, u64> = Map.new()
+    for p in c.photos { if !p.stack.is_none() { out.update_or_insert(p.stack, { => 1 }, { mut n => n += 1 }) } }
+    out
+}

@@ -1,0 +1,184 @@
+/// Files of the Odin app. The two apps can use the same library, so the formats must not change.
+namespace catalog
+
+/// catalog.bin with one of each record.
+priv const ODIN_CATALOG: str = """
+    R0hFU1RDQVQBAAAASU5GTwQAAAADAAAAU0NSU1AAAAACAAAABAAAAC9saWIBAQAqNv6clxcBAAAACQAAAC9saWIvMjAyNAIAKjb+nJcXEQAAAC9Wb2x1bWVzL0thcnRlIMOcAPv/////
+    ////AAAAAFBIT1TrAQAAAwAAADgBEgAAAC9saWIvMjAyNC9EU0MxLkFSV0CccQIAAAAAFc3ADkL65RYGAAAAAAIAAAAFAQFzEDJUdpi63P4cMcZXOkQEZ2AbAABAEgAABQQAAABTT05Z
+    CAAAAElMQ0UtN000FQAAAEZFIDI0LTcwbW0gRjIuOCBHTSBJSQAASERvEoM7MzMzQAAADEJw2VhiAAAAAACAokUAAJDAMzOzPs3MzD3NzEw+mpmZPgcAAABCcsO8Y2tlCwAAAEFtICJB
+    YmVuZCIKBQAAAMKpIE1lAwAAAEFkYQIAAAAMAAAAUGxhY2VzfEvDtmxuBAAAAHRyaXBcxty1hHx4SUD3Bl+YTNUbwEC81fSbcTS0ZmYGQAAAgD/NzMw/AADAPwAAgL4AAAA+AAAAvwAA
+    oD8AAMA+AACAPQAAQL8AAABAUQAPAAAAL2xpYi8yMDI0L2IuanBnAAAAAAAAAAD//////////wAAAAAAAwAAAAECBQQAAAAAAAAAAAAAAAAAAAAACugDAAAAAAAAQLzV9JtxNLRYABIA
+    AAAvbGliLzIwMjQvRFNDMS5BUldAnHECAAAAABXNwA5C+uUWBv////8DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAByvohyiycgMJAvNX0m3E0tAIAAABDT0xMLQAAAAIAAAAEAAAAQmVz
+    dAIAAACy/F7IZubjjUC81fSbcTS0BQAAAEVtcHR5AAAAAEVYQ0waAAAAAQAAABIAAAAvbGliLzIwMjQvZ29uZS5wbmdUQUdTIwAAAAEAAABAvNX0m3E0tAIAAAAGAAAAU3RyZWV0BQAA
+    AE5pZ2h0U01SVJ0AAAABAAAABAAAAEdvb2QBBQAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAAAAAFAAAAa8O2bG4AAAAAAAAAAAAAAAAAAAAABAAAAABCAAAAAAAAAAAA
+    AAAAAAAAAAAAAAAABwAAAAAAAAAAAAAAAAAAAABZQAAAAAAAAplACQEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS1dSRBwAAAACAAAABAAAAHRyaXAMAAAAUGxhY2VzfEvDtmxu
+    """
+
+/// faces.json, one face.
+priv const ODIN_FACES: str = r#"{"photos":{"/lib/ü \"q\".jpg":{"size":12,"mtime":1650000000123456789,"faces":[{"box":[0.10000000,0.25000000,0.33333334,0.50000000],"emb":[-0.12500000,-0.12304688,-0.12109375,-0.11914062,-0.11718750,-0.11523438,-0.11328125,-0.11132812,-0.10937500,-0.10742188,-0.10546875,-0.10351562,-0.10156250,-0.09960938,-0.09765625,-0.09570312,-0.09375000,-0.09179688,-0.08984375,-0.08789062,-0.08593750,-0.08398438,-0.08203125,-0.08007812,-0.07812500,-0.07617188,-0.07421875,-0.07226562,-0.07031250,-0.06835938,-0.06640625,-0.06445312,-0.06250000,-0.06054688,-0.05859375,-0.05664062,-0.05468750,-0.05273438,-0.05078125,-0.04882812,-0.04687500,-0.04492188,-0.04296875,-0.04101562,-0.03906250,-0.03710938,-0.03515625,-0.03320312,-0.03125000,-0.02929688,-0.02734375,-0.02539062,-0.02343750,-0.02148438,-0.01953125,-0.01757812,-0.01562500,-0.01367188,-0.01171875,-0.00976562,-0.00781250,-0.00585938,-0.00390625,-0.00195312,0.00000000,0.00195312,0.00390625,0.00585938,0.00781250,0.00976562,0.01171875,0.01367188,0.01562500,0.01757812,0.01953125,0.02148438,0.02343750,0.02539062,0.02734375,0.02929688,0.03125000,0.03320312,0.03515625,0.03710938,0.03906250,0.04101562,0.04296875,0.04492188,0.04687500,0.04882812,0.05078125,0.05273438,0.05468750,0.05664062,0.05859375,0.06054688,0.06250000,0.06445312,0.06640625,0.06835938,0.07031250,0.07226562,0.07421875,0.07617188,0.07812500,0.08007812,0.08203125,0.08398438,0.08593750,0.08789062,0.08984375,0.09179688,0.09375000,0.09570312,0.09765625,0.09960938,0.10156250,0.10351562,0.10546875,0.10742188,0.10937500,0.11132812,0.11328125,0.11523438,0.11718750,0.11914062,0.12109375,0.12304688],"person":1,"removed":false}]}},"persons":[{"id":1,"name":"Ünal \"Q\""}],"next_person":1}"#
+
+/// The brush data of an edit sidecar: three strokes and one tile.
+priv const ODIN_BRUSH: str = r#"{"next": 7, "strokes": [[1, 5, 0.1, 0.5, 1, 0.8, 0, 0, 3, 0, 0, 0, 0], [2, 5, 0.05, 0, 0.4, 1, 1, 3, 1, 1, 0.5, -0.1, 0.02], [3, 6, 0.2, 1, 1, 1, 0, 4, 1, 0, 0, 0, 0]], "points": [0.25, 0.5, 0.3, 0.55, 0.33333334, 0.6, 0.75, 0.125, 0.1, 0.1], "tiles": [[7, 32, 24, "eJxjYBgiQNfI3MbRzTsgNCo+JTOvuKK2qb1n4rTZcHkzGycPv5CohLScooq6lq4J0+YsWrFuyy64vL2bb0h0UmZBeV1rz+RZC1es37b3yOlLN+HyHgERCRkFFQ0dE2YsWLFhx4ETF248ePHhB1w+MCo5p7SufcLMRau37D12/sbDV5///P//Hy4flZJX0dQzbcGqLftOXLrz7MOv/2AAl0/Oq2zpn7V0w+5jF+88//T3/380+ZyKlglzVmw5cObGkw9//v/HkC9t6p+zctvhC3dfff//H4t8Xc+sFduOXHrw7s9/rPLt05ZuOXzp4Yf//7HLT1iw4cCFB+jSCPmZq3afufsOXRohv2jLsRuv/uCWX73v4pPvGNII+S0n7mBYjiy/99JzTNOR5I/d+YRFGiF//tlfbPIAsqZihw=="]]}"#
+
+/// The XMP sidecar of the first photo of ODIN_CATALOG.
+priv const ODIN_XMP: str = """
+<?xpacket begin="\u{feff}" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Ghest">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:dc="http://purl.org/dc/elements/1.1/"
+    xmlns:lr="http://ns.adobe.com/lightroom/1.0/"
+    xmp:Rating="5"
+    xmp:Label="Red">
+   <dc:title>
+    <rdf:Alt>
+     <rdf:li xml:lang="x-default">Brücke</rdf:li>
+    </rdf:Alt>
+   </dc:title>
+   <dc:description>
+    <rdf:Alt>
+     <rdf:li xml:lang="x-default">Am &quot;Abend&quot;
+</rdf:li>
+    </rdf:Alt>
+   </dc:description>
+   <dc:rights>
+    <rdf:Alt>
+     <rdf:li xml:lang="x-default">© Me</rdf:li>
+    </rdf:Alt>
+   </dc:rights>
+   <dc:creator>
+    <rdf:Seq>
+     <rdf:li>Ada</rdf:li>
+    </rdf:Seq>
+   </dc:creator>
+   <dc:subject>
+    <rdf:Bag>
+     <rdf:li>Köln</rdf:li>
+     <rdf:li>trip</rdf:li>
+    </rdf:Bag>
+   </dc:subject>
+   <lr:hierarchicalSubject>
+    <rdf:Bag>
+     <rdf:li>Places|Köln</rdf:li>
+     <rdf:li>trip</rdf:li>
+    </rdf:Bag>
+   </lr:hierarchicalSubject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>
+
+"""
+
+priv fn odin_catalog() -> Vec<u8> fails { std.Malformed } {
+    std.enc.base64_decode_vec(std.bytes.of_str(ODIN_CATALOG.replace("\n", "")), .Standard)?
+}
+
+priv fn cache_names(c: Catalog, p: Photo) -> str {
+    "${thumb_key(p)} ${c.preview_path(p)} ${c.thumb_cache_path(p.id)} ${c.ai_mask_path(p, "subject")} ${c.ai_remove_path(p, 77)}"
+}
+
+test "odin files: catalog.bin" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = Catalog { dirs: Dirs { support: dir.path(), thumbs: "/t", previews: "/p", ai: "/ai" } }
+        let data = odin_catalog()?
+        assert write_file(c.catalog_path(), data) && load_catalog(mut c)
+        assert encode_catalog(c) == data
+
+        assert c.import_seq == 3 && c.photos.len() == 3 && c.sources.len() == 2
+        assert c.sources[0].path == "/lib" && c.sources[0].recursive && c.sources[0].last_scan == 1700000000000000001
+        assert c.sources[0].folders.get_view("/lib/2024") is .Some(t) && t == 1700000000000000002
+        assert c.sources[1].path == "/Volumes/Karte Ü" && !c.sources[1].recursive && c.sources[1].last_scan == -5
+
+        let p = photo_of(c, photo_id_from_path("/lib/2024/DSC1.ARW"))
+        assert p.name() == "DSC1.ARW" && p.folder() == "/lib/2024" && p.size == 41000000 && p.mtime == 1650000000123456789 && p.kind == .ARW
+        assert p.source == 0 && p.import_seq == 2 && p.rating == 5 && p.flag == .Pick && p.label == .Red && p.has_edits && !p.missing
+        assert p.edit_hash == 0xfedcba9876543210 && p.thumb_key == thumb_key(p) && p.has_look && p.look_ev == 0.35 && p.has_scene && p.scene_pts == [0.1, 0.2, 0.3]
+        assert p.has_gps && p.gps == [50.9413, -6.9583] && p.stack == p.id && p.stack_collapsed
+        assert p.info.title == "Brücke" && p.info.caption == "Am \"Abend\"\n" && p.info.copyright == "© Me" && p.info.creator == "Ada"
+        assert p.info.keywords == ["Places|Köln", "trip"]
+        let m: view core.PhotoMetadata = p.meta
+        assert p.has_meta && m.full_width == 7008 && m.full_height == 4672 && m.orientation == .Rotate90CW
+        assert m.camera_make == "SONY" && m.camera_model == "ILCE-7M4" && m.lens == "FE 24-70mm F2.8 GM II"
+        assert m.iso == 800.0 && m.shutter_s == 0.004 && m.aperture == 2.8 && m.focal_mm == 35.0 && m.capture_time == 1649990000
+        assert m.as_shot_temp == 5200.0 && m.as_shot_tint == -4.5 && m.cam_mul == [2.1, 1.0, 1.6]
+        assert m.cam_rgb == [[1.5, -0.25, 0.125], [-0.5, 1.25, 0.375], [0.0625, -0.75, 2.0]]
+
+        let q = photo_of(c, photo_id_from_path("/lib/2024/b.jpg"))
+        assert q.missing && !q.has_meta && q.flag == .Reject && q.label == .Purple && q.stack == p.id && q.capture_set == 1000 && q.mtime == -1
+        let v = photo_of(c, copy_id(p.id, 2))
+        assert v.master == p.id && v.copy_no == 2 && v.path == p.path && v.source == -1
+
+        assert c.collections.len() == 2 && c.collections[0].name == "Best" && c.collections[0].ids == [q.id, p.id] && c.collections[1].ids.is_empty()
+        assert c.photo_tags(p.id) is .Some(t) && t == ["Street", "Night"]
+        assert c.is_excluded(photo_id_from_path("/lib/2024/gone.png")) && c.recent_keywords == ["trip", "Places|Köln"]
+        let d: view SmartDef = c.smart[0]
+        assert d.name == "Good" && d.any && d.rules.len() == 5 && d.rules[0].field == .Rating && d.rules[0].value == 4
+        assert d.rules[1].field == .Keyword && d.rules[1].text == "köln" && d.rules[2].types == std.Flags.of(FileType.ARW).with(.PNG)
+        assert d.rules[3].field == .ISO && d.rules[3].lo == 100.0 && d.rules[3].hi == 1600.5 && d.rules[4].field == .Edited && d.rules[4].value == 1
+
+        // The names of the cache files, also for an mtime before 1970.
+        assert cache_names(c, p) == "7423133103184818460 /p/5d9efee94cc384d3.gpv /t/b434719bf4d5bc40.jpg /ai/e20a552fee166894-subject-up.r8 /ai/e20a552fee166894-remove-000000000000004d.patch"
+        assert cache_names(c, q) == "15702852613291045752 /p/1ab98e3dbd4582fe.gpv /t/8de3e666c85efcb2.jpg /ai/ef7e04829d91f8aa-subject.r8 /ai/ef7e04829d91f8aa-remove-000000000000004d.patch"
+        assert cache_names(c, v) == "13673375075410769260 /p/edba98a1c1db6ff7.gpv /t/c2809c2cca21faca.jpg /ai/e20a552fee166894-subject.r8 /ai/e20a552fee166894-remove-000000000000004d.patch"
+    }
+}
+
+test "odin files: faces.json" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = Catalog { dirs: Dirs { support: dir.path() } }
+        assert write_file(c.faces_file_path(), std.bytes.of_str(ODIN_FACES))
+        c.faces_load()
+        let path = "/lib/ü \"q\".jpg"
+        assert c.faces.photo(path, 12, 1650000000123456789) is .Some(p) && p.faces.len() == 1 && p.faces[0].person == 1 && !p.faces[0].removed
+        assert c.faces.photo(path, 13, 1650000000123456789).is_none()
+        assert c.faces.photo(path, 12, 1650000000123456789) is .Some(p) && p.faces[0].box == [0.1, 0.25, 0.33333334, 0.5] && p.faces[0].emb[0] == -0.125
+        assert c.faces.persons.len() == 1 && c.faces.persons[0].name == "Ünal \"Q\"" && c.faces.next_person == 1
+        assert c.faces_save() && text_file(c.faces_file_path())? == ODIN_FACES
+    }
+}
+
+test "odin files: brush strokes" {
+    let root = parse_json5(std.bytes.of_str(ODIN_BRUSH)) ?? .Null
+    let s = core.BrushStore {}
+    brush_read(root, mut s)
+    assert s.next == 7 && s.strokes.len() == 3 && s.points.len() == 5 && s.points[2] == [0.33333334, 0.6]
+    assert s.strokes[0].comp == 5 && s.strokes[0].size == 0.1 && s.strokes[0].count == 3 && !s.strokes[0].erase
+    assert s.strokes[1].erase && s.strokes[1].auto && s.strokes[1].first == 3 && s.strokes[1].reference == [0.5, -0.1, 0.02]
+    let want: Vec<u8> = []
+    for y in 0..24u64 { for x in 0..32u64 { want.push(if x > 8 && y > 4 { std.num.min(255, x * y).to_u8() } else { 0 }) } }
+    assert s.tiles.len() == 1 && s.tiles[0].uid == 7 && s.tiles[0].w == 32 && s.tiles[0].h == 24 && s.tiles[0].data == want
+
+    let p = core.EditParams {}
+    p.mask_count = 1
+    p.mask_groups[0].count = 1
+    p.mask_groups[0].masks[0].kind = .Brush
+    p.mask_groups[0].masks[0].uid = 7
+    let text = ""
+    brush_write(mut text, s, .Some(p))
+    assert text == ODIN_BRUSH
+
+    // A tile that no brush mask uses stays in memory for undo, but not in the file.
+    p.mask_groups[0].masks[0].kind = .Subject
+    let less = ""
+    brush_write(mut less, s, .Some(p))
+    assert less.ends_with("\"tiles\": []}")
+}
+
+test "odin files: XMP sidecar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = Catalog { dirs: Dirs { support: dir.path() } }
+        assert write_file(c.catalog_path(), odin_catalog()?) && load_catalog(mut c)
+        let path = core.join_path(dir.path(), "a.arw")
+        c.photos[0].path = path.clone()
+        assert write_file(path, std.bytes.of_str("raw")) && c.xmp_write_sidecars([c.photos[0].id]) == 1
+        assert text_file(xmp_sidecar_path(path))? == ODIN_XMP
+    }
+}

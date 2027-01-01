@@ -1,0 +1,262 @@
+namespace core
+
+test "stock refs are fnv1a 32 of the id" {
+    assert stock_ref("") == StockRef { id: 0x811c9dc5 }
+    assert stock_ref("a") == StockRef { id: 0xe40c292c }
+}
+
+test "a remove key is fnv1a 64 of the geometry bytes" {
+    let s = RetouchSpot { center: [0.25, 0.5], radius: 0.125, path_n: 1 }
+    s.path[0] = [1.0, 2.0]
+    let b: Vec<u8> = []
+    for v in [0.25f32, 0.5, 0.125, 1.0, 1.0, 2.0] { b.push_u32_le(v.to_bits()) }
+    assert s.remove_key() == std.hash.fnv1a(b)
+}
+
+test "brush strokes above the revision go away" {
+    let s = BrushStore {}
+    let a = s.add(BrushStroke { size: 0.1 }, [[0.0, 0.0], [1.0, 1.0]])
+    let b = s.add(BrushStroke { size: 0.2 }, [[0.5, 0.5]])
+    assert a == 1 && b == 2 && s.points.len() == 3
+    s.truncate(a)
+    assert s.strokes.len() == 1 && s.points.len() == 2
+    assert s.add(BrushStroke {}, [[0.1, 0.2]]) == 3
+}
+
+test "a base tile resamples to another size" {
+    let s = BrushStore {}
+    assert s.set_tile(4, 2, 1, [10, 20])
+    assert !s.set_tile(4, 2, 1, [10, 20])
+    assert s.next == 4
+    assert s.tile(4, 4, 1) == .Some([10, 10, 20, 20])
+    assert s.tile(5, 4, 1) is .None
+}
+
+test "mask group titles are cut" {
+    let g = MaskGroup {}
+    g.set_title("Mask 1")
+    assert g.title() == "Mask 1"
+    g.set_title("a name that is too long for the field")
+    assert g.title() == "a name that is too long"
+}
+
+test "bypass makes a stage neutral" {
+    let p = EditParams.defaults(true)
+    assert p.sharpen_amount == 40.0
+    p.exposure = 2.0
+    p.bypass.insert(.Basic)
+    p.resolve_bypass()
+    assert p.exposure == 0.0 && p.sharpen_amount == 40.0 && p.bypass.is_empty()
+}
+
+test "equal edits have equal hashes" {
+    let a = EditParams {}
+    let b = EditParams {}
+    assert a == b && a.hash() == b.hash()
+    b.spots[31].path[31] = [0.0, 1.0]
+    assert a != b && a.hash() != b.hash()
+}
+
+test "keys above 64 fit in a key set" {
+    let s = KeySet {}
+    s.insert(.Apostrophe)
+    s.insert(.A)
+    assert s.contains(.Apostrophe) && s.contains(.A) && !s.contains(.B)
+    s.remove(.Apostrophe)
+    assert !s.contains(.Apostrophe)
+}
+
+test "nested scopes share a lane and end in order" {
+    provide { Trace.Live } {
+        assert Trace.begin(.Decode, .Decode, "off", "", 0) == Scope {}
+        Trace.set_active(true)
+        Trace.set_frame(7)
+        let a = Trace.begin(.Decode, .Decode, "Raw", "/photos/a.arw", 5)
+        let b = Trace.part("Unpack")
+        Trace.bytes(12)
+        Trace.record(.Files, "Read", 0)
+        Trace.end(b)
+        Trace.end_as(a, .Photo, "Done")
+        Trace.mark("Open", "b.jpg")
+        let s = Trace.take()
+        assert s.len() == 4
+        assert s[0].name == "Read" && s[0].depth == 2 && s[0].kind == .Files && s[0].start >= s[1].start
+        assert s[1].name == "Unpack" && s[1].kind == .Decode && s[1].depth == 1
+        assert s[0].bytes == 0 && s[1].bytes == 12 && s[2].bytes == 0
+        assert s[2].name == "Done" && s[2].detail == "a.arw" && s[2].queued == 5 && s[2].frame == 7
+        assert s[2].kind == .Photo && s[2].group == .Decode && s[2].end >= s[1].end
+        assert s[3].group == .Mark && s[3].detail == "b.jpg"
+        assert Trace.take().is_empty()
+    }
+}
+
+test "overlapping gpu work goes on its own lane" {
+    provide { Trace.Live } {
+        Trace.set_active(true)
+        Trace.gpu(.Film, "a", 1.0, 2.0, 1)
+        Trace.gpu(.Film, "b", 1.5, 2.5, 1)
+        Trace.gpu(.Film, "c", 3.0, 4.0, 2)
+        let s = Trace.take()
+        assert s[0].lane == 0 && s[1].lane == 1 && s[2].lane == 0
+    }
+}
+
+test "a node has a grade of its own" {
+    let p = EditParams.defaults(true)
+    p.exposure = 1.0
+    p.bypass.insert(.Detail)
+    let start = p
+    assert !p.has_graph()
+    let .Some(k) = p.graph.add_after(0) else { assert false }
+    p.select_node(k)
+    assert p.exposure == 0.0 && p.sharpen_amount == 40.0 && p.bypass.contains(.Detail)
+    p.exposure = 0.5
+    p.bypass.insert(.Curve)
+    let w = p.whole()
+    assert w.exposure == 1.0 && w.node == 0 && w.bypass == start.bypass && w.graph.nodes[k].grade.exposure == 0.5
+    assert w.node_grade(k) == p.node_grade(k) && w.node_grade(0) == p.node_grade(0)
+    // The way back gives the same edit.
+    w.select_node(k)
+    assert w == p
+    assert p.remove_node(k) && p == start && !p.has_graph() && !p.remove_node(0)
+}
+
+test "serial nodes go on the wire" {
+    let g = Graph {}
+    let a = g.add_after(0) ?? 99
+    let b = g.add_after(0) ?? 99
+    assert g.order() == [0, b, a] && g.out == .Node(a)
+    assert g.nodes[b].at.x == 1.0 && g.nodes[a].at.x == 2.0
+    let c = g.add_before(0) ?? 99
+    assert g.order() == [c, 0, b, a] && g.nodes[c].inputs[0] == .Source
+    let d = g.append() ?? 99
+    assert g.order() == [c, 0, b, a, d]
+    assert g.insert(d, .Image(0, 0)) && g.order() == [c, d, 0, b, a] && g.out == .Node(a)
+    g.extract(b)
+    assert g.order() == [c, d, 0, a] && g.has(b)
+}
+
+test "branches join in a mixer" {
+    let g = Graph {}
+    let a = g.add_after(0) ?? 99
+    let b = g.add_branch(a, .Parallel) ?? 99
+    let .Node(m) = g.out else { assert false }
+    assert g.nodes[m].kind == .Parallel && g.nodes[m].count == 2
+    assert g.nodes[b].inputs[0] == .Node(0) && g.nodes[a].inputs[0] == .Node(0)
+    // A node in the lower branch pushes the mixer: no wire goes back.
+    let long = g
+    let l = long.add_after(b) ?? 99
+    assert long.nodes[l].at.y == long.nodes[b].at.y && long.nodes[m].at.x == long.nodes[l].at.x + 1.0
+    let c = g.add_branch(b, .Parallel) ?? 99
+    assert g.nodes[m].count == 3 && g.nodes[m].inputs[2] == .Node(c)
+    assert g.add_branch(m, .Layer) is .None
+    // A layer mixer goes between the branch and the parallel one.
+    let e = g.add_branch(a, .Layer) ?? 99
+    assert g.len() == 7 && g.depends(m, e)
+    g.tidy()
+    assert g.nodes[0].at == Vec2 {} && g.nodes[m].at.x == 3.0
+    let seen: Vec<Vec2> = []
+    for k in g.list() {
+        assert !seen.contains(g.nodes[k].at)
+        seen.push(g.nodes[k].at)
+    }
+}
+
+test "wires make no loop" {
+    let g = Graph {}
+    let a = g.add_after(0) ?? 99
+    let b = g.add_outside(a) ?? 99
+    assert g.nodes[b].key == .Node(a) && g.nodes[b].key_invert
+    assert !g.connect(.Node(b), .Image(a, 0)) && !g.connect(.Node(a), .Image(a, 0)) && !g.connect(.Node(b), .Key(a))
+    assert !g.connect(.Source, .Key(b)) && g.connect(.None, .Key(b)) && !g.nodes[b].key_invert
+    assert g.connect(.Node(0), .Output) && g.order() == [0]
+}
+
+test "cards make room and close gaps" {
+    let p = EditParams {}
+    let a = p.graph.add_after(0) ?? 99
+    let b = p.graph.add_after(a) ?? 99
+    let first = p.graph.add_first() ?? 99
+    assert p.graph.order() == [first, 0, a, b] && p.graph.nodes[first].inputs[0] == .Source
+    assert p.graph.nodes[first].at.x == 0.0 && p.graph.nodes[b].at.x == 3.0
+    assert p.remove_node(a) && p.graph.nodes[b].at.x == 2.0
+    // A free node goes between two cards.
+    let c = p.graph.add(.Grade, v2(0.0, 2.0)) ?? 99
+    assert p.graph.insert_between(c, .Image(b, 0)) && p.graph.order() == [first, 0, c, b]
+    assert p.graph.nodes[c].at == v2(2.0, 0.0) && p.graph.nodes[b].at.x == 3.0
+    // The other branch holds the mixer in its place.
+    let d = p.graph.add_branch(c, .Parallel) ?? 99
+    let e = p.graph.add_after(d) ?? 99
+    let .Node(m) = p.graph.nodes[b].inputs[0] else { assert false }
+    let x = p.graph.nodes[m].at.x
+    assert p.remove_node(c) && p.graph.nodes[m].at.x == x && p.graph.depends(m, e)
+}
+
+test "a graph has room for MAX_NODES" {
+    let g = Graph {}
+    while g.append() is .Some(_) {}
+    assert g.len() == MAX_NODES && g.order().len() == MAX_NODES
+    let full = g
+    assert g.add_branch(0, .Layer) is .None && g == full
+}
+
+test "a deleted node takes its masks" {
+    let p = EditParams {}
+    let k = p.graph.add_after(0) ?? 99
+    p.mask_count = 3
+    p.mask_groups[0].node = k
+    p.mask_groups[1].amount = 5.0
+    p.mask_groups[2].node = k
+    p.select_node(k)
+    assert p.remove_node(k) && p.node == 0 && p.mask_count == 1 && p.mask_groups[0].amount == 5.0 && p.mask_groups[1] == MaskGroup {}
+    // The first node can go too.
+    p = EditParams { exposure: 1.0 }
+    k = p.graph.add_after(0) ?? 99
+    assert p.remove_node(0) && p.node == k && p.exposure == 0.0 && p.graph.order() == [k] && p.graph.nodes[k].inputs[0] == .Source
+    assert p.whole().exposure == 0.0 && p.has_graph()
+    p = p.whole()
+    assert p.node == 0
+}
+
+test "nodes swap their grades" {
+    let p = EditParams {}
+    let a = p.graph.add_after(0) ?? 99
+    let b = p.graph.add_after(a) ?? 99
+    p.graph.nodes[a].grade.exposure = 1.0
+    p.graph.nodes[a].set_title("Sky")
+    p.mask_count = 1
+    p.mask_groups[0].node = a
+    p.select_node(b)
+    assert p.swap_nodes(a, b, true) && p.exposure == 1.0 && p.graph.nodes[b].title() == "Sky" && p.mask_groups[0].node == b
+    assert p.swap_nodes(0, a, true) && !p.swap_nodes(0, b, true)
+}
+
+test "the active node after a step" {
+    let g = Graph {}
+    assert g.active(.None) == 0
+    let n = g.add(.Grade, v2(1.0, 0.0)) ?? 99
+    assert n != 99
+    // The output node wins when it is a grade node.
+    assert g.connect(.Node(n), .Output)
+    assert g.active(.None) == n
+    assert g.active(.Some(0)) == 0 && g.active(.Some(9)) == n
+    // A mixer at the output: the first grade node in use.
+    let m = g.add(.Parallel, v2(2.0, 0.0)) ?? 99
+    assert g.connect(.Node(n), .Image(m, 0)) && g.connect(.Node(0), .Image(m, 1)) && g.connect(.Node(m), .Output)
+    assert g.active(.None) == 0
+    assert g.active(.Some(m)) == m
+    g.extract(0)
+    g.used &= ~1u32
+    assert g.active(.None) == n
+}
+
+test "node numbers follow the order of the output" {
+    let g = Graph {}
+    let n = g.add(.Grade, v2(1.0, 0.0)) ?? 99
+    assert g.number(0) == 1 && g.number(n) == 2
+    assert g.connect(.Node(n), .Output)
+    assert g.number(n) == 1 && g.number(0) == 2
+    // A node that does not reach the output comes after the others.
+    let m = g.add(.Grade, v2(2.0, 0.0)) ?? 99
+    assert g.number(m) == 3
+}

@@ -1,0 +1,755 @@
+/// Reads and checks the JSON data files of the film engine: common.json, the stocks and
+/// the reflectance prior. A file with a problem is refused, with one line per problem.
+namespace film
+
+/// Why a data file is refused, one line per problem.
+pub struct BadData { pub issues: Vec<str> }
+
+/// Validates and decodes one stock file. name: the file name, "kodak_portra_400.json".
+pub fn parse_stock(name: str, data: [u8]) -> Stock fails { BadData } {
+    let doc = parse_json(data)?
+    let v = Validator {}
+    v.check_stock(doc.root())
+    v.finish()?
+    let s = v.stock(doc.root())
+    v.finish()?
+    if s.id != stem(name) { v.bad("id \"${s.id}\" does not match the file name") }
+    v.check_values(s)
+    v.finish()?
+    s.ref = core.stock_ref(s.id)
+    s.data_hash = std.hash.fnv1a32(data)
+    s
+}
+
+/// Validates and decodes common.json.
+pub fn parse_common(data: [u8]) -> Common fails { BadData } {
+    let doc = parse_json(data)?
+    let root = doc.root()
+    let v = Validator {}
+    v.check_common(root)
+    v.finish()?
+    let c = Common { cmf_xyz: v.bands3(root, "cmf_xyz"), upsampling: v.text(root, "upsampling"), provenance: v.provenance(root) }
+    if root.get("illuminants") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            c.illuminants.push(Illuminant { id: v.text(e, "id"), name: v.text(e, "name"), spd: v.bands(e, "spd"), notes: v.text(e, "notes") })
+        }
+    }
+    if root.get("densitometers") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(e) { c.densitometers.push(Densitometer { id: v.text(e, "id"), name: v.text(e, "name"), response: v.bands3(e, "response") }) }
+    }
+    if root.get("filters") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(e) { c.filters.push(Filter { id: v.text(e, "id"), name: v.text(e, "name"), transmittance: v.bands(e, "transmittance") }) }
+    }
+    v.finish()?
+    c
+}
+
+/// reflectance_prior.json as it is on disk; Prior.new turns it into the units of the engine.
+pub struct PriorFile {
+    /// Split nodes: threshold, axis (0 x, 1 y), low child, high child (negative = node, else cluster).
+    pub selector: Vec<[f64; 4]> = []
+    pub means: Vec<Spectrum> = []
+    pub basis: Vec<[Spectrum; 3]> = []
+    pub skin: PriorSkin = PriorSkin {}
+}
+
+/// The skin cluster (NIST reflectances) of the prior.
+pub struct PriorSkin {
+    pub mean: Spectrum = Spectrum {}
+    pub basis: [Spectrum; 3] = [Spectrum {}; 3]
+    pub xy_mean: [f64; 2] = [0.0; 2]
+    pub xy_cov: [[f64; 2]; 2] = [[0.0; 2]; 2]
+    pub inner: f64 = 0.0
+    pub outer: f64 = 0.0
+    pub chroma: [f64; 2] = [0.0; 2]
+}
+
+pub fn parse_prior(data: [u8]) -> PriorFile fails { BadData } {
+    let doc = parse_json(data)?
+    let root = doc.root()
+    let v = Validator {}
+    v.require(root, ["selector", "means", "basis"])
+    v.finish()?
+    let f = PriorFile {}
+    if root.get("selector") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(r) { f.selector.push([v.at(r, 0), v.at(r, 1), v.at(r, 2), v.at(r, 3)]) }
+    }
+    if root.get("means") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(m) { f.means.push(v.spectrum(m)) }
+    }
+    if root.get("basis") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(b) { f.basis.push(v.spectrum3(b)) }
+    }
+    if root.get("skin") is .Some(s) {
+        if s.get("mean") is .Some(m) { f.skin.mean = v.spectrum(m) }
+        if s.get("basis") is .Some(b) { f.skin.basis = v.spectrum3(b) }
+        f.skin.xy_mean = v.pair(s, "xy_mean")
+        if s.get("xy_cov") is .Some(c) { for r in 0..2 { if c.at(r) is .Some(row) { f.skin.xy_cov[r] = [v.at(row, 0), v.at(row, 1)] } } }
+        f.skin.inner = v.num(s, "inner")
+        f.skin.outer = v.num(s, "outer")
+        f.skin.chroma = v.pair(s, "chroma")
+    }
+    v.finish()?
+    let (selectors, clusters) = (f.selector.len(), f.means.len())
+    if selectors == 0 || selectors > PRIOR_NODES || clusters == 0 || clusters > PRIOR_CLUSTERS || f.basis.len() != clusters {
+        fail BadData { issues: ["unexpected sizes: $selectors selectors, $clusters means, ${f.basis.len()} bases"] }
+    }
+    f
+}
+
+priv fn stem(name: str) -> str { if name.ends_with(".json") { name[..name.len() - 5].clone() } else { name.clone() } }
+
+priv fn parse_json(data: [u8]) -> std.json.Doc from { data } fails { BadData } {
+    std.json.Doc.parse_bytes(data) catch { std.json.Bad { at, .. } => fail BadData { issues: ["not valid json, byte $at"] } }
+}
+
+/// Collects the problems of a file. path: where the check is, "spectral", "dmin".
+priv struct Validator { issues: Vec<str> = [], path: Vec<str> = [] }
+
+/// No fixed length, see check_numbers.
+const ANY: u64 = std.u64.MAX
+
+priv fn Validator.bad(mut v: Validator, msg: str) {
+    let loc = ""
+    for i in 0..v.path.len() {
+        if i > 0 && !v.path[i].starts_with("[") { loc.push(".") }
+        loc.push(v.path[i])
+    }
+    v.issues.push(if loc.is_empty() { msg.clone() } else { "$loc: $msg" })
+}
+
+priv fn Validator.finish(mut v: Validator) fails { BadData } {
+    if !v.issues.is_empty() { fail BadData { issues: std.mem.take(mut v.issues) } }
+}
+
+priv fn Validator.enter(mut v: Validator, name: str) { v.path.push(name.clone()) }
+
+priv fn Validator.leave(mut v: Validator) { let _ = v.path.pop() ?? "" }
+
+/// Reports the keys that an object does not have. Null is an object without values.
+priv fn Validator.require(mut v: Validator, o: std.json.DocNode, keys: [str]) {
+    if o.is_null() { return }
+    if !o.is_object() {
+        v.bad("not an object")
+        return
+    }
+    for k in keys { if o.get(k) is .None { v.bad("missing key \"$k\"") } }
+}
+
+/// Checks an array of numbers: length want (ANY: at least min_len) and every value inside lo..hi.
+priv fn Validator.check_numbers(mut v: Validator, x: std.json.DocNode, name: str, want: u64, lo: f64, hi: f64, min_len: u64) {
+    v.enter(name)
+    defer v.leave()
+    if !x.is_array() {
+        v.bad("not an array")
+        return
+    }
+    let n = x.len()
+    if want != ANY && n != want { v.bad("has $n values, want $want") }
+    if want == ANY && n < min_len { v.bad("has $n values, want at least $min_len") }
+    let i: u64 = 0
+    let it = x.elems()
+    while it.next(x) is .Some(e) {
+        let .Some(f) = e.as_f64() else {
+            v.bad("[$i] is not a number")
+            return
+        }
+        if f < lo || f > hi {
+            v.bad("[$i] = $f outside $lo..$hi")
+            return
+        }
+        i += 1
+    }
+}
+
+/// The member k is an array of numbers. A missing member is not a problem here, see require.
+priv fn Validator.check_member(mut v: Validator, o: std.json.DocNode, k: str, want: u64, lo: f64, hi: f64) {
+    if o.get(k) is .Some(x) { v.check_numbers(x, k, want, lo, hi, 0) }
+}
+
+/// An array of 3 rows of numbers with row length want (or ANY).
+priv fn Validator.check_rows_of(mut v: Validator, x: std.json.DocNode, name: str, want: u64, lo: f64, hi: f64) {
+    v.enter(name)
+    defer v.leave()
+    if !x.is_array() {
+        v.bad("not an array")
+        return
+    }
+    if x.len() != 3 {
+        v.bad("has ${x.len()} rows, want 3")
+        return
+    }
+    for i in 0..3 { if x.at(i) is .Some(row) { v.check_numbers(row, "[$i]", want, lo, hi, 0) } }
+}
+
+priv fn Validator.check_rows(mut v: Validator, o: std.json.DocNode, k: str, want: u64, lo: f64, hi: f64) {
+    if o.get(k) is .Some(x) { v.check_rows_of(x, k, want, lo, hi) }
+}
+
+/// The member k, if it is there, holds a name that known accepts.
+priv fn Validator.check_name(mut v: Validator, o: std.json.DocNode, k: str, known: str -> bool) {
+    let .Some(x) = o.get(k) else { return }
+    let .Some(name) = x.as_str() else {
+        v.bad("$k is not a string")
+        return
+    }
+    if !known(name) { v.bad("$k: unknown name \"$name\"") }
+}
+
+/// The member k, if it is there, is one of the allowed strings.
+priv fn Validator.check_one_of(mut v: Validator, o: std.json.DocNode, k: str, allowed: [str]) {
+    let .Some(x) = o.get(k) else { return }
+    let .Some(name) = x.as_str() else {
+        v.bad("$k is not a string")
+        return
+    }
+    for a in allowed { if a == name { return } }
+    v.bad("$k: unknown value \"$name\" (allowed: ${std.text.join([a.clone() for a in allowed], ", ")})")
+}
+
+/// The member k, if it is there, is a string with text.
+priv fn Validator.check_text(mut v: Validator, o: std.json.DocNode, k: str, problem: str) {
+    let .Some(x) = o.get(k) else { return }
+    if x.as_str_bytes() is .Some(s) { if !s.is_empty() { return } }
+    v.bad(problem)
+}
+
+/// Structure of a stock file: required keys, fixed array lengths, enum names.
+priv fn Validator.check_stock(mut v: Validator, root: std.json.DocNode) {
+    let n = SPECTRAL_N
+    if !root.is_object() {
+        v.bad("top level is not an object")
+        return
+    }
+    v.require(root, [
+        "id", "name", "maker", "kind", "process", "densitometry", "base", "spectral", "curves", "granularity", "mtf", "dir", "grain",
+        "halation", "provenance",
+    ])
+    for k in ["id", "name", "maker"] { v.check_text(root, k, "$k is empty or not a string") }
+    v.check_name(root, "kind", { s => StockKind.from_name(s) is .Some(_) })
+    v.check_name(root, "process", { s => Process.from_name(s) is .Some(_) })
+    v.check_name(root, "scan_process", { s => Process.from_name(s) is .Some(_) })
+    v.check_name(root, "densitometry", { s => Densitometry.from_name(s) is .Some(_) })
+    if root.get("layers") is .Some(x) {
+        let f = x.as_f64() ?? -1.0
+        if f != 0.0 && f != 1.0 && f != 3.0 { v.bad("layers must be 0, 1 or 3") }
+    }
+    v.check_one_of(root, "log_h_ref_source", ["", "datasheet", "sheet_axis", "iso_estimate"])
+
+    if root.get("base") is .Some(b) {
+        v.enter("base")
+        v.require(b, ["antihalation"])
+        v.check_one_of(b, "antihalation", ["remjet", "ahu", "gray", "none"])
+        v.leave()
+    }
+    if root.get("spectral") is .Some(sp) {
+        v.enter("spectral")
+        v.require(sp, ["log_sensitivity", "dye_density", "dmin", "midscale_neutral"])
+        v.check_rows(sp, "log_sensitivity", n, -20.0, 20.0)
+        v.check_rows(sp, "dye_density", n, -1.0, 1.001)
+        v.check_member(sp, "dmin", n, -0.001, 5.0)
+        v.check_member(sp, "midscale_neutral", n, -0.001, 8.0)
+        v.check_one_of(sp, "masking_mode", ["", "negative_lobes", "separate"])
+        v.leave()
+    }
+    if root.get("curves") is .Some(cu) {
+        v.enter("curves")
+        v.require(cu, ["samples", "model"])
+        v.check_rows(cu, "samples", ANY, -0.05, 10.0)
+        if cu.get("model") is .Some(m) {
+            v.enter("model")
+            v.require(m, ["type", "centers", "sigmas", "amplitudes"])
+            v.check_one_of(m, "type", ["", "cdf3"])
+            for k in ["centers", "sigmas", "amplitudes"] { v.check_rows(m, k, 3, -1.0e9, 1.0e9) }
+            v.leave()
+        }
+        if cu.get("sublayers") is .Some(x) {
+            v.enter("sublayers")
+            if !x.is_array() || x.len() != 3 { v.bad("want 3 layers") } else { for i in 0..3 { if x.at(i) is .Some(layer) { v.check_rows_of(layer, "[$i]", ANY, -0.05, 10.0) } } }
+            v.leave()
+        }
+        v.leave()
+    }
+    if root.get("push_pull") is .Some(list) {
+        if !list.is_array() { v.bad("push_pull is not an array") }
+        let i: u64 = 0
+        let it = list.elems()
+        while it.next(list) is .Some(row) {
+            v.enter("push_pull[$i]")
+            v.require(row, ["samples"])
+            v.check_rows(row, "samples", ANY, -0.05, 10.0)
+            v.leave()
+            i += 1
+        }
+    }
+    if root.get("grades") is .Some(list) {
+        if !list.is_array() { v.bad("grades is not an array") }
+        let i: u64 = 0
+        let it = list.elems()
+        while it.next(list) is .Some(row) {
+            v.enter("grades[$i]")
+            v.require(row, ["grade", "log_h_min", "log_h_step", "samples"])
+            if row.get("samples") is .Some(x) { v.check_numbers(x, "samples", ANY, -0.05, 10.0, 16) }
+            v.leave()
+            i += 1
+        }
+    }
+    if root.get("granularity") is .Some(g) {
+        v.enter("granularity")
+        v.require(g, ["rms48"])
+        v.check_rows(g, "rms48", ANY, 0.0, 200.0)
+        v.leave()
+    }
+    if root.get("mtf") is .Some(m) {
+        v.enter("mtf")
+        v.require(m, ["response"])
+        v.check_rows(m, "response", ANY, 0.0, 2.0)
+        v.leave()
+    }
+    if root.get("reciprocity") is .Some(list) {
+        if !list.is_array() && !list.is_null() { v.bad("reciprocity is not an array") }
+        let i: u64 = 0
+        let it = list.elems()
+        while it.next(list) is .Some(row) {
+            v.enter("reciprocity[$i]")
+            v.require(row, ["dlog_h"])
+            v.check_member(row, "dlog_h", 3, -5.0, 5.0)
+            v.leave()
+            i += 1
+        }
+    }
+    if root.get("dir") is .Some(d) {
+        v.enter("dir")
+        v.require(d, ["matrix"])
+        v.check_rows(d, "matrix", 3, -1.0, 5.0)
+        v.leave()
+    }
+    if root.get("grain") is .Some(g) {
+        v.enter("grain")
+        v.require(g, ["cloud_um"])
+        v.check_rows(g, "cloud_um", 3, 0.0, 100.0)
+        v.leave()
+    }
+    if root.get("halation") is .Some(h) {
+        v.enter("halation")
+        v.require(h, ["color"])
+        v.check_member(h, "color", 3, 0.0, 1.0)
+        v.leave()
+    }
+    if root.get("provenance") is .Some(p) {
+        v.enter("provenance")
+        v.require(p, ["licence", "source_urls"])
+        v.check_text(p, "licence", "licence is empty")
+        if p.get("source_urls") is .Some(x) { if !x.is_array() || x.len() == 0 { v.bad("source_urls is empty") } }
+        v.leave()
+    }
+}
+
+/// Structure of common.json (fixed spectral lengths).
+priv fn Validator.check_common(mut v: Validator, root: std.json.DocNode) {
+    v.require(root, ["cmf_xyz", "illuminants", "densitometers", "filters"])
+    v.check_rows(root, "cmf_xyz", SPECTRAL_N, 0.0, 3.0)
+    v.check_list(root, "illuminants", "spd", false, 1.0e4)
+    v.check_list(root, "densitometers", "response", true, 1.001)
+    v.check_list(root, "filters", "transmittance", false, 1.001)
+}
+
+/// The items of a list of common.json: an id, and spectral values 0..hi at key (rows: three of them).
+priv fn Validator.check_list(mut v: Validator, root: std.json.DocNode, list: str, key: str, rows: bool, hi: f64) {
+    let .Some(x) = root.get(list) else { return }
+    if !x.is_array() {
+        v.bad("$list is not an array")
+        return
+    }
+    let i: u64 = 0
+    let it = x.elems()
+    while it.next(x) is .Some(e) {
+        v.enter("$list[$i]")
+        v.require(e, ["id", key.clone()])
+        v.check_text(e, "id", "id is empty")
+        if rows { v.check_rows(e, key, SPECTRAL_N, 0.0, hi) } else { v.check_member(e, key, SPECTRAL_N, 0.0, hi) }
+        v.leave()
+        i += 1
+    }
+}
+
+/// Worst step against the direction (0 = monotone).
+priv fn monotone_error(y: [f32], rising: bool) -> f32 {
+    let worst: f32 = 0.0
+    for i in 1..y.len() {
+        let d = y[i] - y[i - 1]
+        worst = worst.min(if rising { d } else { -d })
+    }
+    worst
+}
+
+priv fn increasing(y: [f32]) -> bool {
+    for i in 1..y.len() { if !(y[i] > y[i - 1]) { return false } }
+    true
+}
+
+/// Density; digitizing noise allowed against the curve direction.
+const MONOTONE_TOLERANCE: f32 = 0.01
+
+@inline
+priv fn outside(x: f32, lo: f32, hi: f32) -> bool { x < lo || x > hi }
+
+/// Values of the decoded stock: sampling, monotonicity, ranges, cross references inside the file.
+priv fn Validator.check_values(mut v: Validator, s: Stock) {
+    if s.layers == 1 && !s.is_mono() { v.bad("layers 1 on a colour stock") }
+    if s.layers == 3 && s.is_mono() { v.bad("layers 3 on a B&W stock") }
+    if outside(s.iso, 0.0, 100000.0) { v.bad("iso ${s.iso}") }
+    if s.is_camera() && s.iso <= 0.0 { v.bad("camera stock without iso") }
+    if s.log_h_ref_source != "" && outside(s.log_h_ref_abs, -6.0, 4.0) { v.bad("log_h_ref_abs ${s.log_h_ref_abs} outside -6..4") }
+    if s.default_print == s.id { v.bad("default_print is the stock itself") }
+
+    if outside(s.base.thickness_um, 0.0, 400.0) { v.bad("base.thickness_um ${s.base.thickness_um} outside 0..400") }
+    if s.base.refractive_index != 0.0 && outside(s.base.refractive_index, 1.3, 1.8) {
+        v.bad("base.refractive_index ${s.base.refractive_index} outside 1.3..1.8")
+    }
+    if outside(s.base.ah_density, 0.0, 5.0) { v.bad("base.ah_density ${s.base.ah_density} outside 0..5") }
+
+    for k in 0..3 {
+        let peak: f32 = -1.0e9
+        for x in s.spectral.dye_density[k] { peak = peak.max(x) }
+        if (peak - 1.0).abs() > 1.0e-3 { v.bad("spectral.dye_density[$k] peak $peak, want 1") }
+    }
+    if outside(s.spectral.sensitivity_density_ref, 0.0, 3.0) { v.bad("spectral.sensitivity_density_ref ${s.spectral.sensitivity_density_ref}") }
+
+    v.check_curves(s)
+    v.check_push_pull(s)
+    v.check_grades(s)
+
+    let nd = s.granularity.rms48_density.len()
+    if !increasing(s.granularity.rms48_density) { v.bad("granularity.rms48_density not increasing") }
+    for k in 0..3 { if s.granularity.rms48[k].len() != nd { v.bad("granularity.rms48[$k] has ${s.granularity.rms48[k].len()} values, $nd densities") } }
+    if outside(s.granularity.rms48_at_1, 0.0, 100.0) { v.bad("granularity.rms48_at_1 ${s.granularity.rms48_at_1}") }
+    if outside(s.granularity.pgi, 0.0, 150.0) { v.bad("granularity.pgi ${s.granularity.pgi}") }
+
+    let nf = s.mtf.freq_cpmm.len()
+    if !increasing(s.mtf.freq_cpmm) { v.bad("mtf.freq_cpmm not increasing") }
+    for k in 0..3 { if s.mtf.response[k].len() != nf { v.bad("mtf.response[$k] has ${s.mtf.response[k].len()} values, $nf frequencies") } }
+
+    let last_t: f32 = 0.0
+    for i in 0..s.reciprocity.len() {
+        let t = s.reciprocity[i].t_s
+        if t <= last_t { v.bad("reciprocity[$i].t_s $t: must be positive and increasing") }
+        last_t = t
+    }
+
+    let d = s.dir
+    if outside(d.radius_um, 0.0, 500.0) { v.bad("dir.radius_um ${d.radius_um} outside 0..500") }
+    if outside(d.tail_um, 0.0, 2000.0) { v.bad("dir.tail_um ${d.tail_um} outside 0..2000") }
+    if outside(d.tail_weight, 0.0, 1.0) { v.bad("dir.tail_weight ${d.tail_weight} outside 0..1") }
+    if outside(s.halation.amount, 0.0, 1.0) { v.bad("halation.amount ${s.halation.amount} outside 0..1") }
+    if outside(s.grain.clumping, 0.0, 1.0) { v.bad("grain.clumping ${s.grain.clumping} outside 0..1") }
+}
+
+priv fn Validator.check_curves(mut v: Validator, s: Stock) {
+    let n = s.curves.samples[0].len()
+    if s.curves.log_h_step <= 0.0 || s.curves.log_h_step > 0.5 { v.bad("curves.log_h_step ${s.curves.log_h_step} outside (0, 0.5]") }
+    if outside(s.curves.log_h_min, -10.0, 5.0) { v.bad("curves.log_h_min ${s.curves.log_h_min} outside -10..5") }
+    if n < 16 { v.bad("curves.samples has $n samples, want at least 16") }
+    let rising = s.kind != .Reversal
+    for k in 0..3 {
+        let m = s.curves.samples[k].len()
+        if m != n { v.bad("curves.samples[$k] has $m samples, layer 0 has $n") }
+        let w = monotone_error(s.curves.samples[k], rising)
+        if w < -MONOTONE_TOLERANCE { v.bad("curves.samples[$k] not monotone (step $w against the curve direction)") }
+        for j in 0..3 {
+            let ms = s.curves.sublayers[k][j].len()
+            if ms != 0 && ms != n { v.bad("curves.sublayers[$k][$j] has $ms samples, want $n") }
+        }
+        for j in 0..3 {
+            let sg = s.curves.model.sigmas[k][j]
+            let want = if rising { "positive" } else { "negative" }
+            if s.curves.model.cdf3 && (sg == 0.0 || (sg < 0.0) == rising) { v.bad("curves.model.sigmas[$k][$j] = $sg: sign must be $want") }
+        }
+    }
+}
+
+priv fn Validator.check_push_pull(mut v: Validator, s: Stock) {
+    let n = s.curves.samples[0].len()
+    let rising = s.kind != .Reversal
+    let last: f32 = -1.0e9
+    for i in 0..s.push_pull.len() {
+        let stops = s.push_pull[i].stops
+        let gamma = s.push_pull[i].gamma
+        if stops < last { v.bad("push_pull[$i]: rows not sorted by stops") }
+        last = stops
+        let has = !s.push_pull[i].samples[0].is_empty()
+        for k in 0..3 {
+            let m = s.push_pull[i].samples[k].len()
+            if m != 0 && m != n { v.bad("push_pull[$i].samples[$k] has $m samples, want $n") }
+            if (m > 0) != has { v.bad("push_pull[$i]: some layers have samples, some not") }
+            if m > 0 {
+                let w = monotone_error(s.push_pull[i].samples[k], rising)
+                if w < -MONOTONE_TOLERANCE { v.bad("push_pull[$i].samples[$k] not monotone (step $w)") }
+            }
+        }
+        if !has && (gamma <= 0.0 || gamma > 3.0) { v.bad("push_pull[$i]: morph row with gamma $gamma") }
+    }
+}
+
+priv fn Validator.check_grades(mut v: Validator, s: Stock) {
+    let last: f32 = -1.0e9
+    for i in 0..s.grades.len() {
+        let grade = s.grades[i].grade
+        let step = s.grades[i].log_h_step
+        if s.kind != .BWPaper { v.bad("grades[$i] on a ${s.kind.name()} stock (B&W papers only)") }
+        if grade <= last { v.bad("grades[$i]: not sorted by grade") }
+        last = grade
+        if outside(grade, -0.5, 5.0) { v.bad("grades[$i].grade $grade outside -0.5..5") }
+        if step <= 0.0 || step > 0.5 { v.bad("grades[$i].log_h_step $step") }
+        if outside(s.grades[i].iso_p, 0.0, 5000.0) { v.bad("grades[$i].iso_p ${s.grades[i].iso_p}") }
+        if outside(s.grades[i].iso_r, 0.0, 300.0) { v.bad("grades[$i].iso_r ${s.grades[i].iso_r}") }
+        let w = monotone_error(s.grades[i].samples, true)
+        if w < -MONOTONE_TOLERANCE { v.bad("grades[$i].samples not monotone (step $w)") }
+    }
+}
+
+// Decoding. A missing or null member gives the zero value, a member of a wrong type is a problem.
+
+@inline
+priv fn member(o: std.json.DocNode, k: str) -> Option<std.json.DocNode> from { o } {
+    if o.get(k) is .Some(x) { if !x.is_null() { return .Some(x) } }
+    .None
+}
+
+priv fn Validator.num_of(mut v: Validator, x: std.json.DocNode, name: str) -> f64 {
+    if x.as_f64() is .Some(f) { return f }
+    v.bad("$name is not a number")
+    0.0
+}
+
+priv fn Validator.num(mut v: Validator, o: std.json.DocNode, k: str) -> f64 { if member(o, k) is .Some(x) { v.num_of(x, k) } else { 0.0 } }
+
+priv fn Validator.float(mut v: Validator, o: std.json.DocNode, k: str) -> f32 { v.num(o, k).to_f32() }
+
+/// A whole number; a negative one wraps.
+priv fn Validator.whole(mut v: Validator, o: std.json.DocNode, k: str) -> u32 {
+    let f = v.num(o, k)
+    if f != f.trunc() { v.bad("$k is not a whole number") }
+    (f.to_i64() & 0xffffffff).to_u32()
+}
+
+/// Item i of an array of numbers.
+priv fn Validator.at(mut v: Validator, a: std.json.DocNode, i: u64) -> f64 { if a.at(i) is .Some(x) { v.num_of(x, "item") } else { 0.0 } }
+
+priv fn Validator.pair(mut v: Validator, o: std.json.DocNode, k: str) -> [f64; 2] {
+    if member(o, k) is .Some(a) { [v.at(a, 0), v.at(a, 1)] } else { [0.0; 2] }
+}
+
+priv fn Validator.text(mut v: Validator, o: std.json.DocNode, k: str) -> str {
+    let .Some(x) = member(o, k) else { return "" }
+    if x.as_str() is .Some(s) { return s }
+    v.bad("$k is not a string")
+    ""
+}
+
+priv fn Validator.flag(mut v: Validator, o: std.json.DocNode, k: str) -> bool {
+    let .Some(x) = member(o, k) else { return false }
+    if x.as_bool() is .Some(b) { return b }
+    v.bad("$k is not true or false")
+    false
+}
+
+priv fn Validator.floats_of(mut v: Validator, a: std.json.DocNode) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(a.len())
+    let it = a.elems()
+    while it.next(a) is .Some(x) { out.push(v.num_of(x, "item").to_f32()) }
+    out
+}
+
+priv fn Validator.floats(mut v: Validator, o: std.json.DocNode, k: str) -> Vec<f32> {
+    let .Some(a) = member(o, k) else { return [] }
+    if !a.is_array() { v.bad("$k is not an array") }
+    v.floats_of(a)
+}
+
+priv fn Validator.rows_of(mut v: Validator, a: std.json.DocNode) -> [Vec<f32>; 3] {
+    let out: [Vec<f32>; 3] = [[], [], []]
+    for i in 0..3 { if a.at(i) is .Some(row) { out[i] = v.floats_of(row) } }
+    out
+}
+
+/// One row per layer.
+priv fn Validator.rows(mut v: Validator, o: std.json.DocNode, k: str) -> [Vec<f32>; 3] {
+    if member(o, k) is .Some(a) { v.rows_of(a) } else { [[], [], []] }
+}
+
+priv fn Validator.bands_of(mut v: Validator, a: std.json.DocNode) -> [f32; 81] {
+    let out: [f32; 81] = [0.0; 81]
+    let i: u64 = 0
+    let it = a.elems()
+    while it.next(a) is .Some(x) {
+        if i < 81 { out[i] = v.num_of(x, "item").to_f32() }
+        i += 1
+    }
+    out
+}
+
+/// One value per spectral band.
+priv fn Validator.bands(mut v: Validator, o: std.json.DocNode, k: str) -> [f32; 81] {
+    if member(o, k) is .Some(a) { v.bands_of(a) } else { [0.0; 81] }
+}
+
+priv fn Validator.bands3(mut v: Validator, o: std.json.DocNode, k: str) -> [[f32; 81]; 3] {
+    let out: [[f32; 81]; 3] = [[0.0; 81]; 3]
+    if member(o, k) is .Some(a) { for i in 0..3 { if a.at(i) is .Some(row) { out[i] = v.bands_of(row) } } }
+    out
+}
+
+priv fn Validator.spectrum(mut v: Validator, a: std.json.DocNode) -> Spectrum {
+    let out = Spectrum {}
+    if a.len() != SPECTRAL_N { v.bad("a spectrum has ${a.len()} values, want $SPECTRAL_N") }
+    let i: u64 = 0
+    let it = a.elems()
+    while it.next(a) is .Some(x) {
+        if i < 81 { out.v[i] = v.num_of(x, "item") }
+        i += 1
+    }
+    out
+}
+
+priv fn Validator.spectrum3(mut v: Validator, a: std.json.DocNode) -> [Spectrum; 3] {
+    let out: [Spectrum; 3] = [Spectrum {}; 3]
+    for i in 0..3 { if a.at(i) is .Some(row) { out[i] = v.spectrum(row) } }
+    out
+}
+
+priv fn Validator.vec3_of(mut v: Validator, a: std.json.DocNode) -> [f32; 3] { [v.at(a, 0).to_f32(), v.at(a, 1).to_f32(), v.at(a, 2).to_f32()] }
+
+priv fn Validator.vec3(mut v: Validator, o: std.json.DocNode, k: str) -> [f32; 3] { if member(o, k) is .Some(a) { v.vec3_of(a) } else { [0.0; 3] } }
+
+priv fn Validator.mat3(mut v: Validator, o: std.json.DocNode, k: str) -> [[f32; 3]; 3] {
+    let out: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    if member(o, k) is .Some(a) { for i in 0..3 { if a.at(i) is .Some(row) { out[i] = v.vec3_of(row) } } }
+    out
+}
+
+priv fn Validator.provenance(mut v: Validator, root: std.json.DocNode) -> Provenance {
+    let .Some(p) = member(root, "provenance") else { return Provenance {} }
+    let urls: Vec<str> = []
+    if member(p, "source_urls") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(u) { if u.as_str() is .Some(s) { urls.push(s) } else { v.bad("source_urls: not a string") } }
+    }
+    Provenance {
+        source_urls: urls
+        digitized_by: v.text(p, "digitized_by")
+        date: v.text(p, "date")
+        licence: v.text(p, "licence")
+        notes: v.text(p, "notes")
+    }
+}
+
+priv fn Validator.stock(mut v: Validator, root: std.json.DocNode) -> Stock {
+    let s = Stock {
+        id: v.text(root, "id")
+        name: v.text(root, "name")
+        maker: v.text(root, "maker")
+        kind: StockKind.from_name(v.text(root, "kind")) ?? .Negative
+        process: Process.from_name(v.text(root, "process")) ?? .C41
+        scan_process: Process.from_name(v.text(root, "scan_process")) ?? .C41
+        iso: v.float(root, "iso")
+        balance_illuminant: v.text(root, "balance_illuminant")
+        viewing_illuminant: v.text(root, "viewing_illuminant")
+        densitometry: Densitometry.from_name(v.text(root, "densitometry")) ?? .StatusM
+        layers: v.num(root, "layers").to_u32()
+        log_h_ref_abs: v.float(root, "log_h_ref_abs")
+        log_h_ref_source: v.text(root, "log_h_ref_source")
+        default_print: v.text(root, "default_print")
+        provenance: v.provenance(root)
+    }
+    if member(root, "base") is .Some(b) {
+        s.base = Base {
+            thickness_um: v.float(b, "thickness_um")
+            refractive_index: v.float(b, "refractive_index")
+            antihalation: v.text(b, "antihalation")
+            ah_density: v.float(b, "ah_density")
+        }
+    }
+    if member(root, "spectral") is .Some(sp) {
+        s.spectral = Spectral {
+            log_sensitivity: v.bands3(sp, "log_sensitivity")
+            sensitivity_density_ref: v.float(sp, "sensitivity_density_ref")
+            dye_density: v.bands3(sp, "dye_density")
+            dmin: v.bands(sp, "dmin")
+            midscale_neutral: v.bands(sp, "midscale_neutral")
+            masking_mode: v.text(sp, "masking_mode")
+        }
+    }
+    if member(root, "curves") is .Some(c) {
+        s.curves = Curves {
+            log_h_min: v.float(c, "log_h_min")
+            log_h_step: v.float(c, "log_h_step")
+            dmin_included: v.flag(c, "dmin_included")
+            samples: v.rows(c, "samples")
+        }
+        if member(c, "model") is .Some(m) {
+            s.curves.model = CurveModel {
+                cdf3: v.text(m, "type") == "cdf3"
+                centers: v.mat3(m, "centers")
+                sigmas: v.mat3(m, "sigmas")
+                amplitudes: v.mat3(m, "amplitudes")
+            }
+        }
+        if member(c, "sublayers") is .Some(x) { for i in 0..3 { if x.at(i) is .Some(layer) { s.curves.sublayers[i] = v.rows_of(layer) } } }
+    }
+    if member(root, "push_pull") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(r) {
+            s.push_pull.push(PushPull {
+                stops: v.float(r, "stops")
+                samples: v.rows(r, "samples")
+                gamma: v.float(r, "gamma")
+                toe_shift: v.float(r, "toe_shift")
+                fog: v.float(r, "fog")
+            })
+        }
+    }
+    if member(root, "grades") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(g) {
+            s.grades.push(Grade {
+                grade: v.float(g, "grade")
+                iso_p: v.float(g, "iso_p")
+                iso_r: v.float(g, "iso_r")
+                log_h_min: v.float(g, "log_h_min")
+                log_h_step: v.float(g, "log_h_step")
+                samples: v.floats(g, "samples")
+            })
+        }
+    }
+    if member(root, "granularity") is .Some(g) {
+        s.granularity = Granularity {
+            rms48_density: v.floats(g, "rms48_density")
+            rms48: v.rows(g, "rms48")
+            rms48_at_1: v.float(g, "rms48_at_1")
+            pgi: v.float(g, "pgi")
+        }
+    }
+    if member(root, "mtf") is .Some(m) { s.mtf = MTF { freq_cpmm: v.floats(m, "freq_cpmm"), response: v.rows(m, "response") } }
+    if member(root, "reciprocity") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(r) { s.reciprocity.push(ReciprocityRow { t_s: v.float(r, "t_s"), dlog_h: v.vec3(r, "dlog_h") }) }
+    }
+    if member(root, "dir") is .Some(d) {
+        s.dir = DIR {
+            coupling: v.mat3(d, "matrix")
+            radius_um: v.float(d, "radius_um")
+            tail_um: v.float(d, "tail_um")
+            tail_weight: v.float(d, "tail_weight")
+        }
+    }
+    if member(root, "grain") is .Some(g) { s.grain = Grain { cloud_um: v.mat3(g, "cloud_um"), clumping: v.float(g, "clumping"), seed: v.whole(g, "seed") } }
+    if member(root, "halation") is .Some(h) { s.halation = Halation { color: v.vec3(h, "color"), amount: v.float(h, "amount") } }
+    s
+}

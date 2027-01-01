@@ -1,0 +1,213 @@
+/// Long work of single features on worker threads: AI models, merges, imports, file copies.
+/// Each feature has a payload with a run function and a result in its own file; the frame gives
+/// the result back to the feature.
+namespace app
+
+/// How many times job_worker is forked. Some jobs run for minutes, auto import runs until it is
+/// canceled.
+pub const JOB_THREADS: u64 = 12
+
+@derive(Copy, Eq, Hash)
+pub struct JobId { pub n: u64 = 0 }
+
+pub const NO_JOB: JobId = JobId {}
+
+@inline
+pub fn JobId.is_none(j: JobId) -> bool { j.n == 0 }
+
+pub enum Job {
+    /// Loads the library of the AI models, so that the first tool that asks for it does not wait.
+    AiStart
+    Mask(MaskJob)
+    Remove(RemoveJob)
+    Enhance(EnhanceJob)
+    /// Time of one Enhance tile on this machine.
+    Measure
+    Merge(MergeJob)
+    Import(ImportJob)
+    Faces(FacesJob)
+    /// Polls the watched folder until it is canceled.
+    Watch(WatchJob)
+    ColdClear(ColdFiles)
+    Control(ControlWork)
+    /// Files for Finder or the external editor.
+    Open(OpenJob)
+}
+
+pub enum JobResult {
+    AiStart
+    Mask(MaskDone)
+    Remove(RemoveDone)
+    Enhance(EnhanceDone)
+    Measure { secs_tile: f64 }
+    Merge(MergeDone)
+    Import(ImportDone)
+    /// One photo. Faces posts one for each.
+    Face(FacesFound)
+    Faces
+    /// Complete photos in the watched folder. Watch posts them.
+    Watched { paths: Vec<str> }
+    /// Photos that Watch posted and that are still in the folder.
+    Watch { left: Vec<str> }
+    ColdClear
+    Control(ControlDone)
+    Open { ok: bool }
+}
+
+pub struct JobDone {
+    pub id: JobId
+    /// The job has ended. False: a result on the way.
+    pub last: bool
+    pub result: JobResult
+}
+
+pub shareable service Jobs {
+    fn start(move job: Job) -> JobId
+    /// The results since the last call.
+    fn poll() -> Vec<JobDone>
+    /// A running job sees it in canceled; it still gives a result.
+    fn cancel(id: JobId)
+    fn canceled(id: JobId) -> bool
+    /// For the job: how far it is.
+    fn set_progress(id: JobId, done: u64, total: u64)
+    /// (done, total) of set_progress, (0, 0) before.
+    fn progress(id: JobId) -> (u64, u64)
+    /// For the job: a result on the way.
+    fn post(id: JobId, move r: JobResult)
+    /// Jobs that wait or run.
+    fn running() -> u64
+    /// Cancels all jobs and ends the workers.
+    fn close()
+    priv fn take() -> Option<(JobId, Job)>
+    priv fn finish(id: JobId, move r: JobResult)
+}
+
+priv struct JobInfo { canceled: bool = false, done: u64 = 0, total: u64 = 0 }
+
+priv struct JobsState {
+    queue: Vec<(JobId, Job)> = []
+    out: Vec<JobDone> = []
+    /// Jobs that wait or run.
+    live: Map<JobId, JobInfo> = Map.new()
+    next: u64 = 0
+    quit: bool = false
+}
+
+pub layer Jobs.Live: Jobs {
+    let state: std.sync.Mutex<JobsState> = std.sync.Mutex.new(JobsState {})
+    let gate: core.Gate = core.Gate.new()
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    defer core.drop_bell(move bell)
+
+    fn start(move job: Job) -> JobId {
+        state.with { mut st =>
+            st.next += 1
+            let id = JobId { n: st.next }
+            if !st.quit {
+                st.live.insert(id, JobInfo {})
+                st.queue.push((id, move job))
+                gate.wake(bell)
+            }
+            id
+        }
+    }
+    fn poll() -> Vec<JobDone> { state.with { mut st => std.mem.take(mut st.out) } }
+    fn cancel(id: JobId) { state.with { mut st => if st.live.index_of_opt(id) is .Some(i) { st.live.with_value_mut(i) { mut j => { j.canceled = true } } } } }
+    fn canceled(id: JobId) -> bool { state.with { st => st.quit || (if st.live.get_view(id) is .Some(j) { j.canceled } else { true }) } }
+    fn set_progress(id: JobId, done: u64, total: u64) {
+        state.with { mut st =>
+            if st.live.index_of_opt(id) is .Some(i) {
+                st.live.with_value_mut(i) { mut j =>
+                    j.done = done
+                    j.total = total
+                }
+            }
+        }
+    }
+    fn progress(id: JobId) -> (u64, u64) { state.with { st => if st.live.get_view(id) is .Some(j) { (j.done, j.total) } else { (0, 0) } } }
+    fn post(id: JobId, move r: JobResult) { state.with { mut st => st.out.push(JobDone { id, last: false, result: move r }) } }
+    fn running() -> u64 { state.with { st => st.live.len() } }
+    fn close() {
+        state.with { mut st =>
+            st.quit = true
+            gate.wake(bell)
+        }
+    }
+    fn take() -> Option<(JobId, Job)> {
+        loop {
+            let (job, quit) = state.with { mut st =>
+                let j: Option<(JobId, Job)> = if st.quit { .None } else { st.queue.try_remove(0) }
+                if j.is_none() && !st.quit { gate.enter() }
+                (j, st.quit)
+            }
+            if quit || job.is_some() { return job }
+            gate.sleep(bell)
+        }
+    }
+    fn finish(id: JobId, move r: JobResult) {
+        state.with { mut st =>
+            let _ = st.live.remove(id)
+            st.out.push(JobDone { id, last: true, result: move r })
+        }
+    }
+}
+
+/// What the jobs need.
+pub bundle JobSys = {
+    core.WorkerSys, mtl.Gpu, text.Native, decode.Load, decode.Hooks, catalog.Native, catalog.Writer, lens.Profiles, film.Films, ai.Models, platform.Native, platform.Wake, Folders, develop.People,
+}
+
+pub fn job_worker() needs { Jobs, JobSys } {
+    while Jobs.take() is .Some((id, job)) {
+        let pool = mtl.Gpu.pool_push()
+        let r: JobResult = match move job {
+            .AiStart => {
+                let _ = ai.Models.available()
+                .AiStart
+            }
+            .Mask(j) => .Mask(j.run(id))
+            .Remove(j) => .Remove(j.run(id))
+            .Enhance(j) => .Enhance(j.run(id))
+            .Measure => .Measure { secs_tile: enhance_measure() }
+            .Merge(j) => .Merge(j.run(id))
+            .Import(j) => .Import(j.run(id))
+            .Faces(j) => {
+                j.run(id)
+                .Faces
+            }
+            .Watch(j) => .Watch { left: j.run(id) }
+            .ColdClear(j) => {
+                j.run()
+                .ColdClear
+            }
+            .Control(j) => .Control(j.run(id))
+            .Open(j) => .Open { ok: j.run() }
+        }
+        mtl.Gpu.pool_pop(pool)
+        Jobs.finish(id, move r)
+        platform.Wake.request_redraw()
+    }
+}
+
+/// Gives the results to the features. Called at one place of the frame.
+pub fn App.jobs_update(mut a: App) needs { AppSys } {
+    for d in move Jobs.poll() {
+        let id = d.id
+        match move d.result {
+            .AiStart => {}
+            .Mask(r) => a.ai_on_mask(id, move r)
+            .Remove(r) => a.remove_on_done(id, move r)
+            .Enhance(r) => a.enhance_on_done(id, move r)
+            .Measure { secs_tile } => a.enhance_on_measure(secs_tile)
+            .Merge(r) => a.merge_on_done(id, move r)
+            .Import(r) => a.import_on_done(id, move r)
+            .Face(r) => a.faces_on_found(id, move r)
+            .Faces => a.faces_on_done(id)
+            .Watched { paths } => a.auto_import_on_paths(id, move paths)
+            .Watch { left } => a.auto_import_on_end(id, move left)
+            .ColdClear => a.cold_on_cleared()
+            .Control(r) => a.control_on_work(id, move r)
+            .Open { ok } => a.open_on_done(ok)
+        }
+    }
+}

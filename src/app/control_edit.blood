@@ -1,0 +1,298 @@
+/// Control requests that read and change an edit. A change is one step of the history and is saved at once, so the user can
+/// undo it. Nothing changes when a request is refused.
+namespace app
+
+// Revisions and patches
+
+/// The edit of a photo: the open one, else the saved one or the defaults. Always whole: the
+/// active node of the panels is not a value of the edit.
+fn App.control_params(mut a: App, id: catalog.PhotoId) -> core.EditParams needs { AppSys } {
+    if id == a.edit.photo && !id.is_none() { a.edit.params.whole() } else { a.cat.load_edit(id).0.whole() }
+}
+
+/// The node of a request: the slot in "node", 0 when absent. It must be in use.
+fn control_node(p: std.json.Value, g: core.Graph) -> Option<u64> fails { Refused } {
+    let n = int_in(p, "node", 0, (core.MAX_NODES - 1).to_i64(), "node must be an integer node slot")? ?? 0
+    if !g.has(n.to_u64()) { fail Refused { text: "node $n is not in use" } }
+    .Some(n.to_u64())
+}
+
+/// A hash of the values of an edit. The photo is part of it: the same values on two photos are two revisions.
+fn App.control_revision(a: App, id: catalog.PhotoId, p: core.EditParams) -> str {
+    let head = std.hash.fnv1a("${std.text.fmt_hex_u64(id.raw, 16)}\n")
+    std.text.fmt_hex_u64(std.hash.fnv1a_from(head, a.cat.edit_to_full_json(p)), 16)
+}
+
+/// The photo of a request and its edit, which has the revision that the request expects.
+@derive(Copy)
+struct EditTarget { id: catalog.PhotoId, cur: core.EditParams, is_raw: bool }
+
+/// Changes nothing.
+fn App.control_target(mut a: App, p: std.json.Value) -> EditTarget needs { AppSys } fails { Refused } {
+    let id = a.resolve_photo(param_name(p, "photo"))?
+    let cur = a.control_params(id)
+    a.control_check_revision(p, id, cur)?
+    EditTarget { id, cur, is_raw: a.cat.photo(id) is .Some(ph) && ph.kind.is_raw() }
+}
+
+priv fn App.control_check_revision(a: App, p: std.json.Value, id: catalog.PhotoId, cur: core.EditParams) fails { Refused } {
+    let .Some(want) = text_in(p, "revision", "revision must be a string")? else { return }
+    let rev = a.control_revision(id, cur)
+    if want != rev { fail Refused { text: "revision conflict: supplied $want, current $rev" } }
+}
+
+/// Opens the photo. Its edit must still be the one that was checked.
+fn App.control_activate(mut a: App, t: EditTarget) needs { AppSys } fails { Refused } {
+    if a.edit.photo != t.id { a.activate_photo(t.id) }
+    if a.edit.photo != t.id { fail Refused { text: "photo is not open" } }
+    if a.edit.params.whole() != t.cur { fail Refused { text: "revision conflict: edit changed while opening photo" } }
+}
+
+/// base with the patch of the request, or with its patches in their order.
+fn App.control_apply_patches(a: App, p: std.json.Value, base: core.EditParams, is_raw: bool) -> core.EditParams fails { Refused } {
+    let one = p.get_view("patch")
+    let many = p.get_view("patches")
+    if one.is_none() && many.is_none() { fail Refused { text: "missing patch" } }
+    if one.is_some() && many.is_some() { fail Refused { text: "use patch or patches, not both" } }
+    let np = base
+    if one is .Some(v) {
+        if a.control_patch(mut np, v, is_raw) is .Some(error) { fail Refused { text: error } }
+    } else if many is .Some(list) {
+        let items = json_items(list) ?? []
+        if items.is_empty() || items.len() > 64 { fail Refused { text: "patches must contain 1 to 64 objects" } }
+        for i in 0..items.len() {
+            if a.control_patch(mut np, items[i], is_raw) is .Some(error) { fail Refused { text: "patches[$i]: $error" } }
+        }
+    }
+    check_tiles(base, np)?
+    np
+}
+
+/// The error text, None when the patch is in p.
+priv fn App.control_patch(a: App, mut p: core.EditParams, patch: std.json.Value, is_raw: bool) -> Option<str> {
+    let text = ""
+    push_json(mut text, patch)
+    match try a.cat.edit_apply_patch_json(mut p, text, is_raw) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.text)
+    }
+}
+
+/// A patch can move, blend or remove a tile (a brush or AI component). A new one needs pixels: only the mask requests make
+/// one.
+priv fn check_tiles(base: core.EditParams, np: core.EditParams) fails { Refused } {
+    if np.brush_rev != base.brush_rev { fail Refused { text: "brush_rev is managed by Ghest" } }
+    if np.mask_groups == base.mask_groups { return }
+    let left: Map<u32, core.Mask> = Map.new()
+    for g in base.mask_groups[0..base.mask_count] {
+        for m in g.masks[0..g.count] { if develop.is_tile_kind(m.kind) { left.insert(m.uid, m) } }
+    }
+    for g in np.mask_groups[0..np.mask_count] {
+        for m in g.masks[0..g.count] {
+            if !develop.is_tile_kind(m.kind) { continue }
+            let known = left.remove(m.uid) is .Some(o) && o.kind == m.kind && (m.kind != .Objects || (o.a == m.a && o.b == m.b))
+            if !known { fail Refused { text: "preserve brush and AI component uids and object prompts; create new selections with mask or region_mask" } }
+        }
+    }
+}
+
+/// Makes an edit the next step of the history of the open photo and saves it. name "": from what changed.
+fn App.control_commit(mut a: App, id: catalog.PhotoId, p: core.EditParams, name: str) needs { AppSys } {
+    let prev = a.edit.params.node
+    a.edit.in_change = false
+    a.cat.history_seal(id)
+    a.edit_set(p, name)
+    // The selection stays on its node while the node is there.
+    if id == a.edit.photo && prev != 0 && p.graph.has(prev) {
+        let q = a.edit.params
+        q.select_node(prev)
+        a.edit.params = q
+    }
+    a.cat.history_seal(id)
+    a.edit_flush()
+    a.redraw()
+}
+
+// Differences
+
+priv fn json_equal(x: std.json.Value, y: std.json.Value) -> bool {
+    match (x, y) {
+        (.Null, .Null) => true
+        (.Bool { value: v }, .Bool { value: w }) => v == w
+        (.Number { value: v }, .Number { value: w }) => catalog.json_number(v.text) == catalog.json_number(w.text)
+        (.Str { value: v }, .Str { value: w }) => v == w
+        (.List { items: v }, .List { items: w }) => {
+            if v.len() != w.len() { return false }
+            for i in 0..v.len() { if !json_equal(v.get(i), w.get(i)) { return false } }
+            true
+        }
+        (.Object { keys, values }, .Object { keys: other, .. }) => {
+            if keys.len() != other.len() { return false }
+            for i in 0..keys.len() { if !(y.get_view(keys.get(i)) is .Some(w) && json_equal(values.get(i), w)) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Adds what v has and base does not, in the shape of a patch. False: they are equal.
+priv fn push_diff(mut b: str, v: std.json.Value, base: Option<view std.json.Value>) -> bool {
+    if base is .Some(o) && json_equal(v, o) { return false }
+    if v is .Object { keys, values } && base is .Some(o) && o.is_object() {
+        let inner = ""
+        for i in 0..keys.len() {
+            let old = o.get_view(keys.get(i))
+            if old is .Some(w) && json_equal(values.get(i), w) { continue }
+            if !inner.is_empty() { inner.push(", ") }
+            inner.push("${json_text(keys.get(i))}: ")
+            let _ = push_diff(mut inner, values.get(i), old)
+        }
+        if inner.is_empty() { return false }
+        b.push("{$inner}")
+        return true
+    }
+    push_json(mut b, v)
+    true
+}
+
+/// The values of p that are not those of base, as a patch.
+priv fn App.edit_diff(a: App, p: core.EditParams, base: core.EditParams) -> str {
+    let new = a.cat.edit_to_full_json(p)
+    let old = a.cat.edit_to_full_json(base)
+    let .Ok(v) = try std.json.Value.parse(new) else { return "{}" }
+    let .Ok(o) = try std.json.Value.parse(old) else { return "{}" }
+    let b = ""
+    if push_diff(mut b, v, .Some(o)) { b } else { "{}" }
+}
+
+// Results
+
+fn App.history_text(a: App, id: catalog.PhotoId) -> str {
+    let .Some(h) = a.cat.history_if_open(id) else { return "{\"steps\": [], \"cursor\": -1, \"can_undo\": false, \"can_redo\": false}" }
+    let names = [json_text(s.name) for s in h.steps]
+    "{\"steps\": [${std.text.join(names, ", ")}], \"cursor\": ${h.cursor}, \"can_undo\": ${h.can_undo()}, \"can_redo\": ${h.can_redo()}}"
+}
+
+/// The edit in a result, with its comma. before: the edit at the start of the request.
+priv fn App.edit_part(a: App, detail: EditDetail, id: catalog.PhotoId, p: core.EditParams, before: Option<view core.EditParams>) -> str needs { lens.Profiles } {
+    match detail {
+        .Full => ", \"edit\": ${trimmed(a.cat.edit_to_full_json(p))}"
+        .Modified => ", \"edit\": ${a.edit_diff(p, a.cat.photo_defaults(id))}"
+        .Changes => ", \"changes\": ${if before is .Some(b) { a.edit_diff(p, b) } else { "{}" }}"
+        .None => ""
+    }
+}
+
+/// The state of a photo after a request, without the bracket at its start: a mask request puts its mask before it.
+fn App.state_members(mut a: App, id: catalog.PhotoId, changed: bool, detail: EditDetail, before: Option<view core.EditParams>) -> str needs { AppSys } {
+    let p = a.control_params(id)
+    let b = "\"changed\": $changed, \"photo\": ${a.photo_info(id)}, \"revision\": \"${a.control_revision(id, p)}\""
+    b.push(a.edit_part(detail, id, p, before))
+    b.push(", \"history\": ${a.history_text(id)}}")
+    b
+}
+
+priv fn App.state_result(mut a: App, id: catalog.PhotoId, changed: bool, detail: EditDetail, before: Option<view core.EditParams>) -> str needs { AppSys } {
+    "{${a.state_members(id, changed, detail, before)}"
+}
+
+// Requests
+
+/// schema: the values that a patch takes, with their ranges.
+fn App.control_schema(a: App, p: std.json.Value) -> str needs { AppSys } fails { Refused } {
+    let target = param_name(p, "photo")
+    // Without a photo the schema is the one of a JPEG.
+    let id = if target.is_empty() { a.current } else { a.resolve_photo(target)? }
+    let node = int_in(p, "node", 0, (core.MAX_NODES - 1).to_i64(), "node must be an integer node slot")? ?? 0
+    let is_raw = false
+    let kelvin: f32 = 0.0
+    if a.cat.photo(id) is .Some(ph) && ph.kind.is_raw() {
+        is_raw = true
+        kelvin = if a.viewer.photo == id && a.viewer.src_raw { a.as_shot_kelvin() } else { ph.meta.as_shot_temp }
+        if kelvin <= 0.0 { kelvin = 5500.0 }
+    }
+    trimmed(a.cat.edit_schema_json(is_raw, kelvin, node == 0))
+}
+
+fn App.control_get(mut a: App, p: std.json.Value) -> str needs { AppSys } fails { Refused } {
+    let id = a.resolve_photo(param_name(p, "photo"))?
+    let modified = flag_in(p, "modified_only", "modified_only must be true or false")? ?? false
+    let detail = if modified { EditDetail.Modified } else { a.control.detail }
+    let cur = a.control_params(id)
+    let k = control_node(p, cur.graph)? ?? 0
+    if k == 0 { return a.state_result(id, false, detail, .None) }
+    let view = cur
+    view.select_node(k)
+    let rev = a.control_revision(id, cur)
+    let b = "\"changed\": false, \"photo\": ${a.photo_info(id)}, \"revision\": \"$rev\""
+    b.push(a.edit_part(detail, id, view, .None))
+    b.push(", \"history\": ${a.history_text(id)}}")
+    "{${b}"
+}
+
+fn App.control_history(a: App, p: std.json.Value) -> str needs { catalog.Native } fails { Refused } {
+    let id = a.resolve_photo(param_name(p, "photo"))?
+    "{\"photo\": ${a.photo_info(id)}, \"history\": ${a.history_text(id)}}"
+}
+
+/// set: patch or patches, name of the step, revision that the edit must have.
+fn App.control_set(mut a: App, p: std.json.Value) -> str needs { AppSys } fails { Refused } {
+    let name = text_in(p, "name", "name must be a string")? ?? ""
+    let t = a.control_target(p)?
+    let k = control_node(p, t.cur.graph)? ?? 0
+    let base = t.cur
+    if k != 0 { base.select_node(k) }
+    let np = a.control_apply_patches(p, base, t.is_raw && k == 0)?.whole()
+    a.control_activate(t)?
+    a.control_finish(t, np, name)
+}
+
+/// The defaults of the photo.
+fn App.control_reset(mut a: App, p: std.json.Value) -> str needs { AppSys } fails { Refused } {
+    let t = a.control_target(p)?
+    a.control_activate(t)?
+    let np = a.cat.photo_defaults(t.id)
+    a.control_finish(t, np, "Reset")
+}
+
+priv fn App.control_finish(mut a: App, t: EditTarget, np: core.EditParams, name: str) -> str needs { AppSys } {
+    let changed = np != t.cur
+    if changed { a.control_commit(t.id, np, name) }
+    let detail = a.control.detail
+    a.state_result(t.id, changed, detail, .Some(t.cur))
+}
+
+/// validate: what set would do. Changes nothing.
+fn App.control_validate(mut a: App, p: std.json.Value) -> str needs { AppSys } fails { Refused } {
+    let _ = text_in(p, "name", "name must be a string")?
+    let t = a.control_target(p)?
+    let k = control_node(p, t.cur.graph)? ?? 0
+    let base = t.cur
+    if k != 0 { base.select_node(k) }
+    let np = a.control_apply_patches(p, base, t.is_raw && k == 0)?.whole()
+    let b = "{\"changed\": ${np != t.cur}, \"photo\": ${a.photo_info(t.id)}, \"base_revision\": \"${a.control_revision(t.id, t.cur)}\""
+    b.push(", \"revision\": \"${a.control_revision(t.id, np)}\"")
+    b.push(a.edit_part(a.control.detail, t.id, np, .Some(t.cur)))
+    b.push(", \"history\": ${a.history_text(t.id)}}")
+    b
+}
+
+/// undo and redo, for the photo on screen.
+fn App.control_step(mut a: App, p: std.json.Value, redo: bool) -> str needs { AppSys } fails { Refused } {
+    let id = a.edit.photo
+    if a.current.is_none() || id.is_none() { fail Refused { text: "no current photo" } }
+    if a.current != id { fail Refused { text: "photo is not open" } }
+    let before = a.edit.params.whole()
+    a.control_check_revision(p, id, before)?
+    if a.edit.in_change {
+        let _ = a.cat.histories.modify(id) { mut h => h.end_change() }
+        a.edit.in_change = false
+    }
+    if redo { a.edit_redo() } else { a.edit_undo() }
+    a.cat.history_seal(id)
+    a.edit_flush()
+    a.redraw()
+    let changed = a.edit.params.whole() != before.whole()
+    let detail = a.control.detail
+    a.state_result(id, changed, detail, .Some(before.whole()))
+}

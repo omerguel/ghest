@@ -1,0 +1,132 @@
+namespace ui
+
+// Row gate. The Develop inspector runs its row code in three modes: Draw (the
+// normal one), Collect (list the rows, draw nothing) and Filter (draw only the
+// rows of row_pass). All other callers stay on Draw and pay one test.
+
+@derive(Copy, Eq)
+pub enum RowMode { Draw, Collect, Filter }
+
+pub struct RowInfo {
+    /// Long name.
+    pub label: str
+    pub band: u8 = 0
+    /// The part of the band, -1 = none.
+    pub part: i8 = -1
+    /// Counts.
+    pub changed: bool = false
+    /// Listed by Changed, does not count (Stock, Print).
+    pub note: bool = false
+    pub value: f32 = 0.0
+    pub decimals: u64 = 0
+    pub has_value: bool = false
+}
+
+@derive(Copy)
+pub struct GateOpts {
+    pub note: bool = false
+    pub value: f32 = 0.0
+    pub decimals: u64 = 0
+    pub has_value: bool = false
+}
+
+/// The entry of a row in Ui.row_pass. The app builds the set of a filter from
+/// the rows of the collect pass, where label, band and part are the same.
+pub fn row_key(label: view str, band: u8, part: i8) -> u64 {
+    hash_bytes(FNV_OFFSET ^ (band.to_u64() << 8) ^ part.to_u8().to_u64(), label)
+}
+
+/// First statement of a row: false means the row does nothing this pass.
+pub fn Ui.row_gate(mut u: Ui, label: view str, changed: bool, o: GateOpts = GateOpts {}) -> bool {
+    match u.row_mode {
+        .Draw => true,
+        .Collect => {
+            u.rows.push(RowInfo {
+                label: label.to_owned(), band: u.row_band, part: u.row_part, changed,
+                note: o.note, value: o.value, decimals: o.decimals, has_value: o.has_value,
+            })
+            false
+        }
+        .Filter => match u.row_pass {
+            .Some(pass) => pass.contains(row_key(label, u.row_band, u.row_part)),
+            .None => true,
+        },
+    }
+}
+
+/// Between two groups of rows: rule_above + 1 pt with a 1 device px line + rule_below. In columns the
+/// next group goes to its column, and the first one there has no rule. Rows of a filter or a collect
+/// pass have no groups.
+pub fn Ui.group_rule(mut u: Ui) {
+    if u.row_mode != .Draw || u.next_group() { return }
+    u.layout.cell_count = 0
+    u.layout.y += u.theme.rule_above
+    let l = u.layout.rect
+    u.draw_hline(l.x, l.x + l.w + u.layout.gutter, u.layout.y, u.theme.separator)
+    u.layout.y += 1.0 + u.theme.rule_below
+    u.layout.bottom = u.layout.bottom.max(u.layout.y)
+}
+
+/// Label color of a row, one recipe for all row types. hot is the hover fade.
+pub fn Ui.row_label_color(u: Ui, changed: bool, dim: bool, hot: f32) -> core.Color {
+    if dim { return u.theme.text_disabled }
+    if changed { u.theme.text_strong } else { u.theme.text_label.lerp(u.theme.text_strong, hot) }
+}
+
+@derive(Copy)
+priv struct RowLabel { changed: bool = false, dim: bool = false, hot: f32 = 0.0, lead: bool = false }
+
+/// The label of a row in r. A filter shows rows without their group: there the long name.
+priv fn draw_row_label(mut u: Ui, label: str, long: str, r: core.Rect, o: RowLabel) needs { Font } {
+    let color = u.row_label_color(o.changed, o.dim, o.hot)
+    if o.lead && !o.dim && !o.changed { color = u.theme.text.lerp(u.theme.text_strong, o.hot) }
+    let t = TextOpts { font: if o.lead { .Medium } else { .Regular } }
+    if u.row_mode == .Filter && long.len() > 0 { u.draw_text_rect(long, r, color, t) } else { u.draw_text_rect(display_text(label), r, color, t) }
+}
+
+/// A row of a label cell and one control, as high as a slider: the rows of two
+/// columns are in line. The control starts where a slider track starts. Takes
+/// the next layout row; the control takes the next cell.
+priv fn labeled_cells(mut u: Ui, label: str, changed: bool, o: RowOpts) needs { Font } {
+    let id = u.id(label)
+    u.row(u.theme.row_h, [.Fixed(u.theme.slider_label_w + 1.0), .Fill])
+    let full = u.layout.row
+    full.w += u.layout.gutter
+    let on = !o.dim && u.active.is_none() && u.hoverable(full)
+    let hot = u.hover_fade(sub_id(id, 0x40), on)
+    let cell = u.next_rect()
+    draw_row_label(mut u, label, o.long, cell, RowLabel { changed, dim: o.dim, hot })
+}
+
+/// No item: the default of a list without a revert icon.
+pub const NO_ITEM: u64 = 0xffff_ffff_ffff_ffff
+
+pub struct RowOpts {
+    /// Item index; adds a revert icon.
+    pub default: u64 = NO_ITEM
+    /// Name in Search, Changed, collect. "" = label.
+    pub long: str = ""
+    /// No hover and no click. The revert stays.
+    pub dim: bool = false
+}
+
+/// False when the gate stops the row.
+priv fn choice_row(mut u: Ui, label: str, selected: u64, o: RowOpts) -> bool needs { Font } {
+    let changed = o.default != NO_ITEM && selected != o.default
+    let on = if o.long.len() > 0 { u.row_gate(o.long, changed) } else { u.row_gate(display_text(label), changed) }
+    if !on { return false }
+    labeled_cells(mut u, label, changed, o)
+    true
+}
+
+/// Dropdown row: label cell + dropdown.
+pub fn Ui.dropdown_row(mut u: Ui, label: str, items: [str], mut selected: u64, o: RowOpts = RowOpts {}) -> bool needs { Font } {
+    if !choice_row(mut u, label, selected, o) { return false }
+    u.dropdown(label, items, mut selected, default: o.default, dim: o.dim)
+}
+
+/// Segmented row: label cell + tabs.
+pub fn Ui.tabs_row(mut u: Ui, label: str, items: [str], mut selected: u64, o: RowOpts = RowOpts {}) -> bool needs { Font } {
+    if !choice_row(mut u, label, selected, o) { return false }
+    u.tabs(label, items, mut selected, default: o.default, dim: o.dim)
+}

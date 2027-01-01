@@ -1,0 +1,82 @@
+{
+  "stock_id": "fujifilm_velvia_50",
+  "name": "Fujichrome Velvia 50 Professional [RVP50]",
+  "maker": "Fujifilm",
+  "documents": [
+    {
+      "title": "AF3-0221E2 FUJICHROME Velvia 50 Professional [RVP50] data sheet (KAMIQ-07.3-FP)",
+      "url": "https://asset.fujifilm.com/www/uk/files/2019-09/3d88b84d7cbd43d8c3a32ca72d107ae4/films_velvia-50_datasheet_01.pdf",
+      "revision": "AF3-0221E2",
+      "pages": [
+        1,
+        2,
+        7,
+        8
+      ]
+    }
+  ],
+  "method": "raster: page 8 plots are 1-bit image masks at about 600 dpi (curves 1896x1702, sensitivity 1843x1684, MTF 1762x1476, dye 1842x1436 px). Axes from grid line pixel positions. Text removed as small connected components, grid lines removed where no curve crosses, curves read column by column using their known vertical order between crossings (columns_by_order), stray runs dropped (despike).",
+  "log_h_axis": "log lux-seconds (printed 'Exposure [log H (lux-seconds)]')",
+  "log_h_ref": null,
+  "densitometry": "Status A",
+  "facts": {
+    "iso": 50,
+    "iso_tungsten_3200k_with_80a": 16,
+    "process": "E-6, Fujifilm CR-56, Fuji Hunt PR06",
+    "base_thickness_um": {
+      "135": 127,
+      "120": 127,
+      "220": 98,
+      "sheet": 175
+    },
+    "base": "cellulose triacetate for rolls (135, 120: 127 um; 220: 98 um), polyester 175 um for sheets and QuickLoad",
+    "antihalation": "antihalation layer under the red-sensitive layer (colourless after processing); backing layer (not on 135)",
+    "rms48_at_1": 9,
+    "rms_note": "diffuse RMS granularity 9 at 48 um aperture, D 1.0 above Dmin",
+    "resolving_power_lpmm": {
+      "1.6:1": 80,
+      "1000:1": 160
+    },
+    "reciprocity": [
+      {
+        "t_s": 1,
+        "stops": 0.0,
+        "filter": "none (1/4000 s to 1 s)"
+      },
+      {
+        "t_s": 4,
+        "stops": 0.333,
+        "filter": "5M"
+      },
+      {
+        "t_s": 8,
+        "stops": 0.5,
+        "filter": "7.5M"
+      },
+      {
+        "t_s": 16,
+        "stops": 0.667,
+        "filter": "10M"
+      },
+      {
+        "t_s": 32,
+        "stops": 1.0,
+        "filter": "12.5M"
+      },
+      {
+        "t_s": 64,
+        "stops": null,
+        "filter": "not recommended"
+      }
+    ],
+    "push_pull": "minimum colour balance variation from -1/2 to +1 stop (push/pull processing); no push/pull curves published",
+    "fluorescent_filters": {
+      "W": "40M+10B, +1 2/3 stop",
+      "D": "40R+10M, +1 2/3 stop",
+      "CW": "40M+5R, +1 1/2 stop",
+      "WW": "80C+25M, +2 stops"
+    },
+    "other": "Structure (top to bottom): protective layer; blue-sensitive layer (colourless yellow coupler); yellow filter layer; interlayer; green-sensitive layer (magenta coupler); interlayer; red-sensitive layer (cyan coupler); interlayer; antihalation layer; safety film base; backing layer (not on 135). 3 image-forming layers, 3 interlayers. Tungsten 3200 K: Wratten 80A, +1 2/3 stop; household tungsten: 80A + 82A, +2 stops total. Viewing: ISO 3664 D50 viewer."
+  },
+  "notes": "Curves (p8 #19): Daylight, E-6/CR-56, Status A; reversal: density falls with exposure. Line styles R solid, G dash-dot, B dashed. Shoulder Dmax: G 3.80, B 3.70, R 3.34. The three curves cross near log H -1.62 (D 3.0); no reading in log H -1.68 to -1.46 where they cross. G and B coincide within the line width (about 0.02 D) from about -1.25 on and are given the same values there; from +0.06 to +0.47 all three coincide (one run) and are given the same values (R steps by about 0.02 D where they join). Toe: G/B 0.165, R 0.14. Sensitivity (p8 #20): log sensitivity, Status A, density 1.0 above Dmin; 'Sensitivity equals the reciprocal of the exposure (J/cm2)' (note J/cm2, not erg/cm2 as in Kodak sheets). Curves end where drawn (B 385-495, G 485-591, R 578-690 nm about). Dye (p8 #22): 'Spectral Diffuse Density', exposure 'Separated', each dye peak-normalized to 1.0 (the peaks touch the 1.0 grid line, so 1-2 nm at each peak have no reading); no neutral or Dmin curve. Dye identity at 380-420 nm from continuity at the crossing at 412 nm: magenta has the minimum 0.11 at 397 nm and a bump 0.20 at 440 nm; cyan falls smoothly from 0.35 at 380 nm. Y below 0.01 merges with the axis above about 590 nm. MTF (p8 #21): one curve only (no per-layer curves), Daylight, E-6/CR-56, %, log-log; read 1-65 c/mm."
+}

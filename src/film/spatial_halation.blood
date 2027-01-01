@@ -1,0 +1,435 @@
+/// Film base and halation physics (docs/film/science.md 1.11): light that passes the
+/// emulsion, reflects at the back of the base and exposes the layers again. Total internal
+/// reflection (TIR) makes a ring of it. The GPU gets the kernel as a sum of separable terms.
+namespace film
+
+/// Fraction of the red-layer light that reaches the base and, on its way back, is absorbed
+/// in the red layer again.
+priv const HAL_REACH: f32 = 0.35
+/// Weight of each further bounce (TIR at the emulsion surface, absorbed in between).
+priv const HAL_BOUNCE: f64 = 0.35
+priv const HAL_BOUNCES: u64 = 2
+/// Halation share per layer (B, G, R): the red layer sits next to the base.
+priv const HAL_SHARE_DEFAULT: [f32; 3] = [0.02, 0.3, 1.0]
+/// Aura energy share of the halation (CineStill: a wide, weak child of the halation).
+priv const AURA_SHARE: f32 = 0.5
+/// Largest radius of a kernel in cells.
+pub const HAL_RADIUS_MAX: u64 = 32
+/// Most separable terms of a kernel.
+pub const HAL_RANK_MAX: u64 = 8
+
+// The pure TIR ring is hollow: a dark band between the source and the ring (the "target"
+// look), unlike the glow joined to the light in real CineStill night scenes. Forward scatter
+// on the way into the base (emulsion) blurs the ring by a Gaussian of HAL_FORWARD x the ring
+// radius, and light that does not follow the TIR geometry (pressure plate reflection, diffuse
+// base reflection, extended sources) is a share HAL_SOFT of the Soft profile. Both keep the
+// energy.
+priv const HAL_FORWARD: f64 = 0.35
+priv const HAL_SOFT: f64 = 0.35
+/// Samples of the radial profile.
+priv const HAL_TABLE_N: u64 = 128
+
+/// The film base behind the emulsion.
+@derive(Copy, Eq)
+pub struct HalBase {
+    /// µm, halation_radius included.
+    pub thickness: f32 = 130.0
+    /// Refractive index.
+    pub n: f32 = 1.48
+    pub ah: AntihalationKind = AntihalationKind.AHU
+    /// Normal-incidence density of one pass.
+    pub ah_density: f32 = 0.0
+}
+
+pub fn HalBase.new(stock: Stock, p: core.FilmParams) -> HalBase {
+    let b = HalBase { ah_density: stock.base.ah_density }
+    if stock.base.thickness_um > 0.0 { b.thickness = stock.base.thickness_um }
+    if stock.base.refractive_index > 1.0 { b.n = stock.base.refractive_index }
+    match stock.base.antihalation {
+        "remjet" => b.ah = .Remjet
+        "gray" => b.ah = .Gray
+        "none" => b.ah = .None
+        _ => {}
+    }
+    // Stock data describe the 135 base. 120 acetate bases are thinner (Kodak 130 -> 110 µm,
+    // Ilford 125 -> 110 µm); ESTAR roll bases are the same in 135 and 120 (Kodak 0.10 mm).
+    // Sheet film uses a thick polyester (ESTAR) base, 0.18-0.19 mm.
+    if p.format is .F645 | .F6x6 | .F6x7 | .F6x9 {
+        if b.n < 1.6 { b.thickness *= 110.0 / 130.0 }
+    } else if p.format is .F4x5 | .F8x10 {
+        b.thickness = b.thickness.max(190.0)
+        b.n = 1.65
+    }
+    if b.ah_density <= 0.0 {
+        b.ah_density = match b.ah {
+            .Remjet => 1.5
+            .AHU => 1.0
+            .Gray => 0.5
+            .None => 0.0
+        }
+    }
+    if p.antihalation == .None {
+        b.ah = .None
+        b.ah_density = 0.0
+    }
+    b.thickness *= p.halation_radius.clamp(0.25, 4.0)
+    b
+}
+
+/// Base of the aura: the halation base with its thickness scaled, so the ring and its falloff
+/// scale together. 2x the halation radius at 0, 3x at +1.
+pub fn HalBase.aura(stock: Stock, p: core.FilmParams) -> HalBase {
+    let b = HalBase.new(stock, p)
+    b.thickness *= 2.0 * sp_pow(1.5, p.aura_radius)
+    b
+}
+
+/// Inner ring radius 2 t tan(theta_c), µm.
+pub fn HalBase.ring_radius(b: HalBase) -> f32 {
+    let a = (1.0 / b.n).to_f64().asin().to_f32().to_f64()
+    2.0 * b.thickness * (a.sin().to_f32() / a.cos().to_f32())
+}
+
+/// Radius where a kernel ends, µm.
+priv fn hal_reach(b: HalBase, profile: core.HalationProfile) -> f64 {
+    if profile == .Soft { return 3.0 * 0.9 * b.ring_radius().to_f64() * HAL_BOUNCES.to_f64().sqrt() }
+    6.0 * b.thickness.to_f64()
+}
+
+/// Fresnel reflectance for unpolarized light from a medium of index n into air; cos_i: of the
+/// angle inside.
+priv fn fresnel_out(n: f64, cos_i: f64) -> f64 {
+    let sin_t = n * (1.0 - cos_i * cos_i).max(0.0).sqrt()
+    if sin_t >= 1.0 { return 1.0 }
+    let cos_t = (1.0 - sin_t * sin_t).sqrt()
+    let rs = (n * cos_i - cos_t) / (n * cos_i + cos_t)
+    let rp = (n * cos_t - cos_i) / (n * cos_t + cos_i)
+    0.5 * (rs * rs + rp * rp)
+}
+
+/// Irradiance at radius r (µm) of bounce k (1..) for unit Lambertian light that enters the
+/// base: (R T)^k cos^4(theta) / (4 pi k² t²), tan(theta) = r / (2 k t).
+priv fn ring_bounce(b: HalBase, k: u64, r: f64) -> f64 {
+    let kt = k.to_f64() * b.thickness.to_f64()
+    let q = r / (2.0 * kt)
+    let c = 1.0 / (1.0 + q * q).sqrt()
+    let once = fresnel_out(b.n.to_f64(), c) * (10.0f64).pow(-2.0 * b.ah_density.to_f64() / c)
+    let e = once
+    for _ in 1..k { e *= once }
+    e * c * c * c * c / (4.0 * std.f64.PI * kt * kt)
+}
+
+/// Energy of bounce k inside r_max.
+priv fn bounce_energy(b: HalBase, k: u64, r_max: f64) -> f64 {
+    let dr = r_max / 2000.0
+    let e: f64 = 0.0
+    for i in 0..2000u64 {
+        let r = (i.to_f64() + 0.5) * dr
+        e += ring_bounce(b, k, r) * 2.0 * std.f64.PI * r * dr
+    }
+    e
+}
+
+/// The hollow ring.
+priv fn ring_profile(b: HalBase, r: f64) -> f64 {
+    let v: f64 = 0.0
+    let w: f64 = 1.0
+    for k in 0..HAL_BOUNCES {
+        v += w * ring_bounce(b, k + 1, r)
+        w *= HAL_BOUNCE
+    }
+    v
+}
+
+/// Gaussians with the energy e of each bounce. rc: ring radius.
+priv fn soft_profile(rc: f64, r: f64, e: [f64; 2]) -> f64 {
+    let v: f64 = 0.0
+    let w: f64 = 1.0
+    for k in 0..HAL_BOUNCES {
+        let s = 0.9 * rc * (k + 1).to_f64().sqrt()
+        v += w * e[k] * (-r * r / (2.0 * s * s)).exp() / (2.0 * std.f64.PI * s * s)
+        w *= HAL_BOUNCE
+    }
+    v
+}
+
+/// I0(x) e^-x of two numbers, the smaller one first. Abramowitz and Stegun 9.8.1 and 9.8.2.
+@inline
+priv fn bessel_i0e(x: simd<f64, 2>) -> simd<f64, 2> {
+    if x.lane(0) > 3.75 { return bessel_high(x) }
+    if x.lane(1) <= 3.75 { return bessel_low(x) }
+    std.simd.f64x2.from_array([bessel_low(x).lane(0), bessel_high(x).lane(1)])
+}
+
+/// Up to x = 3.75.
+@inline
+priv fn bessel_low(x: simd<f64, 2>) -> simd<f64, 2> {
+    let q = x / std.simd.f64x2.splat(3.75)
+    horner([1.0, 3.5156229, 3.0899424, 1.2067492, 0.2659732, 0.0360768, 0.0045813, 0.0, 0.0], 6, q * q) * sp_exp_pair(-x)
+}
+
+@inline
+priv fn bessel_high(x: simd<f64, 2>) -> simd<f64, 2> {
+    let c: [f64; 9] = [0.39894228, 0.01328592, 0.00225319, -0.00157565, 0.00916281, -0.02057706, 0.02635537, -0.01647633, 0.00392377]
+    horner(c, 8, std.simd.f64x2.splat(3.75) / x) / std.simd.f64x2.sqrt(x)
+}
+
+/// The polynomial c[0] + c[1] t + ... + c[n] t^n.
+@inline
+priv fn horner(c: [f64; 9], n: u64, t: simd<f64, 2>) -> simd<f64, 2> {
+    let v = std.simd.f64x2.splat(c[n])
+    for i in 1..=n { v = std.simd.f64x2.splat(c[n - i]) + t * v }
+    v
+}
+
+/// Radial profile on HAL_TABLE_N samples over [0, r_max].
+priv fn hal_table(b: HalBase, profile: core.HalationProfile, pure_ring: bool, r_max: f64, e: [f64; 2]) -> [f64; 128] {
+    let t: [f64; 128] = [0.0; 128]
+    let dr = r_max / (HAL_TABLE_N - 1).to_f64()
+    let rc = b.ring_radius().to_f64()
+    if profile == .Soft {
+        for i in 0..HAL_TABLE_N { t[i] = soft_profile(rc, i.to_f64() * dr, e) }
+        return t
+    }
+    if pure_ring {
+        for i in 0..HAL_TABLE_N { t[i] = ring_profile(b, i.to_f64() * dr) }
+        return t
+    }
+    // 2D Gaussian convolution of a radial function:
+    // g(r) = 1/s² int f(r') r' exp(-(r - r')² / 2s²) I0e(r r' / s²) dr'.
+    let s = HAL_FORWARD * rc
+    let ds = r_max / 1024.0
+    // r' and f(r') r'.
+    let at: [f64; 1024] = [0.0; 1024]
+    let f: [f64; 1024] = [0.0; 1024]
+    for j in 0..1024 {
+        at[j] = (j.to_f64() + 0.5) * ds
+        f[j] = ring_profile(b, at[j]) * at[j]
+    }
+    for i in 0..HAL_TABLE_N {
+        let r = i.to_f64() * dr
+        let acc: f64 = 0.0
+        // Two samples at a time; the sum keeps its order.
+        for half in 0..512 {
+            let rp = std.simd.f64x2.load_slice(at, half * 2)
+            let d = std.simd.f64x2.splat(r) - rp
+            let near: [bool; 2] = [d.lane(0).abs() <= 5.0 * s, d.lane(1).abs() <= 5.0 * s]
+            if !near[0] && !near[1] { continue }
+            let g = sp_exp_pair(-d * d / std.simd.f64x2.splat(2.0 * s * s))
+            let v = std.simd.f64x2.load_slice(f, half * 2) * g * bessel_i0e(std.simd.f64x2.splat(r) * rp / std.simd.f64x2.splat(s * s))
+            if near[0] { acc += v.lane(0) }
+            if near[1] { acc += v.lane(1) }
+        }
+        t[i] = (1.0 - HAL_SOFT) * acc * ds / (s * s) + HAL_SOFT * soft_profile(rc, r, e)
+    }
+    t
+}
+
+@derive(Copy, Eq)
+priv struct HalBounce { base: HalBase, k: u64, r_max: f64 }
+
+priv fn sp_bounce_energy(mut s: Spatial, b: HalBase, k: u64, r_max: f64) -> f64 {
+    let key = HalBounce { base: b, k, r_max }
+    let i = if sp_recall(s.bounces, key) is .Some(i) { i } else { sp_remember(mut s.bounces, key, bounce_energy(b, k, r_max), 16) }
+    s.bounces.vals[i]
+}
+
+/// Halation fraction a_i per layer (B, G, R).
+pub fn Spatial.halation_amount(mut s: Spatial, stock: Stock, p: core.FilmParams) -> [f32; 3] {
+    if p.halation <= 0.0 { return [0.0; 3] }
+    let red: f32 = 0.0
+    if stock.halation.amount > 0.0 && p.antihalation == .Stock {
+        red = stock.halation.amount
+    } else {
+        let b = HalBase.new(stock, p)
+        let r_max = hal_reach(b, .Ring)
+        let w: f64 = 1.0
+        for k in 0..HAL_BOUNCES {
+            red += (w * sp_bounce_energy(mut s, b, k + 1, r_max)).to_f32()
+            w *= HAL_BOUNCE
+        }
+        red *= HAL_REACH
+    }
+    let share = if stock.halation.color != [0.0; 3] { stock.halation.color } else { HAL_SHARE_DEFAULT }
+    // halation_color is R G B; layers are B G R.
+    let a: [f32; 3] = [0.0; 3]
+    for i in 0..3 { a[i] = red * share[i] * p.halation_color[2 - i] * p.halation }
+    a
+}
+
+/// Aura energy per layer (B, G, R); it follows the halation amount. aura_strength scales it
+/// by 2^s; aura_green moves share to the green layer by 2^g.
+pub fn Spatial.aura_amount(mut s: Spatial, stock: Stock, p: core.FilmParams) -> [f32; 3] {
+    if !p.aura_enabled { return [0.0; 3] }
+    let a = s.halation_amount(stock, p)
+    let k = AURA_SHARE * sp_pow(2.0, p.aura_strength)
+    [a[0] * k, a[1] * k * sp_pow(2.0, p.aura_green), a[2] * k]
+}
+
+/// Rank-k separable form of a 2D halation kernel: K = sum lambda_k v_k v_k^T from the
+/// symmetric eigen decomposition.
+pub struct HalKernel {
+    /// Cells.
+    pub radius: u64 = 0
+    pub rank: u64 = 0
+    /// rank x (2 radius + 1), plain eigenvectors.
+    pub v: Vec<f32> = []
+    /// lambda_k v_k.
+    pub lv: Vec<f32> = []
+    /// Relative Frobenius error of the rank-k form.
+    pub error: f32 = 0.0
+}
+
+/// Kernel on a grid of cell µm. pure_ring: without forward scatter.
+pub fn HalKernel.new(b: HalBase, profile: core.HalationProfile, cell: f32, pure_ring: bool) -> HalKernel {
+    let r_max = hal_reach(b, profile)
+    hal_kernel(b, profile, cell, pure_ring, [bounce_energy(b, 1, r_max), bounce_energy(b, 2, r_max)])
+}
+
+priv fn hal_kernel(b: HalBase, profile: core.HalationProfile, cell: f32, pure_ring: bool, e: [f64; 2]) -> HalKernel {
+    let r_max = hal_reach(b, profile)
+    let radius = std.num.clamp((r_max / cell.to_f64()).ceil().to_u64(), 1, HAL_RADIUS_MAX)
+    let n = 2 * radius + 1
+    let table = hal_table(b, profile, pure_ring, r_max, e)
+    let m = hal_cells(table, r_max, radius, cell)
+
+    let (vals, vecs) = jacobi_eigen(m, n)
+    // By |lambda|, largest first.
+    let order: Vec<u64> = [i for i in 0..n]
+    for i in 1..n {
+        let j = i
+        while j > 0 && vals[order[j]].abs() > vals[order[j - 1]].abs() {
+            order.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    let total: f64 = 0.0
+    for x in m { total += x * x }
+    let k = HalKernel { radius }
+    let err: f64 = 1.0
+    let tail = total
+    while k.rank < std.num.min(HAL_RANK_MAX, n) {
+        let l = vals[order[k.rank]]
+        tail -= l * l
+        k.rank += 1
+        err = (tail.max(0.0) / total).sqrt()
+        if err < 0.02 { break }
+    }
+    k.error = err.to_f32()
+    for q in 0..k.rank {
+        let c = order[q]
+        for i in 0..n {
+            let x = vecs[c * n + i]
+            k.v.push(x.to_f32())
+            k.lv.push((x * vals[c]).to_f32())
+        }
+    }
+    k
+}
+
+/// Pixel-area integral of the radial profile (box filter of each cell), sum 1.
+priv fn hal_cells(table: [f64; 128], r_max: f64, radius: u64, cell: f32) -> Vec<f64> {
+    let n = 2 * radius + 1
+    let step = r_max / (HAL_TABLE_N - 1).to_f64()
+    // Positions of the 8 samples of each cell, µm.
+    let at: Vec<f64> = Vec.with_capacity(n * 8)
+    for i in 0..n {
+        for q in 0..8u64 { at.push((i.to_f64() - radius.to_f64() + (q.to_f64() + 0.5) / 8.0 - 0.5) * cell.to_f64()) }
+    }
+    let m: Vec<f64> = Vec.with_capacity(n * n)
+    let sum: f64 = 0.0
+    for j in 0..n {
+        for i in 0..n {
+            let acc: f64 = 0.0
+            for sj in 0..8 {
+                let y = at[j * 8 + sj]
+                for si in 0..8 {
+                    let x = at[i * 8 + si]
+                    let r = (x * x + y * y).sqrt()
+                    if r <= r_max {
+                        let q = r / step
+                        let k = std.num.min(q.to_u64(), HAL_TABLE_N - 2)
+                        acc += table[k] + (table[k + 1] - table[k]) * (q - k.to_f64())
+                    }
+                }
+            }
+            m.push(acc)
+            sum += acc
+        }
+    }
+    for x in mut m { x /= sum }
+    m
+}
+
+@derive(Copy, Eq)
+priv struct HalInput { base: HalBase, profile: core.HalationProfile, cell: f32, pure_ring: bool }
+
+/// The kernel from the cache (a stock switch back finds its kernel): index in s.kernels.vals.
+priv fn sp_hal_kernel(mut s: Spatial, b: HalBase, profile: core.HalationProfile, cell: f32) -> u64 {
+    let key = HalInput { base: b, profile, cell, pure_ring: s.options.hal_pure_ring }
+    if sp_recall(s.kernels, key) is .Some(i) { return i }
+    let r_max = hal_reach(b, profile)
+    let e = [sp_bounce_energy(mut s, b, 1, r_max), sp_bounce_energy(mut s, b, 2, r_max)]
+    sp_remember(mut s.kernels, key, hal_kernel(b, profile, cell, key.pure_ring, e), 8)
+}
+
+/// Cyclic Jacobi for a symmetric n x n matrix (row major). Gives the eigenvalues and the
+/// eigenvectors: vector c is the row c of the second result.
+priv fn jacobi_eigen(m: [f64], n: u64) -> (Vec<f64>, Vec<f64>) {
+    let a: Vec<f64> = Vec.with_capacity(n * n)
+    for x in m { a.push(x) }
+    let v: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n { v[i * n + i] = 1.0 }
+    for _ in 0..30u64 {
+        let off: f64 = 0.0
+        for i in 0..n { for j in 0..n { if i != j { off += a[i * n + j] * a[i * n + j] } } }
+        if off < 1.0e-22 { break }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = a[p * n + q]
+                if apq.abs() < 1.0e-18 { continue }
+                let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq)
+                let t = (if theta >= 0.0 { 1.0 } else { -1.0 }) / (theta.abs() + (theta * theta + 1.0).sqrt())
+                let c = 1.0 / (t * t + 1.0).sqrt()
+                let s = t * c
+                rotate_columns(mut a, n, p, q, c, s)
+                rotate_rows(mut a, n, p, q, c, s)
+                rotate_rows(mut v, n, p, q, c, s)
+            }
+        }
+    }
+    ([a[i * n + i] for i in 0..n], v)
+}
+
+@overflow(wrap)
+priv fn rotate_columns(mut a: [f64], n: u64, p: u64, q: u64, c: f64, s: f64) {
+    let row: u64 = 0
+    while row < a.len() {
+        let x = a[row + p]
+        let y = a[row + q]
+        a[row + p] = c * x - s * y
+        a[row + q] = s * x + c * y
+        row += n
+    }
+}
+
+@overflow(wrap)
+priv fn rotate_rows(mut a: [f64], n: u64, p: u64, q: u64, c: f64, s: f64) {
+    let cc = std.simd.f64x2.splat(c)
+    let ss = std.simd.f64x2.splat(s)
+    // Pairs, then the last one of an odd n.
+    let k: u64 = 0
+    while k + 2 <= n {
+        let x = std.simd.f64x2.load_slice(a, p * n + k)
+        let y = std.simd.f64x2.load_slice(a, q * n + k)
+        std.simd.f64x2.store_slice(cc * x - ss * y, mut a, p * n + k)
+        std.simd.f64x2.store_slice(ss * x + cc * y, mut a, q * n + k)
+        k += 2
+    }
+    if k < n {
+        let x = a[p * n + k]
+        let y = a[q * n + k]
+        a[p * n + k] = c * x - s * y
+        a[q * n + k] = s * x + c * y
+    }
+}

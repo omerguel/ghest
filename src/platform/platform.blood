@@ -1,0 +1,335 @@
+/// SDL3 window, native GPU surface (a Metal layer on macOS, the HWND on Windows), and the
+/// event pump that fills core.Input.
+///
+/// The app owns one Platform and calls it from the main thread. Other threads use only
+/// `platform.Wake.request_redraw()`. Callbacks of SDL and AppKit (file dialogs, menu items,
+/// signals) run while SDL works or on a thread of the system: they put an event into the
+/// queue of SDL, and poll_input handles it like every other event.
+///
+/// Platform.headless is for offscreen runs: no window, no SDL video, no system clipboard.
+namespace platform
+
+pub struct PlatformError { pub what: str }
+
+@derive(Copy, Eq, std.Enum)
+pub enum Cursor { Arrow, Hand, ResizeH, ResizeV, Crosshair, Text }
+
+/// Sizes are in points.
+pub struct WindowOptions {
+    pub title: str = "Ghest"
+    pub width: u64 = 1440
+    pub height: u64 = 900
+    pub min_width: u64 = 960
+    pub min_height: u64 = 600
+}
+
+/// High dynamic range of the window's display. A headroom says how much brighter than SDR
+/// white HDR content can be, 1 = no HDR.
+@derive(Copy, Eq)
+pub struct Hdr {
+    /// Now. On macOS it follows the brightness, and it is 1 until a window shows HDR content.
+    pub headroom: f32 = 1.0
+    /// The most that the display can give.
+    pub max_headroom: f32 = 1.0
+    /// SDR white in linear sRGB: 1 on macOS, the SDR brightness setting on Windows.
+    pub sdr_white: f32 = 1.0
+}
+
+pub struct Platform {
+    /// SDL_Window, 0 in a headless run.
+    priv window: u64 = 0
+    /// SDL_MetalView on macOS.
+    priv view_: u64 = 0
+    /// CAMetalLayer on macOS, HWND on Windows.
+    priv surface: u64 = 0
+    /// Shared, for the callbacks of SDL.
+    priv shared_at: u64 = 0
+    /// Window size of a headless run, in points.
+    priv headless_size: core.Vec2 = core.Vec2 {}
+    priv cursors: [u64; 6] = [0; 6]
+    priv cursor: Cursor = Cursor.Arrow
+    priv start_ns: u64 = 0
+    priv last_ns: u64 = 0
+    /// Interface scale, 1 = 100 %.
+    priv ui_scale: f32 = 1.0
+    /// Interface points.
+    priv min_size: core.Vec2 = core.Vec2 {}
+    /// The window became active, see take_focus_gained.
+    priv focus_gained: bool = false
+    /// Commands of clicked menu items, oldest first.
+    priv commands: Vec<u32> = []
+    priv dialog: Dialog = Dialog {}
+    /// The second window.
+    priv aux: Aux = Aux {}
+
+    /// macOS: the object that gets the clicks of our menu items.
+    priv menu_target: u64 = 0
+    /// Windows: menu items with a selector and a shortcut.
+    priv actions: Vec<MenuItem> = []
+    /// Windows: name of the saved window frame, "" = not saved.
+    priv frame_name: str = ""
+    priv start_maximized: bool = false
+}
+
+/// The C services behind Platform. Provide it in main together with Wake.Live.
+pub bundle Native = { Sdl, Cocoa, Win, Machine }
+
+/// Wakes the main loop. Every thread can use it.
+pub shareable service Wake {
+    /// Asks for a frame: ends wait_events, now or at the next call.
+    fn request_redraw()
+    /// Whether a frame was asked for since the last poll_input.
+    fn requested() -> bool
+    /// poll_input calls it.
+    fn clear()
+}
+
+pub layer Wake.Live: Wake needs { Sdl } {
+    let asked: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    // One event is enough until poll_input clears the flag.
+    fn request_redraw() {
+        if asked.swap(true, .AcqRel) { return }
+        let e = RawEvent { kind: WAKE_EVENT }
+        Sdl.push(mut e)
+    }
+    fn requested() -> bool { asked.load(.Acquire) }
+    // A swap also reads: the next frame sees all that was ready before a request that found
+    // the flag set and sent no event.
+    fn clear() { let _ = asked.swap(false, .AcqRel) }
+}
+
+priv fn sdl_failure(what: str) -> PlatformError needs { Sdl } { PlatformError { what: "$what: ${Sdl.error().to_str() ?? ""}" } }
+
+/// Starts SDL and the signal watch.
+priv fn start_sdl(flags: u32) needs { Native } fails { PlatformError } {
+    watch_signals()
+    if std.os.target() is .Windows {
+        // Alt+F4 closes the window like the close button.
+        Sdl.set_hint(c"SDL_WINDOWS_CLOSE_ON_ALT_F4", c"1")
+    } else {
+        Sdl.set_hint(c"SDL_MAC_SCROLL_MOMENTUM", c"1")
+    }
+    if !Sdl.init(flags) { fail sdl_failure("SDL_Init failed") }
+}
+
+/// Opens the window, still hidden. Call show_window after the first frame.
+pub fn Platform.open(o: WindowOptions) -> Platform needs { Native } fails { PlatformError } {
+    start_sdl(INIT_VIDEO | INIT_EVENTS)?
+    // Windows: borderless, see titlebar.blood.
+    let look = if std.os.target() is .Windows { BORDERLESS } else { METAL }
+    let window = provide { std.mem.Arena } {
+        Sdl.create_window(c_str(o.title), o.width.to_i32(), o.height.to_i32(), RESIZABLE | HIGH_PIXEL_DENSITY | HIDDEN | look)
+    }
+    if window == 0 {
+        let e = sdl_failure("SDL_CreateWindow failed")
+        Sdl.quit()
+        fail e
+    }
+    let p = started(core.v2(o.min_width.to_f32(), o.min_height.to_f32()))
+    p.window = window
+    store_shared(p.shared_at, Shared { window })
+    let ok = if std.os.target() is .Windows { windows_window_created(mut p, o.width.to_f32(), o.height.to_f32()) } else { mac_window_created(mut p, o.width.to_i32(), o.height.to_i32()) }
+    if !ok {
+        let e = sdl_failure("no surface for the GPU")
+        Sdl.destroy_window(window)
+        Sdl.quit()
+        Sdl.free(p.shared_at)
+        fail e
+    }
+    apply_min_size(p)
+    // SDL_SYSTEM_CURSOR_*: DEFAULT, POINTER, EW_RESIZE, NS_RESIZE, CROSSHAIR, TEXT
+    p.cursors = [Sdl.create_cursor(0), Sdl.create_cursor(11), Sdl.create_cursor(7), Sdl.create_cursor(8), Sdl.create_cursor(3), Sdl.create_cursor(1)]
+    Sdl.start_text_input(window)
+    p
+}
+
+/// A run without a window. The size is in points.
+pub fn Platform.headless(width: f32, height: f32) -> Platform needs { Native } fails { PlatformError } {
+    start_sdl(INIT_EVENTS)?
+    if !(std.os.target() is .Windows) { mac_foreground_role() }
+    let p = started(core.Vec2 {})
+    p.headless_size = core.v2(width, height)
+    store_shared(p.shared_at, Shared {})
+    p
+}
+
+priv fn started(min_size: core.Vec2) -> Platform needs { Sdl } {
+    let now = std.perf.now_ns()
+    Platform { min_size, shared_at: Sdl.calloc(1, std.mem.size_of<Shared>()), start_ns: now, last_ns: now }
+}
+
+/// Call after the first frame is rendered to avoid a blank window flash.
+pub fn Platform.show_window(mut p: Platform) needs { Native } {
+    if p.window == 0 { return }
+    Sdl.show_window(p.window)
+    if std.os.target() is .Windows {
+        if p.start_maximized {
+            p.start_maximized = false
+            Sdl.maximize_window(p.window)
+        }
+    } else {
+        mac_come_to_front()
+    }
+    Sdl.raise_window(p.window)
+}
+
+/// Closes the windows and SDL. On Windows it saves the window frame.
+pub fn Platform.shutdown(move p: Platform) needs { Native, std.sys.Fs, std.sys.Env } {
+    p.aux_close()
+    if p.window != 0 {
+        for c in p.cursors { Sdl.destroy_cursor(c) }
+        if std.os.target() is .Windows { save_window_frame(p) } else { Sdl.destroy_metal_view(p.view_) }
+        Sdl.destroy_window(p.window)
+    }
+    Sdl.quit()
+    // A dialog that is still open reads its filter.
+    if !p.dialog.open { free_filter(p.dialog.filter) }
+    Sdl.free(p.shared_at)
+}
+
+pub fn Platform.is_headless(p: Platform) -> bool { p.window == 0 }
+
+/// Saves the window frame under name when the app ends and restores it now. Call it before
+/// show_window.
+pub fn Platform.remember_window_frame(mut p: Platform, name: str) needs { Native, std.sys.Fs, std.sys.Env } {
+    if p.window == 0 { return }
+    if std.os.target() is .Windows { restore_window_frame(mut p, name) } else { mac_remember_frame(p.window, name) }
+}
+
+/// The interface draws k times larger in pixels. The window keeps its size.
+pub fn Platform.set_ui_scale(mut p: Platform, k: f32) needs { Native, Wake } {
+    if k <= 0.0 || k == p.ui_scale { return }
+    p.ui_scale = k
+    let s = load_shared(p.shared_at)
+    s.ui_scale = k
+    store_shared(p.shared_at, s)
+    scale_changed(p)
+    Wake.request_redraw()
+}
+
+/// The minimum size is in interface points; keep it so on another display or interface scale.
+priv fn scale_changed(p: Platform) needs { Native } {
+    if p.window == 0 { return }
+    apply_min_size(p)
+    if std.os.target() is .Windows {
+        if Sdl.flags(p.window) & (FULLSCREEN | MAXIMIZED) != 0 { return }
+        let limit = work_size(p.window)
+        let (w, h) = window_size(p.window)
+        if w > limit.0 || h > limit.1 { Sdl.set_size(p.window, std.num.min(w, limit.0), std.num.min(h, limit.1)) }
+    }
+}
+
+/// The window keeps at least min_size interface points, within the display. SDL makes a
+/// smaller window larger.
+priv fn apply_min_size(p: Platform) needs { Native } {
+    let k = coord_scale(p)
+    let limit = work_size(p.window)
+    Sdl.set_min_size(p.window, std.num.min((p.min_size.x * k).ceil().to_i32(), limit.0), std.num.min((p.min_size.y * k).ceil().to_i32(), limit.1))
+}
+
+/// Usable display area in window coordinates. Keeps the title row and the bottom controls
+/// on the screen, also at high DPI.
+priv fn work_size(window: u64) -> (i32, i32) needs { Sdl } {
+    let r = SdlRect {}
+    if Sdl.usable_bounds(Sdl.display_of(window), mut r) && r.w > 0 && r.h > 0 { (r.w, r.h) } else { (std.i32.MAX, std.i32.MAX) }
+}
+
+/// Size of a window in window coordinates.
+priv fn window_size(window: u64) -> (i32, i32) needs { Sdl } {
+    let w: i32 = 0
+    let h: i32 = 0
+    Sdl.size(window, mut w, mut h)
+    (w, h)
+}
+
+/// Size of the window in interface points.
+priv fn window_points(p: Platform) -> core.Vec2 needs { Native } {
+    if p.window == 0 { return points(p.headless_size.x, p.headless_size.y, p.ui_scale) }
+    let (w, h) = window_size(p.window)
+    points(w.to_f32(), h.to_f32(), coord_scale(p))
+}
+
+/// Window coordinates per point at the display scale, without the interface scale: 1 on
+/// macOS, on Windows the coordinates are pixels.
+priv fn native_coord_scale(window: u64) -> f32 needs { Sdl } {
+    if !(std.os.target() is .Windows) || window == 0 { return 1.0 }
+    let density = Sdl.pixel_density(window)
+    window_dpi(window) / (if density > 0.0 { density } else { 1.0 })
+}
+
+/// Window coordinates per point of the interface.
+priv fn coord_scale(p: Platform) -> f32 needs { Sdl } { native_coord_scale(p.window) * p.ui_scale }
+
+/// Pixels per point of the interface.
+pub fn Platform.dpi_scale(p: Platform) -> f32 needs { Native } { window_dpi(p.window) * p.ui_scale }
+
+/// Pixels per point at an interface scale of 1.
+priv fn window_dpi(window: u64) -> f32 needs { Sdl } {
+    if window == 0 { return 1.0 }
+    let d = if std.os.target() is .Windows { Sdl.display_scale(window) } else { Sdl.pixel_density(window) }
+    if d > 0.0 { d } else { 1.0 }
+}
+
+priv fn pixel_size(window: u64) -> core.Vec2 needs { Sdl } {
+    let w: i32 = 0
+    let h: i32 = 0
+    if window != 0 { Sdl.pixel_size(window, mut w, mut h) }
+    core.v2(w.to_f32(), h.to_f32())
+}
+
+/// Size of the GPU drawable in pixels.
+pub fn Platform.drawable_size(p: Platform) -> core.Vec2 needs { Native } {
+    if p.window == 0 { p.headless_size } else { pixel_size(p.window) }
+}
+
+/// Refresh rate of the window's display in Hz, 0 if unknown.
+pub fn Platform.refresh_rate(p: Platform) -> f32 needs { Native } {
+    if p.window == 0 { return 0.0 }
+    let at = Sdl.current_mode(Sdl.display_of(p.window))
+    let mode = SdlMode {}
+    if at != 0 { Sdl.load_mode(mut mode, at, std.mem.size_of<SdlMode>()) }
+    mode.refresh_rate
+}
+
+/// High dynamic range of the window's display. An event comes when it changes.
+pub fn Platform.hdr(p: Platform) -> Hdr needs { Native } {
+    if p.window == 0 { return Hdr {} }
+    if std.os.target() is .Windows {
+        let props = Sdl.properties(p.window)
+        let room = Sdl.float_property(props, c"SDL.window.HDR_headroom", 1.0).max(1.0)
+        Hdr { headroom: room, max_headroom: room, sdr_white: Sdl.float_property(props, c"SDL.window.SDR_white_level", 1.0) }
+    } else {
+        mac_hdr(p.window)
+    }
+}
+
+/// What the painter draws into: the CAMetalLayer on macOS, the HWND on Windows. 0 in a
+/// headless run.
+pub fn Platform.metal_layer(p: Platform) -> u64 { p.surface }
+
+pub fn Platform.set_title(p: Platform, title: str) needs { Native } {
+    if p.window != 0 { provide { std.mem.Arena } { Sdl.set_title(p.window, c_str(title)) } }
+}
+
+/// Blocks until an event arrives, a thread calls Wake.request_redraw, or timeout_ms passes.
+/// A negative timeout waits forever. Returns true if there is work to do.
+pub fn Platform.wait_events(p: Platform, timeout_ms: i64) -> bool needs { Native, Wake } {
+    Wake.requested() || Sdl.wait(0, std.num.min(std.num.max(timeout_ms, -1), std.i32.MAX.to_i64()).to_i32())
+}
+
+pub fn Platform.set_cursor(mut p: Platform, c: Cursor) needs { Native } {
+    if c == p.cursor { return }
+    p.cursor = c
+    if p.window != 0 { Sdl.set_cursor(p.cursors[c.index()]) }
+}
+
+/// True once after the window becomes the active window.
+pub fn Platform.take_focus_gained(mut p: Platform) -> bool { std.mem.replace(mut p.focus_gained, false) }
+
+/// Keeps the timers exact while the window is hidden (no App Nap). For benchmarks.
+pub fn no_app_nap() needs { Native } { if !(std.os.target() is .Windows) { mac_no_app_nap() } }
+
+/// When another process of this app runs, brings its window to the front and returns true.
+pub fn activate_running_instance() -> bool needs { Native } {
+    if std.os.target() is .Windows { windows_activate_running_instance() } else { mac_activate_running_instance() }
+}

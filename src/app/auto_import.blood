@@ -1,0 +1,195 @@
+/// Auto Import: a job lists a watched folder every 2 seconds. A photo that has the same size in two
+/// lists is complete: it moves to the destination folder, joins the catalog and gets the preset and
+/// the keywords of the settings (import.blood). The settings are in <support>/auto_import.prefs.
+namespace app
+
+/// How often the job looks if it is canceled, in milliseconds.
+priv const WATCH_TICK_MS: i64 = 100
+/// Ticks between two lists.
+priv const WATCH_TICKS: u64 = 20
+
+pub struct AutoImportState {
+    priv enabled: bool = false
+    /// The watched folder.
+    priv watch: str = ""
+    /// The folder that the photos move to.
+    priv dest: str = ""
+    /// 0 = none, else index + 1 into the presets.
+    priv preset: u64 = 0
+    /// Separated by commas.
+    priv keywords: str = ""
+    priv dirty: bool = false
+    /// Folder and state of the job.
+    priv root: str = ""
+    priv on: bool = false
+    priv job: JobId = NO_JOB
+    /// Photos that the last job posted and that were still in the folder.
+    priv left: Vec<str> = []
+    /// Complete photos that wait for the import.
+    priv queued: Vec<str> = []
+}
+
+pub struct WatchJob {
+    root: str
+    /// Photos that an earlier job posted.
+    left: Vec<str>
+}
+
+/// Runs until it is canceled. Gives the photos that it posted and that are still in the folder.
+pub fn WatchJob.run(move j: WatchJob, id: JobId) -> Vec<str> needs { Jobs, JobSys } {
+    let WatchJob { root, left } = move j
+    let w = FolderWatch { posted: move left }
+    let ticks = WATCH_TICKS
+    loop {
+        std.sys.Clock.sleep(std.time.millis(WATCH_TICK_MS))
+        if Jobs.canceled(id) { return w.posted }
+        ticks += 1
+        if ticks < WATCH_TICKS { continue }
+        ticks = 0
+        let ready = w.step(photo_sizes(root))
+        if ready.is_empty() { continue }
+        Jobs.post(id, .Watched { paths: move ready })
+        platform.Wake.request_redraw()
+    }
+}
+
+/// What the watch knows of the folder.
+struct FolderWatch {
+    /// Path and size of each photo in the last list. None = no list yet.
+    seen: Option<Map<str, u64>> = .None
+    /// Complete photos that did not leave the folder yet.
+    posted: Vec<str> = []
+}
+
+/// Takes the next list. Gives the photos that are complete now.
+fn FolderWatch.step(mut w: FolderWatch, now: [(str, u64)]) -> Vec<str> {
+    let next: Map<str, u64> = Map.new()
+    for (path, size) in now { next.insert(path.clone(), size) }
+    w.posted.retain { p => next.contains(p) }
+    let known: Set<str> = Set.new()
+    for p in w.posted { let _ = known.insert(p.clone()) }
+    let ready: Vec<str> = []
+    if w.seen is .Some(seen) {
+        for (path, size) in now { if !known.contains(path) && seen.lookup(path) is .Some(old) && old == size { ready.push(path.clone()) } }
+    }
+    for p in ready { w.posted.push(p.clone()) }
+    w.seen = .Some(move next)
+    ready
+}
+
+/// The photos below a folder and their sizes.
+priv fn photo_sizes(root: str) -> Vec<(str, u64)> needs { std.sys.Fs, catalog.Native } {
+    let out: Vec<(str, u64)> = []
+    let dirs: Vec<str> = [root.clone()]
+    while dirs.try_pop() is .Some(dir) {
+        for e in catalog.list_folder(dir) ?? [] {
+            if e.name.starts_with(".") { continue }
+            let path = core.join_path(dir, e.name)
+            if e.kind == .Dir {
+                dirs.push(move path)
+            } else if e.kind == .File && catalog.is_supported(e.name) && (try std.sys.Fs.stat(path)) is .Ok(st) {
+                out.push((move path, st.len))
+            }
+        }
+    }
+    out
+}
+
+pub fn App.auto_import_init(mut a: App) needs { AppSys } {
+    for line in file_lines(a.auto_import_prefs_path()) {
+        let (key, value) = key_value(line)
+        match key {
+            "enabled" => { a.auto.enabled = value == "1" }
+            "watch" => { a.auto.watch = value }
+            "dest" => { a.auto.dest = value }
+            "preset" => set_index(mut a.auto.preset, whole_number(value) ?? -1, a.cat.presets.len() + 1)
+            "keywords" => { a.auto.keywords = value }
+            _ => {}
+        }
+    }
+    a.auto_import_publish(true)
+}
+
+/// File menu: Enable Auto Import.
+pub fn App.auto_import_toggle(mut a: App) needs { AppSys } {
+    a.auto.enabled = !a.auto.enabled
+    a.auto_import_publish(true)
+    if !a.auto.enabled { a.auto.queued.clear() }
+    a.auto.dirty = true
+    a.ui.toast(if a.auto.enabled { "Auto import on" } else { "Auto import off" })
+    a.redraw()
+}
+
+/// Gives the watched folder and the enabled state to the job. After a change it starts with a new
+/// first list.
+priv fn App.auto_import_publish(mut a: App, force: bool) needs { AppSys } {
+    let folder = a.auto.watch.trim()
+    if !force && folder == a.auto.root && a.auto.on == a.auto.enabled { return }
+    a.auto.root = move folder
+    a.auto.on = a.auto.enabled
+    // The next job starts when this one has ended.
+    if a.auto.job.is_none() { a.auto_import_watch() } else { Jobs.cancel(a.auto.job) }
+}
+
+priv fn App.auto_import_watch(mut a: App) needs { AppSys } {
+    if !a.auto.on || a.auto.root == "" { return }
+    a.auto.job = Jobs.start(.Watch(WatchJob { root: a.auto.root.clone(), left: std.mem.take(mut a.auto.left) }))
+}
+
+pub fn App.auto_import_on_paths(mut a: App, id: JobId, move paths: Vec<str>) needs { AppSys } { for p in move paths { a.auto.queued.push(move p) } }
+
+pub fn App.auto_import_on_end(mut a: App, id: JobId, move left: Vec<str>) needs { AppSys } {
+    a.auto.job = NO_JOB
+    a.auto.left = move left
+    a.auto_import_watch()
+}
+
+/// Moves the complete photos to the destination. During another import they wait. Called once per
+/// frame.
+pub fn App.auto_import_update(mut a: App) needs { AppSys } {
+    if a.auto.queued.is_empty() || a.import_busy() { return }
+    let dest = a.auto.dest.trim()
+    if dest == "" || !a.auto.enabled { return }
+    let paths = std.mem.take(mut a.auto.queued)
+    a.import_move(move paths, dest, preset_index(a.auto.preset), comma_words(a.auto.keywords))
+}
+
+/// Rows of the Settings dialog.
+pub fn App.auto_import_settings_rows(mut a: App) needs { AppSys } {
+    let h = a.ui.theme.button_h
+    a.ui.row(h, [.Fixed(SETTINGS_LABEL_W), .Fill, .Fixed(h)])
+    a.ui.label("Watched folder", dim: true)
+    let watch = a.ui.text_field("auto watch", mut a.auto.watch, "Folder")
+    if icon_button(mut a.ui, "choose watched", .Folder, false) { a.import_choose_folder(.AutoWatch) }
+    a.ui.row(h, [.Fixed(SETTINGS_LABEL_W), .Fill, .Fixed(h)])
+    a.ui.label("Destination", dim: true)
+    let dest = a.ui.text_field("auto dest", mut a.auto.dest, "Folder")
+    if icon_button(mut a.ui, "choose destination", .Folder, false) { a.import_choose_folder(.AutoDest) }
+    let names: Vec<str> = ["No develop preset"]
+    for p in a.cat.presets { names.push(p.name.clone()) }
+    a.settings_label("Preset")
+    let preset = a.ui.dropdown("auto preset", names, mut a.auto.preset)
+    a.settings_label("Keywords")
+    let words = a.ui.text_field("auto keywords", mut a.auto.keywords, "Keywords")
+    for r in [watch, dest, words] { if r.changed || r.submitted { a.auto.dirty = true } }
+    if preset { a.auto.dirty = true }
+}
+
+/// Folder that the user picked in Settings.
+pub fn App.auto_import_folder_result(mut a: App, kind: LibraryDialog, path: str) needs { AppSys } {
+    if kind == .AutoWatch { a.auto.watch = path.clone() } else { a.auto.dest = path.clone() }
+    a.auto.dirty = true
+}
+
+priv fn App.auto_import_prefs_path(a: App) -> str { core.join_path(a.cat.dirs.support, "auto_import.prefs") }
+
+/// Saves the settings once the mouse is up and gives the folder to the job.
+pub fn App.auto_import_prefs_update(mut a: App) needs { AppSys } {
+    if !a.auto.dirty || !a.ui.input.mouse_down.is_empty() { return }
+    a.auto.dirty = false
+    write_prefs(a.auto_import_prefs_path(), [
+        ("enabled", flag_digit(a.auto.enabled)), ("watch", a.auto.watch.trim()), ("dest", a.auto.dest.trim()), ("preset", "${a.auto.preset}"),
+        ("keywords", a.auto.keywords.trim()),
+    ])
+    a.auto_import_publish(false)
+}

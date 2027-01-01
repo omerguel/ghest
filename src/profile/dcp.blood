@@ -1,0 +1,282 @@
+/// DNG camera profiles: .dcp files and the same tags embedded in a DNG.
+/// SubIFDs are not read: DNG keeps the profile tags in IFD0.
+namespace profile
+
+@derive(Copy)
+pub struct TiffEntry {
+    pub tag: u16
+    pub kind: u16
+    pub count: u64
+    /// Absolute offset of the value bytes, always in range.
+    pub offset: u64
+    /// 0 = IFD0.
+    pub ifd: u64
+}
+
+/// The entries of IFD0 and its next-IFD chain.
+pub struct Tiff {
+    pub data: [u8]
+    pub big: bool
+    pub entries: Vec<TiffEntry> = []
+}
+
+pub struct DcpProfile {
+    /// ProfileName 50936
+    pub name: str = ""
+    /// ProfileCopyright 50942
+    pub copyright: str = ""
+    /// UniqueCameraModel 50708
+    pub unique_camera_model: str = ""
+    /// 50778, EXIF LightSource code, 0 unknown
+    pub calibration_illuminant1: u16 = 0
+    /// 50779
+    pub calibration_illuminant2: u16 = 0
+    /// 50721, XYZ -> camera, row-major
+    pub color_matrix1: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    /// 50722
+    pub color_matrix2: Option<[[f64; 3]; 3]> = Option.None
+    /// 50964, camera -> XYZ D50
+    pub forward_matrix1: Option<[[f64; 3]; 3]> = Option.None
+    /// 50965
+    pub forward_matrix2: Option<[[f64; 3]; 3]> = Option.None
+    /// 50937: hue, sat, value divisions
+    pub hue_sat_dims: [u64; 3] = [0; 3]
+    /// 50938: hue shift degrees, sat scale, value scale per entry
+    pub hue_sat_data1: Vec<f32> = []
+    /// 50939
+    pub hue_sat_data2: Vec<f32> = []
+    /// 51107: 0 linear, 1 sRGB
+    pub hue_sat_encoding: u32 = 0
+    /// 50981
+    pub look_table_dims: [u64; 3] = [0; 3]
+    /// 50982, same layout
+    pub look_table_data: Vec<f32> = []
+    /// 51108
+    pub look_table_encoding: u32 = 0
+    /// 50940: (x, y) points in 0..1
+    pub tone_curve: Vec<[f32; 2]> = []
+    /// 50941: 0 any use, 1 copyright, 2 embed if used, 3 no restrictions
+    pub embed_policy: u32 = 0
+    /// 50730 (DNG)
+    pub baseline_exposure: f64 = 0.0
+    /// 51109 (DCP)
+    pub baseline_exposure_offset: f64 = 0.0
+}
+
+const TAG_UNIQUE_CAMERA_MODEL: u16 = 50708
+const TAG_COLOR_MATRIX1: u16 = 50721
+const TAG_COLOR_MATRIX2: u16 = 50722
+const TAG_BASELINE_EXPOSURE: u16 = 50730
+const TAG_CALIBRATION_ILLUMINANT1: u16 = 50778
+const TAG_CALIBRATION_ILLUMINANT2: u16 = 50779
+const TAG_PROFILE_NAME: u16 = 50936
+const TAG_HUE_SAT_MAP_DIMS: u16 = 50937
+const TAG_HUE_SAT_MAP_DATA1: u16 = 50938
+const TAG_HUE_SAT_MAP_DATA2: u16 = 50939
+const TAG_TONE_CURVE: u16 = 50940
+const TAG_EMBED_POLICY: u16 = 50941
+const TAG_COPYRIGHT: u16 = 50942
+const TAG_FORWARD_MATRIX1: u16 = 50964
+const TAG_FORWARD_MATRIX2: u16 = 50965
+const TAG_LOOK_TABLE_DIMS: u16 = 50981
+const TAG_LOOK_TABLE_DATA: u16 = 50982
+const TAG_HUE_SAT_MAP_ENCODING: u16 = 51107
+const TAG_LOOK_TABLE_ENCODING: u16 = 51108
+const TAG_BASELINE_EXPOSURE_OFFSET: u16 = 51109
+
+/// Reads IFD0 and follows the next-IFD links (up to 16, loops stop).
+/// An IFD0 entry whose value is out of range fails. A bad later IFD ends the chain.
+/// lenient skips such entries instead (for the head of a file, see DcpProfile.embedded).
+pub fn Tiff.read(data: [u8], lenient: bool) -> Option<Tiff> {
+    if data.len() < 8 { return .None }
+    let big = data[0] == 'M'
+    if data[0] != data[1] || (!big && data[0] != 'I') { return .None }
+    let t = Tiff { data, big }
+    let magic = rd16(t, 2)
+    if magic != 42 && magic != 0x4352 { return .None }
+    let off = rd32(t, 4).to_u64()
+    let seen: Vec<u64> = []
+    while off != 0 && seen.len() < 16 && !seen.contains(off) {
+        let ifd = seen.len()
+        seen.push(off)
+        let .Some(next) = read_ifd(mut t, off, ifd, lenient) else {
+            if ifd == 0 { return .None }
+            break
+        }
+        off = next
+    }
+    if t.entries.is_empty() { .None } else { .Some(t) }
+}
+
+/// First entry with the tag (IFD0 first).
+pub fn Tiff.find(t: Tiff, tag: u16) -> Option<TiffEntry> {
+    for e in t.entries {
+        if e.tag == tag { return .Some(e) }
+    }
+    .None
+}
+
+/// Numeric value i, or 0 for a non-numeric type or i out of range. Zero denominators give 0.
+pub fn Tiff.value(t: Tiff, e: TiffEntry, i: u64) -> f64 {
+    if i >= e.count { return 0.0 }
+    let p = e.offset + i * type_size(e.kind)
+    match e.kind {
+        1 | 7 => t.data[p].to_f64()
+        6 => t.data[p].to_i8().to_f64()
+        3 => rd16(t, p).to_f64()
+        8 => rd16(t, p).to_i16().to_f64()
+        4 | 13 => rd32(t, p).to_f64()
+        9 => rd32(t, p).to_i32().to_f64()
+        5 => ratio(rd32(t, p).to_f64(), rd32(t, p + 4).to_f64())
+        10 => ratio(rd32(t, p).to_i32().to_f64(), rd32(t, p + 4).to_i32().to_f64())
+        11 => std.f32.from_bits(rd32(t, p)).to_f64()
+        12 => std.f64.from_bits(if t.big { std.bytes.load_u64_be(t.data, p) } else { std.bytes.load_u64_le(t.data, p) })
+        _ => 0.0
+    }
+}
+
+/// ASCII/BYTE value up to the first NUL.
+pub fn Tiff.text(t: Tiff, e: TiffEntry) -> str {
+    if e.kind != 1 && e.kind != 2 && e.kind != 7 { return "" }
+    std.text.from_utf8_lossy(t.data[e.offset..std.bytes.find_byte(t.data, e.offset, e.offset + e.count, 0)])
+}
+
+/// A .dcp file ("II"/"MM", magic 42 or 0x4352 "RC").
+pub fn DcpProfile.parse(data: [u8]) -> Option<DcpProfile> { from_tiff(Tiff.read(data, false)?) }
+
+/// The profile tags of a DNG/TIFF IFD0. .None without ColorMatrix1.
+/// IFD0 entries outside data are skipped (data may be the head of a file).
+pub fn DcpProfile.embedded(data: [u8]) -> Option<DcpProfile> {
+    let t = Tiff.read(data, true)?
+    // Keep IFD0 only: thumbnails and previews in the chain carry no profile.
+    t.entries.retain { e => e.ifd == 0 }
+    from_tiff(t)
+}
+
+/// The id of a profile file: the hash of its name, never 0 or core.CAMERA_PROFILE_EMBEDDED (1).
+pub fn dcp_file_id(name: str) -> u64 {
+    let h = std.hash.fnv1a(name)
+    if h < 2 { h + 2 } else { h }
+}
+
+/// The EXIF model often drops the make ("EOS 200D" for "Canon EOS 200D"), so a
+/// UniqueCameraModel that ends with the model after a space matches too.
+pub fn DcpProfile.camera_matches(p: DcpProfile, model: str) -> bool {
+    let a: view str = p.unique_camera_model.trim_view()
+    let b: view str = model.trim_view()
+    if a.is_empty() || b.is_empty() { return false }
+    if a.eq_fold(b) { return true }
+    if a.len() < b.len() + 2 { return false }
+    let n = a.len() - b.len()
+    if a.byte(n - 1) != ' ' { return false }
+    let tail: view str = a[n..]
+    tail.eq_fold(b)
+}
+
+priv fn from_tiff(t: Tiff) -> Option<DcpProfile> {
+    let p = DcpProfile {
+        color_matrix1: matrix_tag(t, TAG_COLOR_MATRIX1)?,
+        color_matrix2: matrix_tag(t, TAG_COLOR_MATRIX2),
+        forward_matrix1: matrix_tag(t, TAG_FORWARD_MATRIX1),
+        forward_matrix2: matrix_tag(t, TAG_FORWARD_MATRIX2),
+        name: string_tag(t, TAG_PROFILE_NAME),
+        copyright: string_tag(t, TAG_COPYRIGHT),
+        unique_camera_model: string_tag(t, TAG_UNIQUE_CAMERA_MODEL),
+        calibration_illuminant1: scalar_tag(t, TAG_CALIBRATION_ILLUMINANT1).to_u16(),
+        calibration_illuminant2: scalar_tag(t, TAG_CALIBRATION_ILLUMINANT2).to_u16(),
+        embed_policy: scalar_tag(t, TAG_EMBED_POLICY).to_u32(),
+        hue_sat_encoding: scalar_tag(t, TAG_HUE_SAT_MAP_ENCODING).to_u32(),
+        look_table_encoding: scalar_tag(t, TAG_LOOK_TABLE_ENCODING).to_u32(),
+        baseline_exposure: scalar_tag(t, TAG_BASELINE_EXPOSURE),
+        baseline_exposure_offset: scalar_tag(t, TAG_BASELINE_EXPOSURE_OFFSET),
+    }
+    let (hue_sat_dims, hue_sat_data1) = table_tags(t, TAG_HUE_SAT_MAP_DIMS, TAG_HUE_SAT_MAP_DATA1)?
+    p.hue_sat_dims = hue_sat_dims
+    p.hue_sat_data1 = move hue_sat_data1
+    let (_, hue_sat_data2) = table_tags(t, TAG_HUE_SAT_MAP_DIMS, TAG_HUE_SAT_MAP_DATA2)?
+    p.hue_sat_data2 = move hue_sat_data2
+    let (look_table_dims, look_table_data) = table_tags(t, TAG_LOOK_TABLE_DIMS, TAG_LOOK_TABLE_DATA)?
+    p.look_table_dims = look_table_dims
+    p.look_table_data = move look_table_data
+
+    if t.find(TAG_TONE_CURVE) is .Some(e) {
+        if e.count < 4 || e.count % 2 != 0 { return .None }
+        for i in 0..e.count / 2 {
+            let x = t.value(e, 2 * i).to_f32()
+            if i > 0 && x < p.tone_curve[i - 1][0] { return .None }
+            p.tone_curve.push([x, t.value(e, 2 * i + 1).to_f32()])
+        }
+    }
+    .Some(p)
+}
+
+priv fn matrix_tag(t: Tiff, tag: u16) -> Option<[[f64; 3]; 3]> {
+    let e = t.find(tag)?
+    if e.count != 9 { return .None }
+    let m: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0..9 { m[i / 3][i % 3] = t.value(e, i) }
+    .Some(m)
+}
+
+priv fn scalar_tag(t: Tiff, tag: u16) -> f64 { if t.find(tag) is .Some(e) { t.value(e, 0) } else { 0.0 } }
+
+priv fn string_tag(t: Tiff, tag: u16) -> str { if t.find(tag) is .Some(e) { t.text(e) } else { "" } }
+
+/// Dims and data. A missing data tag is fine. Present data must match the dims: h * s * v * 3 floats.
+priv fn table_tags(t: Tiff, dims_tag: u16, data_tag: u16) -> Option<([u64; 3], Vec<f32>)> {
+    let dims: [u64; 3] = [0; 3]
+    let .Some(e) = t.find(data_tag) else { return .Some((dims, [])) }
+    let d = t.find(dims_tag)?
+    if d.count != 2 && d.count != 3 { return .None }
+    dims[2] = 1
+    for i in 0..d.count { dims[i] = t.value(d, i).to_u64() }
+    if dims[0] < 1 || dims[1] < 2 || dims[2] < 1 { return .None }
+    // Each dim is at most 2^32, so cap before the product.
+    if dims[0] > e.count || dims[1] > e.count || dims[2] > e.count { return .None }
+    if e.kind != 11 || dims[0].wrapping_mul(dims[1]).wrapping_mul(dims[2]).wrapping_mul(3) != e.count { return .None }
+    .Some((dims, [t.value(e, i).to_f32() for i in 0..e.count]))
+}
+
+@inline
+priv fn ratio(n: f64, d: f64) -> f64 { if d == 0.0 { 0.0 } else { n / d } }
+
+@inline
+priv fn rd16(t: Tiff, p: u64) -> u16 { if t.big { std.bytes.load_u16_be(t.data, p) } else { std.bytes.load_u16_le(t.data, p) } }
+
+@inline
+priv fn rd32(t: Tiff, p: u64) -> u32 { if t.big { std.bytes.load_u32_be(t.data, p) } else { std.bytes.load_u32_le(t.data, p) } }
+
+/// Bytes of one value, 0 for an unknown type.
+priv fn type_size(kind: u16) -> u64 {
+    match kind {
+        1 | 2 | 6 | 7 => 1
+        3 | 8 => 2
+        4 | 9 | 11 | 13 => 4
+        5 | 10 | 12 => 8
+        _ => 0
+    }
+}
+
+/// Appends the entries of one IFD. Returns the next IFD offset. An entry outside
+/// the data fails the IFD, or is skipped when lenient.
+priv fn read_ifd(mut t: Tiff, off: u64, ifd: u64, lenient: bool) -> Option<u64> {
+    let n = t.data.len()
+    if off < 8 || off + 2 > n { return .None }
+    let count = rd16(t, off).to_u64()
+    if off + 2 + count * 12 + 4 > n { return .None }
+    let start = t.entries.len()
+    for i in 0..count {
+        let p = off + 2 + i * 12
+        let e = TiffEntry { tag: rd16(t, p), kind: rd16(t, p + 2), count: rd32(t, p + 4).to_u64(), offset: p + 8, ifd }
+        let size = type_size(e.kind)
+        if size == 0 { continue }
+        if size * e.count > 4 { e.offset = rd32(t, p + 8).to_u64() }
+        if e.offset + size * e.count > n {
+            if lenient { continue }
+            t.entries.truncate(start)
+            return .None
+        }
+        t.entries.push(e)
+    }
+    .Some(rd32(t, off + 2 + count * 12).to_u64())
+}

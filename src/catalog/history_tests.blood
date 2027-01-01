@@ -1,0 +1,198 @@
+/// Undo and redo.
+namespace catalog
+
+/// Opens a history with a number of steps.
+priv fn add_history(mut c: Catalog, id: PhotoId, steps: u64) {
+    let p = core.EditParams.defaults(false)
+    let h = History.new(p)
+    for i in 1..steps {
+        p.exposure = i.to_f32()
+        h.sealed = true
+        h.push("Exposure", p)
+    }
+    c.history_tick += 1
+    h.used = c.history_tick
+    c.histories.insert(id, move h)
+}
+
+test "history: kept when the user goes to another photo" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Test, core.Assets.Dir("build/assets"), lens.Profiles.Live, Writer.Live } {
+        let c = Catalog {}
+        let ids: Vec<PhotoId> = [PhotoId { raw: i } for i in 0..5u64]
+        add_history(mut c, ids[1], 5)
+        // Opened, not edited.
+        add_history(mut c, ids[2], 1)
+        add_history(mut c, ids[3], 1)
+        c.histories.modify(ids[3]) { mut h => h.snapshot_add("Snap", h.current()) }
+        add_history(mut c, ids[4], 3)
+
+        // The user goes to photo 4: photo 1 keeps its steps, photo 2 has nothing to keep, photo 3 has a snapshot.
+        c.history_trim(ids[4])
+        assert c.history_if_open(ids[1]) is .Some(h) && h.steps.len() == 5 && h.can_undo()
+        assert c.history_if_open(ids[2]).is_none() && c.history_if_open(ids[3]).is_some()
+        // Back to photo 1: the same history.
+        let i = c.history(ids[1])
+        assert c.histories.keys_view()[i] == ids[1] && c.histories.values_view()[i].steps.len() == 5
+
+        // Over the step budget the least recently opened goes, never the open photo.
+        for i in 10..10 + HISTORY_MAX_TOTAL_STEPS / HISTORY_MAX_STEPS + 2 { add_history(mut c, PhotoId { raw: i }, HISTORY_MAX_STEPS) }
+        let _ = c.history(ids[1])
+        c.history_trim(ids[4])
+        let total: u64 = 0
+        for h in c.histories.values_view() { total += h.steps.len() }
+        assert total <= HISTORY_MAX_TOTAL_STEPS
+        assert c.history_if_open(ids[1]).is_some() && c.history_if_open(ids[4]).is_some()
+        assert c.history_if_open(PhotoId { raw: 10 }).is_none()
+    }
+}
+
+test "history: steps, undo, redo and snapshots" {
+    let base = core.EditParams.defaults(false)
+    let h = History.new(base)
+    let p = base
+    h.begin_change()
+    for i in 1..31u64 {
+        p.exposure = i.to_f32() * 0.05
+        h.push("", p)
+    }
+    h.end_change()
+    assert h.steps.len() == 2
+
+    // Without begin_change, fast pushes with the same name merge. After a pause they do not.
+    for i in 1..11u64 {
+        p.contrast = i.to_f32()
+        h.push("", p)
+    }
+    assert h.steps.len() == 3
+    h.last_push -= HISTORY_COALESCE
+    p.contrast = 11.0
+    h.push("", p)
+    assert h.steps.len() == 4 && h.undo() && h.current().contrast == 10.0
+    p.contrast = 10.0
+
+    p.crop.rect = core.Rect { x: 0.0, y: 0.0, w: 0.5, h: 0.5 }
+    h.push("", p)
+    let names: Vec<str> = [s.name.clone() for s in h.steps]
+    assert names == ["Open", "Exposure", "Contrast", "Crop"]
+    assert h.undo() && h.current().crop == base.crop && h.current().contrast == 10.0
+    assert h.redo() && h.current().crop.rect.w == 0.5 && !h.redo()
+    assert h.undo() && h.undo()
+
+    // A push drops the steps after the current one.
+    let q = h.current()
+    q.vibrance = 20.0
+    h.push("", q)
+    assert h.steps.len() == 3 && !h.can_redo()
+
+    h.snapshot_add("Before vibrance", base)
+    h.snapshot_apply(0)
+    assert h.current() == base && h.steps[h.cursor].name == "Before vibrance" && h.steps.len() == 4
+    h.go_to(1)
+    assert h.current().exposure == p.exposure && h.can_redo()
+    h.go_to(-3)
+    assert !h.undo()
+    h.go_to(99)
+    assert h.cursor == 3
+}
+
+priv fn file_checks(root: str) needs { core.Sys, Writer, Scanner, Native, lens.Profiles } fails { std.sys.IoError } {
+    let c = library_at(root, ["a.jpg", "b.jpg"])?
+    let (a, b) = (id_at(root, "a.jpg"), id_at(root, "b.jpg"))
+    let _ = c.history(a)
+    let states: Vec<core.EditParams> = [c.load_edit(a).0]
+    let p = states[0]
+    let uid = 0u32
+    c.brushes.with_value_mut(c.brush_ensure(a)) { mut s =>
+        uid = s.new_id()
+        let _ = s.set_tile(uid, 4, 2, [9, 8, 7, 6, 5, 4, 3, 2])
+    }
+    // A slider, a curve, a mask with a tile, the mask gone again, nodes.
+    p.exposure = 0.7
+    states.push(p)
+    p.curve_rgb.points[1].y = 0.9
+    p.film.enabled = true
+    states.push(p)
+    p.mask_count = 1
+    p.mask_groups[0].count = 1
+    p.mask_groups[0].masks[0] = core.Mask { kind: .Brush, visible: true, amount: 100.0, uid }
+    states.push(p)
+    p.mask_count = 0
+    p.mask_groups[0] = core.MaskGroup {}
+    p.exposure = 0.0
+    states.push(p)
+    let nodes = graph_edit()
+    states.push(nodes)
+    // The text of an edit has less than the edit in memory: compare what a sidecar gives back.
+    for i in 1..states.len() {
+        states[i] = c.edit_from_json(std.bytes.of_str(c.edit_to_json(states[i], false, all_groups(), .None)), false, all_groups()) ?? core.EditParams {}
+        let q = states[i]
+        c.histories.modify(a) { mut h => h.push_sealed("Step $i", q) }
+    }
+    c.histories.modify(a) { mut h =>
+        h.snapshot_add("Best \"one\"", states[2])
+        let _ = h.undo()
+        let _ = h.undo()
+    }
+    c.save_edit(a, states[3])
+    c.history_save(a)
+
+    // The history of the last run, with its place.
+    c = reopen(move c, root)?
+    let _ = c.history(a)
+    assert c.history_if_open(a) is .Some(h) && h.cursor == 3 && h.can_redo() && [s.name.clone() for s in h.steps] == ["Open", "Step 1", "Step 2", "Step 3", "Step 4", "Step 5"]
+    assert c.history_if_open(a) is .Some(h) && [s.params for s in h.steps] == states
+    assert c.history_if_open(a) is .Some(h) && h.snapshots.len() == 1 && h.snapshots[0].name == "Best \"one\"" && h.snapshots[0].params == states[2]
+    assert c.brush(a) is .Some(s) && s.tile(uid, 4, 2) == .Some([9, 8, 7, 6, 5, 4, 3, 2])
+
+    // The edit is without the mask now, and the undo to it has the tile still.
+    c.histories.modify(a) { mut h => let _ = h.redo() }
+    c.save_edit(a, states[4])
+    c.history_save(a)
+    c = reopen(move c, root)?
+    let _ = c.history(a)
+    assert c.history_if_open(a) is .Some(h) && h.cursor == 4 && c.brush(a) is .Some(s) && s.tile(uid, 4, 2).is_some()
+
+    // An edit that came without a history step is a step at the next open.
+    c.histories.clear()
+    c.save_edit(a, states[1])
+    let _ = c.history(a)
+    assert c.history_if_open(a) is .Some(h) && h.steps.len() == 6 && h.current() == states[1] && h.can_undo()
+
+    // Only opened: no file. A damaged file: a new history.
+    let _ = c.history(b)
+    c.history_save(b)
+    Writer.wait()
+    assert !path_exists(c.history_path(b))
+    for text in ["", "ghest_history 9\n", "ghest_history 1\ncursor 0\nstep Open\n+\"exposure\": ", "ghest_history 1\ncursor x\nstep Open\n"] {
+        put_file(c.history_path(b), text)?
+        c.histories.clear()
+        let _ = c.history(b)
+        assert c.history_if_open(b) is .Some(h) && h.steps.len() == 1
+    }
+    c.close()
+}
+
+test "history: undo works after a restart" {
+    provide { LibraryHost, core.Assets.Dir("build/assets") } { with_workers({ root => try file_checks(root) })? }
+}
+
+test "history: 500 steps save and load fast" {
+    let c = edit_catalog()
+    let h = History.new(core.EditParams.defaults(true))
+    let p = h.current()
+    for i in 1..HISTORY_MAX_STEPS {
+        p.exposure = i.to_f32() / 100.0
+        p.contrast = (i % 90).to_f32()
+        h.push_sealed("Exposure", p)
+    }
+    let b: str = "$HISTORY_HEAD\ncursor 7\n"
+    let before: Vec<str> = []
+    for s in mut h.steps {
+        s.text = c.state_text(s, true)
+        push_state(mut b, "step", s, mut before)
+    }
+    // Two lines and the name for each step.
+    assert b.len() < 30_000
+    let .Some((r, _)) = c.history_parse(b, true) else { assert false; return }
+    assert r.steps.len() == HISTORY_MAX_STEPS && r.cursor == 7 && r.steps[499].params == h.steps[499].params
+}

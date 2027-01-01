@@ -1,0 +1,272 @@
+/// The state of the pipeline, its sources and the view of a render.
+namespace develop
+
+/// `SourceId {}` is no source.
+@derive(Copy, Eq, Hash)
+pub struct SourceId { pub n: u32 = 0 }
+
+@inline
+pub fn SourceId.is_none(id: SourceId) -> bool { id.n == 0 }
+
+@derive(Copy, Eq, Hash)
+pub struct View {
+    /// Output texture size in pixels.
+    pub size: [u64; 2] = [0; 2]
+    /// Output px per image px (1 = 1:1); 0 = fit.
+    pub zoom: f32 = 0.0
+    /// View center in frame-normalized coordinates (0.5, 0.5 = centered).
+    pub pan: [f32; 2] = [0.0; 2]
+    /// Show the whole straightened image, uncropped.
+    pub show_full_for_crop: bool = false
+    /// Tint clipped highlights red and crushed shadows blue.
+    pub show_clipping: bool = false
+    /// Exposure zones as colors: crushed, dark, mid gray, one stop over it, nearly white, clipped. The rest is gray.
+    pub false_color: bool = false
+    /// Mask overlay of the masking tool (preview only).
+    pub overlay: Overlay = Overlay {}
+    /// Retouch spots: high-pass view of the canvas (preview only).
+    pub spot_view: bool = false
+    /// Max linear value the display shows; <= 1 = SDR.
+    pub hdr_headroom: f32 = 0.0
+    /// Point Color: sample + 1 whose range is shown (0 = off).
+    pub point_view: u64 = 0
+    /// Soft proofing of the preview (proof.blood).
+    pub proof: Proof = Proof {}
+    /// Lens blur: show the depth map instead of the photo.
+    pub lens_depth: bool = false
+    /// Display only: nearest-neighbor filter from zoom [0] to [1], smooth below (0, 0 = always smooth).
+    pub nearest_zoom: [f32; 2] = [0.0; 2]
+    /// Request a cached histogram with tone curves bypassed.
+    pub curve_histogram: bool = false
+    /// Retain the reference during other control drags.
+    pub curve_histogram_hold: bool = false
+}
+
+/// The histogram pass writes colors over the photo.
+pub fn View.tinted(v: View) -> bool { v.show_clipping || v.false_color }
+
+pub const MAX_TEXTURE_SIZE: u64 = 16384
+pub const PROXY_SIZE: u64 = 1024
+pub const CANVAS_MARGIN: i64 = 32
+pub const EXPORT_TILE: i64 = 2048
+
+pub struct Source {
+    pub id: SourceId = SourceId {}
+    /// Linear Rec.2020 RGBA16Float with mips.
+    pub tex: mtl.Texture = mtl.Texture.none()
+    /// Full-resolution size (metadata; decoded size when unknown).
+    pub full_w: u64 = 0
+    pub full_h: u64 = 0
+    /// Pixels of the full-resolution photo per decoded pixel (>= 1; previews, thumbnails).
+    pub unit: f32 = 1.0
+    /// Texture size (smaller when the image exceeds MAX_TEXTURE_SIZE).
+    pub tex_w: u64 = 0
+    pub tex_h: u64 = 0
+    pub is_raw: bool = false
+    /// Camera model (raw): picks the camera profile.
+    pub camera: str = ""
+    /// Brightest encodable value, 1 = SDR white.
+    pub peak: f32 = 1.0
+    pub orientation: core.Orientation = core.Orientation.Normal
+    pub as_shot_temp: f32 = 0.0
+    /// Raw: LibRaw camera multipliers (camera_matrix), 0 if unknown.
+    pub cam_mul: [f32; 3] = [0.0; 3]
+    /// Raw: LibRaw camera -> ProPhoto matrix (camera_matrix), 0 if unknown.
+    pub cam_rgb: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    /// DNG BaselineExposure, applied to raw sources.
+    pub baseline_ev: f32 = 0.0
+    pub look: SourceLook = SourceLook {}
+    /// Raw: exposure that places the scene median at METER_Y, on top of baseline_ev.
+    pub meter_ev: f32 = 0.0
+    /// Balanced by a camera's white balance: a raw, or a rendered file with camera EXIF
+    /// (JPEG / HEIC from a camera or phone).
+    pub camera_wb: bool = false
+    pub has_meter: bool = false
+    /// Log2 scene luminance of the 1 %, 50 % and 99 % points (before exposure; film input).
+    pub scene_pts: [f32; 3] = [0.0; 3]
+    /// Linear raw: sensor noise of the luminance per source px, sigma^2 = x Y + y (noise.blood); 0 = unknown.
+    pub noise: [f32; 2] = [0.0; 2]
+    pub has_pts: bool = false
+    /// Raw: whole-frame analysis for the automatic film input (film_input.blood).
+    pub film_input: core.FilmInputAnalysis = core.FilmInputAnalysis {}
+    /// EXIF exposure time, for film reciprocity.
+    pub shutter_s: f32 = 0.0
+    /// Lens matched from the EXIF: index into lens.Database.lenses.
+    pub lens_auto: Option<u64> = Option.None
+    pub lens_shot: lens.Shot = lens.Shot {}
+    pub film_seed: u32 = 0
+    pub film: FilmCoarse = FilmCoarse {}
+    pub staging: mtl.Buffer = mtl.Buffer.none()
+    pub staging_cmd: mtl.CommandBuffer = mtl.CommandBuffer.none()
+    pub analysis: Analysis = Analysis {}
+    /// Brush mask tiles and atlas (brush.blood).
+    pub brush: BrushCache = BrushCache {}
+    /// Lens blur depth map, R8 (depth.blood), none() until computed.
+    pub depth: mtl.Texture = mtl.Texture.none()
+    /// Transient person matte, R8, source coordinates.
+    pub skin_mask: mtl.Texture = mtl.Texture.none()
+    /// Depth (0..1) at the center of the map: the subject, the focus of the lens blur.
+    pub depth_focus: f32 = 0.0
+    /// Counts the depth maps that the source got.
+    pub depth_gen: u64 = 0
+    /// Raw DNG: the profile embedded in the file (camera.blood).
+    pub embedded: Option<CameraProfile> = Option.None
+    /// Generative remove patches by core.RetouchSpot.remove_key (remove.blood).
+    pub removes: Map<u64, RemovePatch> = Map.new()
+    /// Bumped when the look, seed, masks or depth change (zoomed view cache key).
+    pub view_gen: u64 = 0
+}
+
+pub struct Analysis {
+    pub key: u64 = 0
+    pub valid: bool = false
+    pub size: [u64; 2] = [0; 2]
+    pub proxy: mtl.Texture = mtl.Texture.none()
+    pub pyramid: [mtl.Texture; 4] = [mtl.Texture.none(); 4]
+    pub tmp: [[mtl.Texture; 3]; 4] = [[mtl.Texture.none(); 3]; 4]
+    pub ab_local: mtl.Texture = mtl.Texture.none()
+    pub ab_clarity: mtl.Texture = mtl.Texture.none()
+    pub ab_dehaze: mtl.Texture = mtl.Texture.none()
+    pub airlight: mtl.Buffer = mtl.Buffer.none()
+}
+
+/// Canvas and output of the view.
+pub struct ViewTarget {
+    /// Source of the last render: the only one with cached stages here.
+    pub source: SourceId = SourceId {}
+    pub canvas: Canvas = Canvas {}
+    pub output: mtl.Texture = mtl.Texture.none()
+    pub output_key: u64 = 0
+    pub pan: PanCache = PanCache {}
+    /// Fit view: the output of the edit without the spots, and the spots in it.
+    pub output_base: u64 = 0
+    pub output_spots: [core.RetouchSpot; 32] = [core.RetouchSpot {}; 32]
+    pub output_spot_count: u64 = 0
+    /// output_key of that output: another render (before, graph) into it has another one.
+    pub output_spots_key: u64 = 0
+    /// The view with the nearest-neighbor filter (pixel_view).
+    pub pixel: mtl.Texture = mtl.Texture.none()
+    pub curve_ref: mtl.Texture = mtl.Texture.none()
+    pub curve_key: u64 = 0
+    /// Textures and tables of the node graph between frames.
+    pub pool: ImagePool = ImagePool {}
+    /// Input image of the active node of the graph.
+    pub node_cache: NodeImageCache = NodeImageCache {}
+}
+
+pub fn ViewTarget.release(mut t: ViewTarget) needs { mtl.Gpu } {
+    t.canvas.release()
+    release_texture(mut t.output)
+    release_texture(mut t.pixel)
+    release_texture(mut t.curve_ref)
+    t.pan.release()
+    t.pool.release()
+    t.node_cache.release()
+    t = ViewTarget {}
+}
+
+/// Drops what a change of one source makes stale. The caches of the view hold
+/// only the source of the last render, so a thumbnail, a neighbor or an evicted
+/// source leaves the photo on screen as it is.
+pub fn ViewTarget.invalidate(mut t: ViewTarget, mut s: Source, resample: bool) {
+    s.view_gen += 1
+    if t.source != s.id { return }
+    t.output_key = 0
+    t.curve_key = 0
+    if t.node_cache.entries.len() > 0 { t.node_cache.drop(mut t.pool) }
+    if resample { t.canvas.resample_key = 0 }
+}
+
+pub struct HistogramState {
+    pub buffer: [mtl.Buffer; 2] = [mtl.Buffer.none(); 2]
+    pub cmd: [mtl.CommandBuffer; 2] = [mtl.CommandBuffer.none(); 2]
+    pub next: u64 = 0
+    pub seq: [u64; 2] = [0; 2]
+    pub count: u64 = 0
+    pub data_seq: u64 = 0
+    /// R, G, B, luma: 256 bins of sRGB encoded P3 values.
+    pub data: [[u32; 256]; 4] = [[0; 256]; 4]
+}
+
+/// All state of the pipeline; the app owns one. The queue, the library and the kernels
+/// have no empty value, so Develop.new (develop.blood) makes it.
+pub struct Develop {
+    pub queue: mtl.Queue
+    pub library: mtl.Library
+    /// What the passes use (passes.blood): kernels, curve and proof tables, LUTs, film engine.
+    pub passes: Passes
+    /// By RawKernel.
+    pub raw_pso: [mtl.Pipeline; 2] = [mtl.Pipeline.none(); 2]
+    /// Texture of a released raw source for the next one of its size, and the time of its release:
+    /// the system clears a new one, which takes longer than half of the demosaic.
+    pub spare: mtl.Texture = mtl.Texture.none()
+    pub spare_since: i64 = 0
+    pub sources: Map<SourceId, Source> = Map.new()
+    pub next_id: u32 = 1
+    pub target: ViewTarget = ViewTarget {}
+    /// Bumped when something all sources use changes (zoomed view cache key).
+    pub view_gen: u64 = 0
+    pub hist: HistogramState = HistogramState {}
+    pub curve_hist: HistogramState = HistogramState {}
+    /// Film tables of the view.
+    pub luts: film.Luts = film.Luts {}
+    /// See ExportTables.
+    priv scope_luts: film.Luts = film.Luts {}
+    priv thumb_luts: film.Luts = film.Luts {}
+    /// Key of the table in passes.proof (proof.blood).
+    pub proof_key: u64 = 0
+    pub proof_icc: Option<profile.IccProfile> = Option.None
+    pub proof_icc_id: u32 = 0
+    /// Camera profiles of the profiles folder (camera.blood), at most CAMERA_PROFILES_MAX.
+    pub cams: Vec<CameraProfile> = []
+    /// Tests: print the jobs of the zoomed view.
+    pub pan_log: bool = false
+    /// Tests: no cache for the zoomed view.
+    pub pan_off: bool = false
+}
+
+/// The source of an id, .None when it is gone. To change it: sources.index_of_opt and
+/// sources.values_view_mut.
+pub fn Develop.source(d: Develop, id: SourceId) -> Option<view Source> { d.sources.get_view(id) }
+
+/// Default rendering of a raw source, added to the edit params (which stay the
+/// user's values).
+@derive(Copy, Eq, Hash)
+pub struct SourceLook {
+    /// EV, on top of BaselineExposure.
+    pub exposure: f32 = 0.0
+    /// -100..100 like EditParams.
+    pub shadows: f32 = 0.0
+    pub highlights: f32 = 0.0
+}
+
+/// Stages of the view render, for its profile.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Stage {
+    /// Curve LUT, analysis proxy.
+    Analysis
+    /// Resample, detail, texture base.
+    Canvas
+    /// Film tables (prepare).
+    FilmTables
+    /// Coarse scene and analysis input.
+    FilmScene
+    /// Coarse field and frame analysis.
+    FilmField
+    /// Film chain on the canvas.
+    Film
+    /// Develop pass and histogram.
+    Develop
+}
+
+/// Output window of an export: a subset of the frame rendered at scale
+/// (frame px -> output px). origin and size are output pixels inside the full
+/// scaled frame full_size. overlay is applied during the output pass.
+@derive(Copy, Eq)
+pub struct ExportWindow {
+    pub scale: f32 = 1.0
+    pub origin: [i64; 2] = [0; 2]
+    pub size: [i64; 2] = [0; 2]
+    pub full_size: [i64; 2] = [0; 2]
+    pub overlay: Overlay = Overlay {}
+}

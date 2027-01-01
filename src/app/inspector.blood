@@ -1,0 +1,152 @@
+/// The Inspector panel: the histogram, the row with the camera facts, Profile and Auto, the bands
+/// and the actions.
+namespace app
+
+priv const HIST_H: f32 = 88.0
+/// Histogram block: 8 + HIST_H + 2 + 22 (info row).
+const HISTOGRAM_BLOCK_H: f32 = 120.0
+priv const DEVELOP_HEAD_H: f32 = 32.0
+const DEVELOP_ACTIONS_H: f32 = 36.0
+/// Widest button of the actions.
+priv const ACTION_MAX_W: f32 = 112.0
+/// The labels of the head are in line with the rows from this width.
+priv const HEAD_WIDE_W: f32 = 286.0
+
+/// A tool replaces the head and the stack.
+pub fn App.develop_tool_active(a: App) -> bool needs { AppSys } { a.crop.active || a.masks.active || a.retouch.active }
+
+fn App.inspector_panel(mut a: App, r: core.Rect) needs { AppSys } {
+    let rest = r
+    a.develop_actions(ui.cut_bottom(mut rest, DEVELOP_ACTIONS_H))
+    a.histogram_block(ui.cut_top(mut rest, HISTOGRAM_BLOCK_H), true)
+    a.develop_head(ui.cut_top(mut rest, DEVELOP_HEAD_H))
+    a.inspector_stack(rest)
+}
+
+/// The head stays above the bands.
+priv fn App.develop_head(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    a.ui.layout_push(r, pad: core.v2(th.pad, 4.0))
+    a.ui.keep_gutter(th.revert_w)
+    a.head_row()
+    let _ = a.ui.layout_pop()
+}
+
+/// Profile, Auto and B&W.
+fn App.head_row(mut a: App) needs { AppSys } {
+    let th = a.ui.theme
+    a.ui.push_id("develop head")
+    let label_w = if a.ui.layout_width() >= HEAD_WIDE_W { th.slider_label_w + 1.0 } else { 44.0 }
+    a.ui.row(th.row_h, [.Fixed(label_w), .Fill, .Fixed(48.0), .Fixed(44.0)])
+    a.row_label("Profile")
+    a.profile_dropdown()
+    if head_button(mut a.ui, "Auto", false) { a.auto_tone() }
+    if head_button(mut a.ui, "B&W", a.edit.params.profile_look == .Monochrome) { a.bw_toggle() }
+    a.ui.pop_id()
+}
+
+priv fn App.bw_toggle(mut a: App) needs { AppSys } {
+    let p = a.edit.params
+    if p.profile_look == .Monochrome {
+        p.profile_look = a.bw_prev_look
+        p.camera_profile_id = a.bw_prev_id
+    } else {
+        a.bw_prev_look = p.profile_look
+        a.bw_prev_id = p.camera_profile_id
+        p.profile_look = .Monochrome
+        p.camera_profile_id = 0
+    }
+    a.edit_set(p, "B&W")
+}
+
+/// A quiet button in the next cell.
+priv fn head_button(mut u: ui.Ui, label: str, selected: bool) -> bool needs { ui.Font } {
+    let th = u.theme
+    let id = u.id(label)
+    let r = u.next_rect(th.button_h)
+    let ia = u.interact(id, r)
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    u.draw_rect(r, if selected { th.raised_active } else { th.raised.lerp(th.raised_hover, h) }, radius: th.radius_sm)
+    let c = if selected { th.text_strong } else { th.text_dim.lerp(th.text, h) }
+    u.draw_text_rect(ui.display_text(label), r, c, align: .Center, font: .Medium, size: th.font_size_small)
+    ia.clicked
+}
+
+pub fn App.small_button(mut a: App, label: str) -> bool needs { AppSys } { head_button(mut a.ui, label, false) }
+
+/// Copy, Paste and Sync at the left, Reset at the right.
+fn App.develop_actions(mut a: App, r: core.Rect) needs { AppSys } {
+    a.ui.draw_hline(r.x, r.x + r.w, r.y, a.ui.theme.separator)
+    a.ui.push_clip(r)
+    a.ui.push_id("develop right actions")
+    if a.action_button(r, 0, "Copy", true) { a.request_modal(MODAL_COPY) }
+    if a.action_button(r, 1, "Paste", a.edit.clip.valid) { a.edit_paste() }
+    if a.action_button(r, 2, "Sync", a.selected.len() > 1) { a.edit_sync() }
+    if a.action_button(r, 3, "Reset", true) { a.edit_reset() }
+    a.ui.pop_id()
+    a.ui.pop_clip()
+}
+
+/// Button i of four in a row, without a background at rest. The last one is at the right end.
+priv fn App.action_button(mut a: App, row: core.Rect, i: u64, label: str, enabled: bool) -> bool needs { AppSys } {
+    let th = a.ui.theme
+    let w = (row.w / 4.0).min(ACTION_MAX_W)
+    let cell = core.rect(if i == 3 { row.x + row.w - w } else { row.x + i.to_f32() * w }, row.y, w, row.h)
+    if i > 0 { a.ui.draw_vline(cell.x, cell.y + 8.0, cell.y + cell.h - 8.0, th.separator) }
+    let id = a.ui.id(label)
+    let r = ui.inset(cell, 2.0, 4.0)
+    let ia = if enabled { a.ui.interact(id, r) } else { ui.Interaction {} }
+    let h = a.ui.hover_fade(id, ia.hovered || ia.active)
+    a.ui.draw_rect(r, if ia.active { th.raised_active } else { th.raised_hover.fade(h) }, radius: th.radius_sm)
+    let c = if enabled { th.text_dim.lerp(th.text, h) } else { th.text_disabled }
+    a.ui.draw_text_rect(label, r, c, align: .Center, font: .Medium)
+    ia.clicked
+}
+
+/// The histogram and the camera facts, with the search at their right when the bands follow.
+fn App.histogram_block(mut a: App, r: core.Rect, search: bool) needs { AppSys } {
+    let th = a.ui.theme
+    let hr = core.rect(r.x + th.pad, r.y + 8.0, r.w - 2.0 * th.pad, HIST_H)
+    a.histogram_area(hr)
+    let info = core.rect(hr.x, hr.y + hr.h + 2.0, hr.w, 22.0)
+    if search { info.w = a.filter_controls(info, r.w) }
+    if info.w > 0.0 {
+        let text = a.photo_info_text()
+        a.ui.draw_text_rect(text, info, th.text_dim, size: th.font_size_small)
+    }
+}
+
+/// The histogram, with the clipping toggles in its top corners.
+fn App.histogram_area(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let bins = a.dev.histogram()
+    a.ui.draw_histogram(r, .Some(bins))
+    if a.viewer.hist_until > a.ui.input.time { a.wake_in(0.05) }
+    for right in [false, true] {
+        let t = core.rect(if right { r.x + r.w - 12.0 } else { r.x + 5.0 }, r.y + 5.0, 7.0, 7.0)
+        let id = a.ui.id(if right { "clip hi" } else { "clip lo" })
+        let ia = a.ui.interact(id, ui.inset(t, -4.0, -4.0))
+        if ia.clicked { a.clip_toggle() }
+        let h = a.ui.hover_fade(id, ia.hovered)
+        let c = if a.show_clipping { th.accent } else { th.text_faint.lerp(th.text_dim, h) }
+        let low = core.v2(if right { t.x + t.w } else { t.x }, t.y + t.h)
+        a.ui.fill_polygon([core.v2(t.x, t.y), core.v2(t.x + t.w, t.y), low], c)
+    }
+}
+
+/// Camera facts of the current photo, or its pixel size when none are known.
+fn App.photo_info_text(a: App) -> str {
+    let .Some(p) = a.cat.photo(a.current) else { return "" }
+    if !p.has_meta { return "" }
+    let m = p.meta
+    let parts: Vec<str> = []
+    if m.iso > 0.0 { parts.push("ISO ${m.iso.round().to_u64()}") }
+    if m.shutter_s > 0.0 {
+        let s = m.shutter_s
+        parts.push(if s >= 1.0 && s.trunc() == s { "${s.to_u64()} s" } else if s >= 0.5 { "${decimal(s, 1)} s" } else { "1/${(1.0 / s).round().to_u64()} s" })
+    }
+    if m.aperture > 0.0 { parts.push("f/${decimal(m.aperture, if m.aperture.trunc() == m.aperture { 0 } else { 1 })}") }
+    if m.focal_mm > 0.0 { parts.push("${m.focal_mm.round().to_u64()} mm") }
+    if !parts.is_empty() { return std.text.join(parts, "  ") }
+    if m.full_width == 0 || m.full_height == 0 { "" } else { "${m.full_width} × ${m.full_height}" }
+}

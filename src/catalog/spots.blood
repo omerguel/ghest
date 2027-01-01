@@ -1,0 +1,69 @@
+/// Retouch spots in the edit sidecar (core.RetouchSpot): an array of {kind, center, radius,
+/// feather, opacity, source, pupil, darken, path}. A key that is missing reads as 0.
+namespace catalog
+
+priv fn write_spots(mut b: str, p: core.EditParams) {
+    b.push("[")
+    for i in 0..p.spot_count {
+        let s = p.spots[i]
+        push_sep(mut b)
+        b.push("{\"kind\": \"${s.kind.name()}\", \"center\": ")
+        write_nums(mut b, s.center)
+        b.push(", \"radius\": ${num_text(s.radius)}, \"feather\": ${num_text(s.feather)}, \"opacity\": ${num_text(s.opacity)}, \"source\": ")
+        write_nums(mut b, s.source)
+        b.push(", \"pupil\": ${num_text(s.pupil)}, \"darken\": ${num_text(s.darken)}")
+        if s.path_n >= 2 {
+            b.push(", \"path\": [")
+            for j in 0..s.path_n {
+                push_sep(mut b)
+                write_nums(mut b, s.path[j])
+            }
+            b.push("]")
+        }
+        b.push("}")
+    }
+    b.push("]")
+}
+
+priv fn read_spots(mut p: core.EditParams, items: [std.json.Value]) {
+    p.spot_count = 0
+    for v in items {
+        if !(v is .Object { .. }) || p.spot_count >= core.MAX_SPOTS { continue }
+        let s = core.RetouchSpot {
+            kind: core.RetouchKind.from_name(get_str(v, "kind")) ?? .Heal
+            center: read_pair(v, "center")
+            radius: get_num(v, "radius", 0.0)
+            feather: get_num(v, "feather", 0.0)
+            opacity: get_num(v, "opacity", 0.0)
+            source: read_pair(v, "source")
+            pupil: get_num(v, "pupil", 0.0)
+            darken: get_num(v, "darken", 0.0)
+        }
+        if get_list(v, "path") is .Some(points) {
+            for item in points {
+                let .Some(xy) = as_list(item) else { continue }
+                if xy.len() != 2 || s.path_n >= core.STROKE_POINTS { continue }
+                s.path[s.path_n] = [any_num(xy[0]), any_num(xy[1])]
+                s.path_n += 1
+            }
+        }
+        p.spots[p.spot_count] = s
+        p.spot_count += 1
+    }
+}
+
+/// History name of a change to the spots.
+priv fn spots_change_name(a: core.EditParams, b: core.EditParams) -> str {
+    if b.spot_count > a.spot_count {
+        return match b.spots[b.spot_count - 1].kind {
+            .RedEye => "Red Eye"
+            .Remove => "Remove"
+            .Heal | .Clone => "Add Spot"
+        }
+    }
+    if b.spot_count < a.spot_count { return "Delete Spot" }
+    for i in 0..b.spot_count {
+        if a.spots[i].center != b.spots[i].center || a.spots[i].source != b.spots[i].source { return "Move Spot" }
+    }
+    "Spot Size"
+}

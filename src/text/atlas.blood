@@ -1,0 +1,243 @@
+/// The glyph atlas: cells of coverage that a compute shader rasterizes from the outlines.
+namespace text
+
+pub const ATLAS_SIZE: u64 = 2048
+/// Horizontal subpixel variants per glyph.
+const SUBPIXEL_STEPS: f32 = 4.0
+const GLYPH_PAD: i32 = 1
+/// Pixels.
+const CUBIC_TOLERANCE: f32 = 0.02
+/// A buffer is released this many flushes after its use.
+const RETIRE_FLUSHES: u64 = 3
+
+/// Cell of a rasterized glyph in pixels. ox, oy place the cell relative to the pen pixel and
+/// the baseline pixel (y down). Empty for a glyph without an outline.
+@derive(Copy)
+priv struct AtlasGlyph { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0, ox: i32 = 0, oy: i32 = 0 }
+
+@derive(Copy)
+priv struct Shelf { y: i32, h: i32, x: i32 = 0 }
+
+/// Raster_Job in shaders/text.metal.
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct RasterJob { origin: [u16; 2], size: [u16; 2], curve_start: u32, curve_count: u32 }
+
+@derive(Copy)
+priv struct RetiredBuffer { buffer: mtl.Buffer, flush: u64 }
+
+priv struct Atlas {
+    texture: mtl.Texture = mtl.Texture.none()
+    pipeline: mtl.Pipeline = mtl.Pipeline.none()
+    glyphs: Map<u64, AtlasGlyph> = Map.new()
+    shelves: Vec<Shelf> = []
+    next_y: i32 = 0
+    jobs: Vec<RasterJob> = []
+    /// Quadratic curves: 6 numbers each, 3 points in pixels of the cell, y down.
+    curves: Vec<f32> = []
+    /// A glyph did not fit this frame.
+    full: bool = false
+    /// Reset at the first glyph request after the flush.
+    reset_next: bool = false
+    retired: Vec<RetiredBuffer> = []
+    flushes: u64 = 0
+    /// Changes on a reset; the quads of an older generation are stale.
+    generation: u64 = 0
+}
+
+priv fn atlas_reset(mut a: Atlas) {
+    a.glyphs.clear()
+    a.shelves.clear()
+    a.jobs.clear()
+    a.curves.clear()
+    a.next_y = 0
+    a.full = false
+    a.reset_next = false
+    a.generation += 1
+}
+
+/// Shelf packer. Shelf heights round up to 4 px so similar sizes share shelves.
+priv fn atlas_alloc(mut a: Atlas, w: i32, h: i32) -> Option<(i32, i32)> {
+    let side = ATLAS_SIZE.to_i32()
+    if w > side || h > side { return .None }
+    let best: Option<u64> = .None
+    for i in 0..a.shelves.len() {
+        let s = a.shelves[i]
+        if s.h >= h && s.h <= h + h / 2 + 4 && s.x + w <= side {
+            if best is .Some(b) && s.h >= a.shelves[b].h { continue }
+            best = .Some(i)
+        }
+    }
+    let i = best ?? a.shelves.len()
+    if i == a.shelves.len() {
+        let height = (h + 3) & ~3
+        if a.next_y + height > side { return .None }
+        a.shelves.push(Shelf { y: a.next_y, h: height })
+        a.next_y += height
+    }
+    let x = a.shelves[i].x
+    a.shelves[i].x += w
+    .Some((x, a.shelves[i].y))
+}
+
+/// The cell of a glyph at size_q / 4 pixels per em and sub / 4 pixels to the right. A new glyph
+/// waits for the flush. .None for an empty glyph and when the atlas is full.
+priv fn atlas_glyph(mut a: Atlas, face: Face, face_index: u16, id: u16, size_q: u16, sub: u8) -> Option<AtlasGlyph> needs { Native } {
+    if a.reset_next { atlas_reset(mut a) }
+    let key = face_index.to_u64() | id.to_u64() << 16 | size_q.to_u64() << 32 | sub.to_u64() << 48
+    if a.glyphs.lookup(key) is .Some(g) { return if g.w > 0 { .Some(g) } else { .None } }
+
+    let vertices = outline(face, id)
+    if vertices.is_empty() {
+        a.glyphs.insert(key, AtlasGlyph {})
+        return .None
+    }
+    let scale = size_q.to_f32() / 4.0 / face.upem
+    let shift = sub.to_f32() / SUBPIXEL_STEPS
+
+    let lo = core.v2(std.f32.MAX, std.f32.MAX)
+    let hi = core.v2(-std.f32.MAX, -std.f32.MAX)
+    for v in vertices {
+        cover(mut lo, mut hi, to_px(v.x, v.y, scale, shift))
+        if v.kind == VERTEX_CURVE || v.kind == VERTEX_CUBIC { cover(mut lo, mut hi, to_px(v.cx, v.cy, scale, shift)) }
+        if v.kind == VERTEX_CUBIC { cover(mut lo, mut hi, to_px(v.cx1, v.cy1, scale, shift)) }
+    }
+    let x0 = lo.x.floor().to_i32() - GLYPH_PAD
+    let y0 = lo.y.floor().to_i32() - GLYPH_PAD
+    let w = hi.x.ceil().to_i32() + GLYPH_PAD - x0
+    let h = hi.y.ceil().to_i32() + GLYPH_PAD - y0
+    let .Some((x, y)) = atlas_alloc(mut a, w, h) else {
+        a.full = true
+        return .None
+    }
+
+    let start = a.curves.len()
+    append_outline(mut a.curves, vertices, scale, shift, core.v2(x0.to_f32(), y0.to_f32()))
+    a.jobs.push(RasterJob {
+        origin: [x.to_u16(), y.to_u16()], size: [w.to_u16(), h.to_u16()],
+        curve_start: (start / 6).to_u32(), curve_count: ((a.curves.len() - start) / 6).to_u32(),
+    })
+    let g = AtlasGlyph { x, y, w, h, ox: x0, oy: y0 }
+    a.glyphs.insert(key, g)
+    .Some(g)
+}
+
+priv fn outline(face: Face, id: u16) -> Vec<Vertex> needs { Native } {
+    let out: Vec<Vertex> = Vec.filled(Native.outline(face.handle, id.to_i32()).to_u64(), Vertex {})
+    if !out.is_empty() { Native.vertices(face.handle, mut out) }
+    out
+}
+
+/// Font units to pixels: the pen is at x = shift, the baseline at y = 0, y goes down.
+@inline
+priv fn to_px(x: i16, y: i16, scale: f32, shift: f32) -> core.Vec2 { core.v2(x.to_f32() * scale + shift, -y.to_f32() * scale) }
+
+@inline
+priv fn cover(mut lo: core.Vec2, mut hi: core.Vec2, p: core.Vec2) {
+    lo = core.v2(lo.x.min(p.x), lo.y.min(p.y))
+    hi = core.v2(hi.x.max(p.x), hi.y.max(p.y))
+}
+
+/// Adds the closed contours of an outline as curves. origin: the top left corner of the cell.
+priv fn append_outline(mut out: Vec<f32>, vertices: Vec<Vertex>, scale: f32, shift: f32, origin: core.Vec2) {
+    let start = out.len()
+    let first = core.Vec2 {}
+    let last = core.Vec2 {}
+    for v in vertices {
+        let p = to_px(v.x, v.y, scale, shift).sub(origin)
+        match v.kind {
+            VERTEX_MOVE => {
+                if start < out.len() && last != first { append_line(mut out, last, first) }
+                first = p
+            }
+            VERTEX_LINE => append_line(mut out, last, p)
+            VERTEX_CURVE => append_curve(mut out, last, to_px(v.cx, v.cy, scale, shift).sub(origin), p)
+            VERTEX_CUBIC => append_cubic(mut out, last, to_px(v.cx, v.cy, scale, shift).sub(origin), to_px(v.cx1, v.cy1, scale, shift).sub(origin), p)
+            _ => ()
+        }
+        last = p
+    }
+    if last != first { append_line(mut out, last, first) }
+}
+
+priv fn append_curve(mut out: Vec<f32>, p0: core.Vec2, p1: core.Vec2, p2: core.Vec2) {
+    for v in [p0.x, p0.y, p1.x, p1.y, p2.x, p2.y] { out.push(v) }
+}
+
+priv fn append_line(mut out: Vec<f32>, p0: core.Vec2, p1: core.Vec2) {
+    append_curve(mut out, p0, core.v2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5), p1)
+}
+
+/// Splits a cubic into quadratics. The error of one quadratic is about
+/// sqrt(3)/36 * |p3 - 3 c2 + 3 c1 - p0| and falls with n^3.
+priv fn append_cubic(mut out: Vec<f32>, p0: core.Vec2, c1: core.Vec2, c2: core.Vec2, p3: core.Vec2) {
+    let dx = p3.x - 3.0 * c2.x + 3.0 * c1.x - p0.x
+    let dy = p3.y - 3.0 * c2.y + 3.0 * c1.y - p0.y
+    let three: f32 = 3.0
+    let err = three.sqrt() / 36.0 * (dx * dx + dy * dy).sqrt()
+    let n = std.num.clamp((err / CUBIC_TOLERANCE).cbrt().ceil().to_i32(), 1, 16)
+    let x = cubic_pieces([p0.x, c1.x, c2.x, p3.x], n)
+    let y = cubic_pieces([p0.y, c1.y, c2.y, p3.y], n)
+    for i in 0..n.to_u64() {
+        append_curve(mut out, core.v2(x[i][0], y[i][0]), core.v2(x[i][1], y[i][1]), core.v2(x[i][2], y[i][2]))
+    }
+}
+
+/// One coordinate of the n quadratics.
+priv fn cubic_pieces(c: [f32; 4], n: i32) -> [[f32; 3]; 16] {
+    let out: [[f32; 3]; 16] = [[0.0; 3]; 16]
+    let q0 = c[0]
+    for i in 0..n {
+        let t0 = i.to_f32() / n.to_f32()
+        let t1 = (i + 1).to_f32() / n.to_f32()
+        let q3 = cubic_at(c, t1)
+        // Control points of the piece from the tangents, then the midpoint quadratic.
+        let dt = (t1 - t0) / 3.0
+        let s1 = q0 + cubic_tangent(c, t0) * dt
+        let s2 = q3 - cubic_tangent(c, t1) * dt
+        out[i.to_u64()] = [q0, (3.0 * (s1 + s2) - q0 - q3) * 0.25, q3]
+        q0 = q3
+    }
+    out
+}
+
+@inline
+priv fn cubic_at(c: [f32; 4], t: f32) -> f32 {
+    let u = 1.0 - t
+    u * u * u * c[0] + 3.0 * u * u * t * c[1] + 3.0 * u * t * t * c[2] + t * t * t * c[3]
+}
+
+@inline
+priv fn cubic_tangent(c: [f32; 4], t: f32) -> f32 {
+    let u = 1.0 - t
+    3.0 * (u * u * (c[1] - c[0]) + 2.0 * u * t * (c[2] - c[1]) + t * t * (c[3] - c[2]))
+}
+
+/// Encodes the rasterization of the new glyphs.
+priv fn atlas_flush(mut a: Atlas, cmd: mtl.CommandBuffer) needs { mtl.Gpu } {
+    a.flushes += 1
+    for r in a.retired { if a.flushes - r.flush >= RETIRE_FLUSHES { r.buffer.release() } }
+    let now = a.flushes
+    a.retired.retain { r => now - r.flush < RETIRE_FLUSHES }
+
+    if !a.jobs.is_empty() && !cmd.is_none() {
+        let jobs = mtl.new_buffer_of(a.jobs)
+        let curves = mtl.new_buffer_f32(a.curves)
+        let groups: [u64; 3] = [0, 0, a.jobs.len()]
+        for j in a.jobs {
+            for i in 0..2 { groups[i] = std.num.max(groups[i], (j.size[i].to_u64() + 7) / 8) }
+        }
+        let e = cmd.compute()
+        e.pipeline(a.pipeline)
+        e.buffer(jobs, 0)
+        e.buffer(curves, 1)
+        e.texture(a.texture, 0)
+        e.groups(groups, [8, 8, 1])
+        e.end()
+        a.retired.push(RetiredBuffer { buffer: jobs, flush: now })
+        a.retired.push(RetiredBuffer { buffer: curves, flush: now })
+        a.jobs.clear()
+        a.curves.clear()
+    }
+    if a.full { a.reset_next = true }
+}

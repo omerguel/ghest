@@ -1,0 +1,16 @@
+namespace app
+
+priv fn same_value(a: f32, b: f32) -> bool { (a - b).abs() < 1.0e-3 }
+
+test "the handles of the lens blur give the same sharp part back" {
+    let size = core.v2(6000.0, 4000.0)
+    for focus in [core.BlurFocus.Round, .Band] {
+        for angle in [0.0f32, 30.0, 90.0, -120.0, 170.0] {
+            let p = core.EditParams { lens_blur_focus: focus.index().to_f32(), lens_blur_x: 0.4, lens_blur_y: 0.7, lens_blur_width: 0.2, lens_blur_height: 0.1, lens_blur_angle: angle }
+            let q = p
+            set_blur_mask(mut q, blur_mask(p, size), size)
+            assert same_value(q.lens_blur_x, 0.4) && same_value(q.lens_blur_y, 0.7) && same_value(q.lens_blur_width, 0.2) && same_value(q.lens_blur_height, 0.1)
+            assert (q.lens_blur_angle - angle).abs() < 0.05
+        }
+    }
+}

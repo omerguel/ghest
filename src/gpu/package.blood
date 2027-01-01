@@ -1,0 +1,6 @@
+/// The painter of core.DrawList: frames, tile caches, texture slots, offscreen rendering, frame pacing.
+Package {
+    name: "gpu"
+    deps: [Dep { name: "core" }, Dep { name: "mtl", allow_ffi: true }]
+    test_caps: [.Fs, .Clock]
+}

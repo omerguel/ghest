@@ -1,0 +1,773 @@
+/// Command buffers of the Direct3D 11 layer. Encoders record; commit plays the record
+/// on the immediate context, so the GPU gets command buffers in commit order. An encoder
+/// handle is the id of its command buffer.
+namespace mtl
+
+// Recording.
+
+/// The index of a command buffer that still takes commands.
+priv fn dx_recording(s: DxState, id: u64) -> Option<u64> {
+    let .Some(i) = dx_at(s.commands, id) else { return .None }
+    if s.commands.items[i].status == .Open { .Some(i) } else { .None }
+}
+
+/// The command buffer i keeps an object until its commit. false = no such object.
+priv fn dx_hold(mut s: DxState, i: u64, id: u64) -> bool {
+    if id == 0 || !dx_retain(mut s, id) { return false }
+    s.commands.items[i].record.held.push(id)
+    true
+}
+
+priv fn dx_new_commands(mut s: DxState, queue: u64) -> u64 {
+    if s.dev == 0 || !dx_retain(mut s, queue) { return 0 }
+    let record = (try s.records.pop()).ok() ?? DxRecord {}
+    dx_put(mut s.commands, DxCommands { queue, record })
+}
+
+/// Starts an encoder: nothing is bound. 0 = the command buffer takes no commands.
+priv fn dx_encode(mut s: DxState, id: u64) -> u64 {
+    let .Some(i) = dx_recording(s, id) else { return 0 }
+    s.commands.items[i].encoder = DxEncoder {}
+    id
+}
+
+priv fn dx_set_pipe(mut s: DxState, e: u64, pipe: u64) {
+    let .Some(i) = dx_recording(s, e) else { return }
+    if s.commands.items[i].encoder.pipe == pipe { return }
+    s.commands.items[i].encoder.pipe = if dx_hold(mut s, i, pipe) { pipe } else { 0 }
+    s.commands.items[i].encoder.changed = true
+}
+
+/// Binding indexes of buffers for the fragment stage begin here.
+priv const DX_FRAGMENT: u64 = 32
+
+/// at: the binding index, plus DX_FRAGMENT for the fragment stage.
+priv fn dx_set_buffer(mut s: DxState, e: u64, at: u64, b: u64, offset: u64) {
+    let .Some(i) = dx_recording(s, e) else { return }
+    assert at < 64
+    // An object that is bound here already is held already.
+    let old = s.commands.items[i].encoder.args[at]
+    let same = b != 0 && old.id == b && !old.bytes
+    if same && old.at == offset { return }
+    let ok = same || dx_hold(mut s, i, b)
+    s.commands.items[i].encoder.args[at] = if ok { DxArg { id: b, at: offset } } else { DxArg {} }
+    s.commands.items[i].encoder.changed = true
+}
+
+priv fn dx_set_bytes(mut s: DxState, e: u64, at: u64, xs: [u8]) {
+    let .Some(i) = dx_recording(s, e) else { return }
+    assert at < 64
+    let from = s.commands.items[i].record.bytes.len()
+    s.commands.items[i].record.bytes.push_bytes(xs)
+    s.commands.items[i].encoder.args[at] = DxArg { at: from, n: xs.len(), bytes: true }
+    s.commands.items[i].encoder.changed = true
+}
+
+priv fn dx_set_texture(mut s: DxState, e: u64, at: u64, t: u64) {
+    let .Some(i) = dx_recording(s, e) else { return }
+    assert at < 96
+    if s.commands.items[i].encoder.textures[at] == t { return }
+    s.commands.items[i].encoder.textures[at] = if dx_hold(mut s, i, t) { t } else { 0 }
+    s.commands.items[i].encoder.changed = true
+}
+
+priv fn dx_set_sampler(mut s: DxState, e: u64, at: u64, x: u64) {
+    let .Some(i) = dx_recording(s, e) else { return }
+    assert at < 8
+    if s.commands.items[i].encoder.samplers[at] == x { return }
+    s.commands.items[i].encoder.samplers[at] = if dx_hold(mut s, i, x) { x } else { 0 }
+    s.commands.items[i].encoder.changed = true
+}
+
+priv fn dx_set_scissor(mut s: DxState, e: u64, r: [u64; 4]) {
+    let .Some(i) = dx_recording(s, e) else { return }
+    s.commands.items[i].encoder.scissor = r
+}
+
+/// Adds what the slots of a shader see in the encoder. Empty slots stay unbound: a
+/// shader reads zero from them.
+priv fn dx_add_binds(mut c: DxCommands, slots: Vec<DxSlot>, fragment: bool) {
+    let base: u64 = if fragment { DX_FRAGMENT } else { 0 }
+    for x in slots {
+        let arg = match x.kind {
+            .Const | .BufferRead | .BufferWrite => c.encoder.args[base + x.index]
+            .TextureRead | .TextureWrite => DxArg { id: c.encoder.textures[x.index] }
+            .Sampler => DxArg { id: c.encoder.samplers[x.index] }
+        }
+        if arg.id == 0 && !arg.bytes { continue }
+        c.record.binds.push(DxBound { kind: x.kind, fragment, slot: x.slot, size: x.size, arg })
+    }
+}
+
+/// Records a dispatch of size threads or groups. The shader has the size of a group, so
+/// Direct3D runs whole groups.
+priv fn dx_dispatch(mut s: DxState, e: u64, size: [u64; 3], threads: bool) {
+    let .Some(i) = dx_recording(s, e) else { return }
+    let pipe = s.commands.items[i].encoder.pipe
+    let .Some(k) = dx_at(s.kernels, pipe) else { return }
+    let g = s.kernels.items[k].group
+    let n = [size[0], size[1], std.num.max(size[2], 1)]
+    if n[0] == 0 || n[1] == 0 { return }
+    let groups = if threads { [(n[0] + g[0] - 1) / g[0], (n[1] + g[1] - 1) / g[1], (n[2] + g[2] - 1) / g[2]] } else { n }
+    let grid = if threads { n } else { [n[0] * g[0], n[1] * g[1], n[2] * g[2]] }
+    let from = s.commands.items[i].record.binds.len()
+    dx_add_binds(mut s.commands.items[i], s.kernels.items[k].slots, false)
+    s.commands.items[i].record.ops.push(DxOp.Dispatch { pipe, from, n: s.commands.items[i].record.binds.len() - from, groups, grid })
+}
+
+/// Records a dispatch whose group count is in a buffer.
+priv fn dx_dispatch_indirect(mut s: DxState, e: u64, args: u64, at: u64) {
+    let .Some(i) = dx_recording(s, e) else { return }
+    let pipe = s.commands.items[i].encoder.pipe
+    let .Some(k) = dx_at(s.kernels, pipe) else { return }
+    if !dx_hold(mut s, i, args) { return }
+    let from = s.commands.items[i].record.binds.len()
+    dx_add_binds(mut s.commands.items[i], s.kernels.items[k].slots, false)
+    s.commands.items[i].record.ops.push(DxOp.Indirect { pipe, from, n: s.commands.items[i].record.binds.len() - from, args, at })
+}
+
+/// Records a step that uses the objects a and b (0 = none).
+priv fn dx_step(mut s: DxState, e: u64, a: u64, b: u64, op: DxOp) {
+    let .Some(i) = dx_recording(s, e) else { return }
+    let _ = dx_hold(mut s, i, a)
+    let _ = dx_hold(mut s, i, b)
+    s.commands.items[i].record.ops.push(op)
+}
+
+/// The command buffer brings a deferred buffer back to the CPU.
+priv fn dx_fetch(mut s: DxState, c: u64, b: u64) {
+    let .Some(i) = dx_recording(s, c) else { return }
+    if dx_hold(mut s, i, b) { s.commands.items[i].record.fetch.push(b) }
+}
+
+// Commit.
+
+/// An object of a pool, or a new query. 0 = failed.
+priv fn dx_take_query(s: DxState, mut pool: Vec<u64>, kind: u32) -> u64 needs { Dx } {
+    if (try pool.pop()).ok() is .Some(q) { return q }
+    let out: u64 = 0
+    if Dx.create_query(dx_fn(s.dev, DX_CREATE_QUERY), s.dev, DxQueryDesc { query: kind }, mut out) < 0 { 0 } else { out }
+}
+
+priv fn dx_commit(mut s: DxState, id: u64) needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_recording(s, id) else { return }
+    dx_poll(mut s)
+    s.serial += 1
+    s.commands.items[i].status = .Committed
+    s.commands.items[i].serial = s.serial
+    let r = std.mem.replace(mut s.commands.items[i].record, DxRecord {})
+    let events = std.mem.replace(mut s.events, [])
+    let stamps = std.mem.replace(mut s.stamps, [])
+    let disjoints = std.mem.replace(mut s.disjoints, [])
+    let f = DxFlight {
+        id
+        serial: s.serial
+        event: dx_take_query(s, mut events, DX_EVENT)
+        disjoint: dx_take_query(s, mut disjoints, DX_DISJOINT)
+        t0: dx_take_query(s, mut stamps, DX_TIMESTAMP)
+        t1: dx_take_query(s, mut stamps, DX_TIMESTAMP)
+        sent: dx_now()
+    }
+    s.events = events
+    s.stamps = stamps
+    s.disjoints = disjoints
+    let end = dx_fn(s.ctx, DX_END)
+    let timed = f.disjoint != 0 && f.t0 != 0 && f.t1 != 0
+    if timed {
+        Dx.set_one(dx_fn(s.ctx, DX_BEGIN), s.ctx, f.disjoint)
+        Dx.set_one(end, s.ctx, f.t0)
+    }
+    dx_play(mut s, r)
+    if timed {
+        Dx.set_one(end, s.ctx, f.t1)
+        Dx.set_one(end, s.ctx, f.disjoint)
+    }
+    for k in 0..s.written.len() {
+        let .Some(b) = dx_at(s.buffers, s.written[k]) else { continue }
+        if s.buffers.items[b].shared && !s.buffers.items[b].deferred { dx_stage(mut s, b) }
+    }
+    s.written.clear()
+    for x in r.fetch {
+        let .Some(b) = dx_at(s.buffers, x) else { continue }
+        // Only when the GPU copy is newer and no stage has it.
+        if !s.buffers.items[b].shared || s.buffers.items[b].wrote <= s.buffers.items[b].merged { continue }
+        let staged = false
+        for y in s.buffers.items[b].stages { if y.serial >= s.buffers.items[b].wrote { staged = true } }
+        if !staged { dx_stage(mut s, b) }
+    }
+    if f.event != 0 { Dx.set_one(end, s.ctx, f.event) }
+    Dx.run(dx_fn(s.ctx, DX_FLUSH), s.ctx)
+    for x in r.show { dx_show(mut s, x) }
+    let _ = dx_retain(mut s, id)
+    s.flight.push(f)
+    dx_recycle(mut s, r)
+    dx_messages(s)
+}
+
+// Completion.
+
+/// Finishes the command buffers whose GPU work is done, in commit order.
+priv fn dx_poll(mut s: DxState) needs { Dx, std.sys.Stdio } {
+    let n: u64 = 0
+    while n < s.flight.len() {
+        let f = s.flight[n]
+        if s.lost == "" {
+            let hr = if f.event == 0 { -1 } else { Dx.poll(dx_fn(s.ctx, DX_GET_DATA), s.ctx, f.event, 0, 0, DX_DONT_FLUSH) }
+            if hr > 0 { break }
+            // Some drivers end all queries when the device goes away.
+            if hr < 0 { dx_device_lost(mut s, hr) } else { dx_check_device(mut s, hr) }
+        }
+        dx_finish(mut s, f)
+        n += 1
+    }
+    if n == s.flight.len() {
+        s.flight.clear()
+    } else {
+        for _ in 0..n { let _ = try s.flight.remove(0) }
+    }
+}
+
+/// The driver stopped or the adapter is gone: all work fails from now on.
+priv fn dx_device_lost(mut s: DxState, hr: i32) needs { Dx, std.sys.Stdio } {
+    if s.lost != "" { return }
+    let why = Dx.result(dx_fn(s.dev, DX_REMOVED_REASON), s.dev)
+    s.lost = "the GPU device was removed, ${dx_hr(if why < 0 { why } else { hr })}"
+    s.problem = "The graphics driver stopped. Start Ghest again."
+    dx_log(s.lost)
+    dx_messages(s)
+}
+
+priv fn dx_finish(mut s: DxState, f: DxFlight) needs { Dx } {
+    s.done = f.serial
+    let times: [f64; 2] = [0.0; 2]
+    if s.lost == "" && f.disjoint != 0 && f.t0 != 0 && f.t1 != 0 {
+        let d = DxTicks {}
+        let a: u64 = 0
+        let b: u64 = 0
+        let get = dx_fn(s.ctx, DX_GET_DATA)
+        let ok = Dx.ticks(get, s.ctx, f.disjoint, mut d, 16, 0) == 0 && Dx.tick(get, s.ctx, f.t0, mut a, 8, 0) == 0 && Dx.tick(get, s.ctx, f.t1, mut b, 8, 0) == 0
+        if ok && d.disjoint == 0 && d.frequency > 0 {
+            let hz = d.frequency.to_f64()
+            times = [a.to_f64() / hz, b.to_f64() / hz]
+            s.offset = dx_sync(if s.synced { s.offset } else { -1e300 }, times, f.sent, dx_now())
+            s.synced = true
+            times = [times[0] + s.offset, times[1] + s.offset]
+        }
+    }
+    if f.event != 0 { s.events.push(f.event) }
+    if f.disjoint != 0 { s.disjoints.push(f.disjoint) }
+    if f.t0 != 0 { s.stamps.push(f.t0) }
+    if f.t1 != 0 { s.stamps.push(f.t1) }
+    if dx_at(s.commands, f.id) is .Some(i) {
+        s.commands.items[i].status = if s.lost == "" { .Done } else { .Failed }
+        s.commands.items[i].error = s.lost.clone()
+        s.commands.items[i].start = times[0]
+        s.commands.items[i].end = times[1]
+    }
+    dx_release(mut s, f.id)
+}
+
+/// The clock() minus GPU clock offset that fits a command buffer: its GPU work began
+/// after commit (sent) and ended before it was seen as done. The clocks drift, so the
+/// last offset moves into the range of each command buffer.
+priv fn dx_sync(offset: f64, times: [f64; 2], sent: f64, seen: f64) -> f64 {
+    offset.min(seen - times[1]).max(sent - times[0])
+}
+
+/// Polls and tells whether a command buffer is done. A stale handle is.
+priv fn dx_check(mut s: DxState, id: u64) -> Status needs { Dx, std.sys.Stdio } {
+    if id == 0 { return .Open }
+    let .Some(i) = dx_at(s.commands, id) else { return .Done }
+    if s.commands.items[i].status == .Committed { dx_poll(mut s) }
+    s.commands.items[i].status
+}
+
+priv fn dx_error(s: DxState, id: u64) -> str {
+    let .Some(i) = dx_at(s.commands, id) else { return "" }
+    s.commands.items[i].error.clone()
+}
+
+/// Start and end in seconds of clock(), 0 = not known.
+priv fn dx_times(s: DxState, id: u64) -> [f64; 2] {
+    let .Some(i) = dx_at(s.commands, id) else { return [0.0; 2] }
+    [s.commands.items[i].start, s.commands.items[i].end]
+}
+
+priv fn dx_queue_of(s: DxState, id: u64) -> u64 {
+    let .Some(i) = dx_at(s.commands, id) else { return 0 }
+    s.commands.items[i].queue
+}
+
+/// Waits for a committed command buffer.
+priv fn dx_wait(m: std.sync.Mutex<Vec<DxState>>, id: u64) needs { Dx, std.sys.Stdio } {
+    let tries: u64 = 0
+    while m.with({ mut v => dx_check(mut v[0], id) }) == .Committed { dx_nap(mut tries) }
+}
+
+// Replay.
+
+/// Plays all ops of a record.
+priv fn dx_play(mut s: DxState, r: DxRecord) needs { Dx, std.sys.Stdio } {
+    let pass = DxPass {}
+    for op in r.ops {
+        match op {
+            .Dispatch { pipe, from, n, groups, grid } => dx_play_dispatch(mut s, r, pipe, from, n, groups, grid, 0, 0)
+            .Indirect { pipe, from, n, args, at } => dx_play_dispatch(mut s, r, pipe, from, n, [0; 3], [0xffffffff; 3], args, at)
+            .CopyAll { src, dst } => dx_play_copy(mut s, src, dst)
+            .CopyRegion { src, src_level, r, dst, dst_level, to } => dx_play_region(mut s, src, src_level, r, dst, dst_level, to)
+            .ToBuffer { src, level, r, dst, at, row } => dx_play_to_buffer(mut s, src, level, r, dst, at, row)
+            .FromBuffer { src, at, row, dst, level, r } => dx_play_from_buffer(mut s, src, at, row, dst, level, r)
+            .CopyBuffer { src, src_at, dst, dst_at, n } => dx_play_buffer(mut s, src, src_at, dst, dst_at, n)
+            .Fill { dst, at, n, value } => dx_play_fill(mut s, dst, at, n, value)
+            .Mips(texture) => {
+                let .Some(i) = dx_at(s.textures, texture) else { continue }
+                if s.textures.items[i].can_mips {
+                    Dx.set_one(dx_fn(s.ctx, DX_MIPS), s.ctx, s.textures.items[i].read)
+                } else if s.textures.items[i].levels > 1 {
+                    dx_log("the GPU cannot make the levels of this texture")
+                }
+            }
+            .Pass { target, load } => dx_begin_pass(mut s, mut pass, target, load)
+            .Draw(d) => dx_play_draw(mut s, r, mut pass, d)
+            .PassEnd => dx_end_pass(s, mut pass)
+        }
+    }
+    dx_end_pass(s, mut pass)
+}
+
+/// The resources of one stage, by register.
+@derive(Copy)
+priv struct DxSet {
+    reads: [u64; 128] = [0; 128]
+    read_lo: u64 = 128
+    read_hi: u64 = 0
+    writes: [u64; 64] = [0; 64]
+    write_lo: u64 = 64
+    write_hi: u64 = 0
+    consts: [u64; 14] = [0; 14]
+    const_hi: u64 = 0
+    samplers: [u64; 8] = [0; 8]
+    sampler_hi: u64 = 0
+}
+
+/// Uploads and collects the resources of a stage.
+priv fn dx_gather(mut s: DxState, r: DxRecord, fragment: bool, from: u64, n: u64) -> DxSet needs { Dx, std.sys.Stdio } {
+    let out = DxSet {}
+    // Uploads first: a write view marks the GPU copy as the newest one.
+    for k in from..from + n {
+        let b = r.binds[k]
+        if b.fragment != fragment { continue }
+        if !b.arg.bytes && b.kind is .Const | .BufferRead | .BufferWrite {
+            if dx_at(s.buffers, b.arg.id) is .Some(i) { dx_upload(mut s, i) }
+        }
+    }
+    for k in from..from + n {
+        let b = r.binds[k]
+        if b.fragment != fragment { continue }
+        let slot = b.slot
+        match b.kind {
+            .Const => {
+                out.consts[slot] = dx_const(mut s, r, b)
+                out.const_hi = std.num.max(out.const_hi, slot + 1)
+            }
+            .Sampler => {
+                if dx_at(s.filters, b.arg.id) is .Some(i) { out.samplers[slot] = s.filters.items[i] }
+                out.sampler_hi = std.num.max(out.sampler_hi, slot + 1)
+            }
+            .BufferRead | .TextureRead => {
+                out.reads[slot] = dx_read_of(mut s, r, b, from, n)
+                out.read_lo = std.num.min(out.read_lo, slot)
+                out.read_hi = std.num.max(out.read_hi, slot + 1)
+            }
+            .BufferWrite => {
+                if b.arg.bytes { continue }
+                let .Some(i) = dx_at(s.buffers, b.arg.id) else { continue }
+                out.writes[slot] = dx_write_view(mut s, i, b.arg.at)
+                out.write_lo = std.num.min(out.write_lo, slot)
+                out.write_hi = std.num.max(out.write_hi, slot + 1)
+            }
+            .TextureWrite => {
+                let .Some(i) = dx_at(s.textures, b.arg.id) else { continue }
+                if s.textures.items[i].write == 0 { dx_log("a kernel writes a texture that was made without write") }
+                out.writes[slot] = s.textures.items[i].write
+                out.write_lo = std.num.min(out.write_lo, slot)
+                out.write_hi = std.num.max(out.write_hi, slot + 1)
+            }
+        }
+    }
+    for k in from..from + n {
+        let b = r.binds[k]
+        if b.kind == .BufferWrite && !b.arg.bytes {
+            if dx_at(s.buffers, b.arg.id) is .Some(i) { dx_wrote(mut s, b.arg.id, i) }
+        }
+    }
+    out
+}
+
+/// The read view of a bind. A resource that the same dispatch writes is read from a
+/// copy: Direct3D would bind nothing.
+priv fn dx_read_of(mut s: DxState, r: DxRecord, b: DxBound, from: u64, n: u64) -> u64 needs { Dx, std.sys.Stdio } {
+    if b.arg.bytes { return dx_raw(mut s, r, b.arg) }
+    if b.kind == .TextureRead {
+        let .Some(i) = dx_at(s.textures, b.arg.id) else { return 0 }
+        for k in from..from + n {
+            let w = r.binds[k]
+            if w.kind != .TextureWrite { continue }
+            if dx_at(s.textures, w.arg.id) is .Some(j) && dx_overlap(s.textures.items[i], b.arg.id, s.textures.items[j], w.arg.id) { return dx_shadow_texture(mut s, i) }
+        }
+        return s.textures.items[i].read
+    }
+    let .Some(i) = dx_at(s.buffers, b.arg.id) else { return 0 }
+    for k in from..from + n {
+        let w = r.binds[k]
+        if w.kind == .BufferWrite && w.arg.id == b.arg.id { return dx_shadow_view(mut s, i, b.arg.at) }
+    }
+    dx_read_view(mut s, i, b.arg.at)
+}
+
+/// Whether the read view of a shows the level that the write view of b shows. The ids
+/// tell which texture they are or belong to.
+priv fn dx_overlap(a: DxTexture, a_id: u64, b: DxTexture, b_id: u64) -> bool {
+    let x = if a.parent != 0 { a.parent } else { a_id }
+    let y = if b.parent != 0 { b.parent } else { b_id }
+    x == y && b.level >= a.level && b.level < a.level + a.levels && b.slice < a.slice + a.layers && a.slice < b.slice + b.layers
+}
+
+/// Direct3D counts at most this many groups in one direction.
+priv const DX_MOST_GROUPS: u64 = 65535
+
+priv fn dx_play_dispatch(mut s: DxState, r: DxRecord, pipe: u64, from: u64, n: u64, groups: [u64; 3], grid: [u64; 3], args: u64, at: u64) needs { Dx, std.sys.Stdio } {
+    let .Some(p) = dx_at(s.kernels, pipe) else { return }
+    if groups[0] > DX_MOST_GROUPS || groups[1] > DX_MOST_GROUPS || groups[2] > DX_MOST_GROUPS {
+        dx_log("a dispatch of ${groups[0]} x ${groups[1]} x ${groups[2]} groups is too large")
+        return
+    }
+    s.draw += 1
+    let args_res: u64 = 0
+    if args != 0 {
+        let .Some(i) = dx_at(s.buffers, args) else { return }
+        dx_upload(mut s, i)
+        args_res = s.buffers.items[i].res
+    }
+    let b = dx_gather(mut s, r, false, from, n)
+    let ctx = s.ctx
+    Dx.set_shader(dx_fn(ctx, DX_CS_SHADER), ctx, s.kernels.items[p].com, 0, 0)
+    if s.kernels.items[p].grid {
+        b.consts[DX_GRID] = dx_grid(mut s, grid, groups)
+        b.const_hi = DX_GRID + 1
+    }
+    if b.const_hi > 0 { Dx.set_many(dx_fn(ctx, DX_CS_CONSTS), ctx, 0, b.const_hi.to_u32(), b.consts) }
+    if b.sampler_hi > 0 { Dx.set_many(dx_fn(ctx, DX_CS_SAMPLERS), ctx, 0, b.sampler_hi.to_u32(), b.samplers) }
+    let reads = dx_fn(ctx, DX_CS_VIEWS)
+    let writes = dx_fn(ctx, DX_CS_WRITES)
+    if b.read_hi > b.read_lo { Dx.set_many(reads, ctx, b.read_lo.to_u32(), (b.read_hi - b.read_lo).to_u32(), b.reads[b.read_lo..]) }
+    if b.write_hi > b.write_lo { Dx.set_writes(writes, ctx, b.write_lo.to_u32(), (b.write_hi - b.write_lo).to_u32(), b.writes[b.write_lo..], 0) }
+    if args_res != 0 {
+        Dx.dispatch_indirect(dx_fn(ctx, DX_DISPATCH_INDIRECT), ctx, args_res, at.to_u32())
+    } else {
+        Dx.dispatch(dx_fn(ctx, DX_DISPATCH), ctx, groups[0].to_u32(), groups[1].to_u32(), groups[2].to_u32())
+    }
+    // Unbind, so the next step can use these resources in another way.
+    if b.read_hi > b.read_lo { Dx.set_many(reads, ctx, b.read_lo.to_u32(), (b.read_hi - b.read_lo).to_u32(), DX_NONE) }
+    if b.write_hi > b.write_lo { Dx.set_writes(writes, ctx, b.write_lo.to_u32(), (b.write_hi - b.write_lo).to_u32(), DX_NONE, 0) }
+}
+
+/// Empty slots.
+priv const DX_NONE: [u64; 128] = [0; 128]
+
+// Constant buffers. Each register has its own ones, so two registers of one draw
+// never share one. Compute and vertex shaders use the same set.
+priv const DX_CONST_SLOTS: u64 = 14
+priv const DX_CONST_SIZES: [u64; 5] = [256, 1024, 4096, 16384, 65536]
+
+/// Index in DxState.consts. gpu: the ones that the GPU fills.
+priv fn dx_const_at(fragment: bool, slot: u64, class: u64, gpu: bool) -> u64 {
+    (((if fragment { 1u64 } else { 0u64 }) * DX_CONST_SLOTS + slot) * DX_CONST_SIZES.len() + class) * 2 + (if gpu { 1 } else { 0 })
+}
+
+/// The smallest size class with room for n bytes. A cbuffer has at most 64 KB.
+priv fn dx_const_class(n: u64) -> u64 {
+    for i in 0..DX_CONST_SIZES.len() { if n <= DX_CONST_SIZES[i] { return i } }
+    DX_CONST_SIZES.len() - 1
+}
+
+/// A constant buffer with the content of a bind.
+priv fn dx_const(mut s: DxState, r: DxRecord, b: DxBound) -> u64 needs { Dx, std.sys.Stdio } {
+    if b.arg.bytes {
+        // The bytes of an earlier draw of this command buffer may be in it still.
+        let key = (s.serial << 32) + b.arg.at + 1
+        let class = dx_const_class(std.num.max(b.arg.n, b.size))
+        let k = dx_const_at(b.fragment, b.slot, class, false)
+        let need = std.num.min(std.num.max(b.arg.n, b.size), DX_CONST_SIZES[class])
+        if s.consts[k].res != 0 && s.consts[k].key == key && s.consts[k].filled >= need { return s.consts[k].res }
+        let p = dx_map_const(mut s, k, class)
+        if p == 0 { return 0 }
+        let n = std.num.min(b.arg.n, DX_CONST_SIZES[class])
+        if n > 0 { let _ = Dx.put_u8(p, r.bytes.view_range(b.arg.at, b.arg.at + n), dx_size(n)) }
+        // The shader sees zero after the bytes, not old content.
+        if need > n { let _ = Dx.fill(p + n, 0, dx_size(need - n)) }
+        Dx.unmap(dx_fn(s.ctx, DX_UNMAP), s.ctx, s.consts[k].res, 0)
+        s.consts[k].key = key
+        s.consts[k].filled = need
+        return s.consts[k].res
+    }
+    let .Some(i) = dx_at(s.buffers, b.arg.id) else { return 0 }
+    if b.arg.at >= s.buffers.items[i].room { return 0 }
+    // A buffer as cbuffer: the GPU copies it to a constant buffer.
+    let left = s.buffers.items[i].room - b.arg.at
+    let class = dx_const_class(std.num.min(left, std.num.max(b.size, 256)))
+    let k = dx_const_at(b.fragment, b.slot, class, true)
+    if s.consts[k].res == 0 {
+        s.consts[k].res = dx_make_buffer(s, DxBufferDesc { size: DX_CONST_SIZES[class].to_u32(), bind: DX_BIND_CONST })
+        if s.consts[k].res == 0 { return 0 }
+    }
+    let n = std.num.min(left, DX_CONST_SIZES[class])
+    Dx.copy_box(dx_fn(s.ctx, DX_COPY_REGION), s.ctx, s.consts[k].res, 0, 0, 0, 0, s.buffers.items[i].res, 0, DxBox { x0: b.arg.at.to_u32(), x1: (b.arg.at + n).to_u32() })
+    s.consts[k].res
+}
+
+/// Memory for the new content of a dynamic constant buffer; unmap follows. 0 = failed.
+priv fn dx_map_const(mut s: DxState, k: u64, class: u64) -> u64 needs { Dx, std.sys.Stdio } {
+    if s.consts[k].res == 0 {
+        s.consts[k].res = dx_make_buffer(s, DxBufferDesc { size: DX_CONST_SIZES[class].to_u32(), usage: DX_USAGE_DYNAMIC, bind: DX_BIND_CONST, cpu: DX_CPU_WRITE })
+        if s.consts[k].res == 0 { return 0 }
+    }
+    s.consts[k].key = 0
+    let m = DxMapped {}
+    if Dx.map(dx_fn(s.ctx, DX_MAP), s.ctx, s.consts[k].res, 0, DX_MAP_DISCARD, 0, mut m) < 0 { return 0 }
+    m.data
+}
+
+/// WM_Dispatch: the grid in threads, then in groups.
+priv fn dx_grid(mut s: DxState, grid: [u64; 3], groups: [u64; 3]) -> u64 needs { Dx, std.sys.Stdio } {
+    let k = dx_const_at(false, DX_GRID, 0, false)
+    let p = dx_map_const(mut s, k, 0)
+    if p == 0 { return 0 }
+    let xs: [u32; 8] = [grid[0].to_u32(), grid[1].to_u32(), grid[2].to_u32(), 0, groups[0].to_u32(), groups[1].to_u32(), groups[2].to_u32(), 0]
+    let _ = Dx.put_u32(p, xs, dx_size(32))
+    Dx.unmap(dx_fn(s.ctx, DX_UNMAP), s.ctx, s.consts[k].res, 0)
+    s.consts[k].res
+}
+
+/// A read view of bytes for a shader that has a ByteAddressBuffer at their index. The
+/// buffer has their size, for GetDimensions.
+priv fn dx_raw(mut s: DxState, r: DxRecord, a: DxArg) -> u64 needs { Dx, std.sys.Stdio } {
+    let size = dx_up(std.num.max(a.n, 1), 16)
+    let key = (s.serial << 32) + a.at + 1
+    let pick: Option<u64> = .None
+    let oldest: u64 = 0
+    for i in 0..s.raws.len() {
+        let x = s.raws[i]
+        if x.key == key && x.size == size {
+            s.raws[i].used = s.draw
+            return x.read
+        }
+        // The running draw may read the others that it uses already.
+        if x.size == size && x.used != s.draw { pick = .Some(i) }
+        if x.used < s.raws[oldest].used { oldest = i }
+    }
+    let i: u64 = 0
+    if pick is .Some(k) {
+        i = k
+    } else {
+        let res = dx_make_buffer(s, DxBufferDesc { size: size.to_u32(), bind: DX_BIND_READ, misc: DX_MISC_RAW })
+        if res == 0 { return 0 }
+        let read = dx_make_read(s, res, 0, size)
+        let x = DxRaw { res, read, size, used: 0, key: 0 }
+        if s.raws.len() < 64 || s.raws[oldest].used == s.draw {
+            s.raws.push(x)
+            i = s.raws.len() - 1
+        } else {
+            dx_free(s.raws[oldest].read)
+            dx_free(s.raws[oldest].res)
+            s.raws[oldest] = x
+            i = oldest
+        }
+    }
+    if a.n > 0 { Dx.update_u8(dx_fn(s.ctx, DX_UPDATE), s.ctx, s.raws[i].res, 0, DxBox { x0: 0, x1: a.n.to_u32() }, r.bytes.view_range(a.at, a.at + a.n), 0, 0) }
+    s.raws[i].used = s.draw
+    s.raws[i].key = key
+    s.raws[i].read
+}
+
+// Copies.
+
+priv fn dx_play_copy(mut s: DxState, src: u64, dst: u64) needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_at(s.textures, src) else { return }
+    let .Some(j) = dx_at(s.textures, dst) else { return }
+    let a = s.textures.items[i]
+    let b = s.textures.items[j]
+    if a.res == b.res && a.level == b.level && a.slice == b.slice { return }
+    if (a.kind == .D3) != (b.kind == .D3) {
+        dx_log("a copy of a 2D texture to a 3D one needs a region")
+        return
+    }
+    if a.parent == 0 && b.parent == 0 && a.levels == b.levels && a.layers == b.layers && a.w == b.w && a.h == b.h && a.d == b.d {
+        Dx.copy_all(dx_fn(s.ctx, DX_COPY), s.ctx, b.res, a.res)
+        return
+    }
+    for slice in 0..std.num.min(a.layers, b.layers) {
+        for level in 0..std.num.min(a.levels, b.levels) {
+            Dx.copy_level(dx_fn(s.ctx, DX_COPY_REGION), s.ctx, b.res, dx_sub(b, level, slice), 0, 0, 0, a.res, dx_sub(a, level, slice), 0)
+        }
+    }
+}
+
+priv fn dx_play_region(mut s: DxState, src: u64, src_level: u64, r: Region, dst: u64, dst_level: u64, to: [u64; 3]) needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_at(s.textures, src) else { return }
+    let .Some(j) = dx_at(s.textures, dst) else { return }
+    let a = s.textures.items[i]
+    let b = s.textures.items[j]
+    if !dx_inside(a, src_level, 0, r) || !dx_inside(b, dst_level, 0, Region { x: to[0], y: to[1], z: to[2], ..r }) {
+        dx_log("a texture copy is outside of a texture")
+        return
+    }
+    let z = if b.kind == .D3 { to[2] } else { 0 }
+    let from = dx_sub(a, src_level, 0)
+    let into = dx_sub(b, dst_level, 0)
+    let f = dx_fn(s.ctx, DX_COPY_REGION)
+    let one_kind = (a.kind == .D3) == (b.kind == .D3)
+    if one_kind && (a.res != b.res || from != into) {
+        Dx.copy_box(f, s.ctx, b.res, into, to[0].to_u32(), to[1].to_u32(), z.to_u32(), a.res, from, dx_box(a, r))
+        return
+    }
+    // Direct3D cannot copy inside of one level and between 2D and 3D textures: go
+    // through a staging texture.
+    let key = DxStagingKey { format: a.format, w: r.w, h: r.h, d: if a.kind == .D3 { r.d } else { 0 } }
+    let t = dx_take_staging(mut s, key)
+    if t == 0 { return }
+    Dx.copy_box(f, s.ctx, t, 0, 0, 0, 0, a.res, from, dx_box(a, r))
+    let m = DxMapped {}
+    if one_kind {
+        Dx.copy_level(f, s.ctx, b.res, into, to[0].to_u32(), to[1].to_u32(), z.to_u32(), t, 0, 0)
+    } else if Dx.map(dx_fn(s.ctx, DX_MAP), s.ctx, t, 0, DX_MAP_READ, 0, mut m) >= 0 {
+        // This waits for the GPU.
+        Dx.update(dx_fn(s.ctx, DX_UPDATE), s.ctx, b.res, into, dx_box(b, Region { x: to[0], y: to[1], z: to[2], ..r }), m.data, m.row, m.image)
+        Dx.unmap(dx_fn(s.ctx, DX_UNMAP), s.ctx, t, 0)
+    }
+    dx_give_staging(mut s, t, key)
+}
+
+/// Texels to a buffer. They go through a staging texture to the CPU copy, and from
+/// there to the GPU copy when a later step uses the buffer.
+priv fn dx_play_to_buffer(mut s: DxState, src: u64, level: u64, r: Region, dst: u64, at: u64, row: u64) needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_at(s.textures, src) else { return }
+    let .Some(j) = dx_at(s.buffers, dst) else { return }
+    let t = s.textures.items[i]
+    if !dx_inside(t, level, 0, r) {
+        dx_log("a copy to a buffer is outside of the texture")
+        return
+    }
+    let key = DxStagingKey { format: t.format, w: r.w, h: r.h, d: if t.kind == .D3 { r.d } else { 0 } }
+    let res = dx_take_staging(mut s, key)
+    if res == 0 { return }
+    Dx.copy_box(dx_fn(s.ctx, DX_COPY_REGION), s.ctx, res, 0, 0, 0, 0, t.res, dx_sub(t, level, 0), dx_box(t, r))
+    let b = DxRows { res, serial: s.serial, key, at, row }
+    if s.buffers.items[j].shared && s.buffers.items[j].wrote <= s.buffers.items[j].merged {
+        // Copies that are done make room for the new one.
+        dx_settle(mut s, j, s.done)
+        s.buffers.items[j].rows.push(b)
+        return
+    }
+    // The GPU copy is the newest one: wait for the texels and put them there.
+    dx_upload(mut s, j)
+    let m = DxMapped {}
+    if Dx.map(dx_fn(s.ctx, DX_MAP), s.ctx, res, 0, DX_MAP_READ, 0, mut m) >= 0 {
+        let n = r.w * t.format.size()
+        let update = dx_fn(s.ctx, DX_UPDATE)
+        for z in 0..std.num.max(key.d, 1) {
+            for y in 0..r.h {
+                let to = at + (z * r.h + y) * row
+                if to + n > s.buffers.items[j].size { break }
+                Dx.update(update, s.ctx, s.buffers.items[j].res, 0, DxBox { x0: to.to_u32(), x1: (to + n).to_u32() }, m.data + z * m.image.to_u64() + y * m.row.to_u64(), 0, 0)
+            }
+        }
+        Dx.unmap(dx_fn(s.ctx, DX_UNMAP), s.ctx, res, 0)
+    }
+    dx_give_staging(mut s, res, key)
+    dx_wrote(mut s, dst, j)
+}
+
+/// Bytes of a buffer to a texture, from the CPU copy. A buffer that the GPU wrote
+/// comes back first, and that waits.
+priv fn dx_play_from_buffer(mut s: DxState, src: u64, at: u64, row: u64, dst: u64, level: u64, r: Region) needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_at(s.buffers, src) else { return }
+    let .Some(j) = dx_at(s.textures, dst) else { return }
+    let t = s.textures.items[j]
+    let d = if t.kind == .D3 { r.d } else { 1 }
+    let n = r.w * t.format.size()
+    if !dx_inside(t, level, 0, r) || row < n || at + row * (r.h * d - 1) + n > s.buffers.items[i].size {
+        dx_log("a copy from a buffer is outside of the buffer or the texture")
+        return
+    }
+    let update = dx_fn(s.ctx, DX_UPDATE)
+    if s.buffers.items[i].shared && s.buffers.items[i].wrote <= s.buffers.items[i].merged {
+        dx_settle(mut s, i, 0xffffffffffffffff)
+        let p = dx_cpu(mut s.buffers.items[i])
+        Dx.update(update, s.ctx, t.res, dx_sub(t, level, 0), dx_box(t, r), p + at, row.to_u32(), (row * r.h).to_u32())
+        return
+    }
+    dx_upload(mut s, i)
+    let res = dx_make_buffer(s, DxBufferDesc { size: s.buffers.items[i].room.to_u32(), usage: DX_USAGE_STAGING, cpu: DX_CPU_READ })
+    if res == 0 { return }
+    Dx.copy_all(dx_fn(s.ctx, DX_COPY), s.ctx, res, s.buffers.items[i].res)
+    let m = DxMapped {}
+    if Dx.map(dx_fn(s.ctx, DX_MAP), s.ctx, res, 0, DX_MAP_READ, 0, mut m) >= 0 {
+        Dx.update(update, s.ctx, t.res, dx_sub(t, level, 0), dx_box(t, r), m.data + at, row.to_u32(), (row * r.h).to_u32())
+        Dx.unmap(dx_fn(s.ctx, DX_UNMAP), s.ctx, res, 0)
+    }
+    dx_free(res)
+}
+
+priv fn dx_play_buffer(mut s: DxState, src: u64, src_at: u64, dst: u64, dst_at: u64, n: u64) needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_at(s.buffers, src) else { return }
+    let .Some(j) = dx_at(s.buffers, dst) else { return }
+    if n == 0 { return }
+    if src_at + n > s.buffers.items[i].room || dst_at + n > s.buffers.items[j].room {
+        dx_log("a buffer copy is outside of a buffer")
+        return
+    }
+    dx_upload(mut s, i)
+    dx_upload(mut s, j)
+    let f = dx_fn(s.ctx, DX_COPY_REGION)
+    let box = DxBox { x0: src_at.to_u32(), x1: (src_at + n).to_u32() }
+    if i != j {
+        Dx.copy_box(f, s.ctx, s.buffers.items[j].res, 0, dst_at.to_u32(), 0, 0, s.buffers.items[i].res, 0, box)
+    } else {
+        // Direct3D cannot copy inside of one buffer.
+        let t = dx_make_buffer(s, DxBufferDesc { size: dx_up(n, 16).to_u32(), bind: DX_BIND_READ })
+        if t == 0 { return }
+        Dx.copy_box(f, s.ctx, t, 0, 0, 0, 0, s.buffers.items[i].res, 0, box)
+        Dx.copy_box(f, s.ctx, s.buffers.items[j].res, 0, dst_at.to_u32(), 0, 0, t, 0, DxBox { x0: 0, x1: n.to_u32() })
+        dx_free(t)
+    }
+    dx_wrote(mut s, dst, j)
+}
+
+priv fn dx_play_fill(mut s: DxState, dst: u64, at: u64, n: u64, value: u8) needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_at(s.buffers, dst) else { return }
+    if n == 0 { return }
+    if at + n > s.buffers.items[i].room {
+        dx_log("a buffer fill is outside of the buffer")
+        return
+    }
+    dx_upload(mut s, i)
+    let res = s.buffers.items[i].res
+    let done = false
+    // A raw view begins at 16 bytes and has whole words.
+    if at % 16 == 0 && n % 4 == 0 {
+        let view_: u64 = 0
+        let d = DxWriteDesc { format: DX_R32_TYPELESS, kind: DX_UAV_BUFFER, a: (at / 4).to_u32(), b: (n / 4).to_u32(), c: DX_RAW_WRITE }
+        if Dx.create_write(dx_fn(s.dev, DX_CREATE_UAV), s.dev, res, d, mut view_) >= 0 {
+            let v = value.to_u32() * 0x01010101
+            Dx.clear_uint(dx_fn(s.ctx, DX_CLEAR_UINT), s.ctx, view_, [v; 4])
+            dx_free(view_)
+            done = true
+        }
+    }
+    if !done {
+        let xs: Vec<u8> = Vec.filled(n, value)
+        Dx.update_u8(dx_fn(s.ctx, DX_UPDATE), s.ctx, res, 0, DxBox { x0: at.to_u32(), x1: (at + n).to_u32() }, xs, 0, 0)
+    }
+    dx_wrote(mut s, dst, i)
+}

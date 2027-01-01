@@ -1,0 +1,406 @@
+/// XMP: the fields a photo gets from its sidecar or from the file (JPEG APP1, DNG and TIFF tag
+/// 700) when it has no catalog info yet, and the sidecar that "Save Metadata to File" writes.
+/// Only dc:title, dc:description, dc:rights, dc:creator, dc:subject, lr:hierarchicalSubject,
+/// xmp:Rating and xmp:Label are read or written. Adobe develop settings (crs:*) are never read;
+/// the crs parts of a sidecar are copied back as they were.
+namespace catalog
+
+priv const XMP_JPEG_HEADER: str = "http://ns.adobe.com/xap/1.0/\0"
+/// JPEG APP1 segments are read from the start of the file.
+priv const XMP_HEAD_BYTES: u64 = 128 << 10
+priv const XMP_MAX_BYTES: u64 = 16 << 20
+priv const TIFF_TAG_XMP: u32 = 700
+
+/// The XMP packet of a photo, for Catalog.set_metadata.
+pub enum XmpPacket {
+    /// Not looked for: set_metadata reads it on the main thread.
+    Unread
+    /// The photo has none.
+    None
+    Data(Vec<u8>)
+}
+
+/// Fields of one XMP packet.
+pub struct XmpFields {
+    pub title: str = ""
+    pub caption: str = ""
+    pub copyright: str = ""
+    pub creator: str = ""
+    /// dc:subject, leaf words.
+    pub subjects: Vec<str> = []
+    /// lr:hierarchicalSubject, keyword paths.
+    pub hier: Vec<str> = []
+    /// -1 = rejected, 0..5.
+    pub rating: Option<i64> = .None
+    pub label: str = ""
+}
+
+/// Sidecar path of a file: the name with .xmp in place of the extension.
+pub fn xmp_sidecar_path(path: str) -> str { "${path[..path.len() - ext_of(path).len()]}.xmp" }
+
+/// Reads the sidecar of a photo, else the packet in the file. Any thread.
+pub fn xmp_packet_read(path: str, kind: FileType) -> XmpPacket needs { std.sys.Fs } {
+    if (try std.sys.Fs.read(xmp_sidecar_path(path))) is .Ok(data) { return .Data(move data) }
+    let packet: Option<Vec<u8>> = match kind {
+        .JPEG => {
+            let head = std.bytes.Bytes.new()
+            read_head(path, XMP_HEAD_BYTES, mut head)
+            if jpeg_xmp_packet(head.view_of()) is .Some(p) { .Some(p.to_vec()) } else { .None }
+        }
+        .DNG | .TIFF => {
+            let .Ok(f) = try std.sys.Fs.open(path, .Read) else { return .None }
+            let p = tiff_xmp_packet(f)
+            let _ = try std.sys.Fs.close(move f)
+            p
+        }
+        _ => .None
+    }
+    match move packet {
+        .Some(p) => .Data(move p)
+        .None => .None
+    }
+}
+
+/// The XMP packet in the APP1 segments of a JPEG head.
+priv fn jpeg_xmp_packet(data: [u8]) -> Option<[u8]> {
+    if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 { return .None }
+    let i: u64 = 2
+    while i + 4 <= data.len() && data[i] == 0xff {
+        let marker = data[i + 1]
+        // Start of scan or end of image.
+        if marker is 0xda | 0xd9 { break }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+            // No length.
+            i += 2
+            continue
+        }
+        let n = std.bytes.load_u16_be(data, i + 2).to_u64()
+        if n < 2 || i + 2 + n > data.len() { break }
+        let body = data[i + 4..i + 2 + n]
+        if marker == 0xe1 && body.len() > XMP_JPEG_HEADER.len() && std.bytes.starts_with(body, XMP_JPEG_HEADER) {
+            return .Some(body[XMP_JPEG_HEADER.len()..])
+        }
+        i += 2 + n
+    }
+    .None
+}
+
+/// The XMP packet in tag 700 of the first IFD of a TIFF or DNG file.
+priv fn tiff_xmp_packet(f: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let head = read_exact(f, 0, 8)?
+    let little = head[0] == 'I' && head[1] == 'I'
+    if !little && (head[0] != 'M' || head[1] != 'M') { return .None }
+    let ifd = tiff_int(head, 4, 4, little)
+    let count = tiff_int(read_exact(f, ifd, 2)?, 0, 2, little)
+    if count == 0 || count > 1000 { return .None }
+    let entries = read_exact(f, ifd + 2, count * 12)?
+    for k in 0..count {
+        let e = entries.view_of()[k * 12..k * 12 + 12]
+        if tiff_int(e, 0, 2, little) != TIFF_TAG_XMP.to_u64() { continue }
+        let n = tiff_int(e, 4, 4, little)
+        if n == 0 || n > XMP_MAX_BYTES { return .None }
+        if n <= 4 { return .Some(e[8..8 + n].to_vec()) }
+        return read_exact(f, tiff_int(e, 8, 4, little), n)
+    }
+    .None
+}
+
+/// The n bytes at at, .None when the file ends before.
+priv fn read_exact(f: std.os.Fd, at: u64, n: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(n)
+    read_part(f, at, n, mut out)
+    if out.len() == n { .Some((move out).into_vec()) } else { .None }
+}
+
+/// The integer of size bytes at at.
+priv fn tiff_int(b: [u8], at: u64, size: u64, little: bool) -> u64 {
+    let x: u64 = 0
+    for i in 0..size { x = x << 8 | b[if little { at + size - 1 - i } else { at + i }].to_u64() }
+    x
+}
+
+/// An element of the packet. Its children come after it.
+priv struct XmpNode {
+    name: str
+    parent: u64
+    /// First text of the element that is not white space.
+    text: str = ""
+    has_text: bool = false
+    /// Attributes xmp:Rating and xmp:Label.
+    rating: Option<str> = .None
+    label: Option<str> = .None
+}
+
+/// Reads an XMP packet. .None when its XML is damaged.
+pub fn xmp_parse(packet: [u8]) -> Option<XmpFields> {
+    let .Ok(nodes) = try xmp_nodes(xmp_element(packet)?) else { return .None }
+    let f = XmpFields {}
+    for i in 0..nodes.len() {
+        if nodes[i].rating is .Some(v) { f.rating = xmp_rating(v) }
+        if nodes[i].label is .Some(v) { f.label = v.clone() }
+        match nodes[i].name {
+            "dc:title" => f.title = xmp_alt_first(nodes, i)
+            "dc:description" => f.caption = xmp_alt_first(nodes, i)
+            "dc:rights" => f.copyright = xmp_alt_first(nodes, i)
+            "dc:creator" => f.creator = xmp_list(nodes, i).get_cloned(0) ?? ""
+            "dc:subject" => f.subjects = xmp_list(nodes, i)
+            "lr:hierarchicalSubject" => f.hier = xmp_list(nodes, i)
+            "xmp:Rating" => f.rating = xmp_rating(nodes[i].text)
+            "xmp:Label" => f.label = nodes[i].text.clone()
+            _ => {}
+        }
+    }
+    .Some(move f)
+}
+
+/// Where what starts in data.
+priv fn find_in(data: [u8], what: [u8]) -> Option<u64> {
+    let i = std.bytes.find(data, 0, data.len(), what)
+    if i < data.len() { .Some(i) } else { .None }
+}
+
+/// The x:xmpmeta or rdf:RDF element: a packet can have padding and xpacket instructions around it.
+priv fn xmp_element(packet: [u8]) -> Option<[u8]> {
+    let start = find_in(packet, "<x:xmpmeta") ?? find_in(packet, "<rdf:RDF")?
+    let end = match find_in(packet, "</x:xmpmeta>") {
+        .Some(i) => i + 12
+        .None => find_in(packet, "</rdf:RDF>")? + 10
+    }
+    if end < start { .None } else { .Some(packet[start..end]) }
+}
+
+priv fn xmp_nodes(element: [u8]) -> Vec<XmpNode> fails { xml.Error } {
+    let s = xml.Scanner.new()
+    s.push(clean_text(element))
+    s.finish()
+    let nodes: Vec<XmpNode> = []
+    // The elements that are not closed, from the root down.
+    let open: Vec<u64> = []
+    // The text since the last tag, without comments.
+    let run: str = ""
+    loop {
+        let .Token(t) = s.next()? else { break }
+        let buf = s.buffer()
+        match t.kind {
+            .Comment => continue
+            .Text => {
+                let text = xml.decode(t.content(buf))
+                if !run.is_empty() || !trim_space(text).is_empty() { run.push(text) }
+                continue
+            }
+            .Cdata => {
+                run.push(text_of(buf[t.start..t.end]))
+                continue
+            }
+            _ => {}
+        }
+        let text = std.mem.take(mut run)
+        if open.get_cloned(std.num.max(open.len(), 1) - 1) is .Some(n) && !text.is_empty() && !nodes[n].has_text {
+            nodes[n].text = trim_space(text.replace("\r\n", "\n").replace("\r", "\n"))
+            nodes[n].has_text = true
+        }
+        if t.kind is .StartTag | .EmptyTag {
+            let node = XmpNode { name: text_of(t.qualified(buf)), parent: open.get_cloned(std.num.max(open.len(), 1) - 1) ?? std.u64.MAX }
+            node.rating = t.attr_qualified(buf, "xmp:Rating").map { move a => a.value(buf) }
+            node.label = t.attr_qualified(buf, "xmp:Label").map { move a => a.value(buf).trim_start().clone() }
+            if t.kind is .StartTag { open.push(nodes.len()) }
+            nodes.push(move node)
+        } else if t.kind is .EndTag {
+            let n = open.try_pop() ?? fail xml.Error.Malformed { at: t.start, fault: .BadMarkup }
+            if nodes[n].name != text_of(t.qualified(buf)) { fail xml.Error.Malformed { at: t.start, fault: .BadMarkup } }
+        }
+    }
+    nodes
+}
+
+/// Bytes that are not UTF-8 and control characters would end the read of the packet.
+priv fn clean_text(b: [u8]) -> str {
+    let out = text_of(b)
+    if std.text.find_byte_from(out, 0, { c => c < ' ' && c != '\t' && c != '\n' && c != '\r' }).is_none() { return out }
+    let clean: str = ""
+    for c in out.chars() { std.text.push_scalar(mut clean, if c < ' ' && c != '\t' && c != '\n' && c != '\r' { ' ' } else { c }) }
+    clean
+}
+
+priv fn xmp_rating(s: str) -> Option<i64> { (try std.num.parse_i64(trim_space(s))).ok().map { move v => std.num.clamp(v, -1, 5) } }
+
+/// The children of an element with one of two names.
+priv fn xmp_children(nodes: [XmpNode], id: u64, name: str, other: str) -> Vec<u64> {
+    [i for i in id + 1..nodes.len() if nodes[i].parent == id && (nodes[i].name == name || nodes[i].name == other)]
+}
+
+/// Value of a language alternative (rdf:Alt): its first item, else the text of the element.
+priv fn xmp_alt_first(nodes: [XmpNode], id: u64) -> str {
+    for alt in xmp_children(nodes, id, "rdf:Alt", "") { for li in xmp_children(nodes, alt, "rdf:li", "") { return nodes[li].text.clone() } }
+    nodes[id].text.clone()
+}
+
+/// Items of a property that holds rdf:Bag or rdf:Seq, else its text.
+priv fn xmp_list(nodes: [XmpNode], id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for list in xmp_children(nodes, id, "rdf:Bag", "rdf:Seq") {
+        for li in xmp_children(nodes, list, "rdf:li", "") { if !nodes[li].text.is_empty() { out.push(nodes[li].text.clone()) } }
+    }
+    if out.is_empty() && !nodes[id].text.is_empty() { out.push(nodes[id].text.clone()) }
+    out
+}
+
+/// Fills the empty fields of the photo from its XMP. True when anything was set.
+priv fn xmp_import(mut p: Photo, packet: [u8]) -> bool {
+    let f = xmp_parse(packet) ?? return false
+    let changed = fill_text(mut p.info.title, f.title)
+    changed = fill_text(mut p.info.caption, f.caption) || changed
+    changed = fill_text(mut p.info.copyright, f.copyright) || changed
+    changed = fill_text(mut p.info.creator, f.creator) || changed
+    let words: [str] = if f.hier.is_empty() { f.subjects } else { f.hier }
+    if p.info.keywords.is_empty() && !words.is_empty() {
+        p.info.keywords = [keyword_path(w) for w in words]
+        changed = true
+    }
+    if p.rating == 0 && f.rating is .Some(r) {
+        if r < 0 { p.flag = .Reject } else { p.rating = r.to_u8() }
+        changed = true
+    }
+    if p.label is .None {
+        for l in ColorLabel.values() { if l != .None && f.label == label_name(l) { p.label = l } }
+    }
+    changed
+}
+
+priv fn fill_text(mut dst: str, src: str) -> bool {
+    if !dst.is_empty() || src.is_empty() { return false }
+    dst = src.clone()
+    true
+}
+
+/// Writes the sidecar of each photo with its catalog info, rating and label. Keeps the crs
+/// parts of an old sidecar. Returns the number written.
+pub fn Catalog.xmp_write_sidecars(c: Catalog, ids: [PhotoId]) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for id in ids {
+        if c.photo(id) is .Some(p) && p.master.is_none() && !p.missing && xmp_write_one(p) { n += 1 }
+    }
+    n
+}
+
+priv fn xmp_write_one(p: Photo) -> bool needs { std.sys.Fs } {
+    let side = xmp_sidecar_path(p.path)
+    let old = (try std.sys.Fs.read(side)).ok() ?? []
+    write_file_atomic(side, xmp_sidecar(p, crs_parts(old)))
+}
+
+priv fn xmp_sidecar(p: Photo, crs: CrsParts) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_str("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Ghest\">\n")
+    b.push_str(" <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n")
+    b.push_str("    xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n    xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n")
+    b.push_str("    xmlns:lr=\"http://ns.adobe.com/lightroom/1.0/\"")
+    if !crs.xmlns.is_empty() {
+        b.push_str("\n    ")
+        b.push_bytes(crs.xmlns)
+    }
+    if p.flag is .Reject {
+        b.push_str("\n    xmp:Rating=\"-1\"")
+    } else if p.rating > 0 {
+        b.push_str("\n    xmp:Rating=\"${p.rating}\"")
+    }
+    if !(p.label is .None) { b.push_str("\n    xmp:Label=\"${label_name(p.label)}\"") }
+    b.push_bytes(crs.attrs)
+    b.push_str(">\n")
+    xmp_write_alt(mut b, "dc:title", p.info.title)
+    xmp_write_alt(mut b, "dc:description", p.info.caption)
+    xmp_write_alt(mut b, "dc:rights", p.info.copyright)
+    if !p.info.creator.is_empty() { xmp_write_list(mut b, "dc:creator", "rdf:Seq", [xml_escape(p.info.creator)]) }
+    if !p.info.keywords.is_empty() {
+        let paths: Vec<str> = [xml_escape(k) for k in p.info.keywords]
+        xmp_write_list(mut b, "dc:subject", "rdf:Bag", [leaf_of(k) for k in paths])
+        xmp_write_list(mut b, "lr:hierarchicalSubject", "rdf:Bag", paths)
+    }
+    b.push_bytes(crs.children)
+    b.push_str("  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>\n")
+    b
+}
+
+priv fn xmp_write_alt(mut b: Vec<u8>, tag: str, value: str) {
+    if value.is_empty() { return }
+    b.push_str("   <$tag>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">${xml_escape(value)}</rdf:li>\n    </rdf:Alt>\n   </$tag>\n")
+}
+
+/// The items are escaped.
+priv fn xmp_write_list(mut b: Vec<u8>, tag: str, list: str, items: [str]) {
+    b.push_str("   <$tag>\n    <$list>\n")
+    for s in items { b.push_str("     <rdf:li>$s</rdf:li>\n") }
+    b.push_str("    </$list>\n   </$tag>\n")
+}
+
+/// The last word of a keyword path.
+priv fn leaf_of(path: str) -> str { if std.bytes.rfind_byte(path, '|') is .Some(i) { path[i + 1..].clone() } else { path.clone() } }
+
+/// As XMP writes it, "" for none.
+priv fn label_name(l: ColorLabel) -> str {
+    match l {
+        .None => ""
+        .Red => "Red"
+        .Yellow => "Yellow"
+        .Green => "Green"
+        .Blue => "Blue"
+        .Purple => "Purple"
+    }
+}
+
+priv fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;").clone()
+}
+
+/// The develop settings of Adobe in a sidecar.
+priv struct CrsParts {
+    /// Attributes of the first rdf:Description, each with a space before it.
+    attrs: Vec<u8> = []
+    children: Vec<u8> = []
+    /// The declaration of the namespace.
+    xmlns: Vec<u8> = []
+}
+
+/// Found by text and not parsed: the values stay as they were.
+priv fn crs_parts(text: [u8]) -> CrsParts {
+    let out = CrsParts {}
+    let desc = find_in(text, "<rdf:Description") ?? return out
+    let body = desc + (std.bytes.find_byte_opt(text[desc..], '>') ?? return out)
+    out.attrs = collect_tokens(text[desc..body], " crs:")
+    out.xmlns = collect_tokens(text[desc..body], "xmlns:crs=\"")
+    if !out.xmlns.is_empty() { out.xmlns.drop_front(1) }
+    let end = find_in(text, "</rdf:Description>") ?? return out
+    if end <= body { return out }
+    let rest = text[body + 1..end]
+    while find_in(rest, "<crs:") is .Some(i) {
+        rest = rest[i..]
+        let name = rest.find_index({ c => c is ' ' | '/' | '>' | '\t' | '\n' }) ?? break
+        let closed = rest[name] == '/' && name + 1 < rest.len() && rest[name + 1] == '>'
+        let n = if closed { name + 2 } else {
+            let close: Vec<u8> = []
+            close.push_str("</")
+            close.push_bytes(rest[1..name])
+            close.push('>')
+            (find_in(rest, close) ?? break) + close.len()
+        }
+        out.children.push_bytes(rest[..n])
+        out.children.push('\n')
+        rest = rest[n..]
+    }
+    out
+}
+
+/// The text from each key to the closing quote of its value, with one space before it.
+priv fn collect_tokens(s: [u8], key: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let rest = s
+    while find_in(rest, key) is .Some(i) {
+        rest = rest[i..]
+        let open = std.bytes.find_byte_opt(rest, '"') ?? break
+        let n = open + 2 + (std.bytes.find_byte_opt(rest[open + 1..], '"') ?? break)
+        if rest[0] != ' ' { out.push(' ') }
+        out.push_bytes(rest[..n])
+        rest = rest[n..]
+    }
+    out
+}

@@ -1,0 +1,94 @@
+/// Color text for the color inspector. Inputs use linear sRGB, D65.
+namespace colorinspect
+
+@derive(Copy, Eq, std.Enum)
+pub enum Format { Hex, RGB, RGBFloat, LinearRGB, HSV, CssRGB, CssHSL }
+
+pub fn Format.label(f: Format) -> str {
+    match f {
+        .Hex => "Hex"
+        .RGB => "RGB"
+        .RGBFloat => "RGB float"
+        .LinearRGB => "Linear RGB"
+        .HSV => "HSV"
+        .CssRGB => "CSS rgb()"
+        .CssHSL => "CSS hsl()"
+    }
+}
+
+/// All non-linear formats use IEC 61966-2-1 sRGB, clipped to [0,1].
+/// Linear RGB uses sRGB primaries with identity transfer, without clipping.
+pub fn Format.transfer(f: Format) -> str { if f is .LinearRGB { "sRGB · linear" } else { "sRGB" } }
+
+pub fn encoded(linear: [f32; 3]) -> [f32; 3] {
+    let rgb = linear
+    for i in 0..3 {
+        let x = linear[i].max(0.0).min(1.0)
+        rgb[i] = if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 }
+    }
+    rgb
+}
+
+/// HSV and HSL of an encoded sRGB color. Hue is in degrees; the others are fractions.
+@derive(Copy)
+pub struct Cylindrical {
+    pub h: f32 = 0.0
+    /// Saturation of HSV.
+    pub sv: f32 = 0.0
+    pub v: f32 = 0.0
+    /// Saturation of HSL.
+    pub sl: f32 = 0.0
+    pub l: f32 = 0.0
+}
+
+pub fn cylindrical(rgb: [f32; 3]) -> Cylindrical {
+    let hi = rgb[0].max(rgb[1]).max(rgb[2])
+    let lo = rgb[0].min(rgb[1]).min(rgb[2])
+    let d = hi - lo
+    let c = Cylindrical { v: hi, l: (hi + lo) / 2.0 }
+    if d <= 1e-7 { return c }
+    c.sv = d / hi
+    c.sl = d / (1.0 - (2.0 * c.l - 1.0).abs())
+    let sector = if hi == rgb[0] {
+        (rgb[1] - rgb[2]) / d
+    } else if hi == rgb[1] {
+        (rgb[2] - rgb[0]) / d + 2.0
+    } else {
+        (rgb[0] - rgb[1]) / d + 4.0
+    }
+    c.h = sector * 60.0
+    if c.h < 0.0 { c.h += 360.0 }
+    c
+}
+
+priv fn fixed(x: f32, decimals: u64) -> str {
+    if x.is_infinite() { return if x > 0.0 { "+Inf" } else { "-Inf" } }
+    std.text.fmt_f32_fixed_ties_even(x, decimals)
+}
+
+priv fn percent(x: f32) -> str { "${fixed(x * 100.0, 1)}%" }
+
+/// This exact string is shown in the overlay and sent to the clipboard.
+pub fn value(linear: [f32; 3], format: Format) -> str {
+    let c = encoded(linear)
+    let r = (c[0] * 255.0).round().to_u64()
+    let g = (c[1] * 255.0).round().to_u64()
+    let b = (c[2] * 255.0).round().to_u64()
+    let y = cylindrical(c)
+    // Rounding must not print 360 degrees for reds just below zero.
+    if (y.h * 10.0).round() >= 3600.0 { y.h = 0.0 }
+    match format {
+        .Hex => {
+            let s = std.bytes.Bytes.new()
+            s.push_str("#")
+            for x in [r, g, b] { s.push_hex(x, 2, .Lower) }
+            s.to_str() ?? ""
+        }
+        .RGB => "$r, $g, $b"
+        .RGBFloat => "${fixed(c[0], 4)}, ${fixed(c[1], 4)}, ${fixed(c[2], 4)}"
+        .LinearRGB => "${fixed(linear[0], 4)}, ${fixed(linear[1], 4)}, ${fixed(linear[2], 4)}"
+        .HSV => "${fixed(y.h, 1)}°, ${percent(y.sv)}, ${percent(y.v)}"
+        .CssRGB => "rgb($r, $g, $b)"
+        .CssHSL => "hsl(${fixed(y.h, 1)}, ${percent(y.sl)}, ${percent(y.l)})"
+    }
+}

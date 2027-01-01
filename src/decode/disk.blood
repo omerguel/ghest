@@ -1,0 +1,304 @@
+/// Turns for reads of originals. A photo disk on USB can be as slow as 40 MB/s: jobs that read
+/// at the same time then all finish late, and the cores have nothing to do until the first file
+/// is there. On such a disk one job reads at a time, the most important first, and the next
+/// photo is on screen after the time of one file. A fast disk has no turns.
+namespace decode
+
+/// Bytes per second; a disk below SLOW gets turns until it is above FAST.
+const SLOW: f64 = 150.0e6
+const FAST: f64 = 300.0e6
+/// A disk that was slower than half of this does not read faster than this: the bytes came from the
+/// file cache of the system, which says nothing of the disk. After CACHED_MAX such windows it does.
+const CACHED: f64 = 2.0e9
+const CACHED_MAX: u64 = 64
+/// Bytes of one speed measurement.
+const WINDOW: u64 = 16 << 20
+const DISKS_MAX: u64 = 8
+const DISK_WAITING_MAX: u64 = 32
+
+@derive(Copy)
+priv struct DiskWaiter { job: Flags, order: u64 }
+
+@derive(Default)
+priv struct Disk {
+    device: u64 = 0
+    readers: u64 = 0
+    /// Nanoseconds. The busy time of the window up to since is in busy.
+    since: u64 = 0
+    /// Of the window, with one reader or more.
+    busy: u64 = 0
+    /// Of the window.
+    bytes: u64 = 0
+    slow: bool = false
+    /// The last measured speed, 0 = none.
+    speed: f64 = 0.0
+    /// Windows since then that came from the file cache.
+    cached: u64 = 0
+    /// The job that reads now, 0 = none.
+    turn: u64 = 0
+    waiting: Vec<DiskWaiter> = []
+    order: u64 = 0
+}
+
+/// The state of the disks that jobs read from. device: Stat.dev, 0 = not known (no turns).
+pub shareable service Disks {
+    /// Measured read speed of originals in bytes/s, 0 before the first 16 MB.
+    fn speed() -> f64
+    /// An urgent job reads its file now.
+    fn urgent() -> bool
+    priv fn urgent_begin()
+    priv fn urgent_end()
+    /// Waits for the turn of a job on a slow disk. An urgent job does not wait: the others stop
+    /// between their blocks.
+    priv fn turn(device: u64, job: Flags)
+    priv fn turn_end(device: u64, job: Flags)
+    priv fn read_begin(device: u64)
+    priv fn read_end(device: u64, bytes: u64)
+}
+
+priv struct DisksState { list: Vec<Disk> = [] }
+
+priv fn is_canceled(job: Flags) -> bool needs { Plat } { Plat.canceled(job) != 0 }
+priv fn is_urgent(job: Flags) -> bool needs { Plat } { Plat.priority(job).to_i64() >= URGENT_PRIORITY }
+
+/// Index of a disk, which is added when it is new. None: it is not known or there are too many.
+priv fn DisksState.find(mut st: DisksState, device: u64) -> Option<u64> {
+    if device == 0 { return .None }
+    for i in 0..st.list.len() { if st.list[i].device == device { return .Some(i) } }
+    if st.list.len() == DISKS_MAX { return .None }
+    st.list.push(Disk { device })
+    .Some(st.list.len() - 1)
+}
+
+/// The waiter that is next: the most important, then the first one that came.
+priv fn Disk.next(d: Disk) -> u64 needs { Plat } {
+    let best: u64 = 0
+    let best_priority: i32 = 0
+    for w in d.waiting {
+        let p = Plat.priority(w.job)
+        if best == 0 || p > best_priority || (p == best_priority && w.order < best) {
+            best = w.order
+            best_priority = p
+        }
+    }
+    best
+}
+
+/// Takes the turn, or joins the waiters: then returns its number, else 0.
+priv fn DisksState.enter(mut st: DisksState, device: u64, job: Flags) -> u64 needs { Plat } {
+    let .Some(i) = st.find(device) else { return 0 }
+    if !st.list[i].slow || st.list[i].turn == job.raw || is_urgent(job) { return 0 }
+    if st.list[i].turn == 0 && st.list[i].waiting.is_empty() {
+        st.list[i].turn = job.raw
+        return 0
+    }
+    if st.list[i].waiting.len() == DISK_WAITING_MAX { return 0 }
+    st.list[i].order += 1
+    let me = st.list[i].order
+    st.list[i].waiting.push(DiskWaiter { job, order: me })
+    me
+}
+
+/// Waiter `me` stops waiting when it is its turn, and when it needs none any more.
+priv fn DisksState.leave(mut st: DisksState, device: u64, job: Flags, me: u64) -> bool needs { Plat } {
+    let .Some(i) = st.find(device) else { return true }
+    let free = !st.list[i].slow || is_canceled(job) || is_urgent(job)
+    if !free && (st.list[i].turn != 0 || st.list[i].next() != me) { return false }
+    st.list[i].waiting.retain { w => w.order != me }
+    if !free { st.list[i].turn = job.raw }
+    true
+}
+
+pub layer Disks.Live: Disks needs { Plat, core.Trace } {
+    let state: std.sync.Mutex<DisksState> = std.sync.Mutex.new(DisksState {})
+    let gate: core.Gate = core.Gate.new()
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    defer core.drop_bell(move bell)
+    /// Bits of an f64.
+    let measured: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let urgent_reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn speed() -> f64 { std.f64.from_bits(measured.load(.Relaxed)) }
+    fn urgent() -> bool { urgent_reads.load(.Acquire) > 0 }
+    fn urgent_begin() { let _ = urgent_reads.fetch_add(1, .AcqRel) }
+    fn urgent_end() { let _ = urgent_reads.fetch_sub(1, .AcqRel) }
+    fn turn(device: u64, job: Flags) {
+        let me = state.with { mut st => st.enter(device, job) }
+        if me == 0 { return }
+        let s = core.Trace.part_as(.Wait, "Disk wait")
+        loop {
+            let go = state.with { mut st =>
+                let go = st.leave(device, job, me)
+                if !go { gate.enter() }
+                go
+            }
+            if go { break }
+            // The timeout sees a job that is canceled or urgent now.
+            gate.park(bell, 5)
+        }
+        core.Trace.end(s)
+    }
+    fn turn_end(device: u64, job: Flags) {
+        state.with { mut st =>
+            if st.find(device) is .Some(i) {
+                if st.list[i].turn == job.raw {
+                    st.list[i].turn = 0
+                    gate.wake(bell)
+                }
+            }
+        }
+    }
+    fn read_begin(device: u64) {
+        state.with { mut st =>
+            if st.find(device) is .Some(i) {
+                if st.list[i].readers == 0 { st.list[i].since = std.perf.now_ns() }
+                st.list[i].readers += 1
+            }
+        }
+    }
+    fn read_end(device: u64, bytes: u64) {
+        state.with { mut st =>
+            if st.find(device) is .Some(i) {
+                let now = std.perf.now_ns()
+                st.list[i].busy += now - st.list[i].since
+                st.list[i].since = now
+                st.list[i].readers -= 1
+                st.list[i].bytes += bytes
+                if st.list[i].bytes >= WINDOW {
+                    let seconds = st.list[i].busy.to_f64() / 1.0e9
+                    let speed = st.list[i].bytes.to_f64() / seconds.max(1.0e-6)
+                    st.list[i].bytes = 0
+                    st.list[i].busy = 0
+                    let known = st.list[i].speed
+                    if speed > CACHED && known > 0.0 && known < CACHED / 2.0 && st.list[i].cached < CACHED_MAX {
+                        st.list[i].cached += 1
+                        return
+                    }
+                    st.list[i].cached = 0
+                    st.list[i].speed = speed
+                    st.list[i].slow = speed < (if st.list[i].slow { FAST } else { SLOW })
+                    measured.store(speed.to_bits(), .Relaxed)
+                    if !st.list[i].slow { gate.wake(bell) }
+                }
+            }
+        }
+    }
+}
+
+/// Measured read speed of originals in bytes/s, 0 before the first 16 MB.
+pub fn disk_speed() -> f64 needs { Disks } { Disks.speed() }
+
+/// Blocks while an urgent read runs (not on the main thread).
+priv fn background_read_wait(job: Flags) needs { Disks, Plat, std.sys.Clock } {
+    while Disks.urgent() && !is_canceled(job) { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+const READ_BLOCK: u64 = 4 << 20
+
+/// Reads a whole file into the reusable buffer of a worker. job: the one that reads an original;
+/// an urgent one gets the disk for itself, the others take turns on a slow disk.
+priv fn read_file_reuse(mut buf: std.bytes.Bytes, path: str, job: Option<Flags>) needs { std.sys.Fs, std.sys.Clock, core.Trace, Disks, Plat } fails { DecodeError } {
+    let s = core.Trace.part_as(.Files, "Read")
+    defer core.Trace.end(s)
+    buf.clear()
+    let .Ok(f) = try std.sys.Fs.open(path, .Read) else { fail .NotFound }
+    let device: u64 = 0
+    let size: u64 = 0
+    if (try std.sys.Fs.stat_fd(f)) is .Ok(st) {
+        size = st.len
+        if job.is_some() { device = disk_of(st, path) }
+    }
+    let ok = size > 0 && read_blocks(f, 0, size, device, mut buf, job)
+    if job is .Some(j) { Disks.turn_end(device, j) }
+    std.sys.Fs.close_quiet(move f)
+    core.Trace.bytes(buf.len())
+    if !ok { fail .DecodeFailed }
+}
+
+/// The disk of a file, 0 when it is not known. FAT32 and exFAT give Windows no device: there the
+/// letter of the drive is the disk.
+priv fn disk_of(st: std.sys.Stat, path: str) -> u64 {
+    if std.os.target() is .Windows && st.dev == 0 && path.len() > 1 && path.byte(1) == ':' { return (path.byte(0) | 0x20).to_u64() }
+    st.dev
+}
+
+/// Bytes from..from + size of a file into buf, which has none or the first ones of them.
+priv fn read_blocks(f: std.os.Fd, from: u64, size: u64, device: u64, mut buf: std.bytes.Bytes, job: Option<Flags>) -> bool needs { std.sys.Fs, std.sys.Clock, Disks, Plat } {
+    buf.reserve(size)
+    let urgent = false
+    defer if urgent { Disks.urgent_end() }
+    while buf.len() < size {
+        if job is .Some(j) {
+            if is_canceled(j) { return false }
+            // The photo can come on screen while its file is read.
+            if is_urgent(j) != urgent {
+                urgent = !urgent
+                if urgent { Disks.urgent_begin() } else { Disks.urgent_end() }
+            }
+            if !urgent {
+                Disks.turn(device, j)
+                background_read_wait(j)
+                if is_canceled(j) { return false }
+            }
+        }
+        let at = buf.len()
+        Disks.read_begin(device)
+        let n = std.sys.Fs.read_at(f, from + at, std.num.min(READ_BLOCK, size - at), mut buf) ?? 0
+        Disks.read_end(device, n)
+        if n == 0 { return false }
+    }
+    true
+}
+
+test "a slow disk gives turns by priority" {
+    provide { std.sys.Clock.Live, core.Trace.Live, Plat, Disks.Live, std.tasks.PoolTasks } {
+        let a = Plat.flags_new(1)
+        let b = Plat.flags_new(1)
+        let c = Plat.flags_new(50)
+        let urgent = Plat.flags_new(URGENT_PRIORITY.to_i32())
+        // Fast: nobody waits.
+        Disks.turn(7, a)
+        Disks.turn(7, b)
+        Disks.read_begin(7)
+        std.sys.Clock.sleep(std.time.millis(200))
+        Disks.read_end(7, WINDOW)
+        assert Disks.speed() > 0.0 && Disks.speed() < SLOW
+        Disks.turn(7, a)
+        // The turn is a's now. An urgent job does not wait.
+        Disks.turn(7, a)
+        Disks.turn(7, urgent)
+        let order: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+        scope {
+            let t1 = fork { wait_turn(b, 1, order) }
+            std.sys.Clock.sleep(std.time.millis(30))
+            let t2 = fork { wait_turn(c, 2, order) }
+            std.sys.Clock.sleep(std.time.millis(30))
+            assert order.with { mut o => o.is_empty() }
+            Disks.turn_end(7, a)
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+        }
+        assert std.sync.Mutex.into_inner(move order) == [2, 1]
+        // A canceled job does not wait.
+        Disks.turn(7, a)
+        Plat.cancel(b)
+        Disks.turn(7, b)
+        // Bytes from the file cache of the system do not make it a fast disk.
+        Disks.read_begin(7)
+        Disks.read_end(7, 40 * WINDOW)
+        assert Disks.speed() < SLOW
+        // The disk is fast again: the turns end.
+        Disks.read_begin(7)
+        std.sys.Clock.sleep(std.time.millis(500))
+        Disks.read_end(7, 40 * WINDOW)
+        assert Disks.speed() > FAST
+        Disks.turn(7, c)
+        for f in [a, b, c, urgent] { Plat.flags_free(f) }
+    }
+}
+
+priv fn wait_turn(job: Flags, name: u64, order: std.sync.Mutex<Vec<u64>>) needs { Disks } {
+    Disks.turn(7, job)
+    order.with { mut o => o.push(name) }
+    Disks.turn_end(7, job)
+}

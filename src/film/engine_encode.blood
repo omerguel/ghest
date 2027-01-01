@@ -1,0 +1,352 @@
+/// Stages 3 to 11 of a region.
+namespace film
+
+/// Working textures of one region.
+pub struct Work {
+    pub size: [u64; 2] = [0; 2]
+    pub exporting: bool = false
+    /// Input: scene-linear Rec.2020, RGBA16Float (the caller writes it).
+    pub scene: mtl.Texture = mtl.Texture.none()
+    /// Relative layer exposure.
+    pub h: mtl.Texture = mtl.Texture.none()
+    /// Dye amounts.
+    pub d: mtl.Texture = mtl.Texture.none()
+    /// Inhibitor field (large radius path).
+    q: mtl.Texture = mtl.Texture.none()
+    qt: mtl.Texture = mtl.Texture.none()
+    /// Fast share per layer (grain).
+    sub: mtl.Texture = mtl.Texture.none()
+    mask: mtl.Texture = mtl.Texture.none()
+    /// Grain mean shift per block of GRAIN_BIAS_BLOCK px (output units).
+    bias: mtl.Texture = mtl.Texture.none()
+    /// Display-linear Rec.2020, 1 = paper white.
+    pub out: mtl.Texture = mtl.Texture.none()
+    /// Developed density before stages 7 and 8 (cached stages).
+    d0: mtl.Texture = mtl.Texture.none()
+    /// Content of scene; the caller sets it with the scene. 0 = unknown, no stage cache.
+    pub scene_key: u64 = 0
+    /// Inputs of the cached stage results: h (stages 3-4), the developed density (5-6) and
+    /// d (7-8).
+    stage_keys: [u64; 3] = [0; 3]
+}
+
+pub fn Work.release(mut w: Work) needs { mtl.Gpu } {
+    for t in [w.scene, w.h, w.d, w.q, w.qt, w.sub, w.mask, w.bias, w.out, w.d0] { t.release() }
+    w = Work {}
+}
+
+/// Allocates the textures for a region. A new size clears scene_key.
+pub fn Work.ensure(mut w: Work, size: [u64; 2], exporting: bool) needs { mtl.Gpu } {
+    if w.scene.is_none() || w.size != size || w.exporting != exporting {
+        w.scene_key = 0
+        w.stage_keys = [0; 3]
+    }
+    let format: mtl.PixelFormat = if exporting { .RGBA32Float } else { .RGBA16Float }
+    fit_texture(mut w.scene, size, .RGBA16Float)
+    fit_texture(mut w.h, size, format)
+    fit_texture(mut w.d, size, format)
+    fit_texture(mut w.out, size, .RGBA16Float)
+    w.size = size
+    w.exporting = exporting
+}
+
+/// Reach in px of the fine passes together (stages 2 + 4, DIR, 7-8, grain mean): pixels at
+/// least this far inside a region do not depend on its edges, so regions of the zoomed view
+/// agree bit for bit (margin_px is the smaller margin of exports and the fit view).
+pub fn Engine.region_reach(mut e: Engine, p: core.FilmParams, um_per_px: f32, frame_px: [f32; 2]) -> u64 needs { Films } {
+    read { sys =>
+        let margin = sys.margin_px(p, um_per_px)
+        let .Some(neg) = sys.find_stock(p.stock) else { return margin }
+        let um = um_per_px.max(1.0e-3)
+        let spatial = e.spatial.margin_px(neg, p, FilmGeometry { um_per_px: um, frame_px })
+        std.num.max(margin, sys.dir_reach_px(p, um) + spatial + 2 * GRAIN_BIAS_BLOCK + 8)
+    }
+}
+
+@derive(Copy)
+pub struct EncodeOptions {
+    /// Interactive, with the stage cache: when stages 3-6 ran, stop before stages 7-8. The
+    /// next call with the same inputs runs only the rest, so a full render spreads over two
+    /// frames.
+    pub split: bool = false
+    /// Also stop after stages 3-4 and after 7-8 (four frames).
+    pub split34: bool = false
+}
+
+/// Stages 3 to 11 on w.scene: gives w.out, or none() when the render stopped at a split.
+/// After encode_coarse with the same l, p and f.
+///
+/// Interactive renders keep h, the developed density and d. A control re-runs the stages
+/// from the first one it acts on: print, scan and view controls only the output, grain and
+/// acutance stages 7-8 on, DIR and the curves stages 5-6 on. Keys: the stage inputs (params,
+/// uniforms, tables, coarse field, geometry); new FilmParams fields act on every stage
+/// unless negative_params removes them.
+pub fn Engine.encode(mut e: Engine, cmd: mtl.CommandBuffer, l: Luts, mut w: Work, c: Coarse, p: core.FilmParams, f: Frame, o: EncodeOptions) -> mtl.Texture needs { mtl.Gpu, Films } {
+    if !e.loaded { return mtl.Texture.none() }
+    read { sys => e.encode_with(sys, cmd, l, mut w, c, p, f, o) }
+}
+
+/// Engine.encode on a System of the caller.
+pub fn Engine.encode_with(mut e: Engine, sys: System, cmd: mtl.CommandBuffer, l: Luts, mut w: Work, c: Coarse, p: core.FilmParams, f: Frame, o: EncodeOptions) -> mtl.Texture needs { mtl.Gpu } {
+    let t = l.tables
+    let stock = t.neg.stock
+    let u = t.uniforms(sys, !c.tail.is_none(), p, f)
+    let grain = p.grain > 0.0
+    // Stages 7-8 run when they change the density (Spatial.density_into).
+    let fine = grain || e.spatial.mtf_model(stock, p).acut_k != [0.0; 3]
+    let cached = !w.exporting && !f.reference && w.scene_key != 0 && !e.spatial.options.no_stage_cache
+    let keys = if cached { stage_keys(t, w, c, u, p, f, fine) } else { [0u64; 3] }
+    if !cached || keys[0] != w.stage_keys[0] {
+        w.stage_keys = [0; 3]
+        if u.has(FLAG_BORDER) {
+            if !fits_texture(w.mask, w.size, .RGBA16Float) {
+                w.mask.release()
+                w.mask = mtl.Gpu.new_texture(mtl.TextureDesc { format: .RGBA16Float, width: w.size[0], height: w.size[1], write: true, target: true })
+            }
+            e.clear_texture(cmd, w.mask)
+            e.spatial.border_mask(cmd, w.mask, stock, p, if f.border.frame_px[0] > 0.0 { f.border } else { f.geometry })
+        }
+        // Stage 3 into d (free until stage 5), stages 2 and 4 from there into h: no in-place
+        // copy.
+        e.encode_expose(cmd, l, w, u, f.reference, w.d)
+        e.spatial.exposure_into(cmd, w.d, w.h, c.field, stock, p, f.geometry)
+        w.stage_keys[0] = keys[0]
+        if cached && o.split34 { return mtl.Texture.none() }
+    }
+    // With the cache, stages 7-8 read the developed density from d0 and write d.
+    let apart = cached && fine
+    if apart { fit_texture(mut w.d0, w.size, .RGBA16Float) }
+    if !cached || keys[1] != w.stage_keys[1] {
+        e.encode_develop(cmd, l, mut w, c, u, grain, apart)
+        w.stage_keys[1] = keys[1]
+        w.stage_keys[2] = 0
+        if cached && o.split { return mtl.Texture.none() }
+    }
+    if !cached || keys[2] != w.stage_keys[2] {
+        let sub = if grain { w.sub } else { mtl.Texture.none() }
+        if apart {
+            e.spatial.density_into(cmd, w.d0, w.d, sub, stock, p, f.geometry)
+        } else {
+            e.spatial.density(cmd, w.d, sub, stock, p, f.geometry)
+        }
+        w.stage_keys[2] = keys[2]
+        if cached && o.split34 { return mtl.Texture.none() }
+    }
+    if grain && !f.debug_dye && !e.spatial.options.no_grain_bias { e.encode_grain_bias(cmd, l, mut w, c, mut u, p, f) }
+    e.encode_output(cmd, l, w, c, u, f.reference)
+    w.out
+}
+
+/// Keys of the cached stage results, see Work.stage_keys. fine: stages 7-8 change the
+/// density.
+priv fn stage_keys(t: Tables, w: Work, c: Coarse, u: Uniforms, p: core.FilmParams, f: Frame, fine: bool) -> [u64; 3] {
+    let q = negative_params(p)
+    let kc = core.HASH_SEED
+    core.hash_mix(mut kc, q)
+    core.hash_mix(mut kc, f.geometry)
+    // Stages 5-6: the curves, DIR and the coarse tail.
+    q = core.FilmParams { acutance: 0.0, acutance_radius: 0.0, ..without_grain(q) }
+    let kb = core.HASH_SEED
+    core.hash_mix(mut kb, q)
+    core.hash_mix(mut kb, t.key(.Curves))
+    core.hash_mix(mut kb, c.field_key)
+    core.hash_mix(mut kb, p.grain > 0.0)
+    core.hash_mix(mut kb, fine)
+    hash_vec4(mut kb, u.recip)
+    for r in u.dir_m { hash_vec4(mut kb, r) }
+    hash_vec4(mut kb, u.qmax)
+    hash_vec4(mut kb, u.curve_dom)
+    core.hash_mix(mut kb, u.sigma_px)
+    core.hash_mix(mut kb, u.radius)
+    core.hash_mix(mut kb, u.tail_w)
+    for r in u.c2p { hash_vec4(mut kb, r) }
+    core.hash_mix(mut kb, u.flags & (FLAG_REVERSAL | FLAG_TAIL))
+    // Stages 3-4: the scene, the exposure table and the coarse light field.
+    let ka = core.HASH_SEED
+    core.hash_mix(mut ka, w.scene_key)
+    core.hash_mix(mut ka, w.size[0])
+    core.hash_mix(mut ka, w.size[1])
+    core.hash_mix(mut ka, without_development(q))
+    core.hash_mix(mut ka, f.geometry)
+    core.hash_mix(mut ka, f.border)
+    core.hash_mix(mut ka, t.key(.Exposure))
+    core.hash_mix(mut ka, c.exposure_key)
+    core.hash_mix(mut ka, u.gain)
+    core.hash_mix(mut ka, u.flags & FLAG_BORDER)
+    core.hash_mix(mut kb, ka)
+    core.hash_mix(mut kc, kb)
+    [ka, kb, kc]
+}
+
+priv fn hash_vec4(mut h: u64, v: [f32; 4]) { for x in v { core.hash_mix(mut h, x) } }
+
+/// Stage 3 into dst.
+pub fn Engine.encode_expose(e: Engine, cmd: mtl.CommandBuffer, l: Luts, w: Work, u: Uniforms, reference: bool, dst: mtl.Texture) needs { mtl.Gpu } {
+    let enc = cmd.compute()
+    enc.value(u, 0)
+    enc.texture(w.scene, 0)
+    enc.texture(if reference { e.coef } else { l.exposure }, 1)
+    enc.texture(if u.has(FLAG_BORDER) { w.mask } else { e.dummy_2d }, 2)
+    enc.texture(dst, 3)
+    if reference {
+        enc.buffer(l.reference, 1)
+        enc.buffer(e.prior_z, 2)
+        e.run(enc, .ExposeRef, w.size)
+    } else {
+        e.run(enc, .Expose, w.size)
+    }
+    enc.end()
+}
+
+/// Weights of a fused blur (film.metal film_develop_tiled).
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct DevelopTaps { w: [f32; 17] = [0.0; 17] }
+
+/// Taps of film_inhibitor_tiled (film.metal).
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct InhibitorTaps { radius: i32, w: [f32; 17] }
+
+/// Normalized Gaussian weights for 2 r + 1 taps.
+priv fn develop_taps(r: u64, sigma: f32) -> [f32; 17] {
+    let w: [f32; 17] = [0.0; 17]
+    let sum: f32 = 0.0
+    for k in 0..2 * r + 1 {
+        let x = k.to_f32() - r.to_f32()
+        // The f64 exp: the f32 one can be 1 ulp off, which shows in half float pixels.
+        w[k] = (-x * x / (2.0 * sigma * sigma)).to_f64().exp().to_f32()
+        sum += w[k]
+    }
+    for k in 0..2 * r + 1 { w[k] /= sum }
+    w
+}
+
+/// Stages 5-6 from w.h into w.d (apart: w.d0). grain: writes the sublayer shares.
+pub fn Engine.encode_develop(e: Engine, cmd: mtl.CommandBuffer, l: Luts, mut w: Work, c: Coarse, u: Uniforms, grain: bool, apart: bool) needs { mtl.Gpu } {
+    let dst = if apart { w.d0 } else { w.d }
+    let v = u
+    if grain {
+        fit_texture(mut w.sub, w.size, .RGBA8Unorm)
+        v.set(FLAG_SUB, true)
+    }
+    let enc = cmd.compute()
+    e.bind_develop(enc, l, w, c, v, dst)
+    if !v.has_dir() || v.sigma_px < 0.35 {
+        e.run(enc, .Develop, w.size)
+    } else if v.sigma_px < 2.0 && v.radius <= TILE_R.to_i32() {
+        enc.value(DevelopTaps { w: develop_taps(v.radius.to_u64(), v.sigma_px) }, 1)
+        e.run_tiles(enc, .DevelopTiled, w.size)
+    } else {
+        // From 2 px up the inhibitor field is blurred at half resolution.
+        let half = v.sigma_px >= 2.0
+        let qs = if half { half_size(w.size) } else { w.size }
+        fit_texture(mut w.q, qs, .RGBA16Float)
+        enc.texture(w.q, 2)
+        let sigma = v.sigma_px * qs[0].to_f32() / w.size[0].to_f32()
+        // Anchored regions have even sizes: the exact half keeps the taps the same in
+        // regions of any size.
+        if v.has(FLAG_ANCHORED) { sigma = if qs[0] < w.size[0] { v.sigma_px * 0.5 } else { v.sigma_px } }
+        let r = (2.5 * sigma).ceil().to_u64()
+        if r <= TILE_R {
+            enc.value(InhibitorTaps { radius: r.to_i32(), w: develop_taps(r, sigma) }, 1)
+            e.run_tiles(enc, .InhibitorTiled, qs)
+        } else {
+            fit_texture(mut w.qt, qs, .RGBA16Float)
+            e.run(enc, .Inhibitor, qs)
+            e.blur(enc, w.q, w.qt, [1, 0], sigma)
+            e.blur(enc, w.qt, w.q, [0, 1], sigma)
+        }
+        e.bind_develop(enc, l, w, c, v, dst)
+        enc.texture(w.q, 5)
+        e.run(enc, .DevelopQ, w.size)
+    }
+    enc.end()
+}
+
+/// The slots that the develop kernels share.
+priv fn Engine.bind_develop(e: Engine, enc: mtl.ComputeEncoder, l: Luts, w: Work, c: Coarse, u: Uniforms, dst: mtl.Texture) needs { mtl.Gpu } {
+    enc.value(u, 0)
+    enc.texture(w.h, 0)
+    enc.texture(l.curves, 1)
+    enc.texture(if u.has(FLAG_TAIL) { c.tail } else { e.dummy_2d }, 2)
+    enc.texture(dst, 3)
+    enc.texture(if u.has(FLAG_SUB) { w.sub } else { e.dummy_sub }, 4)
+    e.bind_sampler(enc)
+}
+
+pub const GRAIN_BIAS_BLOCK: u64 = 8
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct GrainBiasUniforms {
+    rem: [i32; 2]
+    block: u32
+    rho: f32
+    d_max: f32
+    n: u32
+    pad: [f32; 2] = [0.0; 2]
+}
+
+/// Grain mean correction (film.metal film_grain_bias): sets FLAG_GRAIN_BIAS and fills
+/// w.bias.
+pub fn Engine.encode_grain_bias(mut e: Engine, cmd: mtl.CommandBuffer, l: Luts, mut w: Work, c: Coarse, mut u: Uniforms, p: core.FilmParams, f: Frame) needs { mtl.Gpu } {
+    let (sigma, rho) = e.spatial.grain_sigma_table(l.tables.neg.stock, p, f.geometry.um_per_px)
+    // Region origin in its block of the frame-anchored grid.
+    let rem: [u64; 2] = [0; 2]
+    for i in 0..2 { rem[i] = block_rem((f.geometry.origin_px[i] + 0.5).floor().to_i64()) }
+    let b = GRAIN_BIAS_BLOCK
+    let size: [u64; 2] = [(w.size[0] + rem[0] + b - 1) / b, (w.size[1] + rem[1] + b - 1) / b]
+    fit_texture(mut w.bias, size, .RGBA16Float)
+    // Without the frame analysis there is no balance to correct.
+    let v = u
+    if c.stats.is_none() { v.auto_balance = 0.0 }
+    let enc = cmd.compute()
+    enc.texture(w.d, 0)
+    e.bind_output(enc, l, c, v)
+    enc.texture(w.bias, 4)
+    enc.value(GrainBiasUniforms { rem: [rem[0].to_i32(), rem[1].to_i32()], block: b.to_u32(), rho, d_max: GRAIN_D_MAX, n: GRAIN_TABLE_N.to_u32() }, 2)
+    enc.bytes(mtl.raw_slice(sigma), 3)
+    e.run(enc, .GrainBias, size)
+    enc.end()
+    u.set(FLAG_GRAIN_BIAS, true)
+    u.gbias = [rem[0].to_f32(), rem[1].to_f32(), b.to_f32(), 1.0 / b.to_f32()]
+}
+
+/// x modulo the block, 0.. also left of the frame.
+priv fn block_rem(x: i64) -> u64 {
+    let b = GRAIN_BIAS_BLOCK.to_i64()
+    (((x % b) + b) % b).to_u64()
+}
+
+/// The tables, the uniforms and the frame analysis that the output kernels share.
+priv fn Engine.bind_output(e: Engine, enc: mtl.ComputeEncoder, l: Luts, c: Coarse, u: Uniforms) needs { mtl.Gpu } {
+    let path = l.tables.path()
+    // The 3D table of the negative. Negative_Only reads the scan table on every path
+    // (mode.h); it is built for the frame analysis on the print path.
+    let first = if u.mode[0] != 0.0 { l.scan_lut } else { match path { .Print => l.print_lut, .Slide => e.dummy_3d, .Scan => l.scan_lut } }
+    enc.texture(first, 1)
+    enc.texture(match path { .Print => l.print_curves, .Slide => e.dummy_2d, .Scan => l.scan_curves }, 2)
+    enc.texture(if path == .Scan { e.dummy_3d } else { l.view_lut }, 3)
+    enc.value(u, 0)
+    enc.buffer(if c.stats.is_none() { e.dummy_buf } else { c.stats }, 1)
+}
+
+/// Stages 9-11 from w.d into w.out.
+pub fn Engine.encode_output(e: Engine, cmd: mtl.CommandBuffer, l: Luts, w: Work, c: Coarse, u: Uniforms, reference: bool) needs { mtl.Gpu } {
+    let v = u
+    if c.stats.is_none() { v.auto_balance = 0.0 }
+    let enc = cmd.compute()
+    enc.texture(w.d, 0)
+    e.bind_output(enc, l, c, v)
+    enc.texture(w.out, 4)
+    enc.texture(if v.has(FLAG_BORDER) { w.mask } else { e.dummy_2d }, 5)
+    enc.texture(if v.has(FLAG_GRAIN_BIAS) { w.bias } else { e.dummy_2d }, 6)
+    if reference {
+        enc.buffer(l.reference, 2)
+        e.run(enc, .OutputRef, w.size)
+    } else {
+        e.run(enc, .Output, w.size)
+    }
+    enc.end()
+}

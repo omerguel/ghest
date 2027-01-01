@@ -1,0 +1,26 @@
+/// Capture time and location set in the catalog. The file keeps its own values; exports use
+/// these when they are set.
+namespace catalog
+
+/// Moves the capture time of the photos by seconds. A photo without one starts from the time
+/// of its file.
+pub fn Catalog.shift_capture_time(mut c: Catalog, ids: [PhotoId], seconds: i64) {
+    if seconds != 0 { for id in ids { if c.at(id) is .Some(i) { c.photos[i].capture_set = c.photos[i].capture_seconds() + seconds } } }
+    c.mark_user()
+}
+
+/// Sets the capture time of the photos (unix seconds). 0 gives back the time of the file.
+pub fn Catalog.set_capture_time(mut c: Catalog, ids: [PhotoId], t: i64) {
+    for id in ids { if c.at(id) is .Some(i) { c.photos[i].capture_set = t } }
+    c.mark_user()
+}
+
+/// Sets the location (latitude, longitude) of the photos. .None removes it.
+pub fn Catalog.set_location(mut c: Catalog, ids: [PhotoId], gps: Option<[f64; 2]>) {
+    for id in ids {
+        let i = c.at(id) ?? continue
+        c.photos[i].gps = gps ?? [0.0; 2]
+        c.photos[i].has_gps = gps.is_some()
+    }
+    c.mark_user()
+}

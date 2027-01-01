@@ -1,0 +1,217 @@
+/// What a lab decides for a frame before it prints: the exposure meter, the printer's dodge and burn, the paper grade and
+/// the care for skin. All from the scene points of the source and the film settings.
+namespace develop
+
+/// The automatic film input of an edit (film_input.blood).
+@derive(Copy)
+pub struct FilmInput {
+    /// EV, on top of the film meter and the user's exposure.
+    pub ev: f32 = 0.0
+    /// Residual white balance, linear Rec.2020.
+    pub wb: Mat3 = Mat3 {}
+}
+
+pub fn Source.film_input_of(s: Source, p: core.EditParams) -> FilmInput needs { film.Films } { FilmInput { ev: s.film_input_exposure(p), wb: s.film_input_matrix(p) } }
+
+/// What the lab knows of the stocks of an edit.
+@derive(Copy)
+priv struct Medium {
+    path: film.Path
+    /// Kind of the print, .None on the other paths.
+    print: Option<film.StockKind>
+    /// Share of the tone remap of the print style (film.System.style_soft).
+    soft: f32
+}
+
+/// .None: no film.
+priv fn medium_of(p: core.FilmParams) -> Option<Medium> needs { film.Films } {
+    if !p.enabled { return .None }
+    film.read { sys =>
+        if sys.resolve(p) is .Some(pair) {
+            .Some(Medium { path: pair.path, print: if sys.find_stock(pair.prt) is .Some(prt) { .Some(prt.kind) } else { .None }, soft: sys.style_soft(p) })
+        } else {
+            .None
+        }
+    }
+}
+
+// A slide holds about two and a half stops over the gray card before the clear
+// film: as a slide shooter meters for the highlights, the meter takes the
+// exposure down (never up) until the frame's 99 % point sits at SLIDE_HI,
+// at most SLIDE_MAX stops (v3: 1.9 / 1.5 printed slides about a stop under
+// film off and under the reference scans).
+priv const SLIDE_HI: f32 = 2.3
+priv const SLIDE_MAX: f32 = 1.0
+
+/// Exposure in EV that the meter takes off for a slide.
+pub fn Source.slide_protect(s: Source, p: core.EditParams) -> f32 needs { film.Films } {
+    if !s.has_pts || !p.film.enabled { return 0.0 }
+    let .Some(pair) = film.resolve(p.film) else { return 0.0 }
+    if pair.path != .Slide { return 0.0 }
+    let hi = s.scene_pts[2] + s.baseline_ev + s.meter_ev - 0.18f32.log2()
+    -(hi - SLIDE_HI).clamp(0.0, SLIDE_MAX)
+}
+
+/// The printer's dodge and burn in the uniforms of the scene pass. All zero: none.
+@derive(Copy, Eq, Hash)
+pub struct Dodge {
+    /// Strength, knee (stops under the median), max lift (stops), bright edge margin (stops).
+    pub dodge: [f32; 4] = [0.0; 4]
+    /// Strength, knee (stops over the median), max (stops), dark edge margin (stops).
+    pub burn: [f32; 4] = [0.0; 4]
+    /// Share of the dodge's slope a pixel's deviation from the local base gets, soft limit of that deviation (stops).
+    pub flat: [f32; 4] = [0.0; 4]
+}
+
+priv struct DodgeSet {
+    /// Stops under the median the 1 % point maps to.
+    range: f32
+    /// Strength.
+    cap: f32
+    /// Lift, stops (soft cap).
+    max: f32
+    /// Share of the mask's slope a pixel's own deviation gets.
+    flat: f32
+}
+
+priv const DODGE_PAPER: DodgeSet = DodgeSet { range: 0.8, cap: 0.9, max: 4.0, flat: 0.4 }
+priv const DODGE_BW_PAPER: DodgeSet = DodgeSet { range: 0.5, cap: 0.97, max: 6.0, flat: 0.0 }
+/// A longer scale (D-max 4, projected).
+priv const DODGE_PRINT_FILM: DodgeSet = DodgeSet { range: 1.6, cap: 0.9, max: 4.0, flat: 0.15 }
+/// Negative on the lab scanner: only very deep frames.
+priv const DODGE_SCAN: DodgeSet = DodgeSet { range: 4.5, cap: 0.9, max: 4.0, flat: 0.0 }
+/// The slide scan.
+priv const DODGE_SLIDE: DodgeSet = DodgeSet { range: 2.0, cap: 0.6, max: 3.0, flat: 0.8 }
+
+priv const DODGE_KNEE: f32 = 0.3
+/// Stops over the local mean that still count as the dark area.
+priv const DODGE_EDGE: f32 = 0.25
+/// Stops: soft limit of a pixel's deviation from its local base.
+priv const DODGE_FLAT_LIM: f32 = 2.0
+/// Stops under the local mean that still count as the bright area.
+priv const BURN_EDGE: f32 = 1.0
+priv const BURN_KNEE: f32 = 1.0
+/// Stops (soft cap).
+priv const BURN_MAX: f32 = 1.0
+priv const BURN_CAP: f32 = 1.0
+/// Stops over the median a paper holds before white.
+priv const BURN_RANGE: f32 = 2.5
+
+/// Printer's dodge and burn. A paper print holds about 2 stops under its gray card before its toe and D-max (Endura,
+/// Crystal Archive, RC grade 2: system gamma 1.7-1.9 from the published paper curves), a film-off render or a lab scan
+/// 4-5. A good lab printer times such a frame for the subject and holds back light from its large dark areas (dodging),
+/// and gives the large bright areas more (burning in the sky): the trees under a bright sky keep their detail and colour,
+/// the sky its clouds. Small dark details keep D-max, small highlights paper white. Automatic, from the frame's points:
+/// the dodge strength maps the 1 % point to the range under the median (starting DODGE_KNEE under it), the burn the 99 %
+/// point to BURN_RANGE over it (starting BURN_KNEE over it); the strengths stay under 1, so a darker area never prints
+/// lighter than a less dark one (develop.metal develop_scene). Part of the lab's auto correction (scaled by auto balance
+/// and the Dodge & Burn amount); the frame analysis reads the negative without it, so the printer timing and the
+/// first-pick meter do not change. A low-key frame (film_meter) is not dodged or burned: its black ground has nothing to
+/// hold, its bright part is the subject.
+///
+/// flat: a dodged area printed at the paper's full gamma on top of its lift has 2.3x the local contrast of film off (Big
+/// Sur, colour paper; the edge clamp kept 1.5x of it), a crisp, HDR-like texture. A lab keeps it near the scene's own:
+/// each pixel's deviation from the local base gets flat x the mask's slope (colour 0.4: x1.12 / 1.00 fine / mid in the
+/// fit view). B&W paper keeps the paper's slope (flat 0) but dodges deeper: its dodged shadows sat on the RC paper's toe
+/// (L* 15, black 12.5), so the 1 % point maps to 0.5 stop under the median with a strength up to 0.97 and a soft cap at 6
+/// stops (the user's 1:1 view x0.52 / 0.67 -> 0.80 / 0.98). A negative flat (a local softer grade, as split-grade
+/// printing) gave x0.90 / 1.13 there but made Manhattan crisp (fit x2.1), so it is not used.
+///
+/// Slides: a slide is seen today as a scan; slide scanners open the deep shadows of a high-range slide with a local
+/// shadow lift (Nikon Coolscan Digital DEE, the scanner's shadow curve). The default is that scan (a gentle dodge), Dodge
+/// & Burn 0 gives the slide as exposed on the light table.
+pub fn Source.film_dodge(s: Source, p: core.FilmParams) -> Dodge needs { film.Films } {
+    if !s.has_pts { return Dodge {} }
+    let .Some(m) = medium_of(p) else { return Dodge {} }
+    let paper = m.path == .Print && m.print != .Some(.PrintFilm)
+    let d = match m.path {
+        .Scan => DODGE_SCAN
+        .Slide => DODGE_SLIDE
+        .Print => match m.print {
+            .Some(.BWPaper) => DODGE_BW_PAPER
+            .Some(.PrintFilm) => DODGE_PRINT_FILM
+            _ => DODGE_PAPER
+        }
+    }
+    let amount = p.auto_balance.clamp(0.0, 1.0) * p.dodge.clamp(0.0, 2.0) * (1.0 - s.film_meter().key)
+    if m.path == .Print { amount *= 1.0 - m.soft }
+    let depth = s.scene_pts[1] - s.scene_pts[0]
+    let height = s.scene_pts[2] - s.scene_pts[1]
+    let a: f32 = if depth > d.range { ((depth - d.range) / (depth - DODGE_KNEE).max(0.5) * amount).clamp(0.0, d.cap) } else { 0.0 }
+    let b: f32 = if paper && height > BURN_RANGE { ((height - BURN_RANGE) / (height - BURN_KNEE).max(0.5) * amount).clamp(0.0, BURN_CAP) } else { 0.0 }
+    if a <= 0.0 && b <= 0.0 { return Dodge {} }
+    Dodge { dodge: [a, DODGE_KNEE, d.max, DODGE_EDGE], burn: [b, BURN_KNEE, BURN_MAX, BURN_EDGE], flat: [d.flat, DODGE_FLAT_LIM, 0.0, 0.0] }
+}
+
+priv const GRADE_DEPTH: f32 = 3.5
+priv const GRADE_STOPS: f32 = 1.5
+priv const GRADE_SOFT: f32 = 1.0
+
+/// Grade selection of B&W prints, as a darkroom printer picks the paper grade for a negative: the print is timed for the
+/// highlights (here the first-pick meter holds the median, the burn the sky), the grade sets where the shadows fall. A
+/// frame whose 1 % point lies more than GRADE_DEPTH stops under its median gets a softer grade, one grade per GRADE_STOPS,
+/// at most GRADE_SOFT grades, times auto balance; the 1 % point counts at most 6 stops under the median. Only softer: a
+/// flat frame keeps the chosen grade. A frame with clipped blacks (1 % point at the meter floor: a low-key portrait on a
+/// black ground) keeps it too: those shadows have no detail to hold, a softer grade only prints them gray. Big Sur (4.75
+/// stops): grade 2 -> 1.2, the ProRAW dusk (5.7): 1; Autumn Dock, Spring Tree, Manhattan (3.0-3.4) and the night portrait
+/// IMG_5690 (clipped): 2.
+pub fn Source.film_auto_grade(s: Source, p: core.FilmParams) -> f32 needs { film.Films } {
+    let g = p.bw_grade
+    if !s.has_pts { return g }
+    let .Some(m) = medium_of(p) else { return g }
+    if m.path != .Print || m.print != .Some(.BWPaper) || s.scene_pts[0] <= SCENE_LO + 0.01 { return g }
+    let depth = (s.scene_pts[1] - s.scene_pts[0]).min(6.0)
+    let soft = ((depth - GRADE_DEPTH) / GRADE_STOPS).clamp(0.0, GRADE_SOFT) * p.auto_balance.clamp(0.0, 1.0)
+    soft *= 1.0 - m.soft
+    (g - soft).max(0.0)
+}
+
+/// Lab skin handling: the most chroma a skin-coloured pixel keeps, as a ratio over the scene's; 0 = off. Pipeline v5
+/// protects the input skin hue and bounds its chroma in every positive colour path, including Full prints. Earlier edits
+/// keep the v3 chroma-only correction on Standard, Extended and slides. The stocks' red layers (half power about 615-660
+/// nm) sit on the steep red rise of real skin reflectance: the model reads skin about x1.36 redder than the rest of the
+/// scene (NIST skin spectra, measured ColorChecker skin x1.80 on Portra 400 / Endura against x1.18 for the chart), and no
+/// interimage can take it back (inhibition only separates). Real prints and lab scans show skin at the stock's ordinary
+/// saturation (skin C*/L* 0.41-0.43; Kodak: natural skin on Portra), as a lab's skin-tone priority does. Skin-coloured
+/// pixels inside a person matte keep at most the stock's chart chroma ratio over the scene (develop.metal film_restore);
+/// landscapes keep the stock palette. Older edits keep their colour-only guard.
+pub fn film_skin_ratio(p: core.FilmParams) -> f32 needs { film.Films } {
+    if p.pipeline_version != 0 && p.pipeline_version < 3 { return 0.0 }
+    let legacy = p.pipeline_version != 0 && p.pipeline_version < 5
+    if !legacy && p.mode != .Full { return 0.0 }
+    if legacy && p.print_system == .Cinema && p.print_style == .Full { return 0.0 }
+    let ratio = film.read { sys => if sys.find_stock(p.stock) is .Some(neg) { skin_stock_ratio(neg) } else { 0.0 } }
+    // Skin is a reproduction constraint in every positive rendering, including
+    // Full. A stock's saturation ranking must not turn faces orange.
+    if legacy { ratio } else { ratio.min(1.10) }
+}
+
+priv fn skin_stock_ratio(neg: film.Stock) -> f32 {
+    match neg.kind {
+        // Slides (scanned): the chart ratio x1.15, so Velvia keeps its punch
+        // without orange faces (cheek C*/L* 0.95 before).
+        .Reversal => match neg.id {
+            "fujifilm_velvia_50" => 1.36
+            "kodak_kodachrome_64" => 1.29
+            "fujifilm_provia_100f" => 1.2
+            "kodak_ektachrome_e100" => 1.18
+            _ => 1.2
+        }
+        // ColorChecker print chroma ratio of each stock (after the
+        // skin interimage refit); others 1.2.
+        .Negative => match neg.id {
+            "kodak_portra_160" | "kodak_portra_400nc" => 1.17
+            "kodak_portra_400" => 1.18
+            "kodak_portra_800" => 1.19
+            "kodak_ultramax_400" => 1.24
+            "kodak_portra_400vc" | "kodak_gold_200" => 1.27
+            "kodak_ektar_100" => 1.39
+            "fujifilm_pro_400h" | "fujifilm_pro_160ns" => 1.0
+            "fujifilm_superia_xtra_400" => 1.09
+            "fujifilm_c200" => 1.13
+            "cinestill_800t" => 1.08
+            _ => 1.2
+        }
+        .PrintFilm | .Paper | .BWNegative | .BWPaper => 0.0
+    }
+}

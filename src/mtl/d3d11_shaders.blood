@@ -1,0 +1,207 @@
+/// Shaders of the Direct3D 11 layer: the compiler, its disk cache and the reflection
+/// that says how each register is bound (see HLSL.md). Nothing here takes the lock:
+/// the first start compiles all shaders, and other threads work meanwhile.
+namespace mtl
+
+/// A new number makes all cached shaders invalid.
+priv const DX_CACHE_VERSION: u64 = 1
+/// The register of WM_Dispatch.
+priv const DX_GRID: u64 = 13
+
+/// What a shader is made with. Nothing of it needs the lock. dev = 0: no such library
+/// or no device.
+priv struct DxBuilder { dev: u64 = 0, cache: str = "", library: DxLibrary = DxLibrary {} }
+
+priv fn dx_builder(s: DxState, id: u64) -> DxBuilder {
+    let .Some(i) = dx_at(s.libraries, id) else { return DxBuilder {} }
+    DxBuilder { dev: s.dev, cache: s.cache.clone(), library: DxLibrary { name: s.libraries.items[i].name.clone(), source: s.libraries.items[i].source.clone() } }
+}
+
+/// Threads of a group of a kernel.
+priv fn dx_max_group(s: DxState, id: u64) -> u64 {
+    let .Some(i) = dx_at(s.kernels, id) else { return 0 }
+    let g = s.kernels.items[i].group
+    g[0] * g[1] * g[2]
+}
+
+/// A compiled shader with its native object. The code is for the input layout.
+priv struct DxBuilt { shader: DxShader, code: Vec<u8> }
+
+/// Compiles an entry and makes its shader object. slot: the Create method of the stage.
+priv fn dx_build(dev: u64, dir: str, l: DxLibrary, entry: str, target: str, slot: u64) -> DxBuilt needs { Dx, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let hr: i32 = 0
+    // Damaged code from the cache is compiled again, once.
+    for round in 0..2u64 {
+        let code = dx_code(dir, l, entry, target, round == 0)?
+        let .Some(shader) = dx_reflect(code) else { continue }
+        hr = Dx.create_shader(dx_fn(dev, slot), dev, code, dx_size(code.len()), 0, mut shader.com)
+        if hr >= 0 { return DxBuilt { shader, code } }
+    }
+    fail GpuError { what: "${l.name}: $entry: the device refused the shader, ${dx_hr(hr)}" }
+}
+
+/// The code of an entry from the cache or from the compiler.
+priv fn dx_code(dir: str, l: DxLibrary, entry: str, target: str, cached: bool) -> Vec<u8> needs { Dx, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let path = if dir == "" { "" } else { "$dir\\${dx_cache_name(l, entry, target)}" }
+    if path != "" && cached {
+        if (try std.sys.Fs.read(path)).ok() is .Some(code) {
+            if dx_whole(code) { return code }
+            dx_log("a cached shader is damaged: $path")
+        }
+    }
+    let code: u64 = 0
+    let errors: u64 = 0
+    let hr = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str("${l.name}.hlsl") ?? c""
+        let e = std.ffi.CStr.from_str(entry) ?? c""
+        let t = std.ffi.CStr.from_str(target) ?? c""
+        Dx.compile(l.source, dx_size(l.source.len()), name, 0, 0, e, t, DX_OPTIMIZE, 0, mut code, mut errors)
+    }
+    let text = dx_blob(errors)
+    dx_free(errors)
+    if hr < 0 || code == 0 {
+        dx_free(code)
+        fail GpuError { what: "${l.name}: $entry: ${dx_hr(hr)} ${dx_line(text)}" }
+    }
+    let out = dx_blob(code)
+    dx_free(code)
+    if path != "" {
+        // Without the cache the next start is only slower.
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.Fs.write_atomic(path, out)
+    }
+    out
+}
+
+/// The file changes with the source, the entry, the target and the version.
+priv fn dx_cache_name(l: DxLibrary, entry: str, target: str) -> str {
+    let key = "$entry|$target|${l.name}|$DX_CACHE_VERSION"
+    let s: str = "${l.name}_${entry}_"
+    std.text.push_hex_u64(mut s, std.hash.xxh64(l.source, std.hash.xxh64(std.bytes.of_str(key), 0)), 16)
+    s.push(".cso")
+    s
+}
+
+/// Whether code is a whole DXBC container: its header has the size of the file.
+priv fn dx_whole(code: [u8]) -> bool {
+    code.len() >= 32 && code[0] == 'D' && code[1] == 'X' && code[2] == 'B' && code[3] == 'C' && std.bytes.load_u32_le(code, 24) == code.len()
+}
+
+/// The text of an error blob without the zero and the line break at its end.
+priv fn dx_line(text: [u8]) -> str {
+    let n = text.len()
+    while n > 0 && text[n - 1] <= ' ' { n -= 1 }
+    std.text.from_utf8_lossy(text[0..n])
+}
+
+/// The bytes of an ID3DBlob, 0 = none.
+priv fn dx_blob(b: u64) -> Vec<u8> needs { Dx } {
+    if b == 0 { return [] }
+    dx_bytes_at(Dx.word(dx_fn(b, DX_BLOB_DATA), b), Dx.word(dx_fn(b, DX_BLOB_SIZE), b))
+}
+
+/// A copy of n bytes at an address.
+priv fn dx_bytes_at(p: u64, n: u64) -> Vec<u8> needs { Dx } {
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    if p != 0 && n != 0 { let _ = Dx.get_u8(mut out.items.slice_mut(0, n), p, dx_size(n)) }
+    out
+}
+
+/// The bindings of shader code, None = the code is damaged.
+priv fn dx_reflect(code: [u8]) -> Option<DxShader> needs { Dx } {
+    let r: u64 = 0
+    if Dx.reflect(code, dx_size(code.len()), DX_IID_REFLECTION, mut r) < 0 || r == 0 { return .None }
+    let out = DxShader {}
+    let d = DxShaderDesc {}
+    let _ = Dx.shader_desc(dx_fn(r, DX_SHADER_DESC), r, mut d)
+    let x: u32 = 1
+    let y: u32 = 1
+    let z: u32 = 1
+    let _ = Dx.shader_group(dx_fn(r, DX_SHADER_GROUP), r, mut x, mut y, mut z)
+    // Zero for vertex and pixel shaders.
+    out.group = [std.num.max(x, 1).to_u64(), std.num.max(y, 1).to_u64(), std.num.max(z, 1).to_u64()]
+    for i in 0..d.binds {
+        let b = DxBindDesc {}
+        if Dx.shader_bind(dx_fn(r, DX_SHADER_BIND), r, i, mut b) < 0 { continue }
+        let size: u64 = 0
+        if b.kind == DX_SIT_CONST {
+            let c = Dx.shader_const(dx_fn(r, DX_SHADER_CONST), r, b.name)
+            let cd = DxConstDesc {}
+            if c != 0 && Dx.const_desc(dx_fn(c, DX_CONST_DESC), c, mut cd) >= 0 { size = cd.size.to_u64() }
+        }
+        // An array of textures takes one register for each item.
+        for k in 0..std.num.max(b.count, 1) {
+            let reg = (b.point + k).to_u64()
+            if b.kind == DX_SIT_CONST && reg == DX_GRID { out.grid = true }
+            if dx_slot(b.kind, b.dimension, reg) is .Some(slot) { out.slots.push(DxSlot { size, ..slot }) }
+        }
+    }
+    for i in 0..d.inputs {
+        let p = DxInputDesc {}
+        // System values such as SV_VertexID need no stream.
+        if Dx.shader_input(dx_fn(r, DX_SHADER_INPUT), r, i, mut p) < 0 || p.system != 0 { continue }
+        out.inputs.push(std.text.from_utf8_lossy(dx_bytes_at(p.name, Dx.text_len(p.name))))
+    }
+    dx_free(r)
+    .Some(out)
+}
+
+/// What a resource of a shader is bound to, from its type (D3D_SIT), view dimension
+/// and register. None = the layer binds it itself, or nothing can bind it.
+priv fn dx_slot(kind: u32, dimension: u32, reg: u64) -> Option<DxSlot> {
+    let k: DxBindKind = match kind {
+        DX_SIT_CONST => .Const
+        DX_SIT_SAMPLER => .Sampler
+        DX_SIT_RAW | DX_SIT_STRUCTURED | DX_SIT_TBUFFER => .BufferRead
+        DX_SIT_RW_RAW | DX_SIT_RW_STRUCTURED => .BufferWrite
+        DX_SIT_TEXTURE => if dimension == DX_DIM_BUFFER || reg < 32 { .BufferRead } else { .TextureRead }
+        DX_SIT_RW_TYPED => if reg < 32 { .BufferWrite } else { .TextureWrite }
+        _ => return .None
+    }
+    let most: u64 = match k { .Const => DX_GRID, .Sampler => 8, .BufferRead | .BufferWrite => 32, .TextureRead => 128, .TextureWrite => 64 }
+    if reg >= most { return .None }
+    .Some(DxSlot { kind: k, slot: reg, index: if k is .TextureRead | .TextureWrite { reg - 32 } else { reg } })
+}
+
+/// The input layout of a vertex shader: IDX = base + instance, VTX = first + vertex.
+/// 0 = it has no streams.
+priv fn dx_layout(dev: u64, b: DxBuilt) -> u64 needs { Dx } fails { GpuError } {
+    let xs: Vec<DxInput> = []
+    for name in b.shader.inputs {
+        match std.text.lower(name) {
+            "idx" => xs.push(DxInput { name: c"IDX".as_ptr(), format: DX_R32_UINT, slot: 0, step_kind: DX_PER_INSTANCE, step: 1 })
+            "vtx" => xs.push(DxInput { name: c"VTX".as_ptr(), format: DX_R32_UINT, slot: 1, step_kind: DX_PER_VERTEX, step: 0 })
+            _ => fail GpuError { what: "a vertex shader has the input $name: only IDX and VTX can be bound" }
+        }
+    }
+    if xs.len() == 0 { return 0 }
+    let out: u64 = 0
+    let hr = Dx.create_layout(dx_fn(dev, DX_CREATE_LAYOUT), dev, xs, xs.len().to_u32(), b.code, dx_size(b.code.len()), mut out)
+    if hr < 0 { fail GpuError { what: "no input layout, ${dx_hr(hr)}" } }
+    out
+}
+
+/// True when a shader writes a buffer or a texture.
+priv fn dx_writes(b: DxBuilt) -> bool {
+    for x in b.shader.slots { if x.kind is .BufferWrite | .TextureWrite { return true } }
+    false
+}
+
+priv fn dx_build_pipeline(dev: u64, dir: str, l: DxLibrary, vertex: str, fragment: str, blend: Blend) -> DxPipeline needs { Dx, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let v = dx_build(dev, dir, l, vertex, "vs_5_0", DX_CREATE_VS)?
+    let vs = v.shader.com
+    let fs: u64 = 0
+    try {
+        let f = dx_build(dev, dir, l, fragment, "ps_5_0", DX_CREATE_PS)?
+        fs = f.shader.com
+        if dx_writes(v) || dx_writes(f) { fail GpuError { what: "${l.name}: $vertex, $fragment: only kernels can write buffers and textures" } }
+        let layout = dx_layout(dev, v)?
+        DxPipeline { vertex: v.shader, fragment: f.shader, layout, blend }
+    } catch {
+        e => {
+            dx_free(vs)
+            dx_free(fs)
+            fail e
+        }
+    }
+}

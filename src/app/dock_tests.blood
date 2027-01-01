@@ -1,0 +1,257 @@
+/// The tree of the panels, the file of the layouts, and the rows of the inspector.
+namespace app
+
+priv const TEST_WINDOW: core.Vec2 = core.Vec2 { x: 1720.0, y: 960.0 }
+
+/// The built-in layouts, all with their trees.
+priv fn shipped() -> DockState {
+    let d = DockState { layouts: builtin_layouts() }
+    for i in 0..d.layouts.len() {
+        d.current = i
+        d.build(TEST_WINDOW)
+    }
+    d.current = 0
+    d
+}
+
+/// Places the panels below a title row of 40 points.
+priv fn solve_window(mut t: DockTree) { t.solve(core.rect(0.0, 40.0, TEST_WINDOW.x, TEST_WINDOW.y - 40.0), DockView {}) }
+
+priv fn count(t: DockTree, p: Panel) -> u64 {
+    let n: u64 = 0
+    for node in t.nodes { for x in node.tabs { if x == p { n += 1 } } }
+    n
+}
+
+test "a built-in layout has each panel once and room for the photo" {
+    for k in DockBuiltin.values() {
+        let t = builtin_tree(k, TEST_WINDOW)
+        for p in Panel.values() { assert count(t, p) <= 1 }
+        assert count(t, .Photo) == 1
+        solve_window(mut t)
+
+        // Close and open keep the tree sound.
+        t.remove(.Wheels)
+        assert t.find(.Wheels).is_none()
+        t.open(.Wheels)
+        let root = t.root
+        t.normalize(root)
+        assert count(t, .Wheels) == 1
+        solve_window(mut t)
+        let photo = t.nodes[t.photo_leaf()].rect
+        assert photo.w >= 300.0 && photo.h >= 150.0
+    }
+}
+
+test "the photo cannot close" {
+    let t = builtin_tree(.Edit, TEST_WINDOW)
+    for p in Panel.values() { t.remove(p) }
+    assert t.nodes[t.root].tabs == [Panel.Photo]
+    solve_window(mut t)
+    assert t.nodes[t.root].rect == ui.inset(core.rect(0.0, 40.0, TEST_WINDOW.x, TEST_WINDOW.y - 40.0), DOCK_GAP, DOCK_GAP)
+}
+
+test "the file of the layouts reads back the same" {
+    let d = shipped()
+    d.locked = true
+    d.current = 3
+    d.layouts.push(DockLayout { name: "My Colors 2", tree: read_tree_line("tree h a 250 [ 1 Points Lut ] [ 0 Photo ]") })
+    let text = d.text()
+    assert text.contains("layout - My Colors 2\ntree h a 250.0000 [ 1 Points Lut ] [ 0 Photo ]\n")
+    let e = DockState { layouts: builtin_layouts() }
+    e.read(text)
+    assert e.current == 3 && e.locked && e.layouts.len() == 4 && e.text() == text
+}
+
+/// The tree of one line of the file.
+priv fn read_tree_line(line: str) -> DockTree {
+    let d = DockState { layouts: builtin_layouts() }
+    d.read("layout grade Grade\n$line")
+    d.tree().to_owned()
+}
+
+test "a broken tree does not replace a layout" {
+    let d = shipped()
+    let text = d.text()
+    for line in [
+        "tree v b 340 [ 0 Photo ]", "tree [ 0 Basic ]", "tree v x 340 [ 0 Photo ] [ 0 Basic ]", "tree [ 0 Photo Basic ]", "tree v b 340 [ 0 Photo",
+        "tree v b nan [ 0 Photo ] [ 0 Basic ]",
+    ] {
+        d.read("layout grade Grade\n$line")
+        assert d.text() == text
+    }
+}
+
+test "a split with the photo keeps the other child in points" {
+    let t = read_tree_line("tree h r 0.25 [ 0 Basic ] [ 0 Photo ]")
+    assert t.nodes[t.root].size is .A(v) && v == 300.0
+}
+
+test "a panel that is in the file twice shows once" {
+    let t = read_tree_line("tree h b 340 [ 0 Photo ] v r 0.5 [ 0 Basic Film ] [ 1 Film Curve ]")
+    assert count(t, .Film) == 1 && t.find(.Curve) is .Some((_, k)) && k == 0
+}
+
+test "an empty leaf gives its room to its sibling" {
+    let t = read_tree_line("tree h b 340 [ 0 Photo ] v r 0.5 [ 0 Basic Film ] [ 0 Curve ]")
+    solve_window(mut t)
+    t.remove(.Basic)
+    assert t.find(.Film) is .Some((_, k)) && k == 0
+    t.remove(.Film)
+    solve_window(mut t)
+    let curve = if t.find(.Curve) is .Some((i, _)) { t.nodes[i].rect } else { core.Rect {} }
+    assert curve.h == TEST_WINDOW.y - 40.0 - 2.0 * DOCK_GAP && curve.w == 340.0
+}
+
+test "a tab goes to its place and to the front" {
+    let t = read_tree_line("tree h b 340 [ 0 Photo ] [ 0 Basic Film Curve ]")
+    let i = if t.find(.Basic) is .Some((i, _)) { i } else { 0 }
+    t.insert_tab(i, .Detail, 1)
+    assert t.nodes[i].tabs == [Panel.Basic, Panel.Detail, Panel.Film, Panel.Curve] && t.nodes[i].active == 1
+    // The tab in front stays when one before it goes.
+    t.remove(.Basic)
+    assert t.nodes[i].tabs[t.nodes[i].active] == .Detail
+}
+
+test "a tab moves in its row and to another leaf" {
+    let t = read_tree_line("tree h b 340 [ 0 Photo ] v r 0.5 [ 0 Basic Film Curve ] [ 0 Scopes ]")
+    let row = if t.find(.Basic) is .Some((i, _)) { i } else { 0 }
+    let other = if t.find(.Scopes) is .Some((i, _)) { i } else { 0 }
+    // Before the tab that was at place 2.
+    assert t.move_panel(.Basic, .Tabs { leaf: row, index: 2 })
+    assert t.nodes[row].tabs == [Panel.Film, Panel.Basic, Panel.Curve] && t.nodes[row].active == 1
+    assert t.move_panel(.Curve, .Tabs { leaf: other, index: 0 })
+    assert t.nodes[row].tabs == [Panel.Film, Panel.Basic] && t.nodes[other].tabs == [Panel.Curve, Panel.Scopes]
+    // A leaf with one tab stays where it is.
+    t.remove(.Curve)
+    assert !t.move_panel(.Scopes, .Tabs { leaf: other, index: 1 })
+}
+
+test "a panel beside the photo has its size in points" {
+    let t = read_tree_line("tree [ 0 Photo ]")
+    solve_window(mut t)
+    let photo = t.photo_leaf()
+    t.insert_side(photo, .Left, .Basic)
+    solve_window(mut t)
+    let i = if t.find(.Basic) is .Some((i, _)) { i } else { 0 }
+    assert t.nodes[i].rect.w == 340.0
+    // The divider stops where the photo has its smallest size.
+    let split = t.root
+    t.resize(split, i, t.photo_leaf(), 5000.0)
+    solve_window(mut t)
+    assert t.nodes[t.photo_leaf()].rect.w == 300.0
+    t.resize(split, i, t.photo_leaf(), 10.0)
+    solve_window(mut t)
+    assert t.nodes[i].rect.w == 180.0
+}
+
+test "the presets leave a narrow photo" {
+    let t = read_tree_line("tree h a 248 [ 0 Presets History ] h b 340 [ 0 Photo ] [ 0 Basic ]")
+    t.solve(core.rect(0.0, 0.0, 1000.0, 700.0), DockView {})
+    assert t.find(.Presets) is .Some((i, _)) && !t.nodes[i].shown
+    t.solve(core.rect(0.0, 0.0, 1200.0, 700.0), DockView {})
+    assert t.find(.Presets) is .Some((i, _)) && t.nodes[i].shown
+}
+
+/// The rows that need no app, as the collect pass sees them.
+priv fn collect_rows(mut u: ui.Ui, mut p: core.EditParams, d: core.EditParams) needs { ui.Host } {
+    u.rows.clear()
+    u.row_mode = .Collect
+    tone_rows(mut u, mut p)
+    vignette_rows(mut u, mut p)
+    grain_rows(mut u, mut p)
+    detail_rows(mut u, mut p, d)
+    lens_rows(mut u, mut p, d)
+    fringe_rows(mut u, mut p, d)
+    transform_rows(mut u, mut p, d)
+    calibration_rows(mut u, mut p)
+    for b in core.HslBand.values() { for part in MixerPart.values() { mixer_slider(mut u, "${hsl_band_name(b)} ${part.title()}", mut p, b, part) } }
+}
+
+test "a fresh edit has no changed row" {
+    provide { ui.Font.Fixed, ui.Clipboard.Memory } {
+        let u = ui.Ui.new()
+        u.input.window_size = TEST_WINDOW
+        u.begin()
+        for raw in [false, true] {
+            let d = core.EditParams.defaults(raw)
+            let p = d
+            collect_rows(mut u, mut p, d)
+            assert u.rows.len() > 60 && !u.rows.any({ r => r.changed }) && p == d
+        }
+        let d = core.EditParams.defaults(false)
+        let p = d
+        p.contrast = 12.0
+        p.hsl[2].saturation = 5.0
+        collect_rows(mut u, mut p, d)
+        assert [r.label.clone() for r in u.rows if r.changed] == ["Contrast", "Yellow Sat"]
+        u.row_mode = .Draw
+        u.end()
+    }
+}
+
+/// Rows from y to the next row of the layout.
+priv fn rows_since(u: ui.Ui, y: f32) -> f32 { (u.layout.y - y) / (u.theme.row_h + u.theme.spacing) }
+
+test "the columns of a panel count the groups of its rows" {
+    provide { ui.Font.Fixed, ui.Clipboard.Memory } {
+        let u = ui.Ui.new()
+        u.input.window_size = TEST_WINDOW
+        let d = core.EditParams.defaults(true)
+        let p = d
+        u.begin()
+        for panel in [Panel.Basic, .Detail, .Geometry, .Calibration] {
+            u.columns_begin(panel_groups(panel))
+            match panel {
+                .Basic => tone_rows(mut u, mut p)
+                .Detail => detail_rows(mut u, mut p, d)
+                .Geometry => transform_rows(mut u, mut p, d)
+                _ => calibration_rows(mut u, mut p)
+            }
+            assert u.layout.columns.group + 1 == panel_groups(panel).len()
+            u.columns_end()
+        }
+        let y = u.layout.y
+        lens_rows(mut u, mut p, d)
+        assert rows_since(u, y) == panel_groups(.Optics)[1]
+        y = u.layout.y
+        fringe_rows(mut u, mut p, d)
+        assert rows_since(u, y) == panel_groups(.Optics)[2]
+        u.end()
+        assert p == d
+    }
+    assert panel_groups(.Effects).len() == EFFECTS_PARTS.len() && panel_groups(.Optics).len() == OPTICS_PARTS.len()
+}
+
+test "a film part has as many rows as its entry says" {
+    provide { ui.Font.Fixed, ui.Clipboard.Memory, std.sys.Random.Live } {
+        let u = ui.Ui.new()
+        u.input.window_size = TEST_WINDOW
+        u.begin()
+        for path in [FilmPath {}, FilmPath { on: true, printed: true }, FilmPath { on: true, slide: true }] {
+            for i in 0..FILM_PARTS.len() {
+                let f = core.FilmParams {}
+                let y = u.layout.y
+                film_part_rows(mut u, mut f, path, i)
+                assert rows_since(u, y) == FILM_PART_ROWS[i]
+            }
+        }
+        u.end()
+    }
+}
+
+test "an old file with more than one open part opens the first" {
+    assert first_bit(0b110010000) == 0b10000 && first_bit(1) == 1 && first_bit(0) == 0
+}
+
+test "search finds a row by its name, band, part and tag" {
+    let grain = ui.RowInfo { label: "Grain Size", band: PanelSection.Effects.index().to_u8(), part: 1 }
+    for w in ["grain", "SI", "effects"] { assert row_has_word(grain, w) }
+    for w in ["rain", "noise", "color"] { assert !row_has_word(grain, w) }
+    let temp = ui.RowInfo { label: "Temp", band: PanelSection.Basic.index().to_u8(), part: -1 }
+    assert row_has_word(temp, "kelv") && row_has_word(temp, "basic") && !row_has_word(temp, "elvin")
+    let mid = ui.RowInfo { label: "Midpoint", band: PanelSection.Effects.index().to_u8(), part: 0 }
+    assert row_has_word(mid, "vign") && !row_has_word(mid, "blur")
+    let sky = ui.RowInfo { label: "Blue Lum", band: PanelSection.Color.index().to_u8(), part: -1 }
+    assert row_has_word(sky, "sky") && row_has_word(sky, "hsl") && !row_has_word(sky, "pick")
+}

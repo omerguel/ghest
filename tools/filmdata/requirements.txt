@@ -1,0 +1,9 @@
+# Offline tooling for data/film. Use a venv outside the repo:
+#   uv venv /tmp/filmdata_venv --python 3.12
+#   uv pip install --python /tmp/filmdata_venv/bin/python -r tools/filmdata/requirements.txt
+numpy>=2.0
+scipy>=1.13
+colour-science==0.4.7
+matplotlib>=3.9
+pymupdf>=1.24
+pillow>=10

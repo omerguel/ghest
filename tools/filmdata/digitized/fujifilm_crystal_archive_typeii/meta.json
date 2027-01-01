@@ -1,0 +1,46 @@
+{
+  "stock_id": "fujifilm_crystal_archive_typeii",
+  "name": "Fujicolor Crystal Archive Paper Type II",
+  "maker": "Fujifilm",
+  "documents": [
+    {
+      "title": "FUJIFILM Product Information Bulletin AF3-190U2 FUJICOLOR CRYSTAL ARCHIVE PAPER TYPE II (PDF 2012-08)",
+      "url": "https://www.freestylephoto.com/static/pdf/product_pdf/fujifilm/Fujicolor_Crystal_Archive_RA-_Color_Print_Paper_Type_II-Technical-Specs.pdf",
+      "revision": "AF3-190U2",
+      "pages": [
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "title": "Fujicolor Crystal Archive Paper Type II brochure (2008)",
+      "url": "https://www.freestylephoto.com/static/pdf/product_pdf/fujifilm/Fujicolor_Crystal_Archive_RA-_Color_Print_Paper_Type_II-Manual-brochure.pdf",
+      "revision": "CSD#4225.02",
+      "pages": [
+        1
+      ]
+    }
+  ],
+  "method": "raster: colour plots (dye 554x435 px; sensitivity 535x518 px from two stacked strips), traced by hue (yellow, magenta, cyan; purple, green, red) column by column; axes from grid line pixel positions (piecewise linear in x because the scanned grid is not evenly spaced)",
+  "log_h_axis": null,
+  "log_h_ref": null,
+  "densitometry": "Status A (sensitivity plot); dye plot is 'Spectral Reflection Density'",
+  "facts": {
+    "process": "CP-48S / CP-49E or RA-4 type (plots: CP-48S)",
+    "dmax_aim_status_a": {
+      "R": 2.12,
+      "G": 2.18,
+      "B": 2.05
+    },
+    "noritsu_cal_factor": {
+      "R": 1.0,
+      "G": 0.99,
+      "B": 0.98
+    },
+    "sensitivity_density_ref": "1.0 above Dmin",
+    "surfaces": "glossy, lustre, matte",
+    "other": "Dmax aim and cal factor are listed for Agfa d-Lab printers on p3 (Calibration data). Frontier LUT 'Paper Type H' (3xx/5xx), 'H-1'/'H-2' (7xx). Sensitivity defined as 'the reciprocal of the exposure (J/cm2) required to produce a specified density'."
+  },
+  "notes": "The brochure (science.md 3.1) has no curves. The technical bulletin AF3-190U2 has spectral dye density (p4 #12, 'Spectral Reflection Density', Y/M/C each normalized to 1.0 peak, process CP-48S) and spectral sensitivity (p4 #13, 'Relative Sensitivity*', Status A, density 1.0 above Dmin, process CP-48S). It has NO characteristic curves and no MTF/RMS. Sensitivity y axis: only '0.0' at the bottom axis and a bracket marking one grid step as '1.0' are printed, so the values are RELATIVE log sensitivity (0 = bottom axis line); the curves are as printed. Curve ends: B 375-520, G 437-572, R 612-722 nm (the R curve is cut by the right frame at 722 nm). Dye: Y and M tails below 0.02 above 600 nm, and C below 0.05 at 380-500 nm, run close to each other; colour separation keeps them apart except where antialiasing mixes colours at crossings (short gaps). No search result found a separate Crystal Archive Type II / DPII sheet with characteristic curves; related Fujifilm sheets (Type DPII, Type CA, Supreme) also show only dye density and sensitivity."
+}

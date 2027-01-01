@@ -1,0 +1,837 @@
+/// The passes of a render before the develop pass: the analysis of the photo, and the canvas of a region (resample,
+/// retouch, detail, local detail, texture base). A stage has a key and runs again only when its input changes.
+namespace develop
+
+/// Grid of anchored regions in frame px: canvas stages that work on 2^k blocks (color noise reduction, texture
+/// base, film half-resolution fields) see the same blocks in every region.
+pub const REGION_ALIGN: i64 = 64
+
+/// Canvas region in frame pixels at a given scale.
+@derive(Copy, Eq, Hash)
+pub struct Region {
+    pub scale: f32 = 1.0
+    pub origin: [i64; 2] = [0; 2]
+    pub size: [i64; 2] = [0; 2]
+    /// See Region.canvas_affine.
+    pub anchored: bool = false
+}
+
+pub fn floor_div(x: i64, d: i64) -> i64 { if x % d != 0 && x < 0 { x / d - 1 } else { x / d } }
+
+/// Anchored region that covers frame px [lo, hi), on the REGION_ALIGN grid.
+pub fn anchored_region(scale: f32, lo: [i64; 2], hi: [i64; 2]) -> Region {
+    let a = REGION_ALIGN
+    let origin = [floor_div(lo[0], a) * a, floor_div(lo[1], a) * a]
+    let end = [floor_div(hi[0] + a - 1, a) * a, floor_div(hi[1] + a - 1, a) * a]
+    Region { scale, origin, size: [end[0] - origin[0], end[1] - origin[1]], anchored: true }
+}
+
+/// Canvas px -> frame px of a region, and the integer anchor the shaders add to canvas px first. An anchored region (the
+/// zoomed view) keeps its maps in frame px and passes its origin as the anchor: every pixel then gets the same float
+/// math, so any two regions agree bit for bit where they overlap. Other regions fold the origin into the map (anchor 0).
+pub fn Region.canvas_affine(r: Region) -> (Affine, [i32; 2]) {
+    let k = core.v2(1.0 / r.scale, 1.0 / r.scale)
+    if r.anchored { return (affine_scale(k, core.Vec2 {}), [r.origin[0].to_i32(), r.origin[1].to_i32()]) }
+    (affine_scale(k, core.v2(r.origin[0].to_f32() / r.scale, r.origin[1].to_f32() / r.scale)), [0; 2])
+}
+
+/// Rows of an affine map with the anchor in the free w column (film tail).
+pub fn anchored_rows(a: Affine, anchor: [i32; 2]) -> [[f32; 4]; 2] {
+    let r = a.rows()
+    r[0][3] = anchor[0].to_f32()
+    r[1][3] = anchor[1].to_f32()
+    r
+}
+
+/// Width and height of a region for a texture.
+pub fn Region.px(r: Region) -> [u64; 2] { [r.size[0].to_u64(), r.size[1].to_u64()] }
+
+// Textures.
+
+/// A private texture that shaders read and write.
+pub fn new_texture(w: u64, h: u64, format: mtl.PixelFormat, levels: u64 = 1) -> mtl.Texture needs { mtl.Gpu } {
+    mtl.Gpu.new_texture(mtl.TextureDesc { format, width: w, height: h, levels: std.num.max(levels, 1), write: true })
+}
+
+/// Makes t a w x h texture of this format when it is not.
+pub fn ensure_texture(mut t: mtl.Texture, w: u64, h: u64, format: mtl.PixelFormat, levels: u64 = 1) needs { mtl.Gpu } {
+    if !t.is_none() {
+        let i = t.info()
+        if i.width == w && i.height == h && i.format == format && i.levels == levels { return }
+        t.release()
+    }
+    t = new_texture(w, h, format, levels)
+}
+
+/// Gives t back (on another thread when it is large) and sets it to none().
+pub fn release_texture(mut t: mtl.Texture) needs { mtl.Gpu } {
+    if !t.is_none() { t.release_large() }
+    t = mtl.Texture.none()
+}
+
+pub fn texture_size(t: mtl.Texture) -> [u64; 2] needs { mtl.Gpu } {
+    let i = t.info()
+    [i.width, i.height]
+}
+
+/// Levels of the mip chain of a w x h texture, at most max.
+pub fn mip_levels(w: u64, h: u64, max: u64) -> u64 { std.num.min(mtl.full_levels(w, h), max) }
+
+pub fn half_size(s: [u64; 2]) -> [u64; 2] { [std.num.max((s[0] + 1) / 2, 1), std.num.max((s[1] + 1) / 2, 1)] }
+
+// Keys.
+
+/// Folds a list of numbers into a cache key.
+pub fn mix_f32(mut key: u64, xs: [f32]) { for x in xs { core.hash_mix(mut key, x) } }
+
+/// Folds the local adjustments in use into a cache key.
+pub fn mix_masks(mut key: u64, p: core.EditParams) {
+    core.hash_mix(mut key, p.mask_count)
+    core.hash_mix(mut key, p.brush_rev)
+    for i in 0..p.mask_count { core.hash_mix(mut key, p.mask_groups[i]) }
+}
+
+/// Folds an edit into a cache key: of the mask groups and the spots only those in use (all 22 KB take 6 µs).
+pub fn mix_edit(mut key: u64, p: core.EditParams) {
+    mix_edit_no_spots(mut key, p)
+    hash_spots(mut key, p)
+}
+
+/// Folds an edit into a cache key without the retouch spots (the view patches them).
+pub fn mix_edit_no_spots(mut key: u64, p: core.EditParams) {
+    mix_edit_without_curves(mut key, p)
+    mix_curves(mut key, p)
+}
+
+/// A new field of EditParams must come in here too; a test looks at the size of the struct. Without the retouch spots.
+/// The tone curves of node 0 (the fields of p) are left out: mix_curves adds them.
+pub fn mix_edit_without_curves(mut key: u64, p: core.EditParams) { mix_edit_no_curves_of(mut key, p, 0) }
+
+/// Like mix_edit_without_curves, with the tone curves of node skip left out too. For the curve
+/// histogram pass, where omit_curves applies to the active node only.
+pub fn mix_edit_no_curves_of(mut key: u64, p: core.EditParams, skip: u64) {
+    mix_f32(mut key, [p.temperature, p.tint, p.exposure, p.contrast, p.contrast_pivot, p.highlights, p.shadows, p.whites, p.blacks])
+    mix_f32(mut key, [p.texture, p.clarity, p.dehaze, p.vibrance, p.saturation, p.density, p.rolloff_highlights, p.rolloff_shadows])
+    for c in p.color_curves { core.hash_mix(mut key, c) }
+    for h in p.hsl { core.hash_mix(mut key, h) }
+    for w in [p.grade_shadows, p.grade_midtones, p.grade_highlights, p.grade_global] { core.hash_mix(mut key, w) }
+    mix_f32(mut key, [p.grade_blending, p.grade_balance])
+    mix_f32(mut key, [p.calib_shadow_tint, p.calib_red_hue, p.calib_red_sat, p.calib_green_hue, p.calib_green_sat, p.calib_blue_hue, p.calib_blue_sat])
+    core.hash_mix(mut key, p.profile_look)
+    core.hash_mix(mut key, p.profile_amount)
+    core.hash_mix(mut key, p.camera_profile_id)
+    core.hash_mix(mut key, p.point_count)
+    for i in 0..std.num.min(p.point_count, core.MAX_POINT_SAMPLES) { core.hash_mix(mut key, p.points[i]) }
+    mix_f32(mut key, [p.sharpen_amount, p.sharpen_radius, p.sharpen_detail, p.sharpen_masking, p.nr_luminance, p.nr_color])
+    mix_f32(mut key, [p.vignette_amount, p.vignette_midpoint, p.vignette_feather, p.vignette_roundness, p.vignette_highlights])
+    mix_f32(mut key, [p.grain_amount, p.grain_size, p.grain_roughness])
+    mix_lens_blur(mut key, p)
+    core.hash_mix(mut key, p.crop)
+    core.hash_mix(mut key, p.rotate_quarters)
+    core.hash_mix(mut key, p.flip_h)
+    mix_f32(mut key, [p.lens_distortion, p.lens_vignette, p.lens_vignette_midpoint, p.ca_red_cyan, p.ca_blue_yellow])
+    mix_defringe(mut key, p)
+    for on in [p.lens_profile_enable, p.lens_profile_ca, p.tf_constrain] { core.hash_mix(mut key, on) }
+    core.hash_mix(mut key, p.lens_profile_id)
+    mix_f32(mut key, [p.lens_profile_distortion, p.lens_profile_vignette])
+    mix_f32(mut key, [p.tf_vertical, p.tf_horizontal, p.tf_rotate, p.tf_aspect, p.tf_scale, p.tf_offset_x, p.tf_offset_y])
+    core.hash_mix(mut key, p.film)
+    core.hash_mix(mut key, p.lut)
+    mix_masks(mut key, p)
+    core.hash_mix(mut key, p.bypass)
+    mix_graph_base(mut key, p, skip)
+}
+
+/// Folds the nodes and the grades behind the active fields (graph.blood) into a key. Node 0 is
+/// p.grade(). The tone curves of node skip are left out.
+pub fn mix_graph_base(mut key: u64, p: core.EditParams, skip: u64) {
+    core.hash_mix(mut key, p.graph.used)
+    core.hash_mix(mut key, p.graph.out)
+    if skip != 0 { mix_own_curves(mut key, p) }
+    for k in 1..core.MAX_NODES {
+        if !p.graph.has(k) { continue }
+        let n = p.graph.nodes[k]
+        core.hash_mix(mut key, n.kind)
+        core.hash_mix(mut key, n.off)
+        for w in n.inputs { core.hash_mix(mut key, w) }
+        core.hash_mix(mut key, n.count)
+        for b in n.blend { core.hash_mix(mut key, b) }
+        core.hash_mix(mut key, n.key)
+        core.hash_mix(mut key, n.key_invert)
+        core.hash_mix(mut key, n.amount)
+        mix_grade_without_curves(mut key, n.grade)
+        if k != skip { mix_grade_curves(mut key, n.grade) }
+    }
+}
+
+pub fn mix_grade_without_curves(mut key: u64, g: core.Grade) {
+    mix_f32(mut key, [g.temperature, g.tint, g.exposure, g.contrast, g.contrast_pivot, g.highlights, g.shadows, g.whites, g.blacks])
+    mix_f32(mut key, [g.texture, g.clarity, g.dehaze, g.vibrance, g.saturation, g.density, g.rolloff_highlights, g.rolloff_shadows])
+    for c in g.color_curves { core.hash_mix(mut key, c) }
+    for h in g.hsl { core.hash_mix(mut key, h) }
+    for w in [g.grade_shadows, g.grade_midtones, g.grade_highlights, g.grade_global] { core.hash_mix(mut key, w) }
+    mix_f32(mut key, [g.grade_blending, g.grade_balance, g.calib_shadow_tint, g.calib_red_hue, g.calib_red_sat, g.calib_green_hue, g.calib_green_sat, g.calib_blue_hue, g.calib_blue_sat])
+    core.hash_mix(mut key, g.point_count)
+    for i in 0..std.num.min(g.point_count, core.MAX_POINT_SAMPLES) { core.hash_mix(mut key, g.points[i]) }
+    mix_f32(mut key, [g.vignette_amount, g.vignette_midpoint, g.vignette_feather, g.vignette_roundness, g.vignette_highlights])
+    mix_f32(mut key, [g.grain_amount, g.grain_size, g.grain_roughness])
+    core.hash_mix(mut key, g.lut)
+    core.hash_mix(mut key, g.bypass)
+}
+
+pub fn mix_grade_curves(mut key: u64, g: core.Grade) {
+    mix_curve(mut key, g.curve_rgb)
+    mix_curve(mut key, g.curve_r)
+    mix_curve(mut key, g.curve_g)
+    mix_curve(mut key, g.curve_b)
+}
+
+pub fn mix_defringe(mut key: u64, p: core.EditParams) {
+    mix_f32(mut key, [p.defringe_purple_amount, p.defringe_green_amount])
+    mix_f32(mut key, p.defringe_purple_hue)
+    mix_f32(mut key, p.defringe_green_hue)
+}
+
+/// The four tone curves and the five color curves of p (node 0 fields) only, for one curve table.
+pub fn mix_own_curves(mut key: u64, p: core.EditParams) {
+    mix_curve(mut key, p.curve_rgb)
+    mix_curve(mut key, p.curve_r)
+    mix_curve(mut key, p.curve_g)
+    mix_curve(mut key, p.curve_b)
+    for i in 0..p.color_curves.len() { mix_curve(mut key, p.color_curves[i]) }
+}
+
+/// Folds the points in use of the tone curves of every node into a cache key.
+pub fn mix_curves(mut key: u64, p: core.EditParams) {
+    mix_own_curves(mut key, p)
+    for k in 1..core.MAX_NODES { if p.graph.has(k) { mix_grade_curves(mut key, p.graph.nodes[k].grade) } }
+}
+
+priv fn mix_curve(mut key: u64, c: core.ToneCurve) {
+    core.hash_mix(mut key, c.count)
+    for i in 0..std.num.min(c.count, core.MAX_CURVE_POINTS) { core.hash_mix(mut key, c.points[i]) }
+}
+
+// Tables that the passes share.
+
+/// Curve tables, one for each of the last edits: the GPU can still read the older ones.
+pub struct CurveTables {
+    pub ring: [mtl.Buffer; 3] = [mtl.Buffer.none(); 3]
+    pub index: u64 = 0
+    /// 1 forces the first bake.
+    pub key: u64 = 1
+    /// The four tone curves are the identity.
+    pub identity: bool = false
+    /// The color curves are the identity too: no table.
+    pub unused: bool = false
+}
+
+pub fn CurveTables.new() -> CurveTables needs { mtl.Gpu } {
+    let c = CurveTables {}
+    for i in 0..c.ring.len() { c.ring[i] = mtl.Gpu.new_buffer(LUT_SIZE * 16 + COLOR_CURVE_BYTES, .Shared) }
+    c
+}
+
+/// Bakes the tone curves and color curves of p into the next table of the ring when they changed. Curves that do
+/// nothing need no table.
+pub fn CurveTables.update(mut c: CurveTables, p: core.EditParams) needs { mtl.Gpu } {
+    let key = core.HASH_SEED
+    mix_own_curves(mut key, p)
+    if key == c.key { return }
+    c.key = key
+    c.identity = curve_is_identity(p.curve_rgb) && curve_is_identity(p.curve_r) && curve_is_identity(p.curve_g) && curve_is_identity(p.curve_b)
+    c.unused = c.identity
+    for k in 0..5u64 { if !color_curve_identity(k, p.color_curves[k]) { c.unused = false } }
+    if c.unused { return }
+    c.index = (c.index + 1) % c.ring.len()
+    c.ring[c.index].write_f32(0, bake_lut(p))
+}
+
+/// The table of the last update.
+pub fn CurveTables.current(c: CurveTables) -> mtl.Buffer { c.ring[c.index] }
+
+/// Zeroed records up to the last one that the groups of p can have. The rest of the buffer is never read.
+pub fn mask_records(p: core.EditParams) -> MaskRecords {
+    let n = p.mask_count * core.MAX_MASK_COMPONENTS * MASK_SLOT
+    for i in 0..p.mask_count { if !curve_is_identity(p.mask_groups[i].curve) { n = MASK_CURVE_BASE + p.mask_count * MASK_CURVE_LEN } }
+    MaskRecords { v: Vec.filled(n, [0.0; 4]) }
+}
+
+/// The mask records of the last bind. They are the same in most frames of a drag, and a new buffer is a kernel call, so
+/// the last one stays while its content fits; the GPU only reads it.
+pub struct MaskBuffer {
+    pub buf: mtl.Buffer = mtl.Buffer.none()
+    /// The content of buf.
+    records: MaskRecords = MaskRecords {}
+}
+
+/// Binds the records as buffer 3.
+pub fn MaskBuffer.bind(mut m: MaskBuffer, enc: mtl.ComputeEncoder, records: MaskRecords) needs { mtl.Gpu } {
+    if m.buf.is_none() || m.records.v != records.v {
+        m.buf.release()
+        m.buf = mtl.Gpu.new_buffer(MASK_EXT_LEN * std.mem.size_of<[f32; 4]>(), .Shared)
+        m.buf.write_of(0, records.v)
+        m.records.v = records.v.clone()
+    }
+    enc.buffer(m.buf, 3)
+}
+
+/// What the passes of a render use, apart from the source, the canvas and the film tables.
+pub struct Passes {
+    pub kernels: Kernels
+    /// 1 x 1, bound where a pass has no texture for a slot.
+    pub dummy: mtl.Texture = mtl.Texture.none()
+    pub curves: CurveTables = CurveTables {}
+    pub masks: MaskBuffer = MaskBuffer {}
+    /// Soft proof table (proof.blood), buffer 4 of the develop kernels.
+    pub proof: mtl.Buffer = mtl.Buffer.none()
+    /// Creative LUT tables (cube.blood).
+    pub cubes: Cubes = Cubes {}
+    pub film: film.Engine = film.Engine {}
+    /// OkLab hue of each core.HslBand.
+    pub hsl_hues: [f32; 8] = [0.0; 8]
+}
+
+pub fn Passes.new(lib: mtl.Library) -> Passes needs { mtl.Gpu } fails { mtl.GpuError } {
+    let kernels = Kernels.load(lib)?
+    let x = Passes { kernels, dummy: new_texture(1, 1, .RG16Float), curves: CurveTables.new(), proof: mtl.Gpu.new_buffer(PROOF_BYTES, .Shared) }
+    for i in 0..x.hsl_hues.len() { x.hsl_hues[i] = oklab_hue_of(HSL_HSV_HUES[i]).0.to_f32() }
+    x
+}
+
+pub fn Passes.release(mut x: Passes) needs { mtl.Gpu } {
+    x.film.release()
+    x.cubes.release()
+    release_texture(mut x.dummy)
+    for b in x.curves.ring { b.release() }
+    x.curves = CurveTables {}
+    x.masks.buf.release()
+    x.masks = MaskBuffer {}
+    x.proof.release()
+    x.proof = mtl.Buffer.none()
+    x.kernels.release()
+}
+
+// Resample.
+
+/// Uniforms for the resample of s through w into a region of size px. footprint: source texels per dst px.
+pub fn Source.resample_uniforms(s: Source, w: Warp, size: [u64; 2], footprint: f32, anchor: [i32; 2]) -> ResampleUniforms {
+    // At 1:1 the scale matrices round by a few ULPs; do not turn that into the
+    // 4-tap downsample path, which would soften the full pixel view.
+    let fp = if footprint > 1.0 && footprint < 1.001 { 1.0 } else { footprint }
+    let lod: f32 = if fp > 1.0 { fp.log2().floor().min((mtl.full_levels(s.tex_w, s.tex_h) - 1).to_f32()) } else { 0.0 }
+    ResampleUniforms {
+        proj: w.proj.rows()
+        src_rows: w.src.rows()
+        lens_c: [w.lens.center.x, w.lens.center.y, w.lens.k[0], w.lens.k[1]]
+        lens_ca: [w.lens.norm, w.lens.ca[0], w.lens.ca[1], if w.lens.is_identity() { 0.0 } else { 1.0 }]
+        src_size: [s.tex_w.to_f32(), s.tex_h.to_f32()]
+        lod
+        footprint: fp / 2.0f32.pow(lod)
+        dst_size: [size[0].to_u32(), size[1].to_u32()]
+        anchor
+        lens_pd: w.lens.prof.dist
+        lens_pt: [lens_tca_coefs(w.lens.prof.tca[0]), lens_tca_coefs(w.lens.prof.tca[1])]
+    }
+}
+
+pub fn encode_resample(k: Kernels, enc: mtl.ComputeEncoder, src: mtl.Texture, dst: mtl.Texture, u: ResampleUniforms) needs { mtl.Gpu } {
+    enc.texture(src, 0)
+    enc.texture(dst, 1)
+    enc.sampler(k.sampler, 0)
+    enc.value(u, 0)
+    k.dispatch(enc, .Resample, u.dst_size[0].to_u64(), u.dst_size[1].to_u64())
+}
+
+/// pixel_view (viewport.blood). Layout px: view px of the whole frame at the view scale (frame px * scale). 144 bytes.
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct PixelSnapUniforms {
+    /// Projective (Proj.rows).
+    pub src_from_layout: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub layout_from_src: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub layout_from_view: [i32; 2] = [0; 2]
+    pub tex_from_layout: [i32; 2] = [0; 2]
+    /// Rendered texels of the input [lo, hi).
+    pub lo: [i32; 2] = [0; 2]
+    pub hi: [i32; 2] = [0; 2]
+    pub src_size: [f32; 2] = [0.0; 2]
+    pub amount: f32 = 0.0
+    priv pad: f32 = 0.0
+}
+
+// Guided filter.
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct BlurUniforms { dir: [i32; 2], radius: i32, inv_two_sigma2: f32 }
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct GuidedUniforms { eps: f32, self_guided: u32 }
+
+priv fn encode_blur(k: Kernels, enc: mtl.ComputeEncoder, src: mtl.Texture, dst: mtl.Texture, size: [u64; 2], dir: [i32; 2], radius: u64) needs { mtl.Gpu } {
+    let sigma = (radius.to_f32() * 0.5).max(0.5)
+    enc.texture(src, 0)
+    enc.texture(dst, 1)
+    enc.value(BlurUniforms { dir, radius: radius.to_i32(), inv_two_sigma2: 1.0 / (2.0 * sigma * sigma) }, 0)
+    k.dispatch(enc, .Blur, size[0], size[1])
+}
+
+@derive(Copy)
+priv struct GuidedOptions { radius: u64, eps: f32, self_guided: bool }
+
+/// Guided filter of a guide texture (I, I*I, p, I*p) of size px. Writes (a, b) to out.
+priv fn encode_guided(k: Kernels, enc: mtl.ComputeEncoder, guide: mtl.Texture, tmp: [mtl.Texture; 3], out: mtl.Texture, size: [u64; 2], o: GuidedOptions) needs { mtl.Gpu } {
+    encode_blur(k, enc, guide, tmp[0], size, [1, 0], o.radius)
+    encode_blur(k, enc, tmp[0], tmp[1], size, [0, 1], o.radius)
+    enc.texture(tmp[1], 0)
+    enc.texture(tmp[2], 1)
+    enc.value(GuidedUniforms { eps: o.eps, self_guided: if o.self_guided { 1 } else { 0 } }, 0)
+    k.dispatch(enc, .GfCoeffs, size[0], size[1])
+    encode_blur(k, enc, tmp[2], tmp[0], size, [1, 0], o.radius)
+    encode_blur(k, enc, tmp[0], out, size, [0, 1], o.radius)
+}
+
+priv fn encode_downsample(k: Kernels, enc: mtl.ComputeEncoder, src: mtl.Texture, dst: mtl.Texture, dst_size: [u64; 2]) needs { mtl.Gpu } {
+    enc.texture(src, 0)
+    enc.texture(dst, 1)
+    k.dispatch(enc, .Downsample, dst_size[0], dst_size[1])
+}
+
+// Analysis.
+
+/// The analysis depends on the quarter turns and the flip only.
+priv fn analysis_key(p: core.EditParams) -> u64 {
+    let key = core.HASH_SEED
+    core.hash_mix(mut key, p.rotate_quarters % 4)
+    core.hash_mix(mut key, p.flip_h)
+    key
+}
+
+/// True when a render has encoded the analysis of the source for p. A side render waits for this, so the view makes the
+/// analysis.
+pub fn Develop.analysis_ready(d: Develop, id: SourceId, p: core.EditParams) -> bool {
+    if d.source(id) is .Some(s) { s.analysis.valid && s.analysis.key == analysis_key(p) } else { false }
+}
+
+/// Global analysis on a small proxy of the whole oriented image: local tone, clarity and dehaze bases. Independent of
+/// crop, zoom and pan.
+pub fn Source.ensure_analysis(mut s: Source, k: Kernels, cmd: mtl.CommandBuffer, p: core.EditParams) needs { mtl.Gpu } {
+    let key = analysis_key(p)
+    if s.analysis.valid && s.analysis.key == key { return }
+    let o = s.oriented_size(p)
+    let f = (PROXY_SIZE.to_f32() / o.x.max(o.y)).min(1.0)
+    let size: [u64; 2] = [std.num.max((o.x * f).round().to_u64(), 8), std.num.max((o.y * f).round().to_u64(), 8)]
+    // The proxy holds the oriented image; the lens model is applied when the develop pass reads it.
+    let g = s.geometry_with(p, false, lens.Model {})
+    let w = Warp { proj: affine_scale(o.div(core.v2(size[0].to_f32(), size[1].to_f32())), core.Vec2 {}).to_proj(), src: g.src_from_oriented }
+    let u = s.resample_uniforms(w, size, w.footprint(core.Vec2 {}), [0; 2])
+    s.analysis.key = key
+    s.analysis.valid = true
+    s.analysis.encode(k, cmd, s.tex, u, size)
+}
+
+// Pyramid levels of the filters.
+priv const CLARITY_LEVEL: u64 = 1
+priv const DEHAZE_LEVEL: u64 = 2
+/// Local tone; the film's dodge reads the same level as its local mean.
+pub const LOCAL_LEVEL: u64 = 3
+
+priv fn Analysis.encode(mut a: Analysis, k: Kernels, cmd: mtl.CommandBuffer, src: mtl.Texture, u: ResampleUniforms, size: [u64; 2]) needs { mtl.Gpu } {
+    a.size = size
+    let levels = mip_levels(size[0], size[1], 5)
+    ensure_texture(mut a.proxy, size[0], size[1], .RGBA16Float, levels)
+    let sizes: [[u64; 2]; 4] = [size; 4]
+    for i in 1..4 { sizes[i] = half_size(sizes[i - 1]) }
+    for i in 0..4 {
+        ensure_texture(mut a.pyramid[i], sizes[i][0], sizes[i][1], .RGBA32Float)
+        for j in 0..3 { ensure_texture(mut a.tmp[i][j], sizes[i][0], sizes[i][1], .RGBA32Float) }
+    }
+    ensure_texture(mut a.ab_clarity, sizes[CLARITY_LEVEL][0], sizes[CLARITY_LEVEL][1], .RG16Float)
+    ensure_texture(mut a.ab_dehaze, sizes[DEHAZE_LEVEL][0], sizes[DEHAZE_LEVEL][1], .RG16Float)
+    ensure_texture(mut a.ab_local, sizes[LOCAL_LEVEL][0], sizes[LOCAL_LEVEL][1], .RG16Float)
+    if a.airlight.is_none() { a.airlight = mtl.Gpu.new_buffer(16, .Private) }
+
+    let enc = cmd.compute()
+    encode_resample(k, enc, src, a.proxy, u)
+    enc.end()
+    let blit = cmd.blit()
+    blit.mipmaps(a.proxy)
+    blit.end()
+
+    enc = cmd.compute()
+    enc.pipeline(k.pso[Kernel.Airlight.index()])
+    enc.texture(a.proxy, 0)
+    enc.buffer(a.airlight, 0)
+    enc.value((levels - 1).to_u32(), 1)
+    enc.groups([1, 1, 1], [256, 1, 1])
+
+    enc.texture(a.proxy, 0)
+    enc.texture(a.pyramid[0], 1)
+    enc.buffer(a.airlight, 0)
+    k.dispatch(enc, .DarkPack, size[0], size[1])
+    for i in 1..4 { encode_downsample(k, enc, a.pyramid[i - 1], a.pyramid[i], sizes[i]) }
+
+    encode_guided(k, enc, a.pyramid[CLARITY_LEVEL], a.tmp[CLARITY_LEVEL], a.ab_clarity, sizes[CLARITY_LEVEL], GuidedOptions { radius: 6, eps: 0.03, self_guided: true })
+    encode_guided(k, enc, a.pyramid[DEHAZE_LEVEL], a.tmp[DEHAZE_LEVEL], a.ab_dehaze, sizes[DEHAZE_LEVEL], GuidedOptions { radius: 4, eps: 0.05, self_guided: false })
+    encode_guided(k, enc, a.pyramid[LOCAL_LEVEL], a.tmp[LOCAL_LEVEL], a.ab_local, sizes[LOCAL_LEVEL], GuidedOptions { radius: 6, eps: 0.1, self_guided: true })
+    enc.end()
+}
+
+pub fn Analysis.release(mut a: Analysis) needs { mtl.Gpu } {
+    release_texture(mut a.proxy)
+    for i in 0..4 {
+        release_texture(mut a.pyramid[i])
+        for j in 0..3 { release_texture(mut a.tmp[i][j]) }
+    }
+    release_texture(mut a.ab_local)
+    release_texture(mut a.ab_clarity)
+    release_texture(mut a.ab_dehaze)
+    a.airlight.release()
+    a = Analysis {}
+}
+
+// Canvas.
+
+/// The textures of one region between the source and the develop pass, each cached by its key.
+pub struct Canvas {
+    pub size: [u64; 2] = [0; 2]
+    /// Resampled, with the retouch spots applied.
+    pub lin: mtl.Texture = mtl.Texture.none()
+    /// Resampled, before the retouch spots (only with spots).
+    pub raw: mtl.Texture = mtl.Texture.none()
+    pub den: mtl.Texture = mtl.Texture.none()
+    pub sharp: mtl.Texture = mtl.Texture.none()
+    pub chroma_in: mtl.Texture = mtl.Texture.none()
+    pub chroma: mtl.Texture = mtl.Texture.none()
+    /// Film chroma: box downsample, low resolution chroma.
+    pub film_lo: [mtl.Texture; 2] = [mtl.Texture.none(); 2]
+    /// Film input: the canvas without its sensor noise (encode_film_base).
+    pub film_in: mtl.Texture = mtl.Texture.none()
+    /// Film result with the noise back (encode_film_restore).
+    pub film_res: mtl.Texture = mtl.Texture.none()
+    /// Person matte warped into this canvas.
+    pub skin_gate: mtl.Texture = mtl.Texture.none()
+    pub guide: [mtl.Texture; 6] = [mtl.Texture.none(); 6]
+    pub tmp: [mtl.Texture; 3] = [mtl.Texture.none(); 3]
+    pub ab_texture: mtl.Texture = mtl.Texture.none()
+    /// Texels of ab_texture.
+    pub ab_size: [u64; 2] = [0; 2]
+    /// Canvas px per ab_texture texel.
+    pub texture_scale: f32 = 0.0
+    /// Result of the detail stage: lin, den or sharp.
+    priv detail: mtl.Texture = mtl.Texture.none()
+    /// Lens blur: blur radius of each px, and the detail result with the blur (depth.blood).
+    pub coc: mtl.Texture = mtl.Texture.none()
+    pub blur: mtl.Texture = mtl.Texture.none()
+    /// Lens blur: the small copy for large radii, before and after the gather.
+    pub blur_small: [mtl.Texture; 2] = [mtl.Texture.none(); 2]
+    /// Input of the film and of the develop pass: detail or blur.
+    pub color: mtl.Texture = mtl.Texture.none()
+    pub film: film.Work = film.Work {}
+    pub film_key: u64 = 0
+    /// Film Amount: the film-off render (encode_develop).
+    pub mix_tmp: mtl.Texture = mtl.Texture.none()
+    /// Windows: film Amount, the film-on render (film_mix reads it).
+    pub mix_film: mtl.Texture = mtl.Texture.none()
+    /// Local sharpness: the detail output sharpened at amount 1 (encode_local).
+    pub local_sharp: mtl.Texture = mtl.Texture.none()
+    /// Local noise: luminance noise reduction at full strength.
+    pub nr_full: mtl.Texture = mtl.Texture.none()
+    pub has_texture: bool = false
+    pub resample_key: u64 = 0
+    /// Key of detail.
+    priv sharp_key: u64 = 0
+    /// Key of color.
+    pub detail_key: u64 = 0
+    pub texture_key: u64 = 0
+    pub local_key: u64 = 0
+}
+
+pub fn Canvas.release(mut c: Canvas) needs { mtl.Gpu } {
+    release_texture(mut c.lin)
+    release_texture(mut c.raw)
+    release_texture(mut c.den)
+    release_texture(mut c.sharp)
+    release_texture(mut c.chroma_in)
+    release_texture(mut c.chroma)
+    for i in 0..c.film_lo.len() { release_texture(mut c.film_lo[i]) }
+    release_texture(mut c.film_in)
+    release_texture(mut c.film_res)
+    release_texture(mut c.skin_gate)
+    for i in 0..c.guide.len() { release_texture(mut c.guide[i]) }
+    for i in 0..c.tmp.len() { release_texture(mut c.tmp[i]) }
+    release_texture(mut c.ab_texture)
+    release_texture(mut c.mix_tmp)
+    release_texture(mut c.mix_film)
+    release_texture(mut c.local_sharp)
+    release_texture(mut c.nr_full)
+    c.release_lens_blur()
+    c.film.release()
+    c = Canvas {}
+}
+
+/// Resample, detail, lens blur and texture stages, each cached by its own key.
+pub fn Canvas.encode(mut c: Canvas, k: Kernels, cmd: mtl.CommandBuffer, s: Source, p: core.EditParams, g: Geometry, r: Region, full: bool) needs { mtl.Gpu } {
+    let size = r.px()
+    let key = core.HASH_SEED
+    core.hash_mix(mut key, s.id)
+    core.hash_mix(mut key, p.crop)
+    core.hash_mix(mut key, p.rotate_quarters % 4)
+    core.hash_mix(mut key, p.flip_h)
+    // Straighten, transform, crop origin.
+    core.hash_mix(mut key, g.oriented_from_frame)
+    g.lens.mix_into(mut key)
+    core.hash_mix(mut key, full)
+    core.hash_mix(mut key, r)
+    hash_spots(mut key, p)
+    if c.resample_key != key || c.lin.is_none() {
+        c.resample_key = key
+        c.sharp_key = 0
+        c.detail_key = 0
+        c.texture_key = 0
+        c.local_key = 0
+        c.size = size
+        ensure_texture(mut c.lin, size[0], size[1], .RGBA16Float)
+        let (frame_from_canvas, anchor) = r.canvas_affine()
+        let w = Warp { proj: g.oriented_from_frame.mul(frame_from_canvas.to_proj()), lens: g.lens, src: g.src_from_oriented }
+        // The footprint is taken at the frame center, so every region of a frame samples the same mip.
+        let fp = g.frame_warp().footprint(g.frame.scale(0.5)) / r.scale
+        let u = s.resample_uniforms(w, size, fp, anchor)
+        let spots = p.spot_count > 0
+        if spots { ensure_texture(mut c.raw, size[0], size[1], .RGBA16Float) }
+        let enc = cmd.compute()
+        encode_resample(k, enc, s.tex, if spots { c.raw } else { c.lin }, u)
+        enc.end()
+        if spots { s.encode_retouch(k, cmd, p, u, c.raw, c.lin) }
+    }
+
+    let dkey = key
+    mix_f32(mut dkey, [p.nr_luminance, p.nr_color, p.sharpen_amount, p.sharpen_radius, p.sharpen_detail, p.sharpen_masking])
+    if c.sharp_key != dkey {
+        c.sharp_key = dkey
+        c.detail_key = 0
+        c.encode_detail(k, cmd, p, r.scale)
+    }
+
+    // Before the film and the local stages: all that follows sees the blurred photo.
+    let blur = s.lens_blur_on(p)
+    if blur {
+        mix_lens_blur(mut dkey, p)
+        core.hash_mix(mut dkey, s.depth_gen)
+    }
+    if c.detail_key != dkey {
+        c.detail_key = dkey
+        if blur {
+            c.encode_lens_blur(k, cmd, s, p, g, r)
+        } else {
+            c.color = c.detail
+            c.release_lens_blur()
+        }
+    }
+
+    let lkey = dkey
+    core.hash_mix(mut lkey, local_any(p, .Sharpness))
+    core.hash_mix(mut lkey, local_any(p, .Noise))
+    if c.local_key != lkey {
+        c.local_key = lkey
+        c.encode_local(k, cmd, if blur { c.color } else { c.lin }, p, r.scale)
+    }
+
+    let tkey = key
+    let texture = graph_texture_on(p)
+    core.hash_mix(mut tkey, texture)
+    if blur { core.hash_mix(mut tkey, dkey) }
+    if c.texture_key != tkey {
+        c.texture_key = tkey
+        c.has_texture = texture
+        if texture { c.encode_texture_base(k, cmd, if blur { c.color } else { c.lin }, 0.0015 * g.oriented.x.max(g.oriented.y) * r.scale) }
+    }
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct DetailUniforms {
+    lum_amount: f32 = 0.0
+    lum_sigma: f32 = 0.0
+    color_amount: f32 = 0.0
+    /// 1 = luminance, 2 = color.
+    flags: u32 = 0
+    lo_scale: [f32; 2] = [0.0; 2]
+    pad: [f32; 2] = [0.0; 2]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SharpenUniforms {
+    radius: i32
+    inv_two_sigma2: f32
+    amount: f32
+    limit: f32
+    mask_lo: f32
+    mask_hi: f32
+    pad: [f32; 2] = [0.0; 2]
+}
+
+priv const SHARPEN_MAX_RADIUS: i64 = 8
+
+/// Canvas px per texel of the low resolution chroma, for a blur radius in canvas px.
+pub fn chroma_factor(radius: f32) -> u64 { 1u64 << std.num.clamp((radius.max(1.0) / 2.0).log2().round().to_i64(), 1, 3).to_u64() }
+
+priv fn color_nr_factor(p: core.EditParams, scale: f32) -> u64 { chroma_factor((2.0 + p.nr_color / 100.0 * 30.0) * scale) }
+
+/// Radius in canvas px of a sharpening with this sigma.
+priv fn sharpen_radius(sigma: f32) -> i64 { std.num.min((sigma.min(3.2) * 2.5).ceil().to_i64(), SHARPEN_MAX_RADIUS) }
+
+/// Low resolution size of a canvas for a chroma factor.
+pub fn low_size(size: [u64; 2], factor: u64) -> [u64; 2] { [std.num.max(size[0] / factor, 1), std.num.max(size[1] / factor, 1)] }
+
+/// The low resolution chroma of src: a box downsample into lo_in, then a wide filter into lo.
+pub fn encode_low_chroma(k: Kernels, enc: mtl.ComputeEncoder, src: mtl.Texture, lo_in: mtl.Texture, lo: mtl.Texture, size: [u64; 2], factor: u64) needs { mtl.Gpu } {
+    enc.texture(src, 0)
+    enc.texture(lo_in, 1)
+    enc.value(factor.to_u32(), 0)
+    k.dispatch(enc, .BoxDown, size[0], size[1])
+    enc.texture(lo_in, 0)
+    enc.texture(lo, 1)
+    k.dispatch(enc, .ChromaLow, size[0], size[1])
+}
+
+/// Noise reduction and sharpening. Effects below canvas resolution are skipped. Radii are in pixels of the
+/// full-resolution photo, so a preview or thumbnail source renders like the original. scale: canvas px per photo px.
+priv fn Canvas.encode_detail(mut c: Canvas, k: Kernels, cmd: mtl.CommandBuffer, p: core.EditParams, scale: f32) needs { mtl.Gpu } {
+    let size = c.size
+    let lum_nr = p.nr_luminance > 0.0 && scale >= 0.5
+    let color_nr = p.nr_color > 0.0
+    c.detail = c.lin
+    if lum_nr || color_nr {
+        ensure_texture(mut c.den, size[0], size[1], .RGBA16Float)
+        let enc = cmd.compute()
+        let u = DetailUniforms {
+            lum_amount: (p.nr_luminance / 50.0).min(1.0)
+            lum_sigma: 0.12 + p.nr_luminance / 100.0 * 0.6
+            color_amount: (p.nr_color / 20.0).min(1.0)
+            flags: (if lum_nr { 1 } else { 0 }) | (if color_nr { 2 } else { 0 })
+        }
+        if color_nr {
+            let factor = color_nr_factor(p, scale)
+            let lo = low_size(size, factor)
+            ensure_texture(mut c.chroma_in, lo[0], lo[1], .RGBA16Float)
+            ensure_texture(mut c.chroma, lo[0], lo[1], .RGBA16Float)
+            encode_low_chroma(k, enc, c.lin, c.chroma_in, c.chroma, lo, factor)
+            u.lo_scale = [lo[0].to_f32() / size[0].to_f32(), lo[1].to_f32() / size[1].to_f32()]
+        }
+        c.run_detail(k, enc, c.lin, if color_nr { c.chroma } else { c.lin }, c.den, u)
+        enc.end()
+        c.detail = c.den
+    }
+
+    let sigma = p.sharpen_radius * scale
+    if p.sharpen_amount > 0.0 && sigma >= 0.3 {
+        ensure_texture(mut c.sharp, size[0], size[1], .RGBA16Float)
+        c.run_sharpen(k, cmd, c.detail, c.sharp, p, sigma, p.sharpen_amount / 100.0 * 1.4 * (0.4 + scale * 0.6).min(1.0))
+        c.detail = c.sharp
+    }
+}
+
+priv fn Canvas.run_detail(c: Canvas, k: Kernels, enc: mtl.ComputeEncoder, src: mtl.Texture, chroma: mtl.Texture, dst: mtl.Texture, u: DetailUniforms) needs { mtl.Gpu } {
+    enc.texture(src, 0)
+    enc.texture(chroma, 1)
+    enc.texture(dst, 2)
+    enc.value(u, 0)
+    k.dispatch(enc, .Detail, c.size[0], c.size[1])
+}
+
+/// Sharpens src into dst.
+priv fn Canvas.run_sharpen(c: Canvas, k: Kernels, cmd: mtl.CommandBuffer, src: mtl.Texture, dst: mtl.Texture, p: core.EditParams, sharp_sigma: f32, amount: f32) needs { mtl.Gpu } {
+    let sigma = sharp_sigma.min(3.2)
+    let mask_lo = p.sharpen_masking / 100.0 * 0.5
+    let u = SharpenUniforms {
+        radius: sharpen_radius(sigma).to_i32()
+        inv_two_sigma2: 1.0 / (2.0 * sigma * sigma)
+        amount
+        limit: 0.04 + p.sharpen_detail / 100.0 * 0.6
+        mask_lo
+        mask_hi: if p.sharpen_masking > 0.0 { mask_lo + 0.12 } else { 0.0 }
+    }
+    let enc = cmd.compute()
+    enc.pipeline(k.pso[Kernel.Sharpen.index()])
+    enc.texture(src, 0)
+    enc.texture(dst, 1)
+    enc.value(u, 0)
+    enc.groups([(c.size[0] + 15) / 16, (c.size[1] + 15) / 16, 1], [16, 16, 1])
+    enc.end()
+}
+
+/// Local sharpness and noise (the develop kernel reads the textures per pixel, see mask.blood). Sharpness: the detail
+/// output sharpened at amount 1, so the develop pass takes the ratio to the detail output as the detail and raises it to
+/// the local amount. Noise: luminance noise reduction at full strength (color noise stays global). Each texture exists
+/// only when some mask group uses its control and the stage can run; the flags say so. src: input of the noise reduction.
+priv fn Canvas.encode_local(mut c: Canvas, k: Kernels, cmd: mtl.CommandBuffer, src: mtl.Texture, p: core.EditParams, scale: f32) needs { mtl.Gpu } {
+    let size = c.size
+    if local_any(p, .Noise) {
+        ensure_texture(mut c.nr_full, size[0], size[1], .RGBA16Float)
+        let enc = cmd.compute()
+        c.run_detail(k, enc, src, src, c.nr_full, DetailUniforms { lum_amount: 1.0, lum_sigma: 0.72, flags: 1 })
+        enc.end()
+    } else {
+        release_texture(mut c.nr_full)
+    }
+    let sigma = p.sharpen_radius * scale
+    if local_any(p, .Sharpness) && sigma >= 0.3 {
+        ensure_texture(mut c.local_sharp, size[0], size[1], .RGBA16Float)
+        c.run_sharpen(k, cmd, c.color, c.local_sharp, p, sigma, 1.0)
+    } else {
+        release_texture(mut c.local_sharp)
+    }
+}
+
+/// Pyramid level and radius (texels there) of the texture base for its sigma in canvas px: a radius of a few texels.
+priv fn texture_level(sigma: f32) -> (u64, u64) {
+    let level = std.num.clamp((sigma.max(1.0) / 3.0).log2().floor().to_i64(), 1, 6)
+    (level.to_u64(), std.num.clamp((sigma / 2.0f32.pow(level.to_f32())).round().to_i64(), 1, 8).to_u64())
+}
+
+/// Guided filter base for texture. Without a lens blur src is the resampled image, so detail edits do not redo it.
+priv fn Canvas.encode_texture_base(mut c: Canvas, k: Kernels, cmd: mtl.CommandBuffer, src: mtl.Texture, sigma: f32) needs { mtl.Gpu } {
+    let (level, radius) = texture_level(sigma)
+    let sizes: [[u64; 2]; 6] = [half_size(c.size); 6]
+    for i in 1..level { sizes[i] = half_size(sizes[i - 1]) }
+    for i in 0..level { ensure_texture(mut c.guide[i], sizes[i][0], sizes[i][1], .RG32Float) }
+    let sz = sizes[level - 1]
+    for i in 0..c.tmp.len() { ensure_texture(mut c.tmp[i], sz[0], sz[1], .RG32Float) }
+    ensure_texture(mut c.ab_texture, sz[0], sz[1], .RG16Float)
+    let enc = cmd.compute()
+    enc.texture(src, 0)
+    enc.texture(c.guide[0], 1)
+    k.dispatch(enc, .GuidePack, sizes[0][0], sizes[0][1])
+    for i in 1..level { encode_downsample(k, enc, c.guide[i - 1], c.guide[i], sizes[i]) }
+    encode_guided(k, enc, c.guide[level - 1], c.tmp, c.ab_texture, sz, GuidedOptions { radius, eps: 0.02, self_guided: true })
+    enc.end()
+    c.ab_size = sz
+    c.texture_scale = 2.0f32.pow(level.to_f32())
+}
+
+/// Reach in canvas px of the canvas stages (noise reduction, film base, sharpening, texture base).
+pub fn canvas_reach(p: core.EditParams, g: Geometry, scale: f32) -> i64 {
+    let detail: i64 = 0
+    if p.nr_luminance > 0.0 && scale >= 0.5 { detail += 2 }
+    if p.nr_color > 0.0 { detail += 5 * color_nr_factor(p, scale).to_i64() }
+    if p.film.enabled { detail += 5 * film_chroma_factor(scale).to_i64() + 3 }
+    let sigma = p.sharpen_radius * scale
+    if p.sharpen_amount > 0.0 && sigma >= 0.3 { detail += sharpen_radius(sigma) + 1 }
+    let tex: i64 = 0
+    if graph_texture_on(p) {
+        let (level, radius) = texture_level(0.0015 * g.oriented.x.max(g.oriented.y) * scale)
+        tex = (4 * radius.to_i64() + 5) << level.to_i64()
+    }
+    std.num.max(detail, tex) + 2
+}
+
+/// Margin of an anchored region: the canvas reach plus the film reach.
+pub fn Passes.anchored_margin(mut x: Passes, p: core.EditParams, g: Geometry, scale: f32, use_film: bool) -> i64 needs { film.Films } {
+    let m = canvas_reach(p, g, scale) + lens_reach(p, g, scale)
+    if use_film { m += x.film.region_reach(p.film, film_um_per_px(p, g, scale), g.oriented.to_array()).to_i64() }
+    std.num.max(m, CANVAS_MARGIN)
+}

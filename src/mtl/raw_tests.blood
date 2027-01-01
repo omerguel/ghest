@@ -1,0 +1,21 @@
+namespace mtl
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct Inner { a: u8, pub b: f32 }
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct Outer { pub on: bool, pub m: [[f32; 2]; 2], pub i: [Inner; 2], pub n: u16, pub id: u64, pub last: u8 }
+
+test "raw bytes have the C layout" {
+    let o = Outer { on: true, m: [[1.0, 2.0], [3.0, 4.0]], i: [Inner { a: 7, b: 0.5 }, Inner { a: 8, b: 0.25 }], n: 9, id: 10, last: 11 }
+    let b = raw_bytes(o)
+    assert b.len() == std.mem.size_of<Outer>()
+    let v = b.view_of()
+    assert v[0] == 1
+    assert std.bytes.load_u32_le(v, 4) == 1.0f32.to_bits() && std.bytes.load_u32_le(v, 16) == 4.0f32.to_bits()
+    assert v[20] == 7 && std.bytes.load_u32_le(v, 24) == 0.5f32.to_bits() && v[28] == 8
+    assert v[36] == 9 && v[40] == 10 && v[48] == 11
+    assert raw_slice([o, o]).len() == 2 * b.len()
+}

@@ -1,0 +1,238 @@
+/// Before and after in Develop, side by side or split. The before is the photo without its edit, or a state of the edit that the
+/// user set (copy, swap, history menu). \ shows the before alone, Y goes through the modes.
+namespace app
+
+pub const COMPARE_MENU: str = "compare menu"
+priv const HISTORY_MENU: str = "history menu"
+/// Half the width of the hit area of the divider, points.
+priv const DIVIDER_HIT: f32 = 6.0
+/// Between the two photos side by side, points.
+priv const COMPARE_GAP: f32 = 2.0
+
+@derive(Copy, Eq, std.Enum)
+pub enum CompareMode {
+    Off
+    /// Before and after side by side, left and right.
+    SideLR
+    /// One image, a divider: before left, after right.
+    SplitLR
+    /// Side by side, top and bottom.
+    SideTB
+    /// One image, a divider: before top, after bottom.
+    SplitTB
+}
+
+pub struct CompareState {
+    /// The mode the toolbar button turns on: the last one that was on. Saved in the prefs.
+    pub last: CompareMode = CompareMode.SplitLR
+    /// None: the photo without its edit. Not saved.
+    pub before: Option<core.EditParams> = .None
+    /// Place of the divider, 0..1 of the view.
+    priv split: f32 = 0.5
+    /// The step of the history that was right-clicked.
+    priv picked: core.EditParams = core.EditParams {}
+    /// The menu of the step opens where it is drawn, outside the ids of the row.
+    priv open_menu: bool = false
+}
+
+pub fn compare_icon(m: CompareMode) -> AppIcon {
+    match m {
+        .Off => .CompareOff
+        .SideLR => .CompareSideLR
+        .SplitLR => .CompareSplitLR
+        .SideTB => .CompareSideTB
+        .SplitTB => .CompareSplitTB
+    }
+}
+
+priv fn App.compare_set(mut a: App, m: CompareMode) {
+    a.edit.compare = m
+    a.edit.before = false
+    if m != .Off && a.compare.last != m {
+        a.compare.last = m
+        a.prefs_dirty = true
+    }
+    a.redraw()
+}
+
+/// Y: the next mode.
+pub fn App.compare_cycle(mut a: App) { a.compare_set(CompareMode.at(a.edit.compare.index() + 1) ?? .Off) }
+
+/// Alt+Y: top and bottom side by side, or off when it is on.
+pub fn App.compare_alt_y(mut a: App) { a.compare_set(if a.edit.compare == .SideTB { .Off } else { .SideTB }) }
+
+/// Toolbar button: the last mode, or off when a mode shows.
+pub fn App.compare_toggle(mut a: App) { a.compare_set(if !a.edit.before && a.edit.compare != .Off { .Off } else { a.compare.last }) }
+
+/// The before as the edit stores it. It has the geometry of the edit, so both views line up.
+priv fn App.before_edit(a: App) -> core.EditParams {
+    let base = a.compare.before ?? a.edit_defaults()
+    let p = base.whole()
+    catalog.apply_groups(mut p, a.edit.params.whole(), std.Flags.of(catalog.EditGroup.Geometry).with(.Transform).with(.Lens))
+    // Vignetting and defringe of the lens group are tone and color.
+    p.lens_vignette = base.lens_vignette
+    p.lens_vignette_midpoint = base.lens_vignette_midpoint
+    p.lens_profile_vignette = base.lens_profile_vignette
+    p.lens_profile_ca = base.lens_profile_ca
+    p.defringe_purple_amount = base.defringe_purple_amount
+    p.defringe_green_amount = base.defringe_green_amount
+    p
+}
+
+/// The before as the source can show it.
+pub fn App.before_params(a: App) -> core.EditParams { a.source_params(a.before_edit()) }
+
+/// The commands of the before act on the photo in Develop only.
+priv fn App.compare_ready(a: App) -> bool { a.module is .Develop && !a.edit.photo.is_none() }
+
+priv fn App.compare_set_before(mut a: App, p: core.EditParams) {
+    a.compare.before = .Some(p)
+    a.redraw()
+}
+
+pub fn App.compare_copy_to_before(mut a: App) {
+    if !a.compare_ready() { return }
+    let p = a.edit.params.whole()
+    a.compare_set_before(p)
+}
+
+pub fn App.compare_copy_to_after(mut a: App) needs { AppSys } {
+    if !a.compare_ready() { return }
+    let p = a.before_edit()
+    a.edit_set(p, "Copy Before to After")
+}
+
+/// The old after becomes the before.
+pub fn App.compare_swap(mut a: App) needs { AppSys } {
+    if !a.compare_ready() { return }
+    let p = a.before_edit()
+    a.compare.before = .Some(a.edit.params.whole())
+    a.edit_set(p, "Swap Before and After")
+}
+
+/// A right-click on a step of the history.
+pub fn App.compare_menu_request(mut a: App, p: core.EditParams) {
+    a.compare.picked = p
+    a.compare.open_menu = true
+}
+
+/// The menu of a step of the history.
+pub fn App.compare_menu(mut a: App) needs { AppSys } {
+    if a.compare.open_menu {
+        a.compare.open_menu = false
+        a.ui.popup_open(HISTORY_MENU, a.ui.input.mouse_pos)
+    }
+    if !a.ui.popup_begin(HISTORY_MENU) { return }
+    if a.ui.menu_item("Set as Before") {
+        let p = a.compare.picked
+        a.compare_set_before(p)
+    }
+    a.ui.popup_end()
+}
+
+/// The menu of the toolbar button.
+pub fn App.compare_mode_menu(mut a: App) needs { AppSys } {
+    if !a.ui.popup_begin(COMPARE_MENU) { return }
+    for (m, label, shortcut) in [(CompareMode.SideLR, "Side LR", "Y"), (.SplitLR, "Split LR", ""), (.SideTB, "Side TB", "Alt+Y"), (.SplitTB, "Split TB", "")] {
+        let on = !a.edit.before && a.edit.compare == m
+        if a.ui.menu_item(label, checked: on, shortcut: shortcut.clone()) { a.compare_set(if on { .Off } else { m }) }
+    }
+    a.ui.menu_separator()
+    if a.ui.menu_item("Copy After to Before") { a.compare_copy_to_before() }
+    if a.ui.menu_item("Copy Before to After") { a.compare_copy_to_after() }
+    if a.ui.menu_item("Swap") { a.compare_swap() }
+    a.ui.popup_end()
+}
+
+/// Draws the photo in a compare mode. The divider takes the mouse before the navigation of the view, so its drag does not pan.
+pub fn App.compare_view(mut a: App, area: core.Rect, mode: CompareMode) needs { AppSys } {
+    let before = a.before_params()
+    let after = a.render_params()
+    let vertical = mode is .SideTB | .SplitTB
+    if mode is .SideLR | .SideTB {
+        let (first, second) = compare_halves(area, vertical)
+        a.viewer_before(first, before)
+        a.compare_draw_before(first, before)
+        let _ = a.viewer_draw(second, after)
+        let (left, right) = (a.compare_image_rect(first, before), a.compare_image_rect(second, after))
+        a.compare_tag(left, first, "Before")
+        a.compare_tag(right, second, "After")
+        return
+    }
+    let (first, second) = compare_parts(area, vertical, a.compare.split)
+    a.viewer_before(area, before)
+    let _ = a.viewer_draw(area, after)
+    a.ui.push_clip(first)
+    a.compare_draw_before(area, before)
+    a.ui.pop_clip()
+    let image = a.compare_image_rect(area, after)
+    a.compare_tag(image, first, "Before")
+    a.compare_tag(image, second, "After")
+    a.compare_divider(area, vertical, if vertical { first.bottom() } else { first.right() })
+}
+
+/// Two halves of r with a gap: left and right, or top and bottom.
+priv fn compare_halves(r: core.Rect, vertical: bool) -> (core.Rect, core.Rect) {
+    if vertical {
+        let h = (r.h - COMPARE_GAP) / 2.0
+        (core.rect(r.x, r.y, r.w, h), core.rect(r.x, r.y + h + COMPARE_GAP, r.w, h))
+    } else {
+        let w = (r.w - COMPARE_GAP) / 2.0
+        (core.rect(r.x, r.y, w, r.h), core.rect(r.x + w + COMPARE_GAP, r.y, w, r.h))
+    }
+}
+
+/// The parts of r before and after a divider at split, 0..1.
+priv fn compare_parts(r: core.Rect, vertical: bool, split: f32) -> (core.Rect, core.Rect) {
+    if vertical {
+        let y = r.y + r.h * split
+        (core.rect(r.x, r.y, r.w, y - r.y), core.rect(r.x, y, r.w, r.y + r.h - y))
+    } else {
+        let x = r.x + r.w * split
+        (core.rect(r.x, r.y, x - r.x, r.h), core.rect(x, r.y, r.x + r.w - x, r.h))
+    }
+}
+
+/// Draws the image of viewer_before in r.
+priv fn App.compare_draw_before(mut a: App, r: core.Rect, before: core.EditParams) needs { AppSys } {
+    a.ui.draw_image(r, a.viewer.before.id, version: a.viewer.before.rev)
+    if !a.pixel_grid || !a.viewer_pixels() { return }
+    let src = a.viewer.src
+    let view = a.make_view(r)
+    a.viewer_draw_grid(r, src, before, view)
+}
+
+/// The photo in the view r, points.
+priv fn App.compare_image_rect(a: App, r: core.Rect, p: core.EditParams) -> core.Rect needs { AppSys } {
+    let s = a.ui.input.dpi_scale
+    let at = a.view_image_rect(a.viewer.src, p, a.make_view(r))
+    core.rect(r.x + at.x / s, r.y + at.y / s, at.w / s, at.h / s)
+}
+
+/// A tag at the top left corner of the photo in a part of the view, or of the part when the photo is not there.
+priv fn App.compare_tag(mut a: App, image: core.Rect, part: core.Rect, text: str) needs { AppSys } {
+    a.ui.push_clip(part)
+    a.corner_tag(if image.w > 0.0 { image.pos().max(part.pos()) } else { part.pos() }, text)
+    a.ui.pop_clip()
+}
+
+/// The line of the split modes and its handle. at: its place in the window.
+priv fn App.compare_divider(mut a: App, area: core.Rect, vertical: bool, at: f32) {
+    let th = a.ui.theme
+    let hit = if vertical { core.rect(area.x, at - DIVIDER_HIT, area.w, 2.0 * DIVIDER_HIT) } else { core.rect(at - DIVIDER_HIT, area.y, 2.0 * DIVIDER_HIT, area.h) }
+    let ia = a.ui.interact(a.ui.id("compare divider"), hit)
+    if ia.hovered || ia.active { a.platform_cursor(if vertical { .ResizeV } else { .ResizeH }) }
+    if ia.active {
+        let mouse = a.ui.input.mouse_pos
+        let part = if vertical { (mouse.y - area.y) / area.h.max(1.0) } else { (mouse.x - area.x) / area.w.max(1.0) }
+        let split = part.max(0.02).min(0.98)
+        if split != a.compare.split {
+            a.compare.split = split
+            a.redraw()
+        }
+    }
+    let line = th.text.fade(0.9)
+    if vertical { a.ui.draw_hline(area.x, area.right(), at, line) } else { a.ui.draw_vline(at, area.y, area.bottom(), line) }
+    let center = if vertical { core.v2(area.x + area.w / 2.0, at) } else { core.v2(at, area.y + area.h / 2.0) }
+    a.ui.draw_circle(center, 9.0, th.panel, border: a.ui.px(), border_color: th.text)
+}

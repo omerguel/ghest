@@ -1,0 +1,123 @@
+/// The right panel of the Library: histogram in the Loupe, facts, marks, keywords and metadata.
+namespace app
+
+pub fn App.library_right(mut a: App, r: core.Rect) needs { AppSys } {
+    a.panel_bg(r, false)
+    a.ui.scroll_begin("library right", r)
+    let area = a.ui.layout_remaining()
+    a.ui.layout_push(area, pad: core.v2(a.ui.theme.pad, 14.0))
+    if a.loupe {
+        let bins = a.dev.histogram()
+        let _ = a.ui.histogram(.Some(bins), 96.0)
+        a.ui.space(10.0)
+    }
+    if !a.current.is_none() {
+        a.info_rows()
+        a.ui.space(8.0)
+        a.marks_row()
+        a.ui.space(8.0)
+        a.info_sync()
+        a.keywords_section()
+        a.metadata_section()
+    }
+    let h = a.ui.layout_pop()
+    let _ = a.ui.next_rect(h)
+    a.ui.scroll_end()
+}
+
+/// Rating, flag and label of the current photo; changes apply to the selection.
+priv fn App.marks_row(mut a: App) needs { AppSys } {
+    let th = a.ui.theme
+    let .Some(m) = a.cell_marks(a.current) else { return }
+    let bh = th.button_h
+    a.ui.row(bh, [.Fixed(76.0), .Fill, .Fixed(bh), .Fixed(bh)])
+    let stars = a.ui.next_rect(bh)
+    if star_row(mut a.ui, stars, m.rating, "rating") is .Some(v) { a.set_rating_selected(if v == m.rating { 0 } else { v.to_i64() }) }
+    let _ = a.ui.next_rect()
+    if icon_button(mut a.ui, "pick", .Flag, m.flag == .Pick) { a.set_flag_selected(if m.flag == .Pick { .None } else { .Pick }) }
+    if icon_button(mut a.ui, "reject", .Reject, m.flag == .Reject) { a.set_flag_selected(if m.flag == .Reject { .None } else { .Reject }) }
+
+    a.ui.space(4.0)
+    let r = a.ui.next_rect(18.0)
+    let _ = a.label_dots(r, m.label)
+}
+
+/// The five color labels in r. True when a click changed the label of the selection.
+pub fn App.label_dots(mut a: App, r: core.Rect, label: catalog.ColorLabel) -> bool needs { AppSys } {
+    let hit = false
+    for l in [catalog.ColorLabel.Red, .Yellow, .Green, .Blue, .Purple] {
+        let c = core.rect(r.x + (l.index() - 1).to_f32() * 20.0, r.y, 18.0, 18.0)
+        let id = ui.sub_id(a.ui.id(l.index() - 1), 0x1abe1)
+        let ia = a.ui.interact(id, c)
+        let h = a.ui.hover_fade(id, ia.hovered)
+        let color = label_color(l)
+        if label == l {
+            a.ui.draw_circle(c.center(), 6.0, color)
+            a.ui.draw_circle(c.center(), 8.5, core.CLEAR, border: 1.0, border_color: color.fade(0.6))
+        } else {
+            a.ui.draw_circle(c.center(), 4.5 + h, color.fade(0.45 + 0.4 * h))
+        }
+        if ia.clicked {
+            a.toggle_label_selected(l)
+            hit = true
+        }
+    }
+    hit
+}
+
+/// Name, time, camera, exposure, size and folder of the current photo.
+priv fn App.info_rows(mut a: App) needs { AppSys } {
+    let .Some(p) = a.cat.photo(a.current) else { return }
+    let name = catalog.photo_name(p)
+    let lines = photo_facts(p)
+    let folder = core.parent_path(p.path)
+    a.ui.label(name, font: .Medium)
+    for l in lines { a.ui.label(l, dim: true) }
+    let faint = a.ui.theme.text_faint
+    a.ui.label(folder, color: faint)
+}
+
+priv fn photo_facts(p: catalog.Photo) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = p.capture_time()
+    if t != 0 { out.push(time_text(t)) }
+    let megabytes = "${std.text.fmt_f64_fixed_ties_even(p.size.to_f64() / 1.0e6, 1)} MB"
+    if !p.has_meta {
+        out.push(megabytes)
+        return out
+    }
+    for s in [catalog.camera_name(p.meta), catalog.lens_name(p.meta).to_owned(), exposure_line(p.meta)] { if s != "" { out.push(s.clone()) } }
+    if p.meta.full_width > 0 {
+        let turned = develop.swaps_axes(p.meta.orientation)
+        let (w, h) = if turned { (p.meta.full_height, p.meta.full_width) } else { (p.meta.full_width, p.meta.full_height) }
+        out.push("$w × $h  ·  $megabytes")
+    }
+    out
+}
+
+/// "2026-10-26  14:30" of unix seconds (UTC).
+priv fn time_text(t: i64) -> str {
+    let minutes = t.rem_floor(86400) / 60
+    "${date_text(t)}  ${zero_pad(minutes / 60, 2)}:${zero_pad(minutes % 60, 2)}"
+}
+
+/// "2026-10-26" of unix seconds (UTC).
+pub fn date_text(t: i64) -> str {
+    let d = std.time.civil_from_days(t.div_floor(86400))
+    "${zero_pad(d.year.to_i64(), 4)}-${zero_pad(d.month.to_i64(), 2)}-${zero_pad(d.day.to_i64(), 2)}"
+}
+
+priv fn zero_pad(v: i64, width: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, v.unsigned_abs(), width, std.text.Char('0'))
+    s
+}
+
+pub fn exposure_line(m: core.PhotoMetadata) -> str {
+    let parts: Vec<str> = []
+    if m.iso > 0.0 { parts.push("ISO ${decimal(m.iso, 0)}") }
+    if m.focal_mm > 0.0 { parts.push("${decimal(m.focal_mm, 0)} mm") }
+    if m.aperture > 0.0 { parts.push("ƒ/${decimal(m.aperture, 1)}") }
+    if m.shutter_s > 0.0 { parts.push(if m.shutter_s < 0.5 { "1/${decimal(1.0 / m.shutter_s, 0)} s" } else { "${decimal(m.shutter_s, 1)} s" }) }
+    std.text.join(parts, "   ")
+}

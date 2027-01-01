@@ -1,0 +1,764 @@
+namespace ui
+
+/// Monotone cubic spline (Fritsch-Carlson). develop uses the same math to
+/// build its curve LUT, so the drawn curve matches the processed image.
+@derive(Copy)
+pub struct Spline {
+    pub n: u64 = 0
+    pub x: [f32; 16] = [0.0; 16]
+    pub y: [f32; 16] = [0.0; 16]
+    pub m: [f32; 16] = [0.0; 16]
+}
+
+/// Tangents for monotone cubic Hermite interpolation. xs must be increasing.
+pub fn monotone_tangents(xs: [f32], ys: [f32], mut m: [f32]) {
+    let n = xs.len()
+    if n == 0 { return }
+    if n == 1 {
+        m[0] = 0.0
+        return
+    }
+    let d: [f32; 16] = [0.0; 16]
+    for i in 0..n - 1 {
+        let h = xs[i + 1] - xs[i]
+        d[i] = if h > 0.0 { (ys[i + 1] - ys[i]) / h } else { 0.0 }
+    }
+    m[0] = d[0]
+    m[n - 1] = d[n - 2]
+    for i in 1..n - 1 { m[i] = if d[i - 1] * d[i] <= 0.0 { 0.0 } else { (d[i - 1] + d[i]) / 2.0 } }
+    for i in 0..n - 1 {
+        if d[i] == 0.0 {
+            m[i] = 0.0
+            m[i + 1] = 0.0
+            continue
+        }
+        let a = m[i] / d[i]
+        let b = m[i + 1] / d[i]
+        let s = a * a + b * b
+        if s > 9.0 {
+            let t = 3.0 / s.sqrt()
+            m[i] = t * a * d[i]
+            m[i + 1] = t * b * d[i]
+        }
+    }
+}
+
+pub fn Spline.of(c: core.ToneCurve) -> Spline {
+    let n = std.num.min(c.count, core.MAX_CURVE_POINTS)
+    let s = Spline { n }
+    for i in 0..n {
+        s.x[i] = c.points[i].x
+        s.y[i] = c.points[i].y
+    }
+    monotone_tangents(s.x[0..n], s.y[0..n], mut s.m[0..n])
+    s
+}
+
+/// Curve value at x, flat outside the end points, clamped to 0..1.
+pub fn Spline.eval(s: Spline, x: f32) -> f32 {
+    let n = s.n
+    if n == 0 { return x }
+    if n == 1 || x <= s.x[0] { return clamped(s.y[0], 0.0, 1.0) }
+    if x >= s.x[n - 1] { return clamped(s.y[n - 1], 0.0, 1.0) }
+    let i: u64 = 0
+    while i + 2 < n && x > s.x[i + 1] { i += 1 }
+    let h = s.x[i + 1] - s.x[i]
+    if h <= 0.0 { return clamped(s.y[i], 0.0, 1.0) }
+    let t = (x - s.x[i]) / h
+    let t2 = t * t
+    let t3 = t2 * t
+    let y = (2.0 * t3 - 3.0 * t2 + 1.0) * s.y[i] + (t3 - 2.0 * t2 + t) * h * s.m[i]
+        + (-2.0 * t3 + 3.0 * t2) * s.y[i + 1] + (t3 - t2) * h * s.m[i + 1]
+    clamped(y, 0.0, 1.0)
+}
+
+pub fn curve_eval(c: core.ToneCurve, x: f32) -> f32 { Spline.of(c).eval(x) }
+
+/// Fills out with the curve sampled at out.len() even steps over 0..1 (a LUT).
+pub fn curve_sample(c: core.ToneCurve, mut out: [f32]) {
+    let s = Spline.of(c)
+    let n = out.len()
+    for i in 0..n { out[i] = s.eval(if n > 1 { i.to_f32() / (n - 1).to_f32() } else { 0.0 }) }
+}
+
+/// The index of the new point. None = the curve is full.
+pub fn curve_insert(mut c: core.ToneCurve, p: core.Vec2) -> Option<u64> {
+    if c.count >= core.MAX_CURVE_POINTS { return .None }
+    let i: u64 = 0
+    while i < c.count && c.points[i].x < p.x { i += 1 }
+    let j = c.count
+    while j > i {
+        c.points[j] = c.points[j - 1]
+        j -= 1
+    }
+    c.points[i] = p
+    c.count += 1
+    .Some(i)
+}
+
+pub fn curve_remove(mut c: core.ToneCurve, i: u64) {
+    if i >= c.count { return }
+    for j in i..c.count - 1 { c.points[j] = c.points[j + 1] }
+    c.count -= 1
+    c.points[c.count] = core.Vec2 {} // so equal curves compare equal
+}
+
+@derive(Copy, Eq, std.Enum)
+pub enum CurveChannel { Rgb, Red, Green, Blue, HueHue, HueSat, HueLum, LumSat, SatSat }
+
+/// Short names of the five color curve chips.
+const COLOR_CHIP_LABELS: [str; 5] = ["H/H", "H/S", "H/L", "L/S", "S/S"]
+
+/// Width of the channel row when the four tone dots and five color chips fit in one row.
+pub const CURVE_CHANNELS_W: f32 = 6.0 + 4.0 * 22.0 + 4.0 + 5.0 * 34.0
+
+@derive(Copy, Eq)
+priv enum DragAxis { Free, Horizontal, Vertical }
+
+@derive(Copy)
+priv struct CurveState {
+    channel: CurveChannel = CurveChannel.Rgb
+    /// The point that the mouse drags.
+    drag: Option<u64> = .None
+    selected: u64 = 0
+    /// The dragged point at the press.
+    origin: core.Vec2 = core.Vec2 {}
+    /// Of an Alt drag.
+    axis: DragAxis = DragAxis.Free
+    /// Dragged far outside: delete on release.
+    removing: bool = false
+    /// Point minus pointer at press, so the point does not jump.
+    grab: core.Vec2 = core.Vec2 {}
+    frame: u64 = 0
+}
+
+/// One of 255 levels, the smallest gap between two points.
+priv const LEVEL: f32 = 0.003921568627450980392
+priv const LEVEL_FINE: f32 = 0.0003921568627450980392
+priv const LEVEL_COARSE: f32 = 0.03921568627450980392
+priv const CURVE_HIT: f32 = 8.0
+priv const CURVE_REMOVE_DIST: f32 = 24.0
+
+pub fn Ui.curve_channel_color(u: Ui, ch: CurveChannel) -> core.Color {
+    match ch {
+        .Rgb => u.theme.text,
+        .Red => core.rgba(0.90, 0.38, 0.36, 1.0),
+        .Green => core.rgba(0.42, 0.80, 0.45, 1.0),
+        .Blue => core.rgba(0.40, 0.58, 0.95, 1.0),
+        .HueHue | .HueSat | .HueLum => u.theme.accent,
+        .LumSat | .SatSat => u.theme.text,
+    }
+}
+
+@derive(Copy)
+pub struct CurveOpts {
+    /// 4 x 256 bins (R, G, B, luma): draws the histogram behind.
+    pub bins: Option<[[u32; 256]]> = .None
+    /// Largest height of the curve area, 0 = a square.
+    pub max_h: f32 = 0.0
+}
+
+/// Point curve editor with channel dots. Click adds a point, drag moves it,
+/// double-click or dragging far outside deletes it. Shift drags finely, Alt on
+/// one axis. In a section with revert icons, the channel row has one for the
+/// shown curve. True when a curve changed.
+pub fn Ui.curve_editor(
+    mut u: Ui, label: str,
+    mut rgb: core.ToneCurve, mut r: core.ToneCurve, mut g: core.ToneCurve, mut b: core.ToneCurve,
+    o: CurveOpts = CurveOpts {},
+) -> bool needs { Host } {
+    let curves: [core.ToneCurve; 9] = [rgb, r, g, b, core.ToneCurve {}, core.ToneCurve {}, core.ToneCurve {}, core.ToneCurve {}, core.ToneCurve {}]
+    let changed = edit_curves(mut u, label, mut curves, 4, false, o)
+    rgb = curves[0]
+    r = curves[1]
+    g = curves[2]
+    b = curves[3]
+    changed
+}
+
+/// The editor of the four tone curves and the five color curves.
+pub fn Ui.curve_editor_color(
+    mut u: Ui, label: str,
+    mut rgb: core.ToneCurve, mut r: core.ToneCurve, mut g: core.ToneCurve, mut b: core.ToneCurve,
+    mut cc: [core.ToneCurve; 5], o: CurveOpts = CurveOpts {},
+) -> bool needs { Host } {
+    let curves: [core.ToneCurve; 9] = [rgb, r, g, b, cc[0], cc[1], cc[2], cc[3], cc[4]]
+    let changed = edit_curves(mut u, label, mut curves, 4, true, o)
+    rgb = curves[0]
+    r = curves[1]
+    g = curves[2]
+    b = curves[3]
+    for i in 0..5u64 { cc[i] = curves[4 + i] }
+    changed
+}
+
+/// The editor of a single curve (a mask).
+pub fn Ui.curve_editor_one(mut u: Ui, label: str, mut curve: core.ToneCurve, o: CurveOpts = CurveOpts {}) -> bool needs { Host } {
+    let curves: [core.ToneCurve; 9] = [curve, core.ToneCurve {}, core.ToneCurve {}, core.ToneCurve {}, core.ToneCurve {}, core.ToneCurve {}, core.ToneCurve {}, core.ToneCurve {}, core.ToneCurve {}]
+    let changed = edit_curves(mut u, label, mut curves, 1, false, o)
+    curve = curves[0]
+    changed
+}
+
+/// The x range of point i between its neighbors.
+priv fn x_range(c: core.ToneCurve, i: u64) -> (f32, f32) {
+    let lo = if i > 0 { c.points[i - 1].x + LEVEL } else { 0.0 }
+    let hi = if i + 1 < c.count { c.points[i + 1].x - LEVEL } else { 1.0 }
+    (lo, hi)
+}
+
+priv fn set_input(mut c: core.ToneCurve, i: u64, x: f32) {
+    let (lo, hi) = x_range(c, i)
+    c.points[i].x = clamped(x, lo, hi)
+}
+
+/// Point p of a curve on the screen.
+priv fn on_screen(area: core.Rect, p: core.Vec2) -> core.Vec2 {
+    core.v2(area.x + p.x * area.w, area.y + (1.0 - p.y) * area.h)
+}
+
+/// Units of the two fields under curve k: levels of a tone curve, degrees of a hue, percent.
+@derive(Copy)
+priv struct FieldUnits {
+    x: f32 = 255.0
+    lo: f32 = 0.0
+    hi: f32 = 255.0
+    x_deg: bool = false
+    y_deg: bool = false
+}
+
+priv fn field_units(k: u64) -> FieldUnits {
+    if k < 4 { return FieldUnits {} }
+    let hue = k <= 6
+    let y = if k == 4 { 60.0 } else { 100.0 }
+    FieldUnits { x: if hue { 360.0 } else { 100.0 }, lo: -y, hi: y, x_deg: hue, y_deg: k == 4 }
+}
+
+priv fn FieldUnits.y_of(f: FieldUnits, y: f32) -> f32 { f.lo + y * (f.hi - f.lo) }
+
+/// Commits the coordinate a person types before the selection changes.
+priv fn commit_fields(mut u: Ui, label: str, selected: u64, mut c: core.ToneCurve, k: u64) -> bool {
+    if c.count < (if k < 4 { 2 } else { 1 }) { return false }
+    let f = field_units(k)
+    let i = std.num.min(selected, c.count - 1)
+    let x = c.points[i].x * f.x
+    let y = f.y_of(c.points[i].y)
+    u.push_id(label)
+    let a = u.number_end(u.id("Input"), mut x, 0.0, f.x)
+    let b = u.number_end(u.id("Output"), mut y, f.lo, f.hi)
+    u.pop_id()
+    if a { set_input(mut c, i, x / f.x) }
+    if b { c.points[i].y = (y - f.lo) / (f.hi - f.lo) }
+    a || b
+}
+
+/// The editor of the curves in use.
+priv fn edit_curves(mut u: Ui, label: str, mut curves: [core.ToneCurve; 9], tone_n: u64, color_on: bool, o: CurveOpts) -> bool needs { Host } {
+    let id = u.id(label)
+    let at = u.curves.ensure(id, CurveState {})
+    let st = u.curves.values_view()[at]
+    st.frame = u.frame
+    let changed = channel_dots(mut u, label, id, mut st, mut curves, tone_n, color_on)
+    if st.channel.index() >= 4 && !color_on { st.channel = CurveChannel.Rgb }
+    let ci = st.channel.index()
+    let is_color = ci >= 4
+    let hue_axis = ci >= 4 && ci <= 6
+    let def = if is_color { core.ToneCurve {} } else { core.CURVE_IDENTITY }
+    let curve = curves[ci]
+    if !is_color && curve.count < 2 { curve = core.CURVE_IDENTITY }
+    if u.revert(sub_id(id, 5), curve != def) {
+        curve = def
+        st.drag = .None
+        st.selected = 0
+        changed = true
+    }
+    let w = u.layout_width()
+    let area = u.next_rect(if o.max_h > 0.0 { w.min(o.max_h) } else { w })
+    let nearest = nearest_point(curve, area, u.input.mouse_pos)
+
+    let ia = u.interact(id, inset(area, -CURVE_HIT, -CURVE_HIT))
+    if ia.pressed {
+        if commit_fields(mut u, label, st.selected, mut curve, ci) { changed = true }
+        u.focus = id
+        if press_curve(mut u, mut st, mut curve, area, nearest, ia.double_clicked, is_color, hue_axis) { changed = true }
+    } else if ia.active && !u.drag_lock {
+        if drag_point(u.input, mut st, mut curve, area, ia.dragged, is_color) { changed = true }
+    }
+    if ia.released {
+        if st.removing && st.drag is .Some(i) && curve.count > 0 && (is_color || (i > 0 && i + 1 < curve.count)) {
+            curve_remove(mut curve, i)
+            st.selected = if i > 0 { i - 1 } else { 0 }
+            changed = true
+        }
+        st.drag = .None
+        st.removing = false
+        // A completed drag returns keyboard shortcuts to the photo. A click
+        // on a point keeps focus for precise arrow-key adjustment.
+        if ia.dragged && u.focus == id { u.focus = NO_ID }
+    }
+    if curve.count == 0 { st.selected = 0 } else { st.selected = std.num.min(st.selected, curve.count - 1) }
+    if u.focus == id {
+        u.focus_seen = true
+        if u.key_pressed(.Escape) || (u.input.mouse_pressed.contains(.Left) && !ia.pressed) {
+            u.focus = NO_ID
+        } else if st.drag.is_none() && curve_keys(u.input, mut st, mut curve, is_color) {
+            changed = true
+        }
+    }
+
+    draw_curve(mut u, id, st, curve, area, CurveLook { nearest, hovered: ia.hovered, active: ia.active }, if is_color { .None } else { o.bins }, is_color, hue_axis)
+
+    // Fixed coordinate fields: black/white input levels can be set exactly
+    // without chasing a moving histogram or adding points near the endpoint.
+    let f = field_units(ci)
+    let some = curve.count > 0
+    let x = if some { curve.points[st.selected].x * f.x } else { 0.0 }
+    let y = if some { f.y_of(curve.points[st.selected].y) } else { 0.0 }
+    u.row(u.theme.row_h, [.Fill, .Fill])
+    u.push_id(label)
+    if u.number_field("Input", mut x, 0.0, f.x, step: 1.0, exact: true, suffix: if f.x_deg { "°" } else { "" }) && some {
+        set_input(mut curve, st.selected, x / f.x)
+        changed = true
+    }
+    if u.number_field("Output", mut y, f.lo, f.hi, step: 1.0, exact: true, suffix: if f.y_deg { "°" } else { "" }) && some {
+        curve.points[st.selected].y = (y - f.lo) / (f.hi - f.lo)
+        changed = true
+    }
+    u.pop_id()
+    curves[ci] = curve
+    let slots = u.curves.values_view_mut()
+    slots[at] = st
+    changed
+}
+
+/// Switches the shown curve when a chip is pressed, after committing typed fields.
+priv fn pick_channel(mut u: Ui, label: str, mut st: CurveState, mut curves: [core.ToneCurve; 9], ch: CurveChannel) -> bool {
+    if st.channel == ch { return false }
+    let old = st.channel.index()
+    let oldc = curves[old]
+    let changed = commit_fields(mut u, label, st.selected, mut oldc, old)
+    curves[old] = oldc
+    st.channel = ch
+    st.drag = .None
+    st.selected = 0
+    changed
+}
+
+/// The dots and chips that choose the curve.
+priv fn channel_dots(mut u: Ui, label: str, id: Id, mut st: CurveState, mut curves: [core.ToneCurve; 9], tone_n: u64, color_on: bool) -> bool needs { Font } {
+    let changed = false
+    let one_row = !color_on || u.layout_width() >= CURVE_CHANNELS_W
+    let dots = u.next_rect(20.0)
+    let chips_row = if color_on && !one_row { u.next_rect(20.0) } else { dots }
+    for ch in CurveChannel.values() {
+        let i = ch.index()
+        if i >= tone_n { break }
+        let c = core.v2(dots.x + 6.0 + i.to_f32() * 22.0, dots.y + dots.h / 2.0)
+        let did = sub_id(id, 10 + i)
+        let ia = u.interact(did, core.rect(c.x - 9.0, dots.y, 18.0, dots.h))
+        if ia.pressed && st.channel != ch {
+            if pick_channel(mut u, label, mut st, mut curves, ch) { changed = true }
+        }
+        let h = u.hover_fade(did, ia.hovered)
+        let col = u.curve_channel_color(ch)
+        let sel = st.channel == ch
+        if ch == .Rgb {
+            u.draw_circle(c, 4.0, col.fade(if sel { 1.0 } else { 0.5 + 0.4 * h }))
+        } else {
+            // R, G, B say the channel without its color.
+            u.draw_circle(c, 6.5, col.fade(if sel { 1.0 } else { 0.55 + 0.35 * h }))
+            let letter = match ch { .Rgb => "", .Red => "R", .Green => "G", .Blue => "B", _ => "" }
+            u.draw_text_rect(letter, core.rect(c.x - 7.0, c.y - 7.0, 14.0, 14.0), u.theme.text_on_accent, align: .Center, font: .Medium, size: 10.0)
+        }
+        if sel { u.draw_circle(c, if ch == .Rgb { 7.0 } else { 8.5 }, core.CLEAR, border: u.px() * 1.5, border_color: col.fade(0.7)) }
+    }
+    if color_on {
+        let th = u.theme
+        let x0 = if one_row { dots.x + 6.0 + 4.0 * 22.0 + 2.0 } else { chips_row.x + 4.0 }
+        let cy = if one_row { dots.y + dots.h / 2.0 } else { chips_row.y + chips_row.h / 2.0 }
+        let chans: [CurveChannel; 5] = [.HueHue, .HueSat, .HueLum, .LumSat, .SatSat]
+        for j in 0..5u64 {
+            let ch = chans[j]
+            let cell = core.rect(x0 + j.to_f32() * 34.0, cy - 9.0, 30.0, 18.0)
+            let did = sub_id(id, 20 + j)
+            let ia = u.interact(did, cell)
+            if ia.pressed && st.channel != ch {
+                if pick_channel(mut u, label, mut st, mut curves, ch) { changed = true }
+            }
+            let h = u.hover_fade(did, ia.hovered)
+            let sel = st.channel == ch
+            let bg = if sel { th.raised_active } else { th.raised.lerp(th.raised_hover, h) }
+            u.draw_rect(cell, bg, radius: th.radius_sm, border: if sel { u.px() } else { 0.0 }, border_color: th.accent.fade(0.7))
+            let tc = if sel { th.text_strong } else { th.text_dim.lerp(th.text_strong, h) }
+            u.draw_text_rect(COLOR_CHIP_LABELS[j], cell, tc, align: .Center, font: if sel { .Medium } else { .Regular }, size: 10.0)
+        }
+    }
+    changed
+}
+
+/// The point within CURVE_HIT of m.
+priv fn nearest_point(curve: core.ToneCurve, area: core.Rect, m: core.Vec2) -> Option<u64> {
+    let nearest: Option<u64> = .None
+    let best = CURVE_HIT * CURVE_HIT
+    for i in 0..curve.count {
+        let d = on_screen(area, curve.points[i]).sub(m)
+        let dd = d.dot(d)
+        if dd <= best {
+            best = dd
+            nearest = .Some(i)
+        }
+    }
+    nearest
+}
+
+/// The mouse in curve coordinates, inside the area.
+priv fn curve_pos(area: core.Rect, m: core.Vec2) -> core.Vec2 {
+    core.v2(clamped((m.x - area.x) / area.w, 0.0, 1.0), clamped(1.0 - (m.y - area.y) / area.h, 0.0, 1.0))
+}
+
+priv fn wrap01(x: f32) -> f32 { let y = x - x.floor(); if y < 0.0 { y + 1.0 } else { y } }
+
+/// Inserts a point of a hue curve with one fixed neighbor at each side 1/12 away.
+/// Neighbors that already exist stay. Returns the index of the center point.
+priv fn hue_add(mut c: core.ToneCurve, p: core.Vec2) -> Option<u64> {
+    let left = wrap01(p.x - 1.0 / 12.0)
+    let right = wrap01(p.x + 1.0 / 12.0)
+    let add_left = true
+    let add_right = true
+    for i in 0..c.count {
+        let x = c.points[i].x
+        if (x - left).abs() < 0.01 { add_left = false }
+        if (x - right).abs() < 0.01 { add_right = false }
+    }
+    let need = 1 + (if add_left { 1 } else { 0 }) + (if add_right { 1 } else { 0 })
+    if c.count + need > core.MAX_CURVE_POINTS { return .None }
+    if add_left { let _ = curve_insert(mut c, core.v2(left, 0.5)) }
+    let _ = curve_insert(mut c, p)
+    if add_right { let _ = curve_insert(mut c, core.v2(right, 0.5)) }
+    for i in 0..c.count { if c.points[i].x == p.x && c.points[i].y == p.y { return .Some(i) } }
+    .None
+}
+
+/// Takes, adds or deletes a point at a press. True when the curve changed.
+priv fn press_curve(mut u: Ui, mut st: CurveState, mut curve: core.ToneCurve, area: core.Rect, nearest: Option<u64>, double: bool, is_color: bool, hue_axis: bool) -> bool {
+    let mp = curve_pos(area, u.input.mouse_pos)
+    let changed = false
+    st.removing = false
+    st.axis = .Free
+    if nearest is .Some(i) {
+        if double && (is_color || (i > 0 && i + 1 < curve.count)) {
+            curve_remove(mut curve, i)
+            changed = true
+            st.drag = .None
+            st.selected = if i > 0 { i - 1 } else { 0 }
+            u.drag_lock = true
+        } else {
+            st.drag = .Some(i)
+        }
+    } else if area.contains(u.input.mouse_pos) {
+        let gap_ok = true
+        for i in 0..curve.count {
+            if (curve.points[i].x - mp.x).abs() < LEVEL * 2.0 { gap_ok = false }
+        }
+        if gap_ok {
+            if is_color {
+                st.drag = if hue_axis { hue_add(mut curve, mp) } else { curve_insert(mut curve, mp) }
+            } else {
+                st.drag = curve_insert(mut curve, mp)
+            }
+            changed = st.drag.is_some()
+        }
+    }
+    if st.drag is .Some(i) {
+        let p = curve.points[i]
+        st.selected = i
+        st.origin = p
+        st.grab = p.sub(mp)
+    }
+    changed
+}
+
+/// Moves the dragged point with the mouse. True when it moved.
+priv fn drag_point(inp: core.Input, mut st: CurveState, mut curve: core.ToneCurve, area: core.Rect, dragged: bool, is_color: bool) -> bool {
+    let i = st.drag ?? return false
+    if i >= curve.count { return false }
+    let out = inset(area, -CURVE_REMOVE_DIST, -CURVE_REMOVE_DIST)
+    st.removing = (is_color || (i > 0 && i + 1 < curve.count)) && !out.contains(inp.mouse_pos)
+    if st.removing { return false }
+    let mp = curve_pos(area, inp.mouse_pos)
+    let p = curve.points[i]
+    let target = mp.add(st.grab)
+    if inp.modifiers.contains(.Shift) {
+        target = core.v2(p.x + inp.mouse_delta.x / area.w * 0.2, p.y - inp.mouse_delta.y / area.h * 0.2)
+        st.grab = target.sub(mp)
+    }
+    if inp.modifiers.contains(.Alt) {
+        if st.axis == .Free && dragged {
+            let wide = (target.x - st.origin.x).abs() >= (target.y - st.origin.y).abs()
+            st.axis = if wide { .Horizontal } else { .Vertical }
+        }
+        match st.axis {
+            .Free => {}
+            .Horizontal => { target.y = st.origin.y }
+            .Vertical => { target.x = st.origin.x }
+        }
+    } else {
+        st.axis = .Free
+    }
+    move_point(mut curve, i, target)
+}
+
+/// Puts point i at p, between its neighbors. True when it moved.
+priv fn move_point(mut curve: core.ToneCurve, i: u64, p: core.Vec2) -> bool {
+    let (lo, hi) = x_range(curve, i)
+    let np = core.v2(clamped(p.x, lo, hi), clamped(p.y, 0.0, 1.0))
+    if np == curve.points[i] { return false }
+    curve.points[i] = np
+    true
+}
+
+/// Arrow keys move the selected point, Delete removes it. True when the curve changed.
+priv fn curve_keys(inp: core.Input, mut st: CurveState, mut curve: core.ToneCurve, is_color: bool) -> bool {
+    if curve.count == 0 { return false }
+    st.selected = std.num.min(st.selected, curve.count - 1)
+    let kp = inp.keys_pressed
+    let i = st.selected
+    if (kp.contains(.Delete) || kp.contains(.Backspace)) && (is_color || (i > 0 && i + 1 < curve.count)) {
+        curve_remove(mut curve, i)
+        st.selected = if i > 0 { i - 1 } else { 0 }
+        return true
+    }
+    let step = if inp.modifiers.contains(.Shift) { LEVEL_FINE } else if inp.modifiers.contains(.Alt) { LEVEL_COARSE } else { LEVEL }
+    let p = curve.points[i]
+    if kp.contains(.Left) { p.x -= step }
+    if kp.contains(.Right) { p.x += step }
+    if kp.contains(.Up) { p.y += step }
+    if kp.contains(.Down) { p.y -= step }
+    move_point(mut curve, i, p)
+}
+
+/// The mouse state that the drawing shows.
+@derive(Copy)
+priv struct CurveLook { nearest: Option<u64>, hovered: bool, active: bool }
+
+priv const CURVE_STEPS: u64 = 96
+
+/// Monotone cubic value of a color curve at x (0..1). Hue channels are periodic
+/// and start empty; the others have fixed end points on the middle line.
+priv fn color_curve_y(ch: u64, c: core.ToneCurve, x: f32) -> f32 {
+    let hue = ch <= 6
+    let n0 = std.num.min(c.count, core.MAX_CURVE_POINTS)
+    if hue && n0 < 2 { return 0.5 }
+    if !hue && n0 == 0 { return 0.5 }
+    let xs: [f32; 18] = [0.0; 18]
+    let ys: [f32; 18] = [0.0; 18]
+    for i in 0..n0 {
+        xs[i] = c.points[i].x
+        ys[i] = c.points[i].y
+    }
+    for i in 1..n0 {
+        let j = i
+        while j > 0 && xs[j] < xs[j - 1] {
+            let t = xs[j]
+            xs[j] = xs[j - 1]
+            xs[j - 1] = t
+            let t = ys[j]
+            ys[j] = ys[j - 1]
+            ys[j - 1] = t
+            j -= 1
+        }
+    }
+    let n: u64 = 0
+    if hue {
+        n = n0
+    } else {
+        if xs[0] > 1.0e-6 {
+            xs[n] = 0.0
+            ys[n] = 0.5
+            n += 1
+        }
+        for i in 0..n0 {
+            xs[n] = xs[i]
+            ys[n] = ys[i]
+            n += 1
+        }
+        if xs[n - 1] < 1.0 - 1.0e-6 {
+            xs[n] = 1.0
+            ys[n] = 0.5
+            n += 1
+        }
+    }
+    let d: [f32; 18] = [0.0; 18]
+    let m: [f32; 18] = [0.0; 18]
+    if hue {
+        for i in 0..n {
+            let j = (i + 1) % n
+            let dx = if j == 0 { xs[0] + 1.0 - xs[i] } else { xs[j] - xs[i] }
+            d[i] = (ys[j] - ys[i]) / dx.max(1.0e-6)
+        }
+        for i in 0..n {
+            let prev = (i + n - 1) % n
+            let next = (i + 1) % n
+            if d[prev] * d[i] <= 0.0 {
+                m[i] = 0.0
+            } else {
+                let h0 = if i == 0 { xs[0] + 1.0 - xs[n - 1] } else { xs[i] - xs[i - 1] }
+                let h1 = if next == 0 { xs[0] + 1.0 - xs[i] } else { xs[next] - xs[i] }
+                let w1 = 2.0 * h1 + h0
+                let w2 = h1 + 2.0 * h0
+                m[i] = (w1 + w2) / (w1 / d[prev] + w2 / d[i])
+            }
+        }
+        let q = wrap01(x)
+        let seg: u64 = n - 1
+        if q >= xs[0] && q < xs[n - 1] {
+            seg = 0
+            while seg + 2 < n && q >= xs[seg + 1] { seg += 1 }
+        }
+        let x0 = xs[seg]
+        let next = (seg + 1) % n
+        let x1 = if next == 0 { xs[0] + 1.0 } else { xs[next] }
+        let qq = if q < x0 { q + 1.0 } else { q }
+        return hermite_f32(x0, x1, ys[seg], ys[next], m[seg], m[next], qq)
+    }
+    for i in 0..n - 1 { d[i] = (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]).max(1.0e-6) }
+    m[0] = d[0]
+    m[n - 1] = d[n - 2]
+    for i in 1..n - 1 {
+        if d[i - 1] * d[i] <= 0.0 {
+            m[i] = 0.0
+        } else {
+            let h0 = xs[i] - xs[i - 1]
+            let h1 = xs[i + 1] - xs[i]
+            let w1 = 2.0 * h1 + h0
+            let w2 = h1 + 2.0 * h0
+            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+        }
+    }
+    if x <= xs[0] { return ys[0] }
+    if x >= xs[n - 1] { return ys[n - 1] }
+    let seg: u64 = 0
+    while seg + 2 < n && x > xs[seg + 1] { seg += 1 }
+    hermite_f32(xs[seg], xs[seg + 1], ys[seg], ys[seg + 1], m[seg], m[seg + 1], x)
+}
+
+priv fn hermite_f32(x0: f32, x1: f32, y0: f32, y1: f32, m0: f32, m1: f32, x: f32) -> f32 {
+    let h = (x1 - x0).max(1.0e-6)
+    let t = clamped((x - x0) / h, 0.0, 1.0)
+    let t2 = t * t
+    let t3 = t2 * t
+    (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (t3 - 2.0 * t2 + t) * h * m0 + (-2.0 * t3 + 3.0 * t2) * y1 + (t3 - t2) * h * m1
+}
+
+priv fn draw_curve(mut u: Ui, id: Id, st: CurveState, curve: core.ToneCurve, area: core.Rect, look: CurveLook, bins: Option<[[u32; 256]]>, is_color: bool, hue_axis: bool) {
+    let col = if is_color { u.theme.accent } else { u.curve_channel_color(st.channel) }
+    let right = area.x + area.w
+    let bottom = area.y + area.h
+    u.draw_rect(area, u.theme.inset, radius: u.theme.radius_sm)
+    if !is_color {
+        if bins is .Some(b) {
+            let ch: u64 = match st.channel { .Rgb => 3, .Red => 0, .Green => 1, .Blue => 2, _ => 3 }
+            u.draw_area(soft_histogram_points(area, b[ch]), bottom, col.fade(0.05))
+        }
+        for k in 1u64..4 {
+            let f = k.to_f32() / 4.0
+            u.draw_hline(area.x, right, area.y + area.h * f, u.theme.separator)
+            u.draw_vline(area.x + area.w * f, area.y, bottom, u.theme.separator)
+        }
+        u.draw_line(core.v2(area.x, bottom), core.v2(right, area.y), u.px(), u.theme.text_faint.fade(0.5))
+
+        let s = Spline.of(curve)
+        let pts: Vec<core.Vec2> = Vec.with_capacity(CURVE_STEPS + 1)
+        for i in 0..CURVE_STEPS + 1 {
+            let x = i.to_f32() / CURVE_STEPS.to_f32()
+            pts.push(on_screen(area, core.v2(x, s.eval(x))))
+        }
+        if u.focus == id && !st.removing {
+            let p = on_screen(area, curve.points[st.selected])
+            u.draw_hline(area.x, right, p.y, col.fade(0.35))
+            u.draw_vline(p.x, area.y, bottom, col.fade(0.25))
+        }
+        u.draw_polyline(pts, 1.5, col.fade(0.9))
+    } else {
+        for k in 1u64..4 {
+            let f = k.to_f32() / 4.0
+            u.draw_hline(area.x, right, area.y + area.h * f, u.theme.separator.fade(0.6))
+            u.draw_vline(area.x + area.w * f, area.y, bottom, u.theme.separator.fade(0.6))
+        }
+        u.draw_hline(area.x, right, area.y + area.h * 0.5, u.theme.text_faint.fade(0.8))
+        if hue_axis {
+            let strip_h: f32 = 4.0
+            let strip = core.rect(area.x + 1.0, bottom - strip_h - 1.0, area.w - 2.0, strip_h)
+            let stops: Vec<core.Color> = Vec.with_capacity(13)
+            for i in 0..=12u64 { stops.push(hsv_to_rgb(i.to_f32() * 30.0, 0.75, 0.9)) }
+            u.draw_gradient_h(strip, stops, GradientOpts { segments: 48 })
+        }
+        if hue_axis {
+            let steps: u64 = 120
+            let prev = on_screen(area, core.v2(0.0, color_curve_y(st.channel.index(), curve, 0.0)))
+            for i in 1..steps + 1 {
+                let x = i.to_f32() / steps.to_f32()
+                let cur = on_screen(area, core.v2(x, color_curve_y(st.channel.index(), curve, x)))
+                u.draw_line(prev, cur, 1.5, hsv_to_rgb(x * 360.0, 0.78, 0.95).fade(0.95))
+                prev = cur
+            }
+        } else {
+            let pts: Vec<core.Vec2> = Vec.with_capacity(CURVE_STEPS + 1)
+            for i in 0..CURVE_STEPS + 1 {
+                let x = i.to_f32() / CURVE_STEPS.to_f32()
+                pts.push(on_screen(area, core.v2(x, color_curve_y(st.channel.index(), curve, x))))
+            }
+            u.draw_polyline(pts, 1.5, col.fade(0.95))
+        }
+        if u.focus == id && !st.removing && curve.count > 0 {
+            let p = on_screen(area, curve.points[st.selected])
+            u.draw_vline(p.x, area.y, bottom, col.fade(0.25))
+        }
+    }
+
+    for i in 0..curve.count {
+        let p = on_screen(area, curve.points[i])
+        let dragged = st.drag == .Some(i) && look.active
+        let hot = dragged || (look.nearest == .Some(i) && look.hovered && u.active.is_none())
+        let pc = if is_color && !hue_axis { u.theme.accent } else if is_color { hsv_to_rgb(curve.points[i].x * 360.0, 0.78, 0.95) } else { col }
+        let c = pc.fade(if dragged && st.removing { 0.3 } else { 1.0 })
+        if hot || i == st.selected {
+            u.draw_circle(p, 4.5, c)
+        } else {
+            u.draw_circle(p, 3.5, u.theme.inset, border: 1.25, border_color: c)
+        }
+    }
+}
+
+priv const SOFT_BINS: u64 = 64
+priv const LOG_K: f32 = 8.0
+
+/// Soft outline of a 256-bin channel for the curve background: 64 bins, two
+/// box blurs, log scaling so small counts show and spikes do not dominate.
+priv fn soft_histogram_points(r: core.Rect, bins: [u32]) -> Vec<core.Vec2> {
+    let k = bins.len() / SOFT_BINS
+    let a: [f32; 64] = [0.0; 64]
+    for i in 0..SOFT_BINS {
+        for j in 0..k { a[i] += bins[i * k + j].to_f32() }
+    }
+    for _ in 0u64..2 {
+        let b = a
+        for i in 0..SOFT_BINS {
+            b[i] = (a[if i > 0 { i - 1 } else { 0 }] + a[i] + a[std.num.min(i + 1, SOFT_BINS - 1)]) / 3.0
+        }
+        a = b
+    }
+    let peak: f32 = 1.0
+    for v in a { peak = peak.max(v) }
+    let pts: Vec<core.Vec2> = Vec.with_capacity(SOFT_BINS + 2)
+    let top = ln32(1.0 + LOG_K)
+    pts.push(core.v2(r.x, 0.0))
+    for i in 0..SOFT_BINS {
+        let y = ln32(1.0 + LOG_K * a[i] / peak) / top
+        pts.push(core.v2(r.x + r.w * (i.to_f32() + 0.5) / SOFT_BINS.to_f32(), r.y + r.h * (1.0 - y * 0.82)))
+    }
+    // Ends on the edges, so the fill reaches both sides.
+    pts[0].y = pts[1].y
+    pts.push(core.v2(r.x + r.w, pts[SOFT_BINS].y))
+    pts
+}

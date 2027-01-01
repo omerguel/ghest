@@ -1,0 +1,1093 @@
+{
+  "stock_id": "kodak_tri_x_400",
+  "name": "Kodak Professional Tri-X 400 (400TX)",
+  "maker": "Kodak Alaris",
+  "documents": [
+    {
+      "title": "F-4017 Kodak Professional Tri-X 320 and 400 Films",
+      "revision": "2021-10",
+      "url": "https://kodakprofessional.com/sites/default/files/wysiwyg/film/f4017_trix_320400.pdf",
+      "pages": [
+        2,
+        3,
+        5,
+        6,
+        7,
+        8,
+        9
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF (pymupdf get_drawings), axes fitted to tick labels",
+  "log_h_axis": "log lux-seconds (printed in bar notation, 4-bar.0 = -4.0)",
+  "log_h_ref": null,
+  "densitometry": "diffuse visual",
+  "facts": {
+    "iso": 400,
+    "ei_push": [
+      1600,
+      3200
+    ],
+    "base_thickness_um": null,
+    "base": null,
+    "antihalation": null,
+    "rms48_at_1": 17,
+    "rms_note": "diffuse rms granularity, net diffuse density 1.0, 48 um aperture, 12x; HC-110 (B) 20 C",
+    "pgi": null,
+    "gray_card_density": null,
+    "contrast_index_aim": 0.56,
+    "reciprocity": [
+      {
+        "t_s": 1e-05,
+        "stops": 1.0,
+        "adjusted_t_s": null,
+        "dev_change_pct": 20,
+        "filter": ""
+      },
+      {
+        "t_s": 0.0001,
+        "stops": 0.5,
+        "adjusted_t_s": null,
+        "dev_change_pct": 15,
+        "filter": ""
+      },
+      {
+        "t_s": 0.001,
+        "stops": 0.0,
+        "adjusted_t_s": null,
+        "dev_change_pct": 10,
+        "filter": ""
+      },
+      {
+        "t_s": 0.01,
+        "stops": 0.0,
+        "adjusted_t_s": null,
+        "dev_change_pct": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 0.1,
+        "stops": 0.0,
+        "adjusted_t_s": null,
+        "dev_change_pct": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 1,
+        "stops": 1.0,
+        "adjusted_t_s": 2,
+        "dev_change_pct": -10,
+        "filter": ""
+      },
+      {
+        "t_s": 10,
+        "stops": 2.0,
+        "adjusted_t_s": 50,
+        "dev_change_pct": -20,
+        "filter": ""
+      },
+      {
+        "t_s": 100,
+        "stops": 3.0,
+        "adjusted_t_s": 1200,
+        "dev_change_pct": -30,
+        "filter": ""
+      }
+    ],
+    "normal_dev_times": {
+      "note": "400TX, starting points for contrast index 0.56; rotary tube = small tank values",
+      "small_tank_30s_agitation": [
+        {
+          "developer": "T-MAX",
+          "temp_c": 18,
+          "minutes": 6.75
+        },
+        {
+          "developer": "T-MAX",
+          "temp_c": 20,
+          "minutes": 6
+        },
+        {
+          "developer": "T-MAX",
+          "temp_c": 21,
+          "minutes": 5.75
+        },
+        {
+          "developer": "T-MAX",
+          "temp_c": 22,
+          "minutes": 5.5
+        },
+        {
+          "developer": "T-MAX",
+          "temp_c": 24,
+          "minutes": 4.75
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 18,
+          "minutes": 4.75
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 20,
+          "minutes": 4.5
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 21,
+          "minutes": 4.25
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 22,
+          "minutes": 4
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 24,
+          "minutes": 3.5
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 18,
+          "minutes": 4.5
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 20,
+          "minutes": 3.75
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 21,
+          "minutes": 3.5
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 22,
+          "minutes": 3
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 24,
+          "minutes": 2.5
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 18,
+          "minutes": 8
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 20,
+          "minutes": 6.75
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 21,
+          "minutes": 6.25
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 22,
+          "minutes": 5.5
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 24,
+          "minutes": 4.75
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 18,
+          "minutes": 10.75
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 20,
+          "minutes": 9.75
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 21,
+          "minutes": 9
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 22,
+          "minutes": 8.5
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 24,
+          "minutes": 7.75
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 18,
+          "minutes": 8
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 20,
+          "minutes": 7
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 21,
+          "minutes": 6.25
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 22,
+          "minutes": 5.75
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 24,
+          "minutes": 4.75
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 18,
+          "minutes": 10
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 20,
+          "minutes": 9
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 21,
+          "minutes": 8.5
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 22,
+          "minutes": 8
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 24,
+          "minutes": 7.25
+        }
+      ],
+      "large_tank_1min_agitation": [
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 18,
+          "minutes": 5.5
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 20,
+          "minutes": 5
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 21,
+          "minutes": 4.75
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 22,
+          "minutes": 4.5
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 24,
+          "minutes": 4
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 18,
+          "minutes": 5
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 20,
+          "minutes": 4.5
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 21,
+          "minutes": 4
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 22,
+          "minutes": 3.5
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 24,
+          "minutes": 3
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 18,
+          "minutes": 9.25
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 20,
+          "minutes": 7.75
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 21,
+          "minutes": 7
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 22,
+          "minutes": 6.5
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 24,
+          "minutes": 5.5
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 18,
+          "minutes": 12.25
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 20,
+          "minutes": 11
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 21,
+          "minutes": 10.5
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 22,
+          "minutes": 9.75
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 24,
+          "minutes": 8.75
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 18,
+          "minutes": 9.25
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 20,
+          "minutes": 8
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 21,
+          "minutes": 7.25
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 22,
+          "minutes": 6.5
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 24,
+          "minutes": 5.5
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 18,
+          "minutes": 11.5
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 20,
+          "minutes": 10.5
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 21,
+          "minutes": 9.75
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 22,
+          "minutes": 9.25
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 24,
+          "minutes": 8.25
+        }
+      ],
+      "rack_and_tank_22c": "EI 400/800: T-MAX RS 4-6 min, D-76 5-7 min, XTOL 5-7 min"
+    },
+    "push_table": {
+      "note": "400TX. 1 stop under (EI 800) = normal processing. Rotary tube = small tank values.",
+      "small_tank": [
+        {
+          "developer": "T-MAX",
+          "temp_c": 18,
+          "minutes": 9.5,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX",
+          "temp_c": 20,
+          "minutes": 8.75,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX",
+          "temp_c": 21,
+          "minutes": 8.25,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX",
+          "temp_c": 22,
+          "minutes": 7.75,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX",
+          "temp_c": 24,
+          "minutes": 7,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 18,
+          "minutes": 8.5,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 20,
+          "minutes": 7.75,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 21,
+          "minutes": 7.25,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 22,
+          "minutes": 6.75,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 24,
+          "minutes": 6,
+          "ei": 1600
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 18,
+          "minutes": 7,
+          "ei": 1600
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 20,
+          "minutes": 6,
+          "ei": 1600
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 21,
+          "minutes": 5.5,
+          "ei": 1600
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 22,
+          "minutes": 5,
+          "ei": 1600
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 24,
+          "minutes": 4.25,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 18,
+          "minutes": 11.25,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 20,
+          "minutes": 9.5,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 21,
+          "minutes": 8.75,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 22,
+          "minutes": 7.75,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 24,
+          "minutes": 6.5,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 18,
+          "minutes": 14.75,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 20,
+          "minutes": 13.25,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 21,
+          "minutes": 12.5,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 22,
+          "minutes": 11.75,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 24,
+          "minutes": 10.75,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 18,
+          "minutes": 11.25,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 20,
+          "minutes": 9.75,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 21,
+          "minutes": 8.75,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 22,
+          "minutes": 8,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 24,
+          "minutes": 6.75,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 18,
+          "minutes": 14.5,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 20,
+          "minutes": 13.25,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 21,
+          "minutes": 12.25,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 22,
+          "minutes": 11.5,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 24,
+          "minutes": 10.5,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX",
+          "temp_c": 24,
+          "minutes": 8.25,
+          "ei": 3200
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 20,
+          "minutes": 9.5,
+          "ei": 3200
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 21,
+          "minutes": 9,
+          "ei": 3200
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 22,
+          "minutes": 8.25,
+          "ei": 3200
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 24,
+          "minutes": 7.5,
+          "ei": 3200
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 18,
+          "minutes": 12.75,
+          "ei": 3200
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 20,
+          "minutes": 11,
+          "ei": 3200
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 21,
+          "minutes": 9.75,
+          "ei": 3200
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 22,
+          "minutes": 9,
+          "ei": 3200
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 24,
+          "minutes": 7.5,
+          "ei": 3200
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 18,
+          "minutes": 17.5,
+          "ei": 3200
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 20,
+          "minutes": 16,
+          "ei": 3200
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 21,
+          "minutes": 15,
+          "ei": 3200
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 22,
+          "minutes": 14.25,
+          "ei": 3200
+        },
+        {
+          "developer": "D-76 (1:1)",
+          "temp_c": 24,
+          "minutes": 12.75,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 20,
+          "minutes": 11.5,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 21,
+          "minutes": 10.5,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 22,
+          "minutes": 9.5,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 24,
+          "minutes": 8,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 20,
+          "minutes": 15.5,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 21,
+          "minutes": 14.5,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 22,
+          "minutes": 13.75,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL (1:1)",
+          "temp_c": 24,
+          "minutes": 12.25,
+          "ei": 3200
+        }
+      ],
+      "large_tank": [
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 20,
+          "minutes": 8.75,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 21,
+          "minutes": 8,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 22,
+          "minutes": 7.5,
+          "ei": 1600
+        },
+        {
+          "developer": "T-MAX RS",
+          "temp_c": 24,
+          "minutes": 7,
+          "ei": 1600
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 18,
+          "minutes": 8,
+          "ei": 1600
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 20,
+          "minutes": 6.75,
+          "ei": 1600
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 21,
+          "minutes": 6.25,
+          "ei": 1600
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 22,
+          "minutes": 5.5,
+          "ei": 1600
+        },
+        {
+          "developer": "HC-110 (B)",
+          "temp_c": 24,
+          "minutes": 4.75,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 18,
+          "minutes": 12.5,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 20,
+          "minutes": 10.75,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 21,
+          "minutes": 9.75,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 22,
+          "minutes": 8.75,
+          "ei": 1600
+        },
+        {
+          "developer": "D-76",
+          "temp_c": 24,
+          "minutes": 7.5,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 18,
+          "minutes": 12.75,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 20,
+          "minutes": 11,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 21,
+          "minutes": 9.75,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 22,
+          "minutes": 9,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 24,
+          "minutes": 7.5,
+          "ei": 1600
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 18,
+          "minutes": 15.25,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 20,
+          "minutes": 13,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 21,
+          "minutes": 11.75,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 22,
+          "minutes": 10.5,
+          "ei": 3200
+        },
+        {
+          "developer": "XTOL",
+          "temp_c": 24,
+          "minutes": 9,
+          "ei": 3200
+        }
+      ]
+    },
+    "sensitivity_effective_exposure_s": 0.5,
+    "sensitivity_densities": [
+      0.3,
+      1.0
+    ],
+    "mtf_process": "D-76, large tank, diffuse visual",
+    "other": "Image structure (granularity) is for HC-110 (B) 20 C. Filter factors daylight/tungsten: No.8 2/1.5, No.11 4/3, No.12 2.5/-, No.15 2.5/1.5, No.25 8/5, No.47 6/12, No.58 6/6, polarizer 2.5/2.5. Tri-X 320 (320TXP) sheet data on pages 4-7, 9-10 not digitized (other stock).",
+    "dev_times": {
+      "curves_dev7_tmax.csv": {
+        "developer": "KODAK PROFESSIONAL T-MAX Developer",
+        "dilution": "1:4 (working solution)",
+        "temp_c": 20,
+        "minutes": 7.0,
+        "agitation": "small tank, 30 s intervals",
+        "format": "135",
+        "page": 8
+      },
+      "curves_dev6_tmax.csv": {
+        "developer": "KODAK PROFESSIONAL T-MAX Developer",
+        "dilution": "1:4 (working solution)",
+        "temp_c": 20,
+        "minutes": 6.0,
+        "agitation": "small tank, 30 s intervals",
+        "format": "135",
+        "page": 8
+      },
+      "curves_dev9_tmax.csv": {
+        "developer": "KODAK PROFESSIONAL T-MAX Developer",
+        "dilution": "1:4 (working solution)",
+        "temp_c": 20,
+        "minutes": 9.0,
+        "agitation": "small tank, 30 s intervals",
+        "format": "135",
+        "page": 8
+      },
+      "curves_dev11_tmax.csv": {
+        "developer": "KODAK PROFESSIONAL T-MAX Developer",
+        "dilution": "1:4 (working solution)",
+        "temp_c": 20,
+        "minutes": 11.0,
+        "agitation": "small tank, 30 s intervals",
+        "format": "135",
+        "page": 8
+      },
+      "curves_dev6_tmax_120.csv": {
+        "developer": "KODAK PROFESSIONAL T-MAX Developer",
+        "dilution": "1:4 (working solution)",
+        "temp_c": 20,
+        "minutes": 6.0,
+        "agitation": "small tank, 30 s intervals",
+        "format": "120",
+        "page": 8
+      },
+      "curves_dev7_tmax_120.csv": {
+        "developer": "KODAK PROFESSIONAL T-MAX Developer",
+        "dilution": "1:4 (working solution)",
+        "temp_c": 20,
+        "minutes": 7.0,
+        "agitation": "small tank, 30 s intervals",
+        "format": "120",
+        "page": 8
+      },
+      "curves_dev9_tmax_120.csv": {
+        "developer": "KODAK PROFESSIONAL T-MAX Developer",
+        "dilution": "1:4 (working solution)",
+        "temp_c": 20,
+        "minutes": 9.0,
+        "agitation": "small tank, 30 s intervals",
+        "format": "120",
+        "page": 8
+      },
+      "curves_dev11_tmax_120.csv": {
+        "developer": "KODAK PROFESSIONAL T-MAX Developer",
+        "dilution": "1:4 (working solution)",
+        "temp_c": 20,
+        "minutes": 11.0,
+        "agitation": "small tank, 30 s intervals",
+        "format": "120",
+        "page": 8
+      },
+      "curves_dev12_d76.csv": {
+        "developer": "KODAK PROFESSIONAL D-76",
+        "dilution": "stock",
+        "temp_c": 20,
+        "minutes": 12.0,
+        "agitation": "large tank, 1 min intervals",
+        "format": "135",
+        "page": 9
+      },
+      "curves_dev6_d76.csv": {
+        "developer": "KODAK PROFESSIONAL D-76",
+        "dilution": "stock",
+        "temp_c": 20,
+        "minutes": 6.0,
+        "agitation": "large tank, 1 min intervals",
+        "format": "135",
+        "page": 9
+      },
+      "curves_dev8_d76.csv": {
+        "developer": "KODAK PROFESSIONAL D-76",
+        "dilution": "stock",
+        "temp_c": 20,
+        "minutes": 8.0,
+        "agitation": "large tank, 1 min intervals",
+        "format": "135",
+        "page": 9
+      },
+      "curves_dev10_d76.csv": {
+        "developer": "KODAK PROFESSIONAL D-76",
+        "dilution": "stock",
+        "temp_c": 20,
+        "minutes": 10.0,
+        "agitation": "large tank, 1 min intervals",
+        "format": "135",
+        "page": 9
+      },
+      "curves_dev6_d76_120.csv": {
+        "developer": "KODAK PROFESSIONAL D-76",
+        "dilution": "stock",
+        "temp_c": 20,
+        "minutes": 6.0,
+        "agitation": "large tank, 1 min intervals",
+        "format": "120",
+        "page": 9
+      },
+      "curves_dev8_d76_120.csv": {
+        "developer": "KODAK PROFESSIONAL D-76",
+        "dilution": "stock",
+        "temp_c": 20,
+        "minutes": 8.0,
+        "agitation": "large tank, 1 min intervals",
+        "format": "120",
+        "page": 9
+      },
+      "curves_dev12_d76_120.csv": {
+        "developer": "KODAK PROFESSIONAL D-76",
+        "dilution": "stock",
+        "temp_c": 20,
+        "minutes": 12.0,
+        "agitation": "large tank, 1 min intervals",
+        "format": "120",
+        "page": 9
+      },
+      "curves_dev10_d76_120.csv": {
+        "developer": "KODAK PROFESSIONAL D-76",
+        "dilution": "stock",
+        "temp_c": 20,
+        "minutes": 10.0,
+        "agitation": "large tank, 1 min intervals",
+        "format": "120",
+        "page": 9
+      }
+    }
+  },
+  "notes": "p8: T-MAX developer curves 35 mm (curves_dev*_tmax.csv) and 120 (curves_dev*_tmax_120.csv), MTF, spectral sensitivity. p9: D-76 large tank curves 35 mm (curves_dev*_d76.csv) and 120 (_120), contrast index vs time (devtime_ci.csv, small tank 20 C). p2 reciprocity, p3 normal times, p6 push tables, p7 granularity. curves.csv = curves_dev8_d76.csv (D-76 large tank 8 min, 35 mm): the sheet's normal large-tank D-76 time at 20 C is 7 3/4 min; no curve is printed at exactly that time. Base and anti-halation are not printed for 400TX. sensitivity.csv = log10 of reciprocal exposure (erg/cm^2) giving net diffuse visual density 1.0 above gross fog / D-min; sensitivity_d0.3.csv = same for density 0.3 above gross fog / D-min. Curves end at the plot frame (log H 0.35) and sensitivity curves end at the frame bottom (0.0).",
+  "calibration": [
+    "p8 tmax: frame (354.4, 63.5, 538.9, 248.0); x labels ['4.0', '3.0', '2.0', '1.0', '0.0', '1.0'] max resid 0.0001; y labels ['0.0', '1.0', '2.0', '3.0', '4.0'] max resid 0.0001",
+    "p8 tmax_120: frame (355.2, 327.7, 539.6, 512.2); x labels ['4.0', '3.0', '2.0', '1.0', '0.0', '1.0'] max resid 0.0001; y labels ['0.0', '1.0', '2.0', '3.0', '4.0'] max resid 0.0001",
+    "p9 d76: frame (93.4, 66.5, 277.8, 251.0); x labels ['4.0', '3.0', '2.0', '1.0', '0.0', '1.0'] max resid 0.0001; y labels ['0.0', '1.0', '2.0', '3.0', '4.0'] max resid 0.0001",
+    "p9 d76_120: frame (93.4, 334.3, 277.8, 518.8); x labels ['4.0', '3.0', '2.0', '1.0', '0.0', '1.0'] max resid 0.0001; y labels ['0.0', '1.0', '2.0', '3.0', '4.0'] max resid 0.0001",
+    "p9 ci: frame (365.9, 74.0, 550.3, 258.5); x labels ['0', '5', '10', '15', '20', '25', '30'] max resid 0.0007; y labels ['0.0', '0.2', '0.4', '0.6', '0.8', '1.0', '1.2'] max resid 0.0000",
+    "p8 mtf: frame (72.8, 81.0, 275.3, 233.8); x labels ['1', '2', '3', '4', '5', '10', '20', '50', '100', '200', '600'] max resid 0.0111; y labels ['1', '2', '3', '5', '7', '10', '20', '30', '50', '70', '100', '200'] max resid 0.0091",
+    "p8 sensitivity: frame (74.9, 291.7, 275.4, 443.0); x labels ['250', '300', '350', '400', '450', '500', '550', '600', '650', '700', '750'] max resid 0.7426; y labels ['0.0', '1.0', '2.0', '3.0', '4.0'] max resid 0.0001"
+  ]
+}

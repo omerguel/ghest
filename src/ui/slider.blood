@@ -1,0 +1,193 @@
+namespace ui
+
+pub struct SliderOpts {
+    /// Double-click on the label or thumb, or the revert icon, resets to it.
+    pub default: f32 = 0.0
+    pub decimals: u64 = 0
+    pub suffix: str = ""
+    /// Track colors left to right (white balance, HSL).
+    pub gradient: Option<[core.Color]> = .None
+    /// Shift drag factor, 0 = 0.1.
+    pub fine: f32 = 0.0
+    /// Alt drag factor, 0 = 3.
+    pub coarse: f32 = 0.0
+    /// Track only, no label and value.
+    pub bare: bool = false
+    /// No effect now: no drag, no hover, a tick at the value.
+    pub dim: bool = false
+    /// Always show decimals. Temp in Kelvin uses it.
+    pub exact: bool = false
+    /// Track range when display_hi > display_lo. lo, hi still clamp a typed number.
+    pub display_lo: f32 = 0.0
+    pub display_hi: f32 = 0.0
+    /// Name in Search, Changed, collect. "" = label.
+    pub long: str = ""
+    /// The first row of a group, which the others depend on.
+    pub lead: bool = false
+}
+
+/// Gradient stop with its saturation scaled by s, toward its own gray.
+priv fn stop_saturation(c: core.Color, s: f32) -> core.Color {
+    let y = c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722
+    core.rgba(y + (c.r - y) * s, y + (c.g - y) * s, y + (c.b - y) * s, c.a)
+}
+
+/// Position of v on a track, 0..1.
+priv fn track_t(v: f32, lo: f32, span: f32) -> f32 { if span > 0.0 { clamped((v - lo) / span, 0.0, 1.0) } else { 0.0 } }
+
+@inline
+priv fn same_value(v: f32, default: f32) -> bool { (v - default).abs() < 0.0001 }
+
+/// Changes value to v. True when it was another number.
+priv fn assign(mut value: f32, v: f32) -> bool {
+    if v == value { return false }
+    value = v
+    true
+}
+
+/// Lightroom-style slider: label left, value right, thin track between. True
+/// when the value changed.
+/// Drag anywhere on the row moves the value relative to the mouse; a press on
+/// the track away from the thumb jumps there first. Shift = fine, Alt =
+/// coarse. Double-click on label or thumb resets; in a section with revert
+/// icons the icon at the row's right resets too. Click on the value to type
+/// a number. The scroll wheel does not change the value.
+pub fn Ui.slider(mut u: Ui, label: str, mut value: f32, lo: f32, hi: f32, o: SliderOpts = SliderOpts {}) -> bool needs { Host } {
+    if !o.bare && u.row_mode != .Draw {
+        let changed = !same_value(value, o.default)
+        let g = GateOpts { value, decimals: o.decimals, has_value: true }
+        let on = if o.long.len() > 0 { u.row_gate(o.long, changed, g) } else { u.row_gate(display_text(label), changed, g) }
+        if !on { return false }
+    }
+    let id = u.id(label)
+    let r = u.next_rect(if o.bare { 14.0 } else { u.theme.row_h })
+
+    let rest = r
+    let label_r = core.Rect {}
+    let value_r = core.Rect {}
+    if !o.bare {
+        label_r = cut_left(mut rest, u.theme.slider_label_w)
+        value_r = cut_right(mut rest, u.theme.slider_value_w)
+    }
+    let margin = u.theme.thumb_r + 2.0
+    let track_h = u.theme.track_h
+    let track = core.rect(rest.x + margin, r.y + r.h / 2.0 - track_h / 2.0, (rest.w - 2.0 * margin).max(1.0), track_h)
+    // The track shows the display range when there is one; a value outside pins the thumb at the end.
+    let ranged = o.display_hi > o.display_lo
+    let tlo = if ranged { o.display_lo } else { lo }
+    let thi = if ranged { o.display_hi } else { hi }
+    let span = thi - tlo
+    let thumb_x = track.x + track_t(value, tlo, span) * track.w
+
+    let hit = r
+    if !o.bare { hit.w -= value_r.w }
+    let ia = if o.dim { Interaction {} } else { u.interact(id, hit) }
+    let m = u.input.mouse_pos
+    let shift = u.input.modifiers.contains(.Shift)
+    let changed = false
+
+    if ia.pressed {
+        let on_track = rest.contains(m)
+        let near_thumb = (m.x - thumb_x).abs() <= u.theme.thumb_r + 3.0 && on_track
+        if ia.double_clicked && (label_r.contains(m) || near_thumb || o.bare) {
+            changed = assign(mut value, o.default)
+            u.drag_lock = true
+            u.reverted = true
+        } else {
+            if on_track && !near_thumb && !shift {
+                changed = assign(mut value, round_to(tlo + clamped((m.x - track.x) / track.w, 0.0, 1.0) * span, o.decimals))
+            }
+            u.drag_value = value
+        }
+    } else if ia.active && !u.drag_lock && u.input.mouse_delta.x != 0.0 {
+        let f: f32 = if shift {
+            if o.fine > 0.0 { o.fine } else { 0.1 }
+        } else if u.input.modifiers.contains(.Alt) {
+            if o.coarse > 0.0 { o.coarse } else { 3.0 }
+        } else {
+            1.0
+        }
+        u.drag_value = clamped(u.drag_value + u.input.mouse_delta.x * span / track.w * f, tlo, thi)
+        let precision = if shift && !o.exact { std.num.min(o.decimals + 1, 3) } else { o.decimals }
+        changed = assign(mut value, round_to(u.drag_value, precision))
+    }
+    // Hidden during a drag of this row.
+    if !o.bare && u.revert(sub_id(id, 3), !same_value(value, o.default) && !ia.active, o.dim) {
+        if assign(mut value, o.default) { changed = true }
+    }
+
+    // One recipe: rest, moved, hover, drag, dim.
+    let moved = !same_value(value, o.default)
+    let row_full = r
+    if !o.bare { row_full.w += u.layout.gutter }
+    let hot = !o.dim && (ia.active || (u.active.is_none() && u.hoverable(row_full)))
+    let hov = u.hover_fade(id, hot)
+    if !o.bare { draw_row_label(mut u, label, o.long, label_r, RowLabel { changed: moved, dim: o.dim, hot: hov, lead: o.lead }) }
+
+    thumb_x = track.x + track_t(value, tlo, span) * track.w
+    // Pixel-snapped, so the fill and the thumb sit on the center of the track also at 1x.
+    let snapped = u.snap_rect(track)
+    let cy = snapped.y + snapped.h / 2.0
+    let origin = track.x + track_t(o.default, tlo, span) * track.w
+    let x0 = origin.min(thumb_x)
+    let x1 = origin.max(thumb_x)
+    let fill_h = u.theme.track_fill_h
+    let fill_r = core.rect(x0, cy - fill_h / 2.0, x1 - x0, fill_h)
+    let has_fill = moved && x1 - x0 > 0.5
+    if o.dim {
+        u.draw_rect(track, u.theme.track_dim, radius: track_h / 2.0)
+        u.draw_rect(core.rect(u.snap(thumb_x) - 1.0, cy - 3.0, 2.0, 6.0), u.theme.text_disabled)
+    } else {
+        draw_track(mut u, track, fill_r, moved, has_fill, o.gradient)
+        // The default tick: not at an end of the track.
+        if o.default > tlo && o.default < thi {
+            u.draw_rect(core.rect(u.snap(origin) - 0.5, cy - 3.0, 1.0, 6.0), u.theme.text_faint.fade(0.6))
+        }
+        let thumb = if ia.active { u.theme.accent } else { u.theme.thumb }
+        u.draw_circle(core.v2(u.snap(thumb_x), cy), u.theme.thumb_r + hov, thumb, border: u.px(), border_color: u.theme.inset)
+    }
+
+    if !o.bare {
+        let well = inset(value_r, 0.0, 2.0)
+        let n = NumberOpts {
+            decimals: o.decimals, signed: lo < 0.0, suffix: o.suffix.clone(),
+            changed: moved, exact: o.exact, row: true, hot,
+        }
+        if o.dim {
+            draw_value_text(mut u, value, well, n, u.theme.text_disabled, .Regular)
+        } else if u.number_value(sub_id(id, 1), well, mut value, lo, hi, n) {
+            changed = true
+        }
+    }
+    changed
+}
+
+/// The line under the thumb, with the part from the default to the value.
+priv fn draw_track(mut u: Ui, track: core.Rect, fill: core.Rect, moved: bool, has_fill: bool, gradient: Option<[core.Color]>) {
+    if gradient is .Some(g) && g.len() >= 2 {
+        let stops: Vec<core.Color> = Vec.with_capacity(g.len())
+        for c in g { stops.push(if moved { c.fade(0.45) } else { stop_saturation(c, 0.6) }) }
+        u.draw_gradient_h(track, stops)
+        if has_fill { u.draw_gradient_h(fill, g, whole: track) }
+        return
+    }
+    u.draw_rect(track, u.theme.track, radius: u.theme.track_h / 2.0)
+    if has_fill { u.draw_rect(fill, u.theme.track_fill, radius: u.theme.track_fill_h / 2.0) }
+}
+
+/// Number text with the given decimals. signed adds "+" to positive values.
+pub fn format_value(v: f32, decimals: u64, signed: bool) -> str {
+    let x = round_to(v, decimals)
+    if x == 0.0 { x = 0.0 } // drop the sign of -0
+    let s = if signed && x > 0.0 { "+" } else { "" }
+    if decimals == 0 { s.push_i64(x.to_i64()) } else { s.push_f32_ties_even(x, std.num.min(decimals, 3).to_u8()) }
+    s
+}
+
+/// Value for the eye: format_value with a real minus sign. Typed text keeps "-".
+pub fn format_display(v: f32, decimals: u64, signed: bool) -> str {
+    let s = format_value(v, decimals, signed)
+    if !s.starts_with("-") { return s }
+    let digits: view str = s[1..]
+    "−$digits"
+}

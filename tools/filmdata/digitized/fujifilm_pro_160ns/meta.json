@@ -1,0 +1,75 @@
+{
+  "stock_id": "fujifilm_pro_160ns",
+  "name": "Fujicolor Pro 160NS Professional",
+  "maker": "Fujifilm",
+  "documents": [
+    {
+      "title": "163AR109A (Japanese product information bulletin)",
+      "url": "https://asset.fujifilm.com/www/jp/files/2024-04/6b75b1c1cb4253623fb2cd7a56ff7443/datasheet_pro160ns_01.pdf",
+      "revision": "2004-07 (Ref. 163AR109A, 04.7-FG; PDF modified 2005-03)",
+      "pages": [
+        1,
+        2,
+        7,
+        8
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF; most axis labels are outlined glyphs, so every axis was set from the grid lines with the label values read off a render (tools/filmdata/digitize_color.py)",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": null,
+  "facts": {
+    "iso": 160,
+    "iso_filtered": [
+      {
+        "light": "tungsten 3200 K",
+        "filter": "Fuji LBB-12",
+        "iso": 50
+      }
+    ],
+    "base_type": {
+      "roll (120/220)": "cellulose triacetate",
+      "sheet": "polyester"
+    },
+    "base_thickness_um": {
+      "120": 98,
+      "220": 98,
+      "sheet": 175
+    },
+    "antihalation": "antihalation layer between the lowest interlayer and the base (film structure diagram, p7)",
+    "process": "CN-16 / CN-16X (also CN-16Q, CN-16FA, CN-16L, CN-16S, C-41)",
+    "densitometry": "Status M equivalent",
+    "rms_granularity": 3,
+    "rms_note": "diffuse RMS granularity 3, 48 um aperture, density D-min + 1.0, Fujifilm measurement; not comparable with colour reversal film",
+    "rms48_at_1": 3,
+    "resolving_power_lpmm": {
+      "1.6:1": 63,
+      "1000:1": 125
+    },
+    "reciprocity": [
+      {
+        "t_s": 0.00025,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 2,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 4,
+        "stops": 0.33,
+        "filter": ""
+      }
+    ],
+    "reciprocity_note": "printed: 1/4000 to 2 s no correction, 4 s +1/3 stop; no colour-balance correction from 1/4000 to 4 s",
+    "layers": "4th colour-sensitive layer (forms a light magenta image) between the green- and red-sensitive layers",
+    "pgi": null,
+    "gray_card_density": null
+  },
+  "rms_x": null,
+  "mtf_note": "mtf.csv has ONE curve (column S): Fujifilm prints a single MTF curve without layer/colour labels; daylight, CN-16",
+  "sensitivity_note": "RELATIVE log sensitivity (sensitivity = reciprocal of exposure in J/cm^2 for density D-min + 1.0): the plot has no absolute y scale, only a bar marked 1.0 that spans two grid lines. y = 0 is put at the lower of these grid lines (arbitrary zero). Only shapes and relative offsets between layers are valid.",
+  "notes": "Japanese sheet. p1: ISO, sizes, base; p2: reciprocity; p7: structure, RMS 3, resolving power; p8: plots (20 characteristic curves, 21 spectral sensitivity, 22 MTF, 23 dye density). Characteristic curves: daylight 1/125 s, CN-16, Status M equivalent; no Log H Ref printed; curves drawn from -3.60 to 0.45. sensitivity.csv column C4 = dashed 4th colour-sensitive layer curve, same relative scale. Sensitivity x grid lines are printed unevenly (fit residual 0.6 nm). Dye y axis from the 1.0 and 2.0 grid lines and the frame bottom (0.0); fit residual 0.002 D. MTF axis fit residual < 0.01 log10. No 135 size in this Japanese sheet (no 135 base thickness printed). All plots were readable; the Pro 160S English sheet was not used. Discontinued stock."
+}

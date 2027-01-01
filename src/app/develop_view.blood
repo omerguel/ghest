@@ -1,0 +1,115 @@
+/// The photo in Develop with the view of the active tool, and what lies over it.
+namespace app
+
+/// Margin of the photo on the canvas in points. Thumbnails use it too.
+pub const CANVAS_PAD: f32 = 16.0
+
+/// Opens the current photo in the viewer (before the panels read it).
+pub fn App.develop_viewer_sync(mut a: App) needs { AppSys } {
+    let id = a.current
+    if !a.edit.photo.is_none() && !id.is_none() && a.viewer.photo != id { a.viewer_open(id) }
+}
+
+/// The photo in r. The workspace draws it after the panels.
+fn App.develop_center(mut a: App, r: core.Rect) needs { AppSys } {
+    if a.edit.photo.is_none() || a.current.is_none() { return }
+    a.develop_viewer_sync()
+    a.masks_hover_frame()
+    let pad = if a.fullscreen { 0.0 } else { CANVAS_PAD }
+    let area = ui.inset(r, pad, pad)
+    let mode = a.edit.compare
+    if a.crop.active {
+        a.crop_view(area)
+    } else if a.upright.active {
+        a.upright_guided_view(area)
+    } else if a.edit.before || mode == .Off {
+        let p = a.render_params()
+        let _ = a.viewer_draw(area, p)
+    } else {
+        a.compare_view(area, mode)
+    }
+    if !a.crop.active && !a.upright.active && !a.color_picker_view(area) { a.develop_mouse(area) }
+    a.viewer_zoom_animate()
+
+    if a.edit.before {
+        // On the top left corner of the photo; on the canvas corner when the photo is off screen.
+        let img = a.viewer.image_rect
+        let at = if img.w > 0.0 { core.v2(img.x.max(area.x), img.y.max(area.y)) } else { area.pos() }
+        a.corner_tag(at, "Before")
+    }
+    if a.viewer_loading() && pad > 0.0 {
+        // A thin bar runs while the full image decodes.
+        a.ui.animating = true
+        let time = a.ui.input.time * 0.7
+        let t = (time - time.floor()).to_f32()
+        let bar = core.rect(area.x + (area.w - 60.0) * ui.smoothstep(t), area.y + area.h + pad / 2.0 - 0.75, 60.0, 1.5)
+        a.ui.draw_rect(bar, a.ui.theme.accent.fade(0.7), radius: 1.0)
+    }
+}
+
+/// Gives the mouse to the dropper, the tool, the navigator or the zoom and pan of the view.
+priv fn App.develop_mouse(mut a: App, area: core.Rect) needs { AppSys } {
+    if a.edit.eyedropper || a.edit.point_pick {
+        a.eyedropper_view(area)
+        return
+    }
+    // Handle drags of the masking tool take the mouse before navigation.
+    let mask_busy = a.masks.active && a.masks_view(area)
+    let retouch_busy = a.retouch.active && a.retouch_view(area)
+    let blur_busy = a.blur_shown() && a.blur_view(area)
+    if mask_busy || retouch_busy || blur_busy || a.navigator(area) { return }
+    a.detail_on_photo(area)
+    if a.view_navigation(area, false, false) {
+        let at = a.ui.input.mouse_pos
+        a.detail_to_point(at)
+    }
+}
+
+/// A small label on the photo.
+pub fn App.corner_tag(mut a: App, p: core.Vec2, text: str) needs { AppSys } {
+    let th = a.ui.theme
+    let w = a.ui.measure(text, font: .Medium, size: th.font_size_small).x
+    let r = core.rect(p.x + 10.0, p.y + 10.0, w + 16.0, 22.0)
+    a.ui.draw_rect(r, th.backdrop, radius: 6.0)
+    a.ui.draw_text_rect(text, r, th.text, align: .Center, font: .Medium, size: th.font_size_small)
+}
+
+/// A click takes the color under the mouse, for the white balance or for Point Color.
+priv fn App.eyedropper_view(mut a: App, area: core.Rect) needs { AppSys } {
+    let ia = a.ui.interact(a.ui.id("eyedropper"), area)
+    if a.ui.hoverable(area) { a.platform_cursor(.Crosshair) }
+    if ia.clicked && a.viewer_sample_at(a.ui.input.mouse_pos, a.viewer.params) is .Some(rgb) {
+        if a.edit.point_pick { a.point_add(rgb) } else { a.wb_neutral(rgb) }
+    }
+    if ia.clicked || a.ui.key_pressed(.Escape) {
+        a.edit.eyedropper = false
+        a.edit.point_pick = false
+    }
+}
+
+/// The whole photo in a corner with a frame around the visible part, while the view is zoomed in.
+/// True when it has the mouse.
+priv fn App.navigator(mut a: App, area: core.Rect) -> bool needs { AppSys } {
+    let .Some(vis) = a.viewer_visible_frame() else { return false }
+    if area.w < 120.0 || area.h < 100.0 { return false }
+    let th = a.ui.theme
+    let h = (area.h * 0.26).min(110.0)
+    let box = core.rect(area.x + 10.0, area.y + area.h - h - 10.0, (area.w * 0.3).min(156.0), h)
+    a.ui.push_clip(area)
+    let id = a.current
+    let t = a.thumb_get(id, PRIO_VISIBLE + 5)
+    a.ui.draw_rect(box, th.inset, radius: th.radius_sm)
+    let img = if t.tex.is_none() { box } else { draw_thumb(mut a.ui, t, ui.inset(box, th.spacing, th.spacing), .Fit, th.radius_sm, 1.0) }
+    a.ui.draw_frame(core.rect(img.x + vis.x * img.w, img.y + vis.y * img.h, vis.w * img.w, vis.h * img.h), th.accent, radius: th.radius_sm)
+    a.ui.draw_frame(box, th.separator, radius: th.radius_sm)
+    let ia = a.ui.interact(a.ui.id("navigator"), box)
+    a.ui.pop_clip()
+    let moved = a.ui.input.mouse_delta.x != 0.0 || a.ui.input.mouse_delta.y != 0.0
+    if ia.active && (ia.pressed || moved) && img.w > 0.0 && img.h > 0.0 {
+        let m = a.ui.input.mouse_pos
+        a.viewer.pan = [((m.x - img.x) / img.w).max(0.0).min(1.0), ((m.y - img.y) / img.h).max(0.0).min(1.0)]
+        a.viewer_clamp_pan()
+    }
+    // view_navigation handles wheel and pinch even without mouse capture.
+    ia.hovered || ia.active || ia.released
+}

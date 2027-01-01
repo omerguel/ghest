@@ -1,0 +1,152 @@
+namespace ui
+
+/// Virtualized grid. It reserves the full content height in the current layout
+/// and gives the range of cells that intersect the clip, so only those are
+/// built (use it inside scroll_begin / scroll_end).
+///
+///     let g = a.ui.grid(photos.len(), 160.0, aspect: 0.8)
+///     for i in g.first..g.last { let _ = a.ui.thumb_cell(i, g.cell(i), t) }
+@derive(Copy)
+pub struct Grid {
+    pub origin: core.Vec2
+    pub cols: u64
+    pub rows: u64
+    pub cell_size: core.Vec2
+    pub spacing: f32
+    pub count: u64
+    /// First visible index.
+    pub first: u64
+    /// One past the last visible index.
+    pub last: u64
+}
+
+@derive(Copy)
+pub struct GridOpts {
+    /// Cell height / width.
+    pub aspect: f32 = 1.0
+    /// Added height (captions).
+    pub extra_h: f32 = 0.0
+    /// Below 0: twice the spacing of the theme.
+    pub spacing: f32 = -1.0
+}
+
+/// min_cell_w is the smallest cell width; cells grow to fill the row.
+pub fn Ui.grid(mut u: Ui, count: u64, min_cell_w: f32, o: GridOpts = GridOpts {}) -> Grid {
+    let sp = if o.spacing >= 0.0 { o.spacing } else { u.theme.spacing * 2.0 }
+    let w = u.layout_width()
+    let cols = ((w + sp) / (min_cell_w + sp)).max(1.0).to_u64()
+    let cw = (w - sp * (cols - 1).to_f32()) / cols.to_f32()
+    let size = core.v2(cw, cw * o.aspect + o.extra_h)
+    let rows = (count + cols - 1) / cols
+    let total = if rows > 0 { rows.to_f32() * size.y + (rows - 1).to_f32() * sp } else { 0.0 }
+    let r = u.next_rect(total)
+
+    let clip = u.current_clip()
+    let stride = size.y + sp
+    let end = rows.to_f32()
+    let r0 = clamped(((clip.y - r.y) / stride).floor(), 0.0, end).to_u64()
+    let r1 = clamped(((clip.y + clip.h - r.y) / stride).ceil(), 0.0, end).to_u64()
+    Grid {
+        origin: r.pos(), cols, rows, cell_size: size, spacing: sp, count,
+        first: std.num.min(r0 * cols, count), last: std.num.min(r1 * cols, count),
+    }
+}
+
+/// The rect of cell i.
+pub fn Grid.cell(g: Grid, i: u64) -> core.Rect {
+    let col = (i % g.cols).to_f32()
+    let row = (i / g.cols).to_f32()
+    core.rect(
+        g.origin.x + col * (g.cell_size.x + g.spacing), g.origin.y + row * (g.cell_size.y + g.spacing),
+        g.cell_size.x, g.cell_size.y,
+    )
+}
+
+@derive(Copy, Eq)
+pub enum Flag { None, Pick, Reject }
+
+@derive(Copy)
+pub struct Thumb {
+    pub texture: core.TextureId = core.NO_TEXTURE
+    pub image_size: core.Vec2 = core.Vec2 {}
+    pub version: u64 = 0
+    pub selected: bool = false
+    /// 0..5.
+    pub rating: u64 = 0
+    pub flag: Flag = Flag.None
+}
+
+@derive(Copy, Eq)
+pub struct ThumbResult {
+    pub hovered: bool = false
+    pub clicked: bool = false
+    pub double_clicked: bool = false
+    pub right_clicked: bool = false
+    /// The new rating after a click on a star.
+    pub rating: Option<u64> = .None
+}
+
+/// Cell of a photo grid: image, stars, flag.
+pub fn Ui.thumb_cell(mut u: Ui, index: u64, r: core.Rect, t: Thumb) -> ThumbResult {
+    let res = ThumbResult {}
+    if !u.visible(r) { return res }
+    u.push_id(index)
+    let id = u.id("cell")
+    u.pop_id()
+    let ia = u.interact(id, r)
+    res.hovered = ia.hovered
+    res.right_clicked = u.right_clicked(r)
+    let h = u.hover_fade(id, ia.hovered)
+    let th = u.theme
+    u.draw_rect(r, if t.selected { th.raised_hover } else { th.panel.lerp(th.raised, h) }, radius: th.radius)
+
+    let stars_h: f32 = 18.0
+    let img = core.rect(r.x + 8.0, r.y + 8.0, r.w - 16.0, r.h - 16.0 - stars_h)
+    if t.texture.is_none() {
+        u.draw_rect(inset(img, img.w * 0.08, img.h * 0.08), th.inset, radius: 2.0)
+    } else {
+        let p = image_placement(img, t.image_size, .Fit)
+        u.draw_image(p.dst, t.texture, uv: p.uv, radius: 2.0, version: t.version)
+    }
+    if t.selected { u.draw_frame(r, th.accent, radius: th.radius, width: 1.5) }
+
+    // Stars: shown when rated or hovered.
+    let star: f32 = 10.0
+    let gap: f32 = 3.0
+    let sx = r.x + (r.w - (5.0 * star + 4.0 * gap)) / 2.0
+    let sy = r.y + r.h - 8.0 - stars_h + (stars_h - star) / 2.0
+    let m = u.input.mouse_pos
+    let star_hover: Option<u64> = .None
+    for i in 0u64..5 {
+        let sr = core.rect(sx + i.to_f32() * (star + gap), sy, star, star)
+        if ia.hovered && inset(sr, -gap / 2.0, -4.0).contains(m) { star_hover = .Some(i) }
+    }
+    if t.rating > 0 || h > 0.01 {
+        let shown = if star_hover is .Some(s) { s + 1 } else { t.rating }
+        let a: f32 = if t.rating > 0 { 1.0 } else { h }
+        for i in 0u64..5 {
+            let sr = core.rect(sx + i.to_f32() * (star + gap), sy, star, star)
+            if i < shown {
+                u.draw_icon(.StarFilled, sr, th.text.fade(a * (if star_hover.is_some() { 0.9 } else { 0.8 })))
+            } else {
+                u.draw_icon(.Star, sr, th.text_faint.fade(a), 1.0)
+            }
+        }
+    }
+    let mark = core.rect(r.x + r.w - 20.0, r.y + 6.0, 13.0, 13.0)
+    match t.flag {
+        .None => {}
+        .Pick => u.draw_icon(.Flag, mark, th.text),
+        .Reject => u.draw_icon(.Reject, mark, th.text_dim),
+    }
+
+    if ia.clicked {
+        if star_hover is .Some(s) {
+            res.rating = .Some(if s + 1 == t.rating { 0 } else { s + 1 })
+        } else {
+            res.clicked = true
+        }
+    }
+    if ia.pressed && ia.double_clicked && star_hover.is_none() { res.double_clicked = true }
+    res
+}

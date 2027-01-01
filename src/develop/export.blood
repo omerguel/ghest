@@ -1,0 +1,313 @@
+/// Renders to pixels in memory: the export of a photo at full or scaled size, in tiles.
+namespace develop
+
+/// The jobs that keep their film tables for the next job of the same kind. All jobs of a kind go to
+/// one queue.
+@derive(Copy, Eq)
+pub enum ExportTables { None, Scopes, Thumbs }
+
+@derive(Copy)
+pub struct ExportOptions {
+    /// The result fits into width x height; 0 = no limit, both 0 = full resolution.
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub space: core.Primaries = core.Primaries.SRGB
+    /// Per pixel spectral film kernels ("max quality").
+    pub film_reference: bool = false
+    /// export_async: the queue of the source upload, so that the export runs after it.
+    /// None = the queue of develop.
+    pub queue: Option<mtl.Queue> = Option.None
+    pub tables: ExportTables = ExportTables.None
+}
+
+/// Pixels that the GPU writes now. Any thread can take them. End it with take or drop.
+pub struct PendingExport {
+    pub cmd: mtl.CommandBuffer = mtl.CommandBuffer.none()
+    pub buffer: mtl.Buffer = mtl.Buffer.none()
+    /// The memory of buffer when the GPU writes into the result itself, else empty.
+    priv pixels: Vec<u16> = []
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub space: core.Primaries = core.Primaries.SRGB
+}
+
+/// The film tables for a job of the kind, and back after the job.
+priv fn Develop.export_luts(mut d: Develop, kind: ExportTables) -> film.Luts {
+    match kind {
+        .None => film.Luts {}
+        .Scopes => std.mem.replace(mut d.scope_luts, film.Luts {})
+        .Thumbs => std.mem.replace(mut d.thumb_luts, film.Luts {})
+    }
+}
+
+priv fn Develop.export_luts_back(mut d: Develop, kind: ExportTables, move luts: film.Luts) needs { mtl.Gpu } {
+    match kind {
+        .None => luts.release()
+        .Scopes => { d.scope_luts = move luts }
+        .Thumbs => { d.thumb_luts = move luts }
+    }
+}
+
+/// No export: the source was gone.
+pub fn PendingExport.none() -> PendingExport { PendingExport {} }
+pub fn PendingExport.is_none(e: PendingExport) -> bool { e.cmd.is_none() }
+
+/// take() does not wait.
+pub fn PendingExport.is_done(e: PendingExport) -> bool needs { mtl.Gpu } { e.cmd.is_done() }
+
+/// Waits for the GPU, gives the pixels (16 bit RGBA) and releases cmd and buffer.
+pub fn PendingExport.take(mut e: PendingExport) -> core.PixelBuffer needs { mtl.Gpu } {
+    if e.is_none() { return core.PixelBuffer {} }
+    e.cmd.wait()
+    let n = e.width * e.height * 4
+    let pixels = std.mem.replace(mut e.pixels, [])
+    if pixels.is_empty() {
+        pixels = e.buffer.to_u16(0, n)
+    } else {
+        // Copies onto itself: the compiler must see that pixels changed.
+        mtl.Gpu.buffer_read_u16(e.buffer, 0, mut pixels.items.slice_mut(0, n))
+    }
+    let img = core.PixelBuffer { width: e.width, height: e.height, pixels: move pixels, transfer: .SRGB, primaries: e.space }
+    e.drop()
+    img
+}
+
+/// Releases cmd and buffer without the pixels. Waits for the GPU.
+pub fn PendingExport.drop(mut e: PendingExport) needs { mtl.Gpu } {
+    e.cmd.wait()
+    e.cmd.release()
+    e.buffer.release_large()
+    e = PendingExport {}
+}
+
+/// 16 bit RGBA encoded with the transfer curve of space. Blocks until the GPU is done.
+pub fn Develop.export(mut d: Develop, id: SourceId, p: core.EditParams, strokes: Option<view core.BrushStore>, o: ExportOptions) -> core.PixelBuffer needs { Host } {
+    let e = d.export_async(id, p, strokes, o)
+    e.take()
+}
+
+/// Like export, but returns at once. The source may be released right after this returns.
+pub fn Develop.export_async(mut d: Develop, id: SourceId, p: core.EditParams, strokes: Option<view core.BrushStore>, o: ExportOptions) -> PendingExport needs { Host } {
+    let .Some(s) = d.source(id) else { return PendingExport {} }
+    let g = s.geometry(p, false)
+    let scale: f32 = 1.0
+    if o.width > 0 || o.height > 0 {
+        scale = std.f32.MAX
+        if o.width > 0 { scale = scale.min(o.width.to_f32() / g.frame.x) }
+        if o.height > 0 { scale = scale.min(o.height.to_f32() / g.frame.y) }
+    }
+    let size = [std.num.max((g.frame.x * scale).round().to_i64(), 1), std.num.max((g.frame.y * scale).round().to_i64(), 1)]
+    d.export_window(id, g, p, strokes, ExportWindow { scale, size, full_size: size }, o)
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct EncodeUniforms {
+    tile_origin: [u32; 2]
+    tile_size: [u32; 2]
+    out_width: u32
+    /// export_transfer
+    transfer: u32
+    pad: [u32; 2] = [0; 2]
+}
+
+/// Values from which an export goes into its result. Smaller memory does not start on a page.
+priv const DIRECT_MIN: u64 = 1 << 22
+
+/// Renders the window win of the frame, without a wait. g: geometry of the source for p, not full. For export_control.
+/// o.width and o.height have no effect: win has the size.
+pub fn Develop.export_window(mut d: Develop, id: SourceId, g: Geometry, p_in: core.EditParams, strokes: Option<view core.BrushStore>, win: ExportWindow, o: ExportOptions) -> PendingExport needs { Host } {
+    let p = p_in
+    if !p.bypass.is_empty() {
+        let q = p
+        q.resolve_bypass()
+        return d.export_window(id, g, q, strokes, win, o)
+    }
+    let p0 = p.whole()
+    if !p0.bypass.is_empty() {
+        let q = p0
+        q.resolve_bypass()
+        p0 = q
+    }
+    if p0.has_graph() { return d.export_window_graph(id, g, p0, strokes, win, o) }
+    let p = p0
+    let .Some(at) = d.sources.index_of_opt(id) else { return PendingExport {} }
+    let queue = o.queue ?? d.queue
+    let w = win.size[0]
+    let h = win.size[1]
+    let n = (w * h * 4).to_u64()
+    // A photo of 60 MP has 480 MB here: the GPU writes into the result, without a second copy.
+    let pixels: Vec<u16> = if n >= DIRECT_MIN { Vec.filled(n, 0) } else { [] }
+    let out = mtl.buffer_over_u16(pixels)
+    if out.is_none() {
+        pixels = []
+        out = mtl.Gpu.new_buffer(n * 2, .Shared)
+    }
+    if out.is_none() { return PendingExport {} }
+    out.defer_readback()
+    let use_film = d.passes.film_active(p, true)
+    // Not the tables of the view: those are made on another queue, and the view may rebuild them
+    // meanwhile. The same is true for the analysis and the coarse field.
+    let luts = d.export_luts(o.tables)
+    let list = d.sources.values_view_mut()
+    list[at].brush_prepare(p, strokes)
+
+    // Own copy of the curve table: the ring can be baked again before this runs.
+    d.passes.curves.update(p)
+    let curves = mtl.new_buffer_f32(d.passes.curves.current().to_f32(0, LUT_SIZE * 4 + COLOR_CURVE_FLOATS))
+    let canvas = Canvas {}
+    // Small outputs (thumbnails, look trials) need no full-size tile.
+    let tile_w = std.num.min(EXPORT_TILE, w)
+    let tile_h = std.num.min(EXPORT_TILE, h)
+    let tile = new_texture(tile_w.to_u64(), tile_h.to_u64(), .RGBA16Float)
+
+    let cmd = queue.commands()
+    let of_view = std.mem.replace(mut list[at].analysis, Analysis {})
+    list[at].ensure_analysis(d.passes.kernels, cmd, p)
+    let coarse = FilmCoarse {}
+    let margin = (if use_film { film_margin(p, g, win.scale) } else { CANVAS_MARGIN }) + lens_reach(p, g, win.scale)
+    let tiles: u64 = 0
+    let ty: i64 = 0
+    while ty < h {
+        let tx: i64 = 0
+        while tx < w {
+            let at_x = win.origin[0] + tx
+            let at_y = win.origin[1] + ty
+            let r = Region { scale: win.scale, origin: [at_x - margin, at_y - margin], size: [tile_w + 2 * margin, tile_h + 2 * margin] }
+            canvas.encode(d.passes.kernels, cmd, list[at], p, g, r, false)
+            let film_out = mtl.Texture.none()
+            if use_film { film_out = d.passes.encode_film(d.cams, mut cmd, list[at], p, g, mut canvas, r, mut luts, mut coarse, FilmOptions { exporting: true, reference: o.film_reference }).film }
+            let t = Target {
+                image_origin: [-at_x, -at_y]
+                image_size: win.full_size
+                white: 1.0
+                space: o.space
+                exporting: true
+                film: if film_out.is_none() { .None } else { .Post }
+                overlay: win.overlay.uniform()
+            }
+            let on = d.passes.fill_develop(d.cams, list[at], p, g, canvas, r, t)
+            let off = d.passes.film_off(d.cams, list[at], p, g, canvas, r, t, on.u, film_out)
+            let enc = cmd.compute()
+            d.passes.encode_develop(enc, list[at], mut canvas, on, off, p.film.amount, DevelopIo {
+                dst: tile
+                film: film_out
+                curves
+                cam: list[at].camera_buffer(d.cams, p)
+                cube: d.passes.cubes.buffer(p)
+                space: o.space
+            })
+            let nw = std.num.min(tile_w, w - tx)
+            let nh = std.num.min(tile_h, h - ty)
+            enc.texture(tile, 0)
+            enc.buffer(out, 0)
+            enc.value(EncodeUniforms { tile_origin: [tx.to_u32(), ty.to_u32()], tile_size: [nw.to_u32(), nh.to_u32()], out_width: w.to_u32(), transfer: export_transfer(o.space) }, 1)
+            d.passes.kernels.dispatch(enc, .EncodeU16, nw.to_u64(), nh.to_u64())
+            enc.end()
+            tiles += 1
+            // Small command buffers let the frame queue in between.
+            if tiles % 2 == 0 {
+                cmd.commit()
+                cmd.release()
+                cmd = queue.commands()
+            }
+            tx += EXPORT_TILE
+        }
+        ty += EXPORT_TILE
+    }
+    cmd.fetch(out)
+    cmd.commit()
+    let own = std.mem.replace(mut list[at].analysis, move of_view)
+    own.release()
+    curves.release()
+    canvas.release()
+    release_texture(mut tile)
+    coarse.release()
+    d.export_luts_back(o.tables, move luts)
+    PendingExport { cmd, buffer: out, pixels: move pixels, width: w.to_u64(), height: h.to_u64(), space: o.space }
+}
+
+priv fn Develop.export_window_graph(mut d: Develop, id: SourceId, g: Geometry, p: core.EditParams, strokes: Option<view core.BrushStore>, win: ExportWindow, o: ExportOptions) -> PendingExport needs { Host } {
+    let .Some(at) = d.sources.index_of_opt(id) else { return PendingExport {} }
+    let queue = o.queue ?? d.queue
+    let w = win.size[0]
+    let h = win.size[1]
+    let n = (w * h * 4).to_u64()
+    let pixels: Vec<u16> = if n >= DIRECT_MIN { Vec.filled(n, 0) } else { [] }
+    let out = mtl.buffer_over_u16(pixels)
+    if out.is_none() {
+        pixels = []
+        out = mtl.Gpu.new_buffer(n * 2, .Shared)
+    }
+    if out.is_none() { return PendingExport {} }
+    out.defer_readback()
+    let use_film = d.passes.film_active(p, true)
+    // Not the tables of the view: those are made on another queue, and the view may rebuild them
+    // meanwhile. The same is true for the analysis and the coarse field.
+    let luts = d.export_luts(o.tables)
+    let list = d.sources.values_view_mut()
+    list[at].brush_prepare(p, strokes)
+    let canvas = Canvas {}
+    let tile_w = std.num.min(EXPORT_TILE, w)
+    let tile_h = std.num.min(EXPORT_TILE, h)
+    let tile = new_texture(tile_w.to_u64(), tile_h.to_u64(), .RGBA16Float)
+    let cmd = queue.commands()
+    let of_view = std.mem.replace(mut list[at].analysis, Analysis {})
+    if graph_uses_analysis(p) { list[at].ensure_analysis(d.passes.kernels, cmd, p) }
+    let coarse = FilmCoarse {}
+    let pool = ImagePool {}
+    let cache = NodeImageCache {}
+    let margin = (if use_film { film_margin(p, g, win.scale) } else { CANVAS_MARGIN }) + lens_reach(p, g, win.scale)
+    let tiles: u64 = 0
+    let ty: i64 = 0
+    while ty < h {
+        let tx: i64 = 0
+        while tx < w {
+            let at_x = win.origin[0] + tx
+            let at_y = win.origin[1] + ty
+            let r = Region { scale: win.scale, origin: [at_x - margin, at_y - margin], size: [tile_w + 2 * margin, tile_h + 2 * margin] }
+            canvas.encode(d.passes.kernels, cmd, list[at], p, g, r, false)
+            let pass = DevelopPass { image_origin: [-at_x, -at_y], image_size: win.full_size, headroom: 1.0, overlay: win.overlay }
+            let opts = GraphOptions { pass, dst: tile, space: o.space, exporting: true, film_reference: o.film_reference, view_film: false, split: false, heavy: false, use_film, allow_cache: false, active: 0, view_gen: 0, omit_node: .None }
+            let res = d.passes.render_graph(d.cams, mut cmd, list[at], p, g, mut canvas, r, mut luts, mut coarse, opts, mut pool, mut cache)
+            if res.pending { break }
+            let enc = cmd.compute()
+            let nw = std.num.min(tile_w, w - tx)
+            let nh = std.num.min(tile_h, h - ty)
+            enc.texture(tile, 0)
+            enc.buffer(out, 0)
+            enc.value(EncodeUniforms { tile_origin: [tx.to_u32(), ty.to_u32()], tile_size: [nw.to_u32(), nh.to_u32()], out_width: w.to_u32(), transfer: export_transfer(o.space) }, 1)
+            d.passes.kernels.dispatch(enc, .EncodeU16, nw.to_u64(), nh.to_u64())
+            enc.end()
+            tiles += 1
+            if tiles % 2 == 0 {
+                cmd.commit()
+                cmd.release()
+                cmd = queue.commands()
+            }
+            tx += EXPORT_TILE
+        }
+        ty += EXPORT_TILE
+    }
+    cmd.fetch(out)
+    cmd.commit()
+    let own = std.mem.replace(mut list[at].analysis, move of_view)
+    own.release()
+    coarse.release()
+    pool.release()
+    cache.release()
+    canvas.release()
+    release_texture(mut tile)
+    d.export_luts_back(o.tables, move luts)
+    PendingExport { cmd, buffer: out, pixels: move pixels, width: w.to_u64(), height: h.to_u64(), space: o.space }
+}
+
+/// Transfer curve of encode_u16 for an output space: 0 sRGB curve (sRGB and Display P3), 1 Adobe RGB gamma
+/// 563/256, 2 ProPhoto gamma 1.8 with a linear toe.
+pub fn export_transfer(space: core.Primaries) -> u32 {
+    match space {
+        .SRGB | .DisplayP3 | .Rec2020 => 0
+        .AdobeRGB => 1
+        .ProPhoto => 2
+    }
+}

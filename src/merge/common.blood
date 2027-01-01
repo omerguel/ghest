@@ -1,0 +1,155 @@
+/// Image math for HDR and panorama merges. No UI: the app runs hdr and pano on a worker, and
+/// their callback gets each step.
+namespace merge
+
+/// Why there is no merged file.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The callback returned false.
+    Canceled
+    /// Too few or too many input photos.
+    Count
+    LoadFailed
+    /// Size, orientation, transfer or primaries differ.
+    MixedFormat
+    /// Transfer curve the merge does not linearize.
+    Unsupported
+    /// No usable overlap or match.
+    AlignFailed
+    WriteFailed
+}
+
+/// Short text for a toast, "" for Canceled.
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Canceled => ""
+        .Count => "Wrong photo count"
+        .LoadFailed => "Cannot read a photo"
+        .MixedFormat => "Photos differ in size or format"
+        .Unsupported => "Unsupported format"
+        .AlignFailed => "No overlap found"
+        .WriteFailed => "Cannot write the file"
+    }
+}
+
+/// The parts of a merge, in their order.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Stage {
+    @std.Name(text: "Load") Load
+    @std.Name(text: "Align") Align
+    @std.Name(text: "Merge") Merge
+    @std.Name(text: "Write") Write
+}
+
+/// Tells the callback that `done` of `total` steps of a stage are ready. False stops the merge.
+priv fn step(stage: Stage, done: u64, total: u64, tick: (Stage, u64, u64) -> bool) fails { Error } {
+    if !tick(stage, done, total) { fail .Canceled }
+}
+
+/// Linear light of each 16-bit code for a transfer curve.
+priv fn linear_lut(t: core.Transfer) -> Vec<f32> fails { Error } {
+    let out: Vec<f32> = Vec.with_capacity(CODES)
+    for i in 0..CODES {
+        let v = i.to_f32() / 65535.0
+        out.push(match t {
+            .Linear => v
+            .SRGB => if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }
+            .Rec709 => if v < 0.081 { v / 4.5 } else { ((v + 0.099) / 1.099).pow(2.2222222222222223) }
+            .PQ | .HLG => fail .Unsupported
+        })
+    }
+    out
+}
+
+/// Number of 16-bit codes, the length of a lookup table.
+const CODES: u64 = 65536
+
+/// 2^x for EV values. In f64, because exp2 of f32 is one bit off for many values.
+priv fn pow2(x: f32) -> f32 { x.to_f64().exp2().to_f32() }
+
+/// Smooth ramp from 0 at lo to 1 at hi.
+priv fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 8-bit luminance of each pixel of an RGBA16 image, encoded values.
+@overflow(wrap)
+priv fn luma8(px: [u16], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    let dst = out.items.slice_mut(0, n)
+    let src = px[0..n * 4]
+    for i in 0..n {
+        dst[i] = ((src[i * 4].to_u32() * 54 + src[i * 4 + 1].to_u32() * 183 + src[i * 4 + 2].to_u32() * 19) >> 16).to_u8()
+    }
+    out
+}
+
+/// Rows that one thread takes at a time in a parallel loop.
+const BAND: u64 = 16
+
+/// A part of an image in pixels.
+@derive(Copy)
+priv struct RectPx { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+
+/// 16-bit RGB codes of linear light, divided by 2^ev so that the brightest value fits below 1.
+priv struct Coded { px: Vec<u16>, ev: f32 }
+
+/// The crop of an image with nch values for each pixel (RGB first) and w pixels in a row.
+priv fn encode(img: [f32], nch: u64, w: u64, crop: RectPx) -> Coded needs { std.tasks.Tasks } {
+    // Where the rows of the crop start.
+    let rows: Vec<u64> = [((crop.y + y) * w + crop.x) * nch for y in 0..crop.h]
+    let top: f32 = 0.0
+    for t in std.tasks.par_map_dynamic(rows, BAND, { at => row_max(img[at..at + crop.w * nch], nch) }) { top = top.max(t) }
+    let ev = headroom_ev(top)
+    let scale = 1.0 / pow2(ev)
+    let n = crop.w * 3
+    let out: Vec<u16> = Vec.filled(n * crop.h, 0)
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n * crop.h), BAND * n) { k, mut band =>
+        for i in 0..band.len() / n {
+            let at = rows[k * BAND + i]
+            encode_row(img[at..at + crop.w * nch], nch, scale, mut band[i * n..(i + 1) * n])
+        }
+    }
+    Coded { px: move out, ev }
+}
+
+/// The EV that brings a value to 1 or below, in steps of 1/3.
+priv fn headroom_ev(top: f32) -> f32 {
+    if top <= 1.0 { return 0.0 }
+    let two: f32 = 2.0
+    (top.ln() / two.ln() * 3.0).ceil() / 3.0
+}
+
+/// The largest RGB value of a row, at least 0.
+@overflow(wrap)
+priv fn row_max(row: [f32], nch: u64) -> f32 {
+    let most: f32 = 0.0
+    for x in 0..row.len() / nch {
+        for c in 0..3u64 { if row[x * nch + c] > most { most = row[x * nch + c] } }
+    }
+    most
+}
+
+@overflow(wrap)
+priv fn encode_row(row: [f32], nch: u64, scale: f32, mut out: [u16]) {
+    // The conversion clamps.
+    for x in 0..row.len() / nch {
+        for c in 0..3u64 { out[x * 3 + c] = (row[x * nch + c] * scale * 65535.0 + 0.5).to_u16() }
+    }
+}
+
+test "linear light of each curve" {
+    let srgb = linear_lut(.SRGB)?
+    assert srgb.len() == CODES && srgb[0] == 0.0 && srgb[65535] == 1.0
+    assert (srgb[32768] - 0.21404).abs() < 1.0e-4
+    let video = linear_lut(.Rec709)?
+    assert video[65535] == 1.0 && (video[32768] - 0.25960).abs() < 1.0e-4
+    assert linear_lut(.Linear)?[13107] == 0.2
+    assert (try linear_lut(.PQ)).is_err() && (try linear_lut(.HLG)).is_err()
+}
+
+test "headroom in steps of a third" {
+    assert headroom_ev(0.4) == 0.0 && headroom_ev(1.0) == 0.0
+    assert headroom_ev(1.01) == 1.0 / 3.0 && headroom_ev(2.0) == 1.0 && headroom_ev(4.0) == 2.0
+}

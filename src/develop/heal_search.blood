@@ -1,0 +1,231 @@
+/// Heal source search (Lightroom's auto source), on the CPU from a Proxy. A
+/// candidate moves the spot's shape (a circle or a stroke path) to a source
+/// place. Candidates sit on a grid over +-8 radii; the best few get a one px
+/// refinement. Score: RMS color difference on the border band of the
+/// destination and of the candidate, plus the difference of their texture
+/// (spread of the band luminance). Candidates overlapping the destination,
+/// other spots, or the image edge are dropped. All in proxy px.
+namespace develop
+
+/// Results, best first.
+pub const HEAL_CANDIDATES: u64 = 8
+/// Samples per ring.
+priv const HEAL_RING: u64 = 24
+/// Search radius in spot radii.
+priv const HEAL_WINDOW: f32 = 4.0
+/// Source at least this far from the spot, fraction of the long edge.
+priv const HEAL_MIN_SEP: f32 = 0.03
+/// Footprint of a circle in radii (feather and rings included).
+pub const HEAL_FOOT: f32 = 1.5
+/// Grid candidates refined by one px steps.
+priv const HEAL_REFINE: u64 = 4
+/// Largest half-width of the one px refinement around a grid candidate. Spots with radius up to 32 px
+/// (in the proxy) keep the exact search; larger spots refine within this many px so a click fits a frame.
+priv const HEAL_REFINE_MAX: f32 = 16.0
+/// Weight of the fine detail difference (relative) against the color match.
+priv const HEAL_TEX: f32 = 0.1
+
+/// A circle in proxy px.
+@derive(Copy, Eq)
+pub struct Disk { pub c: core.Vec2, pub r: f32 }
+
+@derive(Copy, Eq)
+pub struct HealCandidate {
+    /// Center of the source circle, proxy px.
+    pub c: core.Vec2
+    /// Lower is better.
+    pub score: f32
+}
+
+/// Length of (x, y), with the rounding of the Odin library.
+@inline
+pub fn hypot(x: f32, y: f32) -> f32 {
+    let p = x.abs().max(y.abs())
+    if p == 0.0 { return 0.0 }
+    let q = x.abs().min(y.abs()) / p
+    p * (1.0 + q * q).sqrt()
+}
+
+/// Bilinear proxy sample at proxy px (x, y) (pixel i covers [i, i + 1)).
+@inline
+priv fn proxy_at(p: Proxy, qx: f32, qy: f32) -> [f32; 3] {
+    let x = (qx - 0.5).clamp(0.0, (p.w - 1).to_f32())
+    let y = (qy - 0.5).clamp(0.0, (p.h - 1).to_f32())
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    let x1 = std.num.min(x0 + 1, p.w - 1)
+    let y1 = std.num.min(y0 + 1, p.h - 1)
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let ix = 1.0 - fx
+    let iy = 1.0 - fy
+    let a = 3 * (y0 * p.w + x0)
+    let b = 3 * (y0 * p.w + x1)
+    let c = 3 * (y1 * p.w + x0)
+    let d = 3 * (y1 * p.w + x1)
+    let r = (p.pix[a] * ix + p.pix[b] * fx) * iy + (p.pix[c] * ix + p.pix[d] * fx) * fy
+    let g = (p.pix[a + 1] * ix + p.pix[b + 1] * fx) * iy + (p.pix[c + 1] * ix + p.pix[d + 1] * fx) * fy
+    let bl = (p.pix[a + 2] * ix + p.pix[b + 2] * fx) * iy + (p.pix[c + 2] * ix + p.pix[d + 2] * fx) * fy
+    [r, g, bl]
+}
+
+@inline
+priv fn heal_luma(c: [f32; 3]) -> f32 { c[0] * 0.2627 + c[1] * 0.6780 + c[2] * 0.0593 }
+
+/// Fine detail at the samples: mean luminance step to the proxy px right and below.
+/// A soft area (haze, sky) has little, a textured one has much.
+priv fn heal_detail(p: Proxy, pts: [core.Vec2], off: core.Vec2) -> f32 {
+    let sum: f32 = 0.0
+    for q in pts {
+        let x = q.x + off.x
+        let y = q.y + off.y
+        let l = heal_luma(proxy_at(p, x, y))
+        sum += (l - heal_luma(proxy_at(p, x + 1.0, y))).abs()
+        sum += (l - heal_luma(proxy_at(p, x, y + 1.0))).abs()
+    }
+    sum / (2 * std.num.max(pts.len(), 1)).to_f32()
+}
+
+/// Positions of the samples the score reads on the rings at the two radii (fractions
+/// of r): the circle's rings, or per stroke point both sides of the path along the normal.
+priv fn heal_band(pts: [core.Vec2], r: f32, radii: [f32; 2]) -> Vec<core.Vec2> {
+    let out: Vec<core.Vec2> = []
+    if pts.len() < 2 {
+        for k in 0..HEAL_RING {
+            let (c, s) = cos_sin(std.f32.TAU * k.to_f32() / HEAL_RING.to_f32())
+            for d in radii { out.push(core.v2(pts[0].x + c * (r * d), pts[0].y + s * (r * d))) }
+        }
+        return out
+    }
+    let n = pts.len()
+    for j in 0..n {
+        let t = pts[std.num.min(j + 1, n - 1)].sub(pts[if j > 0 { j - 1 } else { 0 }])
+        let l = hypot(t.x, t.y)
+        let normal = if l > 1.0e-6 { core.v2(-t.y / l, t.x / l) } else { core.v2(0.0, 1.0) }
+        for d in radii {
+            out.push(pts[j].add(normal.scale(r * d)))
+            out.push(pts[j].sub(normal.scale(r * d)))
+        }
+    }
+    out
+}
+
+/// The spot of a search: what each candidate is compared with.
+priv struct HealSpot {
+    /// Centroid of the shape.
+    c: core.Vec2
+    /// Radius of a circle around the footprint of the shape.
+    br: f32
+    /// Least distance of a source.
+    sep: f32
+    band: Vec<core.Vec2>
+    /// Photo colors on the band.
+    dest: Vec<[f32; 3]>
+    inside: Vec<core.Vec2>
+    dest_tex: f32
+}
+
+/// Whether the shape with centroid c may serve the spot: inside vis (the part of the
+/// photo on the viewer, proxy px), clear of the destination and of the other spots' circles.
+priv fn HealSpot.valid(h: HealSpot, c: core.Vec2, avoid: [Disk], vis: [f32; 4]) -> bool {
+    let br = h.br
+    if c.x - br < vis[0] || c.y - br < vis[1] || c.x + br > vis[2] || c.y + br > vis[3] { return false }
+    if hypot(c.x - h.c.x, c.y - h.c.y) < (br + br).max(h.sep) { return false }
+    for a in avoid { if hypot(c.x - a.c.x, c.y - a.c.y) < br + a.r * HEAL_FOOT { return false } }
+    true
+}
+
+/// Score of the shape moved by off (lower is better): the color difference on the
+/// band, and the fine detail difference (relative) between the destination's wider
+/// annulus and the candidate's inside, the part that gets copied. A soft source
+/// (haze, sky) stays off a textured spot.
+priv fn HealSpot.score(h: HealSpot, p: Proxy, off: core.Vec2) -> f32 {
+    let sse: f32 = 0.0
+    for i in 0..h.band.len() {
+        let c = proxy_at(p, h.band[i].x + off.x, h.band[i].y + off.y)
+        let r = h.dest[i][0] - c[0]
+        let g = h.dest[i][1] - c[1]
+        let b = h.dest[i][2] - c[2]
+        sse += r * r + g * g + b * b
+    }
+    let rms = (sse / (3.0 * h.band.len().to_f32())).sqrt()
+    let tex = heal_detail(p, h.inside, off)
+    rms + HEAL_TEX * (h.dest_tex - tex).abs() / (h.dest_tex + tex + 0.005)
+}
+
+/// Finds up to max source positions for a heal spot, best first. pts is the shape: a circle
+/// (one point) or a stroke path, with radius r, in proxy px. Each result is the centroid of
+/// the moved shape (proxy px). Sources inside vis (the viewer, proxy px) come first: when
+/// none fits there, the whole photo is searched.
+pub fn heal_search(p: Proxy, pts: [core.Vec2], r: f32, avoid: [Disk], vis: [f32; 4], max: u64) -> Vec<HealCandidate> {
+    let found = search_in(p, pts, r, avoid, vis, max)
+    if found.is_empty() { return search_in(p, pts, r, avoid, [0.0, 0.0, p.w.to_f32(), p.h.to_f32()], max) }
+    found
+}
+
+priv fn search_in(p: Proxy, pts: [core.Vec2], radius: f32, avoid: [Disk], vis: [f32; 4], max: u64) -> Vec<HealCandidate> {
+    let out: Vec<HealCandidate> = []
+    if p.w < 2 || p.h < 2 || pts.is_empty() || radius <= 0.0 { return out }
+    let r = radius.max(2.0)
+    let cb = core.Vec2 {}
+    for q in pts { cb = cb.add(q) }
+    cb = core.v2(cb.x / pts.len().to_f32(), cb.y / pts.len().to_f32())
+    let br = r * HEAL_FOOT
+    for q in pts { br = br.max(hypot(q.x - cb.x, q.y - cb.y) + r * HEAL_FOOT) }
+    let step = 1.0f32.max(r * 0.5).max(br * 0.1)
+
+    let band = heal_band(pts, r, [1.15, 1.45])
+    let spot = HealSpot {
+        c: cb
+        br
+        sep: HEAL_MIN_SEP * std.num.max(p.w, p.h).to_f32()
+        dest: [proxy_at(p, q.x, q.y) for q in band]
+        band: move band
+        inside: heal_band(pts, r, [0.5, 0.9])
+        dest_tex: heal_detail(p, heal_band(pts, r, [1.8, 2.4]), core.Vec2 {})
+    }
+
+    // Grid over the window around the shape, the best ones kept for refinement.
+    let grid: Vec<HealCandidate> = []
+    let half = HEAL_WINDOW * r + br
+    let n = (2.0 * half / step).to_u64() + 1
+    for iy in 0..n {
+        for ix in 0..n {
+            let o = core.v2(ix.to_f32() * step - half, iy.to_f32() * step - half)
+            let c = cb.add(o)
+            if spot.valid(c, avoid, vis) { grid.push(HealCandidate { c, score: spot.score(p, o) }) }
+        }
+    }
+    sort_candidates(mut grid)
+
+    // One px steps around the best grid candidates.
+    let refined: Vec<HealCandidate> = []
+    let reach = step.min(HEAL_REFINE_MAX)
+    for k in 0..std.num.min(HEAL_REFINE, grid.len()) {
+        let best = grid[k].c
+        let dy = -reach
+        while dy <= reach {
+            let dx = -reach
+            while dx <= reach {
+                let c = core.v2(best.x + dx, best.y + dy)
+                if spot.valid(c, avoid, vis) { refined.push(HealCandidate { c, score: spot.score(p, c.sub(cb)) }) }
+                dx += 1.0
+            }
+            dy += 1.0
+        }
+    }
+    sort_candidates(mut refined)
+
+    // Best first, no two results on top of each other.
+    refined.append_copy(grid)
+    for cand in refined {
+        if out.len() >= max { break }
+        let clash = false
+        for o in out { if hypot(cand.c.x - o.c.x, cand.c.y - o.c.y) < 2.0 * br { clash = true } }
+        if !clash { out.push(cand) }
+    }
+    out
+}
+
+/// Lowest score first; equal scores keep the scan order.
+priv fn sort_candidates(mut list: Vec<HealCandidate>) { list.sort_by { a, b => a.score.cmp(b.score) } }

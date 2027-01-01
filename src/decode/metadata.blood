@@ -1,0 +1,206 @@
+namespace decode
+
+/// Calls body with the bytes of a whole file. None: it is empty or cannot be read.
+priv fn with_file<R>(path: str, body: [u8] -> R) -> Option<R> needs { std.sys.Fs } {
+    match move (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))) {
+        .Ok(m) => {
+            let out: Option<R> = if m.len() > 0 { .Some(body(m.view_of())) } else { .None }
+            let _ = try std.ReadMap.close(move m)
+            out
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Drops the pages of a file from the file cache, so the next read comes from the disk. Changed
+/// pages are written first. Does nothing on Windows.
+pub fn uncache_file(path: str) needs { Plat } { Plat.uncache(path) }
+
+/// Fast metadata read without decoding pixels. None: not a photo that we can read.
+pub fn read_metadata(path: str) -> Option<core.PhotoMetadata> needs { std.sys.Fs, Raw } {
+    let meta = core.PhotoMetadata {}
+    if read_metadata_into(path, mut meta) { .Some(move meta) } else { .None }
+}
+
+priv fn read_metadata_into(path: str, mut meta: core.PhotoMetadata) -> bool needs { std.sys.Fs, Raw } {
+    let kind = file_type_from_path(path)
+    match kind {
+        .Unknown => false
+        .RAW => {
+            let lr = Raw.new()
+            if lr.raw == 0 { return false }
+            defer Raw.close(lr)
+            if Raw.open_path(lr, path) != LIBRAW_SUCCESS { return false }
+            raw_metadata(lr, mut meta)
+            true
+        }
+        .HEIF => {
+            let .Ok(f) = try std.sys.Fs.open(path, .Read) else { return false }
+            let found = false
+            if heif_read_meta(f) is .Some(h) {
+                heif_metadata(f, h, mut meta)
+                found = true
+            }
+            std.sys.Fs.close_quiet(move f)
+            found
+        }
+        _ => with_file(path) { d => file_metadata(kind, d, mut meta) } ?? false
+    }
+}
+
+/// Metadata from the bytes of a JPEG, PNG, TIFF or WebP file.
+priv fn file_metadata(kind: FileType, d: [u8], mut meta: core.PhotoMetadata) -> bool {
+    let info = ExifInfo {}
+    let ok = match kind {
+        .JPEG => {
+            let m = jpeg_scan_markers(d)
+            if m.width == 0 { return false }
+            if m.exif.len() > 0 { let _ = parse_exif_tiff(m.exif, mut info) }
+            iptc_text(m.app13, mut meta.text)
+            meta.full_width = m.width
+            meta.full_height = m.height
+            true
+        }
+        .TIFF => parse_exif_tiff(d, mut info)
+        .PNG => {
+            if !is_png(d) { return false }
+            meta.full_width = std.bytes.load_u32_be(d, 16).to_u64()
+            meta.full_height = std.bytes.load_u32_be(d, 20).to_u64()
+            let _ = parse_exif_tiff(png_exif(d), mut info)
+            true
+        }
+        .WebP => webp_metadata(d, mut meta, mut info)
+        _ => false
+    }
+    if !ok { return false }
+    exif_to_metadata(info, mut meta)
+    meta.full_width > 0
+}
+
+priv fn webp_metadata(d: [u8], mut meta: core.PhotoMetadata, mut info: ExifInfo) -> bool {
+    if d.len() < 30 || !std.bytes.starts_with(d, b"RIFF") || !std.bytes.eq(d[8..12], b"WEBP") { return false }
+    let pos: u64 = 12
+    while pos + 8 <= d.len() {
+        let kind = d[pos..pos + 4]
+        let n = std.bytes.load_u32_le(d, pos + 4).to_u64()
+        if n > d.len() - pos - 8 { break }
+        let p = d[pos + 8..pos + 8 + n]
+        if std.bytes.eq(kind, b"VP8X") && n >= 10 {
+            meta.full_width = std.bytes.load_u24_le(p, 4).to_u64() + 1
+            meta.full_height = std.bytes.load_u24_le(p, 7).to_u64() + 1
+        } else if std.bytes.eq(kind, b"VP8 ") && n >= 10 && meta.full_width == 0 {
+            meta.full_width = (std.bytes.load_u16_le(p, 6) & 0x3FFF).to_u64()
+            meta.full_height = (std.bytes.load_u16_le(p, 8) & 0x3FFF).to_u64()
+        } else if std.bytes.eq(kind, b"VP8L") && n >= 5 && meta.full_width == 0 {
+            let bits = std.bytes.load_u32_le(p, 1)
+            meta.full_width = (bits & 0x3FFF).to_u64() + 1
+            meta.full_height = (bits >> 14 & 0x3FFF).to_u64() + 1
+        } else if std.bytes.eq(kind, b"EXIF") {
+            let skip: u64 = if p.len() > 6 && std.bytes.starts_with(p, b"Exif\x00\x00") { 6 } else { 0 }
+            let _ = parse_exif_tiff(p[skip..], mut info)
+        }
+        pos += 8 + n + (n & 1)
+    }
+    true
+}
+
+priv fn heif_metadata(f: std.os.Fd, h: HeifInfo, mut meta: core.PhotoMetadata) needs { std.sys.Fs } {
+    let info = ExifInfo {}
+    if heif_read_exif(f, h, mut info) { exif_to_metadata(info, mut meta) }
+    meta.full_width = h.width
+    meta.full_height = h.height
+    // irot/imir are normative in HEIF; EXIF orientation is informative.
+    if h.irot >= 0 || h.imir >= 0 { meta.orientation = heif_orientation(h.irot, h.imir) }
+}
+
+/// Text of a fixed C array.
+priv fn cstr_field(b: [u8]) -> str { lossy(trim_space(until_zero(b))) }
+
+/// Fills meta from an opened LibRaw handle.
+priv fn raw_metadata(lr: RawHandle, mut meta: core.PhotoMetadata) needs { Raw } {
+    let i = RawInfo {}
+    Raw.info(lr, mut i)
+    meta.full_width = i.width.to_u64()
+    meta.full_height = i.height.to_u64()
+    meta.orientation = match i.flip { 3 => .Rotate180, 5 => .Rotate90CCW, 6 => .Rotate90CW, _ => .Normal }
+    meta.camera_make = cstr_field(i.make)
+    meta.camera_model = cstr_field(i.model)
+    meta.lens = cstr_field(i.lens)
+    meta.iso = i.iso
+    meta.shutter_s = i.shutter
+    meta.aperture = i.aperture
+    meta.focal_mm = i.focal
+    meta.capture_time = i.time
+    let (temp, tint) = raw_as_shot_wb(i)
+    meta.as_shot_temp = temp
+    meta.as_shot_tint = tint
+    // The camera multipliers and the camera -> ProPhoto matrix (rgb_cam) LibRaw develops with
+    // (the develop camera profile matrices are relative to them).
+    if i.colors == 3 {
+        for c in 0..3 { meta.cam_mul[c] = i.cam_mul[c] }
+        for r in 0..3 { for c in 0..3 { meta.cam_rgb[r][c] = i.rgb_cam[r][c] } }
+    }
+    // LibRaw keeps a sentinel when the tag is absent.
+    if i.dng_version != 0 && i.baseline_exposure.abs() <= 10.0 { meta.baseline_exposure = i.baseline_exposure }
+}
+
+/// Estimates the as-shot white balance as kelvin and a Lightroom-like tint from the camera
+/// multipliers and the camera's XYZ -> camera matrix. (0, 0) when it is not known.
+priv fn raw_as_shot_wb(i: RawInfo) -> (f32, f32) {
+    if i.colors != 3 && i.colors != 4 { return (0.0, 0.0) }
+    if i.cam_mul[0] <= 0.0 || i.cam_mul[1] <= 0.0 || i.cam_mul[2] <= 0.0 { return (0.0, 0.0) }
+    // camera = M * XYZ, so the illuminant in XYZ is M^-1 * (1/mul).
+    let m: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for r in 0..3 { for c in 0..3 { m[r][c] = i.cam_xyz[r][c].to_f64() } }
+    let .Some(inv) = inverse3(m) else { return (0.0, 0.0) }
+    let neutral: [f64; 3] = [1.0 / i.cam_mul[0].to_f64(), 1.0 / i.cam_mul[1].to_f64(), 1.0 / i.cam_mul[2].to_f64()]
+    let xyz: [f64; 3] = [0.0; 3]
+    for r in 0..3 { xyz[r] = inv[r][0] * neutral[0] + inv[r][1] * neutral[1] + inv[r][2] * neutral[2] }
+    let sum = xyz[0] + xyz[1] + xyz[2]
+    if sum <= 0.0 { return (0.0, 0.0) }
+    let x = xyz[0] / sum
+    let y = xyz[1] / sum
+    // McCamy's approximation.
+    let n = (x - 0.3320) / (0.1858 - y)
+    let cct = 449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33
+    if cct < 1500.0 || cct > 50000.0 || cct.is_nan() { return (0.0, 0.0) }
+    // Tint from the distance to the Planckian locus in uv (Duv), scaled like Lightroom.
+    let u = 4.0 * x / (-2.0 * x + 12.0 * y + 3.0)
+    let v = 6.0 * y / (-2.0 * x + 12.0 * y + 3.0)
+    let (pu, pv) = planck_uv(cct)
+    let duv = ((u - pu) * (u - pu) + (v - pv) * (v - pv)).sqrt()
+    if v < pv { duv = - duv }
+    (cct.to_f32(), (duv * 3000.0).to_f32())
+}
+
+/// None when the matrix has (nearly) no inverse.
+priv fn inverse3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let a = m[1][1] * m[2][2] - m[1][2] * m[2][1]
+    let b = m[1][0] * m[2][2] - m[1][2] * m[2][0]
+    let c = m[1][0] * m[2][1] - m[1][1] * m[2][0]
+    let det = m[0][0] * a - m[0][1] * b + m[0][2] * c
+    if det.abs() < 1.0e-12 { return .None }
+    let k = 1.0 / det
+    .Some([
+        [a * k, - (m[0][1] * m[2][2] - m[0][2] * m[2][1]) * k, (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * k],
+        [- b * k, (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * k, - (m[0][0] * m[1][2] - m[0][2] * m[1][0]) * k],
+        [c * k, - (m[0][0] * m[2][1] - m[0][1] * m[2][0]) * k, (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * k],
+    ])
+}
+
+/// Planckian locus in CIE 1960 uv (Krystek's approximation).
+priv fn planck_uv(t: f64) -> (f64, f64) {
+    let u = (0.860117757 + 1.54118254e-4 * t + 1.28641212e-7 * t * t) / (1.0 + 8.42420235e-4 * t + 7.08145163e-7 * t * t)
+    let v = (0.317398726 + 4.22806245e-5 * t + 4.20481691e-8 * t * t) / (1.0 - 2.89741816e-5 * t + 1.61456053e-7 * t * t)
+    (u, v)
+}
+
+test "white balance of a daylight illuminant" {
+    let inv = inverse3([[2.0, 0.0, 0.0], [0.0, 4.0, 0.0], [1.0, 0.0, 8.0]]) ?? [[0.0; 3]; 3]
+    assert inv == [[0.5, 0.0, 0.0], [0.0, 0.25, 0.0], [-0.0625, 0.0, 0.125]]
+    assert inverse3([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 1.0, 1.0]]).is_none()
+    // A camera whose colors are XYZ, white balance for D65.
+    let i = RawInfo { colors: 3, cam_mul: [1.0 / 0.95047, 1.0, 1.0 / 1.08883, 0.0], cam_xyz: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]] }
+    let (temp, tint) = raw_as_shot_wb(i)
+    assert (temp - 6504.0).abs() < 10.0 && (tint - 9.5).abs() < 2.0
+}

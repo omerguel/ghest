@@ -1,0 +1,7 @@
+/// Cube LUT files: the parser, the table id, evaluation on the CPU and the input space
+/// of a LUT from its name. No GPU, no catalog, no state: any thread may call it.
+Package {
+    name: "cubelut"
+    deps: [Dep { name: "core" }]
+    test_caps: [.Fs]
+}

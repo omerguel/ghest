@@ -1,0 +1,271 @@
+/// The image decoders of Windows: FFmpeg. macOS has its own, see imageio.blood.
+namespace decode
+
+/// Reads packets until the decoder gives its first frame.
+priv fn decode_first_frame(av: AvHandle, stream: i32, mut f: AvFrame) -> bool needs { Av } {
+    loop {
+        let got = Av.read(av)
+        if got < 0 { break }
+        if got != stream {
+            Av.drop(av)
+            continue
+        }
+        Av.send(av)
+        if Av.receive(av, mut f) != 0 { return true }
+    }
+    Av.flush(av)
+    Av.receive(av, mut f) != 0
+}
+
+/// Single-image formats: PNG, TIFF, WebP, single-item HEIF, and the fallback for JPEG.
+priv fn ffmpeg_picture(t: Job, mut img: core.PixelBuffer) -> (u64, u64) needs { Load } fails { DecodeError } {
+    let av = Av.open(t.path)
+    if av.raw == 0 { fail if std.sys.Fs.exists(t.path) ?? false { DecodeError.DecodeFailed } else { DecodeError.NotFound } }
+    defer Av.close(av)
+    let .Some(stream) = pick_primary_stream(av) else { fail .DecodeFailed }
+    decode_stream(t, av, stream, mut img)?
+}
+
+/// The default video stream, else the largest one.
+priv fn pick_primary_stream(av: AvHandle) -> Option<i32> needs { Av } {
+    let best: Option<i32> = .None
+    let best_area: i64 = -1
+    for i in 0..Av.stream_count(av) {
+        let s = AvStream {}
+        Av.stream(av, i, mut s)
+        if s.video == 0 { continue }
+        if s.is_default != 0 { return .Some(i) }
+        let area = s.width.to_i64() * s.height.to_i64()
+        if area > best_area {
+            best = .Some(i)
+            best_area = area
+        }
+    }
+    best
+}
+
+/// Decodes the first frame of a stream into img. Returns its size before any reduction.
+priv fn decode_stream(t: Job, av: AvHandle, stream: i32, mut img: core.PixelBuffer) -> (u64, u64) needs { Load } fails { DecodeError } {
+    for i in 0..Av.stream_count(av) { Av.keep(av, i, if i == stream { 1 } else { 0 }) }
+    let thumb = t.kind == .Thumbnail
+    if Av.decoder(av, stream, if thumb { 1 } else { 4 }, if thumb { 1 } else { 0 }) == 0 { fail .Unsupported }
+    let f = AvFrame {}
+    if !decode_first_frame(av, stream, mut f) { fail .DecodeFailed }
+    defer Av.frame_done(av)
+    if is_canceled(t.flags) { fail .Canceled }
+    if f.width <= 0 || f.height <= 0 { fail .DecodeFailed }
+
+    let w = f.width.to_u64()
+    let h = f.height.to_u64()
+    let (ow, oh) = output_size(t, w, h)
+    let n = ow * oh * 4
+    let pixels: Vec<u16> = Vec.filled(n, 0)
+    if Av.convert(av, f.width, f.height, mut pixels.items.slice_mut(0, n), ow.to_i32(), oh.to_i32(), (ow * 4).to_i32()) == 0 { fail .DecodeFailed }
+    let primaries = core.Primaries.SRGB
+    if f.icc > 0 {
+        let icc: Vec<u8> = Vec.filled(f.icc.to_u64(), 0)
+        Av.icc(av, mut icc.items.slice_mut(0, f.icc.to_u64()))
+        primaries = icc_primaries(icc)
+    } else if primaries_from_code(f.primaries) is .Some(p) {
+        primaries = p
+    }
+    img.width = ow
+    img.height = oh
+    img.pixels = move pixels
+    img.transfer = transfer_from_code(f.transfer)
+    img.primaries = primaries
+    (w, h)
+}
+
+/// The pixels of a HEIF file.
+priv fn ffmpeg_heif(t: Job, h: HeifInfo, mut img: core.PixelBuffer) needs { Load } fails { DecodeError } {
+    let av = Av.open(t.path)
+    if av.raw == 0 { fail .DecodeFailed }
+    defer Av.close(av)
+    if heif_grid(av, h.primary_item) is .Some(grid) {
+        let thumb: Option<i32> = if t.kind == .Thumbnail && t.max_size > 0 { heif_thumb(av, t.max_size) } else { .None }
+        if thumb is .Some(stream) {
+            let _ = decode_stream(t, av, stream, mut img)?
+        } else {
+            decode_tile_grid(t, av, grid, mut img)?
+        }
+    } else {
+        let .Some(stream) = pick_primary_stream(av) else { fail .DecodeFailed }
+        let _ = decode_stream(t, av, stream, mut img)?
+    }
+}
+
+/// The tile grid of the primary item, else the largest one.
+priv fn heif_grid(av: AvHandle, primary: u32) -> Option<i32> needs { Av } {
+    let best: Option<i32> = .None
+    let best_area: i64 = 0
+    for i in 0..Av.group_count(av) {
+        let g = AvGroup {}
+        Av.group(av, i, mut g)
+        if g.tiles == 0 { continue }
+        if primary != 0 && g.id.to_u32() == primary { return .Some(i) }
+        let area = g.width.to_i64() * g.height.to_i64()
+        if best.is_none() || area > best_area {
+            best = .Some(i)
+            best_area = area
+        }
+    }
+    best
+}
+
+/// A stream outside of all groups that is large enough: the embedded thumbnail item.
+priv fn heif_thumb(av: AvHandle, max_size: u64) -> Option<i32> needs { Av } {
+    let grouped: Vec<i32> = []
+    for i in 0..Av.group_count(av) {
+        let g = AvGroup {}
+        Av.group(av, i, mut g)
+        for k in 0..g.streams { grouped.push(Av.group_stream(av, i, k)) }
+    }
+    for i in 0..Av.stream_count(av) {
+        let s = AvStream {}
+        Av.stream(av, i, mut s)
+        if s.video == 0 || grouped.contains(i) { continue }
+        if std.num.max(s.width, s.height).to_i64() >= max_size.to_i64() { return .Some(i) }
+    }
+    .None
+}
+
+/// The tiles of a HEIF grid on their way into the image. Full output goes into the result
+/// directly; reduced output goes through one strip (a row of tiles) at a time into a box filter,
+/// so no full-size canvas is needed.
+priv struct TileGrid {
+    tiles: Vec<AvTile>
+    /// Of the image, without the offset of the grid.
+    w: u64
+    h: u64
+    left: i64
+    top: i64
+    tile_h: u64
+    /// Values of the whole image, or of a strip.
+    canvas: Vec<u16>
+    /// Tile number of each packet that was sent: frames come out in the same order.
+    order: Vec<u64> = []
+    frames: u64 = 0
+    box: Option<BoxFilter> = Option.None
+    rows: BoxRows
+    out: Vec<u16>
+    /// Tile row that is filled, and the tiles that are done in it.
+    strip: u64 = 0
+    strip_done: u64 = 0
+    per_row: u64 = 0
+}
+
+priv fn decode_tile_grid(t: Job, av: AvHandle, group: i32, mut img: core.PixelBuffer) needs { Load } fails { DecodeError } {
+    let info = AvGroup {}
+    Av.group(av, group, mut info)
+    if info.tiles <= 0 || info.width <= 0 || info.height <= 0 { fail .DecodeFailed }
+    let tiles: Vec<AvTile> = []
+    for i in 0..info.tiles {
+        let tile = AvTile {}
+        Av.tile(av, group, i, mut tile)
+        tiles.push(tile)
+    }
+    let first = AvStream {}
+    Av.stream(av, tiles[0].stream, mut first)
+    if first.width <= 0 || first.height <= 0 { fail .DecodeFailed }
+    for i in 0..Av.stream_count(av) { Av.keep(av, i, if tiles.any({ x => x.stream == i }) { 1 } else { 0 }) }
+    let thumb = t.kind == .Thumbnail
+    if Av.decoder(av, tiles[0].stream, if thumb { 1 } else { 4 }, if thumb { 1 } else { 0 }) == 0 { fail .Unsupported }
+
+    let w = info.width.to_u64()
+    let h = info.height.to_u64()
+    let tile_h = first.height.to_u64()
+    let (ow, oh) = output_size(t, w, h)
+    let reduced = ow != w || oh != h
+    let b = box_filter(w, h, ow, oh, 1.0)
+    let rows = box_rows(b, if reduced { w } else { 0 }, 0)
+    let g = TileGrid {
+        w, h, tile_h, left: info.x.to_i64(), top: info.y.to_i64(), rows: move rows
+        canvas: Vec.filled(w * (if reduced { tile_h } else { h }) * 4, 0)
+        out: Vec.filled(if reduced { ow * oh * 4 } else { 0 }, 0)
+        tiles: move tiles
+    }
+    if reduced {
+        g.box = .Some(move b)
+        for x in g.tiles { if x.y == g.tiles[0].y { g.per_row += 1 } }
+    }
+
+    let ok = true
+    while ok {
+        let stream = Av.read(av)
+        if stream < 0 { break }
+        let .Some(tile) = g.tiles.find_index({ x => x.stream == stream }) else {
+            Av.drop(av)
+            continue
+        }
+        if is_canceled(t.flags) {
+            Av.drop(av)
+            fail .Canceled
+        }
+        g.order.push(tile)
+        Av.send(av)
+        ok = g.take_frames(av, t.flags)
+    }
+    if ok {
+        Av.flush(av)
+        ok = g.take_frames(av, t.flags)
+    }
+    if is_canceled(t.flags) { fail .Canceled }
+    if !ok || g.frames < g.tiles.len() { fail .DecodeFailed }
+    img.width = ow
+    img.height = oh
+    img.pixels = if reduced { std.mem.take(mut g.out) } else { std.mem.take(mut g.canvas) }
+}
+
+/// Puts all frames that are ready in their place. False: a tile cannot be used.
+priv fn TileGrid.take_frames(mut g: TileGrid, av: AvHandle, job: Flags) -> bool needs { Av, Plat } {
+    let f = AvFrame {}
+    while Av.receive(av, mut f) != 0 {
+        if g.frames >= g.order.len() { return false }
+        let tile = g.order[g.frames]
+        let ok = g.handle_frame(av, job, f, tile)
+        g.frames += 1
+        Av.frame_done(av)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn TileGrid.handle_frame(mut g: TileGrid, av: AvHandle, job: Flags, f: AvFrame, tile: u64) -> bool needs { Av, Plat } {
+    let y0 = g.strip * g.tile_h
+    if g.box.is_none() { return g.place(av, job, f, tile, 0) }
+    // Tiles must arrive row by row.
+    if g.tiles[tile].y.to_i64() - g.top != y0.to_i64() { return false }
+    if !g.place(av, job, f, tile, y0) { return false }
+    g.strip_done += 1
+    if g.strip_done == g.per_row {
+        if g.box is .Some(b) {
+            let n = g.w * 4
+            let size = g.out.len()
+            for y in 0..std.num.min(g.tile_h, g.h - y0) {
+                widen_u16(g.canvas.view_of()[y * n..y * n + n], mut g.rows.line.items.slice_mut(0, n))
+                box_push_row(b, mut g.rows, mut g.out.items.slice_mut(0, size), 0)
+            }
+        }
+        g.strip += 1
+        g.strip_done = 0
+    }
+    true
+}
+
+/// Converts the frame of a tile into the canvas, which starts at row y0 of the image.
+priv fn TileGrid.place(mut g: TileGrid, av: AvHandle, job: Flags, f: AvFrame, tile: u64, y0: u64) -> bool needs { Av, Plat } {
+    let x = g.tiles[tile].x.to_i64() - g.left
+    let y = g.tiles[tile].y.to_i64() - g.top
+    // Tiles left of and above the crop are not supported.
+    if x < 0 || y < 0 { return true }
+    let w = g.w.to_i64()
+    let rows = (g.canvas.len() / (g.w * 4)).to_i64()
+    let cw = std.num.min(f.width.to_i64(), w - x)
+    let ch = std.num.min(std.num.min(f.height.to_i64(), g.h.to_i64() - y), rows - (y - y0.to_i64()))
+    if cw <= 0 || ch <= 0 { return true }
+    if is_canceled(job) { return false }
+    let at = (((y - y0.to_i64()) * w + x) * 4).to_u64()
+    let end = g.canvas.len()
+    Av.convert(av, cw.to_i32(), ch.to_i32(), mut g.canvas.items.slice_mut(at, end), cw.to_i32(), ch.to_i32(), (w * 4).to_i32()) != 0
+}

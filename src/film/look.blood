@@ -1,0 +1,145 @@
+/// Stock character (shaders/look.h). The engine prints and scans a frame to a neutral,
+/// metered result; what makes a lab scan of a stock look like that stock (the ghest-inspo
+/// reference scans) is a signature on top: a lifted, tinted black, a soft shoulder, a tint
+/// in the shadows and highlights, and each stock's own move of greens, blues and reds.
+/// Values in OkLab (a, b), display linear Y for the tone, degrees for the hue moves. Skin
+/// hues never gain chroma here and take only part of the tints.
+namespace film
+
+/// The defaults change nothing.
+@derive(Copy, Eq)
+pub struct Look {
+    /// Display Y of the black (L* 8-12 on a lab scan of a negative).
+    pub black: f32 = 0.0
+    /// Display Y that a display white maps to (the shoulder).
+    pub white: f32 = 1.0
+    /// OkLab a b tint at black and at white.
+    pub shadow: [f32; 2] = [0.0; 2]
+    pub high: [f32; 2] = [0.0; 2]
+    pub chroma: f32 = 1.0
+    /// Hue move (degrees, negative = toward yellow), chroma.
+    pub green: [f32; 2] = [0.0, 1.0]
+    /// Hue move (degrees, negative = toward cyan), chroma.
+    pub blue: [f32; 2] = [0.0, 1.0]
+    /// Chroma of reds and oranges.
+    pub red: f32 = 1.0
+    /// Share of the tints on skin hues.
+    pub skin: f32 = 1.0
+    /// Extra logit slope, centered on display mid gray.
+    pub contrast: f32 = 0.0
+}
+
+/// The signature of a stock, None when it has none.
+pub fn stock_look(id: str) -> Option<Look> {
+    match id {
+        // Kodak portrait: matte black, warm cream highlights, cool shadows, olive greens,
+        // teal-cyan skies, quiet colour with full reds.
+        "kodak_portra_400" => .Some(Look {
+            black: 0.012, white: 0.92, shadow: [-0.010, -0.006], high: [0.004, 0.014], chroma: 0.92, green: [-12.0, 0.78], blue: [-10.0, 0.85], red: 1.06, skin: 0.5
+        })
+        "kodak_portra_160" | "kodak_portra_400nc" => .Some(Look {
+            black: 0.013, white: 0.93, shadow: [-0.008, -0.007], high: [0.003, 0.010], chroma: 0.88, green: [-10.0, 0.76], blue: [-12.0, 0.82], red: 1.02, skin: 0.5
+        })
+        "kodak_portra_800" => .Some(Look {
+            black: 0.014, white: 0.92, shadow: [-0.010, -0.004], high: [0.005, 0.016], chroma: 0.95, green: [-12.0, 0.8], blue: [-8.0, 0.88], red: 1.08, skin: 0.5
+        })
+        "kodak_portra_400vc" => .Some(Look {
+            black: 0.010, white: 0.93, shadow: [-0.008, -0.006], high: [0.004, 0.012], chroma: 1.0, green: [-10.0, 0.85], blue: [-8.0, 0.92], red: 1.08, skin: 0.5
+        })
+        // Consumer Kodak: warm and golden, yellow greens, strong reds.
+        "kodak_gold_200" => .Some(Look {
+            black: 0.009, white: 0.93, shadow: [-0.004, 0.004], high: [0.006, 0.022], chroma: 1.0, green: [-18.0, 0.85], blue: [-8.0, 0.9], red: 1.12, skin: 0.4
+        })
+        "kodak_ultramax_400" => .Some(Look {
+            black: 0.010, white: 0.93, shadow: [-0.006, 0.000], high: [0.006, 0.018], chroma: 1.0, green: [-14.0, 0.85], blue: [-6.0, 0.92], red: 1.12, skin: 0.4
+        })
+        "kodak_ektar_100" => .Some(Look {
+            black: 0.005, white: 0.95, shadow: [-0.004, -0.010], high: [0.004, 0.010], chroma: 1.06, green: [-6.0, 1.0], blue: [-4.0, 1.06], red: 1.12, skin: 0.5
+        })
+        // Fuji: cool mint shadows, minty greens, cyan skies, magenta reds, pastel.
+        "fujifilm_pro_400h" => .Some(Look {
+            black: 0.015, white: 0.92, shadow: [-0.010, -0.002], high: [0.000, 0.006], chroma: 0.86, green: [8.0, 0.8], blue: [-14.0, 0.85], red: 0.98, skin: 0.4
+        })
+        "fujifilm_pro_160ns" => .Some(Look {
+            black: 0.013, white: 0.93, shadow: [-0.009, -0.003], high: [0.001, 0.005], chroma: 0.86, green: [6.0, 0.8], blue: [-12.0, 0.85], red: 0.98, skin: 0.4
+        })
+        "fujifilm_superia_xtra_400" => .Some(Look {
+            black: 0.010, white: 0.93, shadow: [-0.014, 0.004], high: [0.002, 0.008], chroma: 1.0, green: [4.0, 0.95], blue: [-8.0, 0.95], red: 1.06, skin: 0.4
+        })
+        "fujifilm_c200" => .Some(Look {
+            black: 0.010, white: 0.93, shadow: [-0.012, 0.002], high: [0.002, 0.010], chroma: 0.95, green: [2.0, 0.9], blue: [-10.0, 0.9], red: 1.02, skin: 0.4
+        })
+        // Tungsten cinema film: teal shadows, warm practicals.
+        "cinestill_800t" => .Some(Look {
+            black: 0.012, white: 0.93, shadow: [-0.014, -0.014], high: [0.006, 0.008], chroma: 0.95, green: [0.0, 0.85], blue: [-8.0, 0.95], red: 1.06, skin: 0.4
+        })
+        "kodak_vision3_200t_5213" => .Some(Look {
+            black: 0.011, white: 0.93, shadow: [-0.010, -0.008], high: [0.004, 0.010], chroma: 0.92, green: [-6.0, 0.85], blue: [-6.0, 0.9], red: 1.04, skin: 0.5
+        })
+        // Slides: the engine already gives the punch; a little lift and the stock's shadow colour.
+        "fujifilm_velvia_50" => .Some(Look { black: 0.003, white: 0.96, shadow: [0.004, -0.010], high: [0.000, 0.004], skin: 0.5 })
+        "fujifilm_provia_100f" => .Some(Look { black: 0.003, white: 0.96, shadow: [-0.002, -0.008], high: [0.000, 0.002], blue: [-4.0, 1.0], skin: 0.5 })
+        "kodak_ektachrome_e100" => .Some(Look { black: 0.003, white: 0.96, shadow: [-0.002, -0.010], high: [-0.002, 0.000], skin: 0.5 })
+        "kodak_kodachrome_64" => .Some(Look {
+            black: 0.004, white: 0.95, shadow: [0.004, 0.006], high: [0.004, 0.010], green: [-6.0, 0.95], red: 1.04, skin: 0.5
+        })
+        _ => .None
+    }
+}
+
+@inline
+priv fn scale2(a: [f32; 2], k: f32) -> [f32; 2] { [a[0] * k, a[1] * k] }
+
+/// The signature as the current pipeline shows it.
+priv fn Look.finished(l: Look, id: str, negative: bool) -> Look {
+    let k = l
+    // Retain the palette, without a matte veil over every dark pixel. The medium already
+    // supplies a toe and black point before Character.
+    k.black *= 0.2
+    k.shadow = scale2(k.shadow, 0.4)
+    k.high = scale2(k.high, 0.6)
+    k.white = 1.0 - (1.0 - k.white) * 0.5
+    if !negative { return k }
+    // Avoid multiplying the paper's colour by several desaturation stages. Keep hue
+    // signatures, with richer colour outside skin.
+    k.chroma = 1.12 * (1.0 + (k.chroma - 1.0) * 0.35)
+    k.green[1] = 1.0 + (k.green[1] - 1.0) * 0.4
+    k.blue[1] = 1.0 + (k.blue[1] - 1.0) * 0.4
+    // The finished scan needs separation from the neutral RAW look: deeper darks, warm
+    // light, olive/mint greens and cyan skies.
+    k.green[0] *= 1.7
+    k.blue[0] *= 1.8
+    k.red = 1.0 + (k.red - 1.0) * 1.6
+    k.shadow = scale2(k.shadow, 1.8)
+    k.high = scale2(k.high, 1.4)
+    k.contrast = 0.7
+    match id {
+        "kodak_gold_200" | "kodak_ultramax_400" => {
+            k.contrast = 0.95
+            k.shadow = [-0.008, -0.004]
+        }
+        "cinestill_800t" | "kodak_vision3_200t_5213" => k.contrast = 0.8
+        _ => {}
+    }
+    k
+}
+
+/// Layout of Uniforms.look in shaders/look.h. Runs after mode_uniforms.
+priv fn look_uniforms(t: Tables, mut u: Uniforms, p: core.FilmParams) {
+    let k = p.character.clamp(0.0, 2.0)
+    let kind = t.neg.stock.kind
+    if k == 0.0 || u.mode[0] != 0.0 || !(kind is .Negative | .Reversal) { return }
+    let .Some(l) = stock_look(t.neg.stock.id) else { return }
+    if since(p, 5) { l = l.finished(t.neg.stock.id, kind == .Negative) }
+    // The shoulder y = s + t e / (e + t) above its start s: e so that a display white lands
+    // on l.white.
+    let s: f32 = 0.5
+    let d = 1.0 - s
+    let w = l.white - s
+    let e = if w < d { w * d / (d - w) } else { 1.0e6 }
+    let deg = std.f32.PI / 180.0
+    u.look[0] = [k, l.black, s, e]
+    u.look[1] = [l.shadow[0], l.shadow[1], l.high[0], l.high[1]]
+    u.look[2] = [l.chroma, l.green[0] * deg, l.green[1], l.skin]
+    u.look[3] = [l.blue[0] * deg, l.blue[1], l.red, l.contrast]
+}

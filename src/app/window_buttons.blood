@@ -1,0 +1,44 @@
+/// The minimize, maximize and close buttons of Windows. The title row keeps the layout of macOS;
+/// the platform gives the places and states of these three buttons and does their actions.
+namespace app
+
+/// Draws nothing on macOS: the system draws its buttons.
+pub fn App.draw_window_buttons(mut a: App) needs { AppSys } {
+    if a.headless { return }
+    let .Some(buttons) = a.win.window_buttons() else { return }
+    let maximized = a.win.is_maximized()
+    for b in platform.WindowButton.values() {
+        let state = buttons[b.index()]
+        let r = state.rect
+        a.title_claim(r)
+        let color = a.ui.theme.text_dim
+        if state.hovered {
+            let bg = a.ui.theme.raised_hover
+            if b == .Close {
+                bg = core.rgba(0.77, 0.16, 0.18, 1.0)
+                color = core.WHITE
+            }
+            if state.pressed { bg = core.rgba(bg.r * 0.8, bg.g * 0.8, bg.b * 0.8, bg.a) }
+            a.ui.draw_rect(r, bg)
+        }
+        let cx = r.x + r.w / 2.0
+        let cy = r.y + r.h / 2.0
+        let width = a.ui.px()
+        match b {
+            .Minimize => a.ui.draw_line(core.v2(cx - 5.0, cy), core.v2(cx + 5.0, cy), width, color)
+            .Maximize => {
+                if maximized {
+                    let panel = a.ui.theme.panel
+                    a.ui.draw_rect(core.rect(cx - 3.0, cy - 5.0, 8.0, 8.0), core.CLEAR, .{ border: width, border_color: color })
+                    a.ui.draw_rect(core.rect(cx - 5.0, cy - 3.0, 8.0, 8.0), panel, .{ border: width, border_color: color })
+                } else {
+                    a.ui.draw_rect(core.rect(cx - 5.0, cy - 5.0, 10.0, 10.0), core.CLEAR, .{ border: width, border_color: color })
+                }
+            }
+            .Close => {
+                a.ui.draw_line(core.v2(cx - 5.0, cy - 5.0), core.v2(cx + 5.0, cy + 5.0), width, color)
+                a.ui.draw_line(core.v2(cx + 5.0, cy - 5.0), core.v2(cx - 5.0, cy + 5.0), width, color)
+            }
+        }
+    }
+}

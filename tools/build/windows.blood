@@ -1,0 +1,239 @@
+namespace build
+
+/// The content of the Windows package. The app also runs from here.
+const WINDOWS_APP: str = "build/windows/Ghest"
+const WINDOWS_ZIP: str = "build/Ghest-windows-x64.zip"
+
+/// The LLVM programs and the environment for Windows code, on both systems.
+pub struct Windows {
+    clang_cl: str
+    lld_link: str
+    rc: str
+    /// Changes to the environment: PATH, INCLUDE and LIB.
+    env: Vec<(str, str)>
+}
+
+/// A command that finds the headers and libraries of Windows.
+pub fn Windows.command(w: Windows, program: str, move args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let c = command(program, move args)
+    c.env = .Some(env_with(w.env))
+    c
+}
+
+/// Finds LLVM and the Windows SDK. The headers and libraries of build/deps come first.
+priv fn windows_tools(mut c: Console) -> Windows needs { Host } fails { Stop, std.sys.IoError } {
+    let deps = std.sys.Fs.resolve(".")?
+    let include = std.path.join(deps, "$DEPS/include")
+    let lib = std.path.join(deps, "$DEPS/lib")
+    if std.os.target() is .Windows { tools_on_windows(include, lib)? } else { tools_on_mac(mut c, include, lib)? }
+}
+
+/// Homebrew has LLVM, xwin gets the headers and libraries of Windows from Microsoft.
+priv fn tools_on_mac(mut c: Console, include: str, lib: str) -> Windows needs { Host } fails { Stop, std.sys.IoError } {
+    let clang_cl = find(["$HOMEBREW/opt/llvm@22/bin", "$HOMEBREW/opt/llvm/bin"], ["clang-cl"])
+    let lld_link = find(["$HOMEBREW/opt/lld@22/bin", "$HOMEBREW/opt/lld/bin"], ["lld-link"])
+    if clang_cl == "" || lld_link == "" { fail Stop { why: "LLVM is not installed; run: brew install llvm@22 lld@22" } }
+    let llvm = parent(clang_cl)
+    let sdk = std.sys.Env.var_non_empty("GHEST_XWIN") ?? "build/xwin"
+    if !exists("$sdk/sdk") { get_xwin(mut c, sdk)? }
+    let root = std.sys.Fs.resolve(sdk)?
+    let headers = "$include;$root/crt/include;$root/sdk/include/ucrt;$root/sdk/include/um;$root/sdk/include/shared"
+    let libs = "$lib;$root/crt/lib/x86_64;$root/sdk/lib/um/x86_64;$root/sdk/lib/ucrt/x86_64"
+    let path = "${parent(lld_link)}:$llvm:${std.sys.Env.var("PATH") ?? ""}"
+    Windows { clang_cl, lld_link, rc: "$llvm/llvm-rc", env: [("PATH", path), ("INCLUDE", headers), ("LIB", libs)] }
+}
+
+/// The Windows SDK and the C runtime, about 600 MB. Microsoft allows the download to people
+/// who accept the license of the Build Tools.
+priv fn get_xwin(mut c: Console, to: str) needs { Host } fails { Stop, std.sys.IoError } {
+    let xwin = std.sys.which("xwin", .BinaryOnly) ?? "${std.sys.Env.var("HOME") ?? ""}/.cargo/bin/xwin"
+    if !exists(xwin) {
+        c.step("sdk", "cargo install xwin")
+        run(command("cargo", ["install", "xwin", "--locked"]))?
+        c.done("")
+    }
+    c.step("sdk", "Windows SDK")
+    // A stopped download must not look like a complete SDK.
+    let work = "$to.new"
+    std.sys.Fs.remove_tree(work)?
+    run(command(xwin, [
+        "--accept-license", "--arch", "x86_64", "--cache-dir", "$work/cache", "splat", "--output", "$work/sdk", "--disable-symlinks",
+    ]))?
+    std.sys.Fs.remove_tree(to)?
+    std.sys.Fs.rename("$work/sdk", to)?
+    std.sys.Fs.remove_tree(work)?
+    c.done("")
+}
+
+/// Visual Studio Build Tools have the headers and libraries, LLVM comes with them or alone.
+priv fn tools_on_windows(include: str, lib: str) -> Windows needs { Host } fails { Stop, std.sys.IoError } {
+    // A developer prompt has the variables already.
+    let vars = compiler_vars(std.sys.Env.vars())
+    if value_of(vars, "INCLUDE") == "" || value_of(vars, "LIB") == "" { vars = visual_studio_env()? }
+    let path = std.sys.Env.var("PATH") ?? ""
+    let places = std.path.split_paths_in(.Windows, path)
+    places.push("${std.sys.Env.var("ProgramFiles") ?? ""}\\LLVM\\bin")
+    places.push(std.path.join_in(.Windows, value_of(vars, "VCINSTALLDIR"), "Tools\\Llvm\\x64\\bin"))
+    places.push(std.path.join_in(.Windows, value_of(vars, "WindowsSdkVerBinPath"), "x64"))
+    let clang_cl = find(places, ["clang-cl.exe"])
+    let lld_link = find(places, ["lld-link.exe"])
+    if clang_cl == "" || lld_link == "" { fail Stop { why: "LLVM is not installed; run: winget install LLVM.LLVM" } }
+    let rc = find(places, ["llvm-rc.exe", "rc.exe"])
+    if rc == "" { fail Stop { why: "rc.exe of the Windows SDK is not installed" } }
+    let headers = "$include;${value_of(vars, "INCLUDE")}"
+    let libs = "$lib;${value_of(vars, "LIB")}"
+    vars.retain { v => !std.text.eq_ignore_ascii_case(v.0, "INCLUDE") && !std.text.eq_ignore_ascii_case(v.0, "LIB") }
+    vars.append_move([("PATH", "${parent(clang_cl)};${parent(lld_link)};$path"), ("INCLUDE", headers), ("LIB", libs)])
+    Windows { clang_cl, lld_link, rc, env: vars }
+}
+
+/// What clang and the linker read from the environment of Visual Studio, and the directory of rc.exe.
+const COMPILER_VARS: [str; 9] = [
+    "INCLUDE", "LIB", "VCINSTALLDIR", "VCToolsInstallDir", "WindowsSdkDir", "WindowsSDKVersion", "WindowsSdkVerBinPath",
+    "UniversalCRTSdkDir", "UCRTVersion",
+]
+
+priv fn compiler_vars(all: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for name in COMPILER_VARS {
+        let value = value_of(all, name)
+        if value != "" { out.push((name.clone(), value)) }
+    }
+    out
+}
+
+/// The variables that vcvars64.bat sets. The script is slow, so they stay in build/cache until
+/// a header directory is gone, for example after an update of Visual Studio.
+priv fn visual_studio_env() -> Vec<(str, str)> needs { Host } fails { Stop, std.sys.IoError } {
+    let cache = "build/cache/vcvars.txt"
+    let old = parse_env(read_or_empty(cache))
+    let dirs = std.path.split_paths_in(.Windows, value_of(old, "INCLUDE"))
+    let gone = [d.clone() for d in dirs if !exists(d)]
+    if !dirs.is_empty() && gone.is_empty() { return old }
+
+    let script = "${visual_studio()?}\\VC\\Auxiliary\\Build\\vcvars64.bat"
+    let shell = std.sys.Env.var_non_empty("ComSpec") ?? "cmd.exe"
+    let c = std.sys.Command.win_shell(shell, "\"$script\" >nul && set")
+    // The script calls vswhere.exe by its name.
+    c.env = .Some(env_with([("PATH", "${installer_dir()};${std.sys.Env.var("PATH") ?? ""}")]))
+    let all = parse_env(output(c)?)
+    let text = ""
+    for (name, value) in compiler_vars(all) {
+        // The script also names directories that are not there.
+        let kept = if name == "INCLUDE" { std.text.join([d.clone() for d in value.split(";") if exists(d)], ";") } else { value.clone() }
+        text.push("$name=$kept\n")
+    }
+    let _ = write_changed(cache, text)?
+    parse_env(text)
+}
+
+priv fn installer_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("ProgramFiles(x86)") ?? ""}\\Microsoft Visual Studio\\Installer" }
+
+/// The directory of the newest Visual Studio or Build Tools with the C++ tools.
+priv fn visual_studio() -> str needs { Host } fails { Stop } {
+    let vswhere = "${installer_dir()}\\vswhere.exe"
+    let found = if exists(vswhere) {
+        output(command(vswhere, [
+            "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property", "installationPath",
+        ]))?.trim()
+    } else { "" }
+    if found == "" { fail Stop { why: "Visual Studio Build Tools with \"Desktop development with C++\" are not installed" } }
+    found
+}
+
+/// The `NAME=value` lines that `set` prints.
+priv fn parse_env(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in text.lines() {
+        let at = line.find("=") catch { NotFound { .. } => continue }
+        if at > 0 { out.push((line[..at].clone(), line[at + 1..].trim_end())) }
+    }
+    out
+}
+
+/// The value of a variable, or an empty text. The names have no case on Windows.
+priv fn value_of(vars: [(str, str)], name: str) -> str {
+    for v in vars { if std.text.eq_ignore_ascii_case(v.0, name) { return v.1.clone() } }
+    ""
+}
+
+/// The path of the first program that is in one of the directories, or an empty text.
+priv fn find(dirs: [str], programs: [str]) -> str needs { std.sys.Fs } {
+    for p in programs {
+        for d in dirs {
+            let path = std.path.join(d, p)
+            if d != "" && exists(path) { return path }
+        }
+    }
+    ""
+}
+
+/// The icon, version and manifest of the exe as a .res file. Returns its full path.
+priv fn compile_resources(w: Windows) -> str needs { Host } fails { Stop, std.sys.IoError } {
+    let out = "build/windows/windows.res"
+    let inputs = [mtime("assets/windows.rc"), mtime("assets/windows.manifest"), mtime("assets/icon.ico")]
+    if is_stale(mtime(out), inputs) {
+        std.sys.Fs.make_dir_all("build/windows")?
+        run(w.command(w.rc, ["/nologo", "/fo", out.clone(), "assets/windows.rc"]))?
+    }
+    std.sys.Fs.resolve(out)?
+}
+
+/// Options for the linker of the exe, in the variable that lld-link reads before its command
+/// line. A Blood manifest cannot name them. Blood adds a small manifest and version of its own;
+/// the linker keeps the first ones, and these are ours.
+priv fn link_options(resources: str) -> str {
+    "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /FORCE:MULTIPLERES \"$resources\""
+}
+
+/// The warnings of a build without the expected ones: that our resources win.
+priv fn unexpected(warnings: str) -> str {
+    let out = ""
+    for line in warnings.lines() {
+        if !line.contains("warning: duplicate resource: type ") { out.push("$line\n") }
+    }
+    out
+}
+
+/// Puts the DLLs and the licenses beside the exe, and removes files of older builds. Only a
+/// debug build keeps its debug info.
+priv fn stage_windows(release: bool) needs { Host } fails { Stop, std.sys.IoError } {
+    let keep: Vec<str> = ["Ghest.exe", "assets", "licenses"]
+    if !release { keep.push("Ghest.pdb") }
+    sync("$DEPS/bin", WINDOWS_APP, keep)?
+    let licenses = "$WINDOWS_APP/licenses"
+    sync("$DEPS/licenses", licenses, ["dependencies.txt", "Blood"])?
+    copy_blood_licenses("$licenses/Blood")?
+    let others = std.sys.Fs.read_text("tools/build/notices.txt") catch {
+        std.Malformed { .. } => fail Stop { why: "tools/build/notices.txt is not text" },
+        _ => ?
+    }
+    let _ = write_changed("$licenses/dependencies.txt", notices(windows_deps(), others))?
+}
+
+/// The runtime and the standard library of Blood are in the exe. Their licenses are beside
+/// the blood program on macOS and one directory up on Windows.
+priv fn copy_blood_licenses(to: str) needs { Host } fails { Stop, std.sys.IoError } {
+    let .Some(blood) = std.sys.which("blood", .BinaryOnly) else { fail Stop { why: "blood is not on the PATH" } }
+    let bin = parent(std.sys.Fs.resolve(blood)?)
+    let root = if exists("$bin/LICENSE") { bin.clone() } else { parent(bin) }
+    for (from, name) in [
+        ("LICENSE", "LICENSE.txt"), ("UNICODE-LICENSE.txt", "UNICODE-LICENSE.txt"),
+        ("THIRD-PARTY-NOTICES.md", "THIRD-PARTY-NOTICES.md"),
+    ] { let _ = sync_file("$root/$from", "$to/$name")? }
+}
+
+/// Packs the app directory as build/Ghest-windows-x64.zip.
+priv fn zip_windows(mut c: Console) needs { Host } fails { Stop, std.sys.IoError } {
+    c.step("zip", WINDOWS_ZIP)
+    std.sys.Fs.remove_tree(WINDOWS_ZIP)?
+    let out = std.path.join(std.sys.Fs.resolve("build")?, "Ghest-windows-x64.zip")
+    let tar = command(tar_path(), ["-a", "-cf", out, "--exclude", ".DS_Store", "Ghest"])
+    tar.cwd = "build/windows"
+    // Without this variable the tar of macOS adds files with Finder data.
+    tar.env = .Some(env_with([("COPYFILE_DISABLE", "1")]))
+    run(tar)?
+    c.done("")
+    c.ok("$WINDOWS_ZIP ${size_text(std.sys.Fs.stat(WINDOWS_ZIP)?.len)}")
+}

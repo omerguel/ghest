@@ -1,0 +1,197 @@
+/// Photo > Enhance: super resolution (2x). The dialog shows the size of the result and the time,
+/// from one tile that a job measures. The run decodes the photo at full size, upscales it, makes the
+/// codes linear and writes <name>-Enhanced.tif beside the photo. The scan finds the file, then it
+/// goes on top of the photo in a stack. Escape cancels.
+namespace app
+
+pub const MODAL_ENHANCE: str = "enhance"
+/// Width of the label column of the dialog.
+priv const ENHANCE_LABEL_W: f32 = 84.0
+
+pub struct EnhanceState {
+    /// Photo of the dialog.
+    priv photo: catalog.PhotoId = catalog.NO_PHOTO
+    /// Measured seconds of one tile, 0 = not measured.
+    priv secs_tile: f64 = 0.0
+    priv measuring: bool = false
+    priv job: JobId = NO_JOB
+    /// Finished files that wait for the scan.
+    priv pending: Vec<EditPending> = []
+    /// The run starts when its model is in place.
+    priv waiting: bool = false
+}
+
+pub struct EnhanceJob {
+    photo: catalog.PhotoId
+    path: str
+}
+
+pub struct EnhanceDone {
+    photo: catalog.PhotoId
+    /// The file. None: canceled or failed.
+    path: Option<str>
+    canceled: bool
+}
+
+pub fn EnhanceJob.run(move j: EnhanceJob, id: JobId) -> EnhanceDone needs { Jobs, JobSys } {
+    let span = core.Trace.begin(.Ai, .Ai, "Enhance", "", 0)
+    defer core.Trace.end(span)
+    let out = file_beside(j.path, "-Enhanced.tif")
+    let ok = enhance_file(j.path, out, id)
+    EnhanceDone { photo: j.photo, path: if ok { .Some(move out) } else { .None }, canceled: Jobs.canceled(id) }
+}
+
+/// Decode, upscale, linear codes, file. False when it fails or is canceled.
+priv fn enhance_file(path: str, out: str, id: JobId) -> bool needs { Jobs, JobSys } {
+    let r = decode.load_sync(path, .Full, 0, true)
+    let (w, h) = (r.image.width, r.image.height)
+    if r.error.is_some() || w == 0 || r.image.pixels.is_empty() { return false }
+    let (scale_ev, primaries, orientation) = (r.image.scale_ev, r.image.primaries, r.metadata.orientation)
+    let .Some(px) = upscale_photo(move r, id) else { return false }
+    // The model works on codes like sRGB; the file is linear.
+    let linear = [linear_code(i) for i in 0..65536u64]
+    for i in 0..px.len() { px[i] = linear[px[i].to_u64()] }
+    (try merge.write_linear_tiff(out, 2 * w, 2 * h, px, scale_ev, primaries, orientation)).is_ok()
+}
+
+priv fn linear_code(i: u64) -> u16 {
+    let v = i.to_f64() / 65535.0
+    let l = if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+    (l * 65535.0 + 0.5).max(0.0).min(65535.0).to_u16()
+}
+
+/// The pixels at twice the size, 3 codes each. The pixels of the photo go before the model runs.
+priv fn upscale_photo(move r: decode.Decoded, id: JobId) -> Option<Vec<u16>> needs { Jobs, JobSys } {
+    let (w, h) = (r.image.width, r.image.height)
+    let rgb = pixel_rgb_floats(r.image, w, h)
+    if rgb.len() < 3 * w * h { return .None }
+    let px: Vec<u16> = Vec.filled(12 * w * h, 0)
+    let ok = (try ai.upscale(rgb, w, h, mut px, { done, total =>
+        Jobs.set_progress(id, done, total)
+        !Jobs.canceled(id)
+    })).is_ok()
+    if ok { .Some(move px) } else { .None }
+}
+
+/// Seconds of one tile on this machine, 0 = it failed.
+pub fn enhance_measure() -> f64 needs { JobSys } { (try ai.measure_tile()).unwrap_or(0.0) }
+
+pub fn App.enhance_running(a: App) -> bool needs { AppSys } { !a.enhance.job.is_none() }
+
+pub fn App.enhance_cancel(mut a: App) needs { AppSys } { if a.enhance_running() { Jobs.cancel(a.enhance.job) } }
+
+/// Text of the status bar and how much is done, 0 to 1.
+pub fn App.enhance_status(a: App) -> (str, f32) needs { AppSys } {
+    let (done, all) = Jobs.progress(a.enhance.job)
+    let total = std.num.max(all, 1)
+    ("Enhance $done / $total", done.to_f32() / total.to_f32())
+}
+
+/// Opens the dialog for the one selected photo and measures a tile.
+pub fn App.enhance_open(mut a: App) needs { AppSys } {
+    if !ai.Models.available() {
+        a.ui.toast("ONNX Runtime is missing")
+        return
+    }
+    if a.enhance_running() {
+        a.ui.toast("Enhance running")
+        return
+    }
+    let ids = [id for id in a.ids if a.is_selected(id)]
+    if ids.len() != 1 {
+        a.ui.toast("Select one photo")
+        return
+    }
+    a.enhance.photo = ids[0]
+    if a.enhance.secs_tile == 0.0 && !a.enhance.measuring && ai.Models.present(.SuperRes) {
+        a.enhance.measuring = true
+        let _ = Jobs.start(.Measure)
+    }
+    a.request_modal(MODAL_ENHANCE)
+}
+
+pub fn App.enhance_on_measure(mut a: App, secs_tile: f64) needs { AppSys } {
+    a.enhance.measuring = false
+    a.enhance.secs_tile = secs_tile
+    a.redraw()
+}
+
+/// Starts the run of the photo of the dialog. A missing model is downloaded first.
+priv fn App.enhance_start(mut a: App) needs { AppSys } {
+    if a.cat.at(a.enhance.photo).is_none() || a.enhance_running() { return }
+    if ai.Models.present(.SuperRes) { a.enhance_launch() } else { a.enhance_download() }
+}
+
+/// The run starts when the download ends (enhance_resume).
+priv fn App.enhance_download(mut a: App) needs { AppSys } {
+    a.ai_download(.SuperRes)
+    a.enhance.waiting = a.ai.download.is_some()
+}
+
+priv fn App.enhance_launch(mut a: App) needs { AppSys } {
+    let photo = a.enhance.photo
+    if a.cat.photo(photo) is .Some(p) {
+        a.enhance.job = Jobs.start(.Enhance(EnhanceJob { photo, path: p.path.clone() }))
+        a.redraw()
+    }
+}
+
+/// A run that waits for its model starts when the model is in place. When another feature started
+/// its own download first, this one follows.
+priv fn App.enhance_resume(mut a: App) needs { AppSys } {
+    if !a.enhance.waiting || a.ai.download.is_some() { return }
+    a.enhance.waiting = false
+    if ai.Models.present(.SuperRes) { a.enhance_launch() } else if !a.ai.model_failed.contains(.SuperRes) { a.enhance_download() }
+}
+
+pub fn App.enhance_on_done(mut a: App, id: JobId, move r: EnhanceDone) needs { AppSys } {
+    if id != a.enhance.job { return }
+    a.enhance.job = NO_JOB
+    a.redraw()
+    let EnhanceDone { photo, path, canceled } = move r
+    let .Some(file) = move path else {
+        if !canceled { a.ui.toast("Cannot enhance the photo") }
+        return
+    }
+    a.cat.scan_folder_of(file)
+    a.open_path(file)
+    a.ui.toast(core.file_name(file))
+    a.enhance.pending.push(EditPending { photo, path: move file })
+}
+
+/// Starts a run that waits, and stacks the files that the scan has found on their photos.
+pub fn App.enhance_update(mut a: App) needs { AppSys } {
+    a.enhance_resume()
+    let waiting = std.mem.take(mut a.enhance.pending)
+    a.enhance.pending = a.stack_new_files(move waiting)
+}
+
+pub fn App.enhance_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_ENHANCE, core.v2(300.0, 0.0)) { return }
+    let (w, h) = if a.cat.photo(a.enhance.photo) is .Some(p) && p.has_meta { (p.meta.full_width, p.meta.full_height) } else { (0u64, 0u64) }
+    a.ui.label("Super Resolution", font: .Medium, size: 13.0)
+    a.ui.space(4.0)
+    a.enhance_row("Scale", "2x")
+    a.enhance_row("Size", if w > 0 { "${2 * w} x ${2 * h}" } else { "" })
+    a.enhance_row("Time", enhance_time_text(a.enhance.secs_tile, w, h))
+    let hit = a.dialog_buttons(if ai.Models.present(.SuperRes) { "Enhance" } else { "Download" })
+    if hit == .Cancel || a.ui.key_pressed(.Escape) { a.ui.modal_close() }
+    if hit == .Ok || a.ui.key_pressed(.Enter) {
+        a.enhance_start()
+        a.ui.modal_close()
+    }
+    a.ui.modal_end()
+}
+
+priv fn App.enhance_row(mut a: App, label: str, value: str) needs { AppSys } {
+    a.ui.row(a.ui.theme.button_h, [.Fixed(ENHANCE_LABEL_W), .Fill])
+    a.ui.label(label, dim: true)
+    a.ui.label(value)
+}
+
+/// Estimate from the measured tile, "" while it is not known.
+priv fn enhance_time_text(secs_tile: f64, w: u64, h: u64) -> str {
+    if secs_tile <= 0.0 || w == 0 { return "" }
+    let total = secs_tile * ai.tile_count(w, h).to_f64()
+    if total < 90.0 { "about ${(total + 0.5).to_i64()} s" } else { "about ${(total / 60.0 + 0.5).to_i64()} min" }
+}

@@ -1,0 +1,340 @@
+namespace ui
+
+@derive(Copy)
+pub struct LabelOpts {
+    /// Alpha 0 = the text color of the theme.
+    pub color: core.Color = core.CLEAR
+    pub dim: bool = false
+    pub align: Align = Align.Left
+    pub font: core.FontId = core.FontId.Regular
+    /// 0 = the font size of the theme.
+    pub size: f32 = 0.0
+}
+
+pub fn Ui.label(mut u: Ui, text: str, o: LabelOpts = LabelOpts {}) needs { Font } {
+    let r = u.next_rect(u.theme.row_h)
+    u.label_rect(r, text, o)
+}
+
+pub fn Ui.label_rect(mut u: Ui, r: core.Rect, text: str, o: LabelOpts = LabelOpts {}) needs { Font } {
+    let c = if o.color.a > 0.0 { o.color } else if o.dim { u.theme.text_dim } else { u.theme.text }
+    u.draw_text_rect(display_text(text), r, c, align: o.align, font: o.font, size: o.size)
+}
+
+/// 1 px separator across the layout width.
+pub fn Ui.separator(mut u: Ui) {
+    let r = u.next_rect(1.0)
+    u.draw_hline(r.x, r.x + r.w, r.y, u.theme.separator)
+}
+
+@derive(Copy, Eq)
+pub enum ButtonStyle { Normal, Primary, Ghost }
+
+@derive(Copy)
+pub struct ButtonOpts {
+    /// The accent color.
+    pub primary: bool = false
+    /// No fill at rest.
+    pub ghost: bool = false
+}
+
+/// True on a click.
+pub fn Ui.button(mut u: Ui, label: str, o: ButtonOpts = ButtonOpts {}) -> bool needs { Font } {
+    let id = u.id(label)
+    let r = u.next_rect(u.theme.button_h)
+    let ia = u.interact(id, r)
+    u.draw_button_bg(id, r, ia, if o.primary { .Primary } else if o.ghost { .Ghost } else { .Normal })
+    let c = if o.primary { u.theme.text_on_accent } else { u.theme.text }
+    u.draw_text_rect(display_text(label), inset(r, 4.0, 0.0), c, align: .Center, font: .Medium)
+    ia.clicked
+}
+
+pub fn Ui.draw_button_bg(mut u: Ui, id: Id, r: core.Rect, ia: Interaction, style: ButtonStyle, selected: bool = false) {
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    let th = u.theme
+    let c = match style {
+        _ if selected => if ia.active { th.raised_active } else { th.raised_active.lerp(th.raised_hover, h) },
+        .Normal => if ia.active { th.raised_active } else { th.raised.lerp(th.raised_hover, h) },
+        .Primary => if ia.active { th.accent.lerp(th.inset, 0.18) } else { th.accent.lerp(th.accent_hover, h) },
+        .Ghost => if ia.active { th.raised_active } else { th.raised_hover.fade(h) },
+    }
+    u.draw_rect(r, c, radius: th.radius)
+    if u.focus == id { u.draw_frame(r, th.accent.fade(0.85), radius: th.radius) }
+}
+
+@derive(Copy)
+pub struct IconButtonOpts {
+    /// The icon uses the accent color.
+    pub selected: bool = false
+    pub style: ButtonStyle = ButtonStyle.Ghost
+}
+
+/// Square icon button.
+pub fn Ui.icon_button(mut u: Ui, label: str, icon: Icon, o: IconButtonOpts = IconButtonOpts {}) -> bool {
+    let id = u.id(label)
+    let cell = u.next_rect(u.theme.button_h)
+    let r = center_square(cell, cell.w.min(cell.h))
+    let ia = u.interact(id, r)
+    u.draw_button_bg(id, r, ia, o.style, o.selected)
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    let c = if o.selected { u.theme.accent_hover } else { u.theme.text_dim.lerp(u.theme.text, h) }
+    u.draw_icon(icon, center_square(r, (r.w - 6.0).min(16.0)), c)
+    ia.clicked
+}
+
+/// Revert icon in the right gutter of the current row (section bodies with the
+/// revert option). Shows while modified; true on click.
+pub fn Ui.revert(mut u: Ui, id: Id, modified: bool, dim: bool = false) -> bool {
+    let gutter = u.layout.gutter
+    if gutter <= 0.0 { return false }
+    let row = u.layout.row
+    let slot = core.rect(u.layout.rect.x + u.layout.rect.w, row.y, gutter, row.h)
+    // The center of the gutter is also the center of the section eye. A dim row
+    // has no hover: only the icon itself brightens.
+    let area = if dim { slot } else { core.rect(row.x, row.y, row.w + gutter, row.h) }
+    u.revert_icon(id, slot, slot.center(), area, modified)
+}
+
+/// True when the current layout keeps revert icons.
+pub fn Ui.reverts_shown(u: Ui) -> bool { u.layout.gutter > 0.0 }
+
+/// Revert icon at c with hit rect hit. It brightens while the mouse is over area
+/// and fades out when no longer modified.
+pub fn Ui.revert_icon(mut u: Ui, id: Id, hit: core.Rect, c: core.Vec2, area: core.Rect, modified: bool) -> bool {
+    let vis = u.animate(sub_id(id, 1), if modified { 1.0 } else { 0.0 }, u.theme.fade_speed)
+    if vis <= 0.0 { return false }
+    let ia = if modified { u.interact(id, hit) } else { Interaction {} }
+    let over = u.active.is_none() && u.hoverable(area)
+    let near = u.hover_fade(sub_id(id, 2), over)
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    let col = u.theme.text_faint.lerp(u.theme.text, near).lerp(u.theme.text_strong, h)
+    u.draw_icon(.Revert, core.rect(c.x - 6.0, c.y - 6.0, 12.0, 12.0), col.fade(vis), 1.0)
+    if ia.clicked { u.reverted = true }
+    ia.clicked
+}
+
+/// True when the value changed.
+pub fn Ui.checkbox(mut u: Ui, label: str, mut value: bool) -> bool needs { Font } {
+    let id = u.id(label)
+    let r = u.next_rect(u.theme.row_h)
+    let ia = u.interact(id, r)
+    if ia.clicked { value = !value }
+    let side = core.rect(r.x, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0)
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    let on = u.animate(sub_id(id, 1), if value { 1.0 } else { 0.0 }, u.theme.hover_speed)
+    let th = u.theme
+    let base = if ia.active { th.raised_active } else { th.inset }
+    let border = th.border.lerp(th.text_faint, h).lerp(th.accent, on)
+    u.draw_rect(side, base.lerp(th.accent, on), radius: th.radius_sm, border: u.px(), border_color: border)
+    if on > 0.01 { u.draw_icon(.Check, inset(side, 1.5, 1.5), th.text_on_accent.fade(on), 1.5) }
+    let text = display_text(label)
+    if text.len() > 0 {
+        let lr = core.rect(side.x + side.w + 8.0, r.y, r.w - side.w - 8.0, r.h)
+        u.draw_text_rect(text, lr, th.text_dim.lerp(th.text, h.max(on)))
+    }
+    ia.clicked
+}
+
+pub struct ToggleOpts {
+    /// Adds a revert icon and the row gate, and puts the switch in the column.
+    pub default: Option<bool> = .None
+    /// No hover and no click. The revert stays.
+    pub dim: bool = false
+    /// The switch starts where the dropdowns and tracks of the other rows start. Else it is at
+    /// the right end.
+    pub in_column: bool = false
+    /// Text after a switch in the column.
+    pub note: str = ""
+    /// The first row of a group, which the others depend on.
+    pub lead: bool = false
+}
+
+/// Switch with the label on the left. True when the value changed.
+pub fn Ui.toggle(mut u: Ui, label: str, mut value: bool, o: ToggleOpts = ToggleOpts {}) -> bool needs { Font } {
+    if o.default is .Some(d) && !u.row_gate(display_text(label), value != d) { return false }
+    let id = u.id(label)
+    let r = u.next_rect(u.theme.row_h)
+    let ia = if o.dim { Interaction {} } else { u.interact(id, r) }
+    if ia.clicked { value = !value }
+    if o.default is .Some(d) && u.revert(sub_id(id, 2), value != d, o.dim) {
+        value = d
+        ia.clicked = true
+    }
+    let th = u.theme
+    let in_column = o.in_column || o.default.is_some()
+    let sw = core.rect(if in_column { r.x + th.slider_label_w + th.thumb_r + 2.0 } else { r.x + r.w - 26.0 }, r.y + (r.h - 14.0) / 2.0, 26.0, 14.0)
+    let on = u.animate(sub_id(id, 1), if value { 1.0 } else { 0.0 }, th.hover_speed * 0.8)
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    let knob = core.v2(sw.x + 7.0 + on * 12.0, sw.y + 7.0)
+    if o.dim {
+        u.draw_rect(sw, th.track_dim, radius: 7.0)
+        u.draw_circle(knob, 5.0, th.text_disabled)
+    } else {
+        u.draw_rect(sw, th.text_faint.lerp(th.text_dim, h).lerp(th.accent, on), radius: 7.0)
+        u.draw_circle(knob, 5.0, th.text_strong.lerp(th.text_on_accent, on))
+    }
+    let changed = if o.default is .Some(d) { value != d } else { false }
+    let label_r = core.rect(r.x, r.y, if in_column { th.slider_label_w } else { r.w - 34.0 }, r.h)
+    draw_row_label(mut u, label, "", label_r, RowLabel { changed, dim: o.dim, hot: h, lead: o.lead })
+    if in_column && o.note.len() > 0 {
+        let x = sw.x + sw.w + 10.0
+        u.draw_text_rect(o.note, core.rect(x, r.y, (r.x + r.w - x).max(0.0), r.h), if value && !o.dim { th.text_dim } else { th.text_disabled }, size: th.font_size_small)
+    }
+    ia.clicked
+}
+
+pub const TAB_UNDERLINE_H: f32 = 30.0
+
+@derive(Copy)
+pub struct TabsOpts {
+    /// Item index; adds a revert icon.
+    pub default: u64 = NO_ITEM
+    /// The top level tab row: labels only, a 2 pt line under the selected one,
+    /// a hairline below.
+    pub underline: bool = false
+    /// Item index drawn faded and not selectable.
+    pub disabled: u64 = NO_ITEM
+    /// No hover and no press. The revert stays.
+    pub dim: bool = false
+}
+
+/// Segmented tab bar. True when selected changed.
+pub fn Ui.tabs(mut u: Ui, label: str, items: [str], mut selected: u64, o: TabsOpts = TabsOpts {}) -> bool needs { Font } {
+    let id = u.id(label)
+    let r = u.next_rect(if o.underline { TAB_UNDERLINE_H } else { u.theme.button_h })
+    if items.len() == 0 { return false }
+    let changed = false
+    if o.default != NO_ITEM && u.revert(sub_id(id, 2), selected != o.default, o.dim) {
+        selected = o.default
+        changed = true
+    }
+    if o.underline { return tabs_underline(mut u, id, r, items, mut selected) || changed }
+    u.draw_rect(r, u.theme.inset, radius: u.theme.radius)
+    let cw = r.w / items.len().to_f32()
+    let pos = u.animate(sub_id(id, 1), selected.to_f32(), u.theme.expand_speed * 1.4)
+    let pill = core.rect(r.x + pos * cw + 2.0, r.y + 2.0, cw - 4.0, r.h - 4.0)
+    let radius = (u.theme.radius - 2.0).max(0.0)
+    u.draw_rect(pill, u.theme.raised_active, radius: radius)
+    for i in 0..items.len() {
+        let cell = core.rect(r.x + i.to_f32() * cw, r.y, cw, r.h)
+        let cid = sub_id(id, 10 + i)
+        let ia = if o.dim { Interaction {} } else { u.interact(cid, cell) }
+        if ia.pressed && selected != i && i != o.disabled {
+            selected = i
+            changed = true
+        }
+        let h = u.hover_fade(cid, ia.hovered)
+        if i != selected && h > 0.0 { u.draw_rect(inset(cell, 2.0, 2.0), u.theme.raised_hover.fade(h * 0.5), radius: radius) }
+        let c = if i == o.disabled || o.dim {
+            u.theme.text_disabled
+        } else if i == selected {
+            u.theme.text_strong
+        } else {
+            u.theme.text_dim.lerp(u.theme.text, h)
+        }
+        u.draw_text_rect(items[i], inset(cell, 3.0, 0.0), c, align: .Center, font: if i == selected { .Medium } else { .Regular })
+    }
+    changed
+}
+
+/// Equal cells, labels only. The line slides between the cells and is
+/// as wide as the label plus 8 pt. Its position follows the animated index.
+priv fn tabs_underline(mut u: Ui, id: Id, r: core.Rect, items: [str], mut selected: u64) -> bool needs { Font } {
+    let last = items.len() - 1
+    let changed = false
+    let cw = r.w / items.len().to_f32()
+    let pos = u.animate(sub_id(id, 1), selected.to_f32(), u.theme.expand_speed)
+    let i0 = std.num.min(pos.floor().to_u64(), last)
+    let i1 = std.num.min(i0 + 1, last)
+    let t = clamped(pos - i0.to_f32(), 0.0, 1.0)
+    let o = TextOpts { align: .Center, font: .Medium, size: u.theme.font_size }
+    let w0 = u.measure(items[i0], o).x
+    let w1 = u.measure(items[i1], o).x
+    let cx = lerp(r.x + (i0.to_f32() + 0.5) * cw, r.x + (i1.to_f32() + 0.5) * cw, t)
+    let lw = lerp(w0, w1, t) + 8.0
+    for i in 0..items.len() {
+        let cell = core.rect(r.x + i.to_f32() * cw, r.y, cw, r.h)
+        let cid = sub_id(id, 10 + i)
+        let ia = u.interact(cid, cell)
+        if ia.pressed && selected != i {
+            selected = i
+            changed = true
+        }
+        let h = u.hover_fade(cid, ia.hovered)
+        let c = if i == selected { u.theme.text_strong } else { u.theme.text_dim.lerp(u.theme.text, h) }
+        u.draw_text_rect(items[i], core.rect(cell.x, cell.y, cell.w, cell.h - 2.0), c, o)
+    }
+    // Sits on the hairline: the row below (first section header) draws the same row.
+    u.draw_hline(r.x, r.x + r.w, r.y + r.h, u.theme.separator)
+    u.draw_rect(core.rect(cx - lw / 2.0, r.y + r.h - 2.0, lw, 2.0), u.theme.text_strong, radius: 1.0)
+    changed
+}
+
+/// Progress bar. t below 0 shows an indeterminate bar.
+pub fn Ui.progress(mut u: Ui, t: f32, height: f32 = 3.0) {
+    let cell = u.next_rect(height.max(6.0))
+    let r = core.rect(cell.x, cell.y + (cell.h - height) / 2.0, cell.w, height)
+    let radius = height / 2.0
+    u.draw_rect(r, u.theme.track, radius: radius)
+    if t >= 0.0 {
+        u.draw_rect(core.rect(r.x, r.y, r.w * clamped(t, 0.0, 1.0), r.h), u.theme.accent, radius: radius)
+        return
+    }
+    u.animating = true
+    let w = r.w * 0.3
+    let phase = (u.time * 0.8 % 1.0).to_f32()
+    let x0 = r.x - w + (r.w + w) * smoothstep(phase)
+    u.draw_rect(core.rect(x0, r.y, w, r.h).intersect(r), u.theme.accent, radius: radius)
+}
+
+@derive(Copy, Eq)
+pub enum ImageFit {
+    /// Whole image inside the rect, letterboxed.
+    Fit
+    /// Rect covered, image cropped.
+    Fill
+    Stretch
+}
+
+@derive(Copy, Eq)
+pub struct Placement { pub dst: core.Rect, pub uv: core.Rect = core.UNIT_RECT }
+
+/// Rect and uv for an image of image_size placed in r.
+pub fn image_placement(r: core.Rect, image_size: core.Vec2, fit: ImageFit) -> Placement {
+    if image_size.x <= 0.0 || image_size.y <= 0.0 || fit == .Stretch { return Placement { dst: r } }
+    let ia = image_size.x / image_size.y
+    let ra = r.w / r.h.max(0.001)
+    if fit == .Fit {
+        if ia > ra {
+            let h = r.w / ia
+            return Placement { dst: core.rect(r.x, r.y + (r.h - h) / 2.0, r.w, h) }
+        }
+        let w = r.h * ia
+        return Placement { dst: core.rect(r.x + (r.w - w) / 2.0, r.y, w, r.h) }
+    }
+    if ia > ra {
+        let w = ra / ia
+        return Placement { dst: r, uv: core.rect((1.0 - w) / 2.0, 0.0, w, 1.0) }
+    }
+    let h = ia / ra
+    Placement { dst: r, uv: core.rect(0.0, (1.0 - h) / 2.0, 1.0, h) }
+}
+
+@derive(Copy)
+pub struct ImageWidgetOpts {
+    pub fit: ImageFit = ImageFit.Fit
+    /// 0 = the image aspect at the layout width.
+    pub height: f32 = 0.0
+    pub radius: f32 = 0.0
+    /// Changes when the texture content changes (layer caches).
+    pub version: u64 = 0
+}
+
+/// Image widget. Gives the rect of the image.
+pub fn Ui.image(mut u: Ui, texture: core.TextureId, image_size: core.Vec2, o: ImageWidgetOpts = ImageWidgetOpts {}) -> core.Rect {
+    let w = u.layout.rect.w
+    let h = if o.height > 0.0 { o.height } else if image_size.x > 0.0 { w * image_size.y / image_size.x } else { w }
+    let p = image_placement(u.next_rect(h), image_size, o.fit)
+    u.draw_image(p.dst, texture, uv: p.uv, radius: o.radius, version: o.version)
+    p.dst
+}

@@ -1,0 +1,366 @@
+namespace ui
+
+/// State of the focused text field. Only one field edits at a time.
+pub struct TextEdit {
+    pub id: Id = NO_ID
+    /// Byte offsets into the text.
+    pub cursor: u64 = 0
+    pub anchor: u64 = 0
+    pub scroll: f32 = 0.0
+    pub blink: f64 = 0.0
+    /// The text of a number while a person types it.
+    pub scratch: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct TextResult {
+    pub changed: bool = false
+    /// Enter, Tab, or focus lost.
+    pub submitted: bool = false
+    /// Escape.
+    pub cancelled: bool = false
+    pub focused: bool = false
+}
+
+pub const CARET_BLINK: f64 = 0.53
+
+/// Single-line text field with caret, selection and clipboard.
+pub fn Ui.text_field(mut u: Ui, label: str, mut text: str, placeholder: str = "") -> TextResult needs { Host } {
+    let id = u.id(label)
+    let r = u.next_rect(u.theme.button_h)
+    edit_text(mut u, id, mut text, r, placeholder, EditStyle {})
+}
+
+/// The field with this label gets the keys.
+pub fn Ui.set_focus(mut u: Ui, label: str) {
+    u.focus = u.id(label)
+    u.edit.id = NO_ID
+}
+
+pub struct TextEditOpts {
+    pub align: Align = Align.Left
+    pub placeholder: str = ""
+    /// False draws only text, selection and caret (inline editing of a name).
+    pub frame: bool = true
+    /// Adds the field to Tab navigation.
+    pub tab_stop: bool = true
+    /// 0 = the font size of the theme.
+    pub size: f32 = 0.0
+}
+
+/// The text editor in a rect. text_field is the one for a layout.
+pub fn Ui.text_edit(mut u: Ui, id: Id, mut text: str, r: core.Rect, o: TextEditOpts = TextEditOpts {}) -> TextResult needs { Host } {
+    edit_text(mut u, id, mut text, r, o.placeholder, EditStyle { align: o.align, frame: o.frame, tab_stop: o.tab_stop, size: o.size })
+}
+
+@derive(Copy)
+priv struct EditStyle {
+    align: Align = Align.Left
+    frame: bool = true
+    tab_stop: bool = true
+    size: f32 = 0.0
+}
+
+priv fn edit_text(mut u: Ui, id: Id, mut text: str, r: core.Rect, placeholder: str, s: EditStyle) -> TextResult needs { Host } {
+    let res = TextResult {}
+    let t = TextOpts { size: s.size }
+    if s.tab_stop { u.focus_order.push(id) }
+
+    let ia = u.interact(id, r)
+    if ia.pressed { u.focus = id }
+    if u.focus == id && u.input.mouse_pressed.contains(.Left) && !ia.pressed {
+        // Click outside commits.
+        u.focus = NO_ID
+        res.submitted = true
+    }
+    let focused = u.focus == id
+    let text_r = inset(r, if !s.frame { 2.0 } else if s.align == .Right { 5.0 } else { 7.0 }, 0.0)
+    if focused {
+        u.focus_seen = true
+        res.focused = true
+        if u.edit.id != id {
+            u.edit.id = id
+            u.edit.anchor = 0
+            u.edit.cursor = text.len()
+            u.edit.scroll = 0.0
+            u.edit.blink = u.time
+        }
+        // The app can change the text at any time.
+        u.edit.cursor = text.floor_char_boundary(u.edit.cursor)
+        u.edit.anchor = text.floor_char_boundary(u.edit.anchor)
+
+        if ia.pressed || (ia.active && ia.dragged) {
+            let origin = text_origin(u, text, text_r, s.align, t)
+            let pos = index_at(u, text, u.input.mouse_pos.x - origin, t)
+            if !ia.pressed {
+                u.edit.cursor = pos
+            } else if ia.double_clicked {
+                u.edit.anchor = word_left(text, pos)
+                u.edit.cursor = word_right(text, pos)
+            } else {
+                u.edit.cursor = pos
+                if !u.input.modifiers.contains(.Shift) { u.edit.anchor = pos }
+            }
+            if ia.pressed { u.edit.blink = u.time }
+        }
+
+        let k = edit_keys(mut u, mut text)
+        if k.changed { res.changed = true }
+        if k.submit || k.tab {
+            res.submitted = true
+            if k.tab {
+                u.focus_move = if u.input.modifiers.contains(.Shift) { -1 } else { 1 }
+            } else {
+                u.focus = NO_ID
+            }
+        }
+        if k.cancel {
+            res.cancelled = true
+            u.focus = NO_ID
+        }
+    } else if u.edit.id == id {
+        u.edit.id = NO_ID
+    }
+
+    let h = u.hover_fade(id, ia.hovered)
+    if s.frame {
+        let border = if focused { u.theme.accent.fade(0.85) } else { u.theme.border.fade(0.35 + 0.65 * h) }
+        u.draw_rect(r, u.theme.inset, radius: u.theme.radius, border: u.px(), border_color: border)
+    }
+    u.push_clip(inset(r, 1.0, 1.0))
+    if focused {
+        draw_edited(mut u, text, r, text_r, s.align, t)
+    } else if text.len() == 0 {
+        u.draw_text_rect(placeholder, text_r, u.theme.text_dim, align: s.align, size: s.size)
+    } else {
+        u.draw_text_rect(text, text_r, u.theme.text, align: s.align, size: s.size)
+    }
+    u.pop_clip()
+    res
+}
+
+/// Text, selection and caret of the focused field.
+priv fn draw_edited(mut u: Ui, text: str, r: core.Rect, text_r: core.Rect, align: Align, t: TextOpts) needs { Font } {
+    let before: view str = text[0..u.edit.cursor]
+    let cx = u.measure(before, t).x
+    // Keep the caret in view.
+    if cx - u.edit.scroll > text_r.w - 1.0 { u.edit.scroll = cx - text_r.w + 1.0 }
+    if cx - u.edit.scroll < 0.0 { u.edit.scroll = cx }
+    if align != .Left { u.edit.scroll = u.edit.scroll.max(0.0) }
+    let origin = text_origin(u, text, text_r, align, t)
+    let line_h = u.measure("Ag", t).y
+    let ty = r.y + (r.h - line_h) / 2.0
+    if u.edit.anchor != u.edit.cursor {
+        let (lo, hi) = selection(u.edit)
+        let head: view str = text[0..lo]
+        let tail: view str = text[0..hi]
+        let x0 = origin + u.measure(head, t).x
+        let x1 = origin + u.measure(tail, t).x
+        u.draw_rect(core.rect(x0, ty, x1 - x0, line_h), u.theme.accent_soft, radius: 2.0)
+    }
+    u.draw_text(text, core.v2(origin, ty), u.theme.text, t)
+    let phase = (u.time - u.edit.blink) % (2.0 * CARET_BLINK)
+    if phase < CARET_BLINK {
+        let w = u.px() * (if u.scale >= 2.0 { 2.0 } else { 1.0 })
+        u.draw_rect(core.rect(u.snap(origin + cx), ty, w, line_h), u.theme.text)
+    }
+    u.request_wake((CARET_BLINK - phase % CARET_BLINK).to_f32())
+}
+
+/// x of the first character.
+priv fn text_origin(u: Ui, text: str, r: core.Rect, align: Align, t: TextOpts) -> f32 needs { Font } {
+    if align != .Left {
+        let w = u.measure(text, t).x
+        if w < r.w { return if align == .Center { r.x + (r.w - w) / 2.0 } else { r.x + r.w - w } }
+    }
+    r.x - u.edit.scroll
+}
+
+/// Byte offset of the character boundary nearest to x (relative to the text start).
+priv fn index_at(u: Ui, text: str, x: f32, t: TextOpts) -> u64 needs { Font } {
+    if x <= 0.0 { return 0 }
+    let prev_w: f32 = 0.0
+    let i = next_index(text, 0)
+    while i < text.len() {
+        let part: view str = text[0..i]
+        let w = u.measure(part, t).x
+        if x < (prev_w + w) / 2.0 { return prev_index(text, i) }
+        prev_w = w
+        i = next_index(text, i)
+    }
+    if x < (prev_w + u.measure(text, t).x) / 2.0 { prev_index(text, text.len()) } else { text.len() }
+}
+
+/// Start of the character before i.
+pub fn prev_index(text: str, i: u64) -> u64 {
+    if i == 0 { 0 } else { text.floor_char_boundary(i - 1) }
+}
+
+/// Start of the character after the one at i.
+pub fn next_index(text: str, i: u64) -> u64 {
+    let k = i + 1
+    while k < text.len() && !text.is_char_boundary(k) { k += 1 }
+    std.num.min(k, text.len())
+}
+
+/// Letters, digits, "_" and everything outside ASCII.
+priv fn is_word(text: str, i: u64) -> bool {
+    let c = text.byte(i)
+    c >= 0x80 || c == '_' || std.text.is_ascii_alnum(c)
+}
+
+pub fn word_left(text: str, i: u64) -> u64 {
+    let k = i
+    while k > 0 && !is_word(text, prev_index(text, k)) { k = prev_index(text, k) }
+    while k > 0 && is_word(text, prev_index(text, k)) { k = prev_index(text, k) }
+    k
+}
+
+pub fn word_right(text: str, i: u64) -> u64 {
+    let k = i
+    while k < text.len() && !is_word(text, k) { k = next_index(text, k) }
+    while k < text.len() && is_word(text, k) { k = next_index(text, k) }
+    k
+}
+
+@derive(Copy)
+priv struct KeyResult { changed: bool = false, submit: bool = false, cancel: bool = false, tab: bool = false }
+
+priv fn selection(e: TextEdit) -> (u64, u64) {
+    (std.num.min(e.anchor, e.cursor), std.num.max(e.anchor, e.cursor))
+}
+
+/// Puts s in the place of text[lo..hi], with the cursor after it.
+priv fn replace_range(mut e: TextEdit, mut text: str, lo: u64, hi: u64, s: str) {
+    let out: str = std.text.with_capacity(text.len() - (hi - lo) + s.len())
+    let head: view str = text[0..lo]
+    let tail: view str = text[hi..]
+    out.push(head)
+    out.push(s)
+    out.push(tail)
+    text = out
+    e.cursor = lo + s.len()
+    e.anchor = e.cursor
+}
+
+priv fn move_cursor(mut e: TextEdit, pos: u64, shift: bool) {
+    e.cursor = pos
+    if !shift { e.anchor = pos }
+}
+
+priv fn edit_keys(mut u: Ui, mut text: str) -> KeyResult needs { Clipboard } {
+    let kp = u.input.keys_pressed
+    let mods = u.input.modifiers
+    let shift = mods.contains(.Shift)
+    let cmd = mods.contains(.Cmd) || mods.contains(.Ctrl)
+    let alt = mods.contains(.Alt)
+
+    let before = text.len()
+    let start_cursor = u.edit.cursor
+    let start_anchor = u.edit.anchor
+
+    if kp.contains(.Left) {
+        let c = u.edit.cursor
+        if u.edit.anchor != c && !shift {
+            let (lo, _) = selection(u.edit)
+            move_cursor(mut u.edit, lo, false)
+        } else {
+            move_cursor(mut u.edit, if cmd { 0 } else if alt { word_left(text, c) } else { prev_index(text, c) }, shift)
+        }
+    }
+    if kp.contains(.Right) {
+        let c = u.edit.cursor
+        if u.edit.anchor != c && !shift {
+            let (_, hi) = selection(u.edit)
+            move_cursor(mut u.edit, hi, false)
+        } else {
+            move_cursor(mut u.edit, if cmd { text.len() } else if alt { word_right(text, c) } else { next_index(text, c) }, shift)
+        }
+    }
+    if kp.contains(.Home) || kp.contains(.Up) { move_cursor(mut u.edit, 0, shift) }
+    if kp.contains(.End) || kp.contains(.Down) { move_cursor(mut u.edit, text.len(), shift) }
+
+    if kp.contains(.Backspace) {
+        let (lo, hi) = selection(u.edit)
+        if lo == hi { lo = if cmd { 0 } else if alt { word_left(text, hi) } else { prev_index(text, hi) } }
+        if hi > lo { replace_range(mut u.edit, mut text, lo, hi, "") }
+    }
+    if kp.contains(.Delete) {
+        let (lo, hi) = selection(u.edit)
+        if lo == hi { hi = if alt { word_right(text, lo) } else { next_index(text, lo) } }
+        if hi > lo { replace_range(mut u.edit, mut text, lo, hi, "") }
+    }
+
+    if cmd {
+        if kp.contains(.A) {
+            u.edit.anchor = 0
+            u.edit.cursor = text.len()
+        }
+        let (lo, hi) = selection(u.edit)
+        if (kp.contains(.C) || kp.contains(.X)) && lo < hi {
+            let cut = text[lo..hi].clone()
+            if Clipboard.set(cut) && kp.contains(.X) { replace_range(mut u.edit, mut text, lo, hi, "") }
+        }
+        if kp.contains(.V) && Clipboard.get() is .Some(pasted) {
+            let s = single_line(pasted)
+            let (lo, hi) = selection(u.edit)
+            if s.len() > 0 || lo < hi { replace_range(mut u.edit, mut text, lo, hi, s) }
+        }
+    } else if u.input.text.len() > 0 {
+        let s = single_line(u.input.text)
+        let (lo, hi) = selection(u.edit)
+        if s.len() > 0 { replace_range(mut u.edit, mut text, lo, hi, s) }
+    }
+
+    let res = KeyResult {
+        changed: text.len() != before || (cmd && kp.contains(.V))
+        submit: kp.contains(.Enter)
+        tab: kp.contains(.Tab)
+        cancel: kp.contains(.Escape)
+    }
+    if res.changed || u.edit.cursor != start_cursor || u.edit.anchor != start_anchor { u.edit.blink = u.time }
+    res
+}
+
+/// Drops control characters and line breaks.
+priv fn single_line(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20 || c == 0x7f {
+            let part: view str = s[from..i]
+            out.push(part)
+            from = i + 1
+        }
+    }
+    let rest: view str = s[from..]
+    out.push(rest)
+    out
+}
+
+/// White space as in Unicode; std trims ASCII only.
+priv fn is_space(c: u32) -> bool {
+    match c {
+        0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20 | 0x85 | 0xa0 | 0x1680 => true,
+        0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 => true,
+        _ => c >= 0x2000 && c <= 0x200a,
+    }
+}
+
+priv fn trim_end(s: str) -> view str {
+    let n = s.len()
+    while n > 0 {
+        let p = prev_index(s, n)
+        if !is_space(s.scalar_at(p)) { break }
+        n = p
+    }
+    s[0..n]
+}
+
+priv fn trim(s: str) -> view str {
+    let at: u64 = 0
+    while at < s.len() && is_space(s.scalar_at(at)) { at = next_index(s, at) }
+    let rest: view str = s[at..]
+    trim_end(rest)
+}

@@ -1,0 +1,244 @@
+/// The loaded film data, and the colour systems (docs/film/engine.md): the colour
+/// science family that a camera stock belongs to, and which negative and print pairs render
+/// together. The family follows the stock's kind and process in its JSON file.
+namespace film
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum SystemId {
+    /// ECN-2 negative, print film.
+    CinemaVision3
+    /// E-6 reversal processed in ECN-2.
+    CinemaCross
+    /// C-41 negative, paper or scan.
+    PhotoC41
+    /// B&W negative, B&W paper or scan.
+    PhotoBW
+    /// Reversal on the light table.
+    PhotoE6
+}
+
+/// Everything the engine reads and does not change: the stocks, the spectral tables and
+/// what is fitted from them one time. Load it once; every thread that renders borrows it.
+pub struct System {
+    pub stocks: Vec<Stock> = []
+    pub common: Common = Common {}
+    pub tables: SpectralTables = SpectralTables {}
+    pub upsampling: Upsampling = Upsampling {}
+    /// White, and 12 hues x 5 saturations.
+    pub colours: Vec<CalibrationColour> = []
+    /// Light, medium and dark skin.
+    pub skin: [CalibrationColour; 3] = [CalibrationColour {}; 3]
+    /// The fit of each multigrade paper.
+    pub multigrades: Map<core.StockRef, Multigrade> = Map.new()
+    /// Part of every table key: a change of the stocks or the tables builds new tables.
+    pub version: u32 = 1
+    /// Negatives are exposed like a photographer exposes them: the scene meter (median half
+    /// a stop under the gray card) plus this, so the shadows sit on the straight line of the
+    /// negative, not on its toe (box speed with an incident meter, plus the common 1/3-2/3
+    /// stop of extra exposure; colour negatives hold +3 stops and more, but only 2-3 stops
+    /// under). The lab prints and scans the denser negative back to the same gray: printer
+    /// lights, scanner gray point and unmixing are calibrated on the gray card exposed at
+    /// the rating (calibrate), the stock's own inversion (frame analysis, B&W scans) reads
+    /// the exposure relative to it. Slides are exposed for the highlights and are not rated.
+    /// Tools set 0 to compare.
+    pub neg_rating_ev: f32 = 1.0
+    /// Scan path, colour negatives: share of the tone that each channel takes on its own.
+    pub scan_channel_tone: f32 = 0.5
+}
+
+/// Loads the stocks and the shared spectral data. A stock file with a problem is reported
+/// (one line per problem) and skipped; without the shared data there is no film.
+pub fn System.load() -> System needs { core.Assets, std.sys.Stdio, std.tasks.Tasks } fails { BadData, std.sys.IoError } {
+    let common = parse_common(core.Assets.read("film/common.json")?)?
+    let prior = parse_prior(core.Assets.read("film/reflectance_prior.json")?)?
+    let sys = System.new(move common, prior)?
+    let stocks = load_stocks()?
+    let fits = std.tasks.par_map_dynamic(stocks, 1, { s => sys.fit_paper(s) })
+    for m in move fits { if move m is .Some(f) { sys.multigrades.insert(f.stock, move f.fit) } }
+    sys.stocks = move stocks
+    sys
+}
+
+/// The tables without any stock.
+pub fn System.new(move common: Common, prior: PriorFile) -> System fails { BadData } {
+    let tables = SpectralTables.from_common(common)
+    if !tables.is_ok() { fail BadData { issues: ["common.json lacks the CMFs, D65 or Status A / M"] } }
+    let upsampling = Upsampling.new(tables, prior)
+    let colours = upsampling.calibration_colours()
+    let skin = upsampling.skin_colours()
+    System { common: move common, tables: move tables, upsampling: move upsampling, colours: move colours, skin }
+}
+
+/// The stock files, in the order of their names.
+pub fn load_stocks() -> Vec<Stock> needs { core.Assets, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let names: Vec<str> = [n.clone() for n in core.Assets.list("film/stocks")? if n.ends_with(".json")]
+    let files: Vec<StockFile> = []
+    for n in names { files.push(StockFile { name: n.clone(), data: core.Assets.read("film/stocks/$n")? }) }
+    let parsed = std.tasks.par_map_dynamic(files, 1, { f => try parse_stock(f.name, f.data) })
+    let out: Vec<Stock> = Vec.with_capacity(files.len())
+    let i: u64 = 0
+    for r in move parsed {
+        match move r {
+            .Ok(s) => {
+                if s.is_camera() && s.system() is .None {
+                    std.sys.Stdio.eprintln("film: ${s.id}: no colour system for kind ${s.kind.name()}, process ${s.process.name()}")
+                }
+                out.push(move s)
+            }
+            .Err(e) => for msg in e.issues { std.sys.Stdio.eprintln("film: ${names[i]}: $msg") }
+        }
+        i += 1
+    }
+    out
+}
+
+priv struct StockFile { name: str, data: Vec<u8> }
+
+priv struct PaperFit { stock: core.StockRef, fit: Multigrade }
+
+/// The two emulsions of a multigrade paper.
+priv fn System.fit_paper(sys: System, s: Stock) -> Option<PaperFit> {
+    if s.kind != .BWPaper { return .None }
+    let .Some(p) = Prepared.new(sys.tables, s) else { return .None }
+    let m = Multigrade.fit(p)
+    if !m.is_ok() { return .None }
+    .Some(PaperFit { stock: s.ref, fit: move m })
+}
+
+/// Adds a stock, or replaces the one with the same id.
+pub fn System.add_stock(mut sys: System, move s: Stock) {
+    s.ref = core.stock_ref(s.id)
+    let _ = sys.multigrades.remove(s.ref)
+    let fit = sys.fit_paper(s)
+    if move fit is .Some(f) { sys.multigrades.insert(f.stock, move f.fit) }
+    sys.version += 1
+    for i in 0..sys.stocks.len() {
+        if sys.stocks[i].ref == s.ref {
+            sys.stocks[i] = move s
+            return
+        }
+    }
+    sys.stocks.push(move s)
+}
+
+pub fn System.find_stock(sys: System, ref: core.StockRef) -> Option<view Stock> {
+    if ref.is_none() { return .None }
+    for i in 0..sys.stocks.len() { if sys.stocks[i].ref == ref { return sys.stocks.get_view(i) } }
+    .None
+}
+
+pub fn System.find_stock_id(sys: System, id: str) -> Option<view Stock> { sys.find_stock(core.stock_ref(id)) }
+
+/// Data hash of a stock file, 0 when the stock is not in the list or has no file.
+pub fn System.stock_data_hash(sys: System, ref: core.StockRef) -> u32 { if sys.find_stock(ref) is .Some(s) { s.data_hash } else { 0 } }
+
+/// Family of a camera stock. None: the kind and process pair has no family.
+pub fn Stock.system(neg: Stock) -> Option<SystemId> {
+    match neg.kind {
+        .Negative => match neg.process {
+            .ECN2 => .Some(.CinemaVision3)
+            .C41 => .Some(.PhotoC41)
+            // Not a negative process.
+            .E6 | .RA4 | .ECP2 | .BW | .K14 => .None
+        }
+        .Reversal => match neg.process {
+            .E6 | .K14 => .Some(.PhotoE6)
+            .ECN2 => .Some(.CinemaCross)
+            // Not a reversal process.
+            .C41 | .RA4 | .ECP2 | .BW => .None
+        }
+        .BWNegative => .Some(.PhotoBW)
+        .PrintFilm | .Paper | .BWPaper => .None
+    }
+}
+
+/// Modes a family can output. A reversal is the slide itself: no negative stage to show.
+pub fn SystemId.has_mode(id: SystemId, mode: core.FilmMode) -> bool {
+    match mode {
+        .Full => true
+        .NegativeOnly => id is .CinemaVision3 | .PhotoC41 | .PhotoBW
+    }
+}
+
+/// Why a camera stock and a print do not render together. None: they do.
+pub fn pair_problem(neg: Stock, prt: Stock) -> Option<str> {
+    if !prt.is_print() { return .Some("not a print stock") }
+    if neg.kind == .Reversal { return .Some("a reversal takes no print") }
+    let bw_neg = neg.kind == .BWNegative
+    let bw_prt = prt.kind == .BWPaper
+    if bw_neg && !bw_prt { return .Some("B&W negative on colour print") }
+    if !bw_neg && bw_prt { return .Some("colour negative on B&W paper") }
+    .None
+}
+
+/// The print a negative names as its default. None when it has none or the pair does not
+/// render.
+pub fn System.default_print_of(sys: System, neg: Stock) -> Option<view Stock> from { sys } {
+    if neg.default_print == "" { return .None }
+    let .Some(prt) = sys.find_stock_id(neg.default_print) else { return .None }
+    if pair_problem(neg, prt) is .Some(_) { return .None }
+    .Some(prt)
+}
+
+/// The way from the negative to the display.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Path { Print, Slide, Scan }
+
+/// The stocks of a parameter set and the path they take.
+@derive(Copy, Eq)
+pub struct Pair {
+    pub neg: core.StockRef = core.NO_STOCK
+    /// None on the slide and scan paths.
+    pub prt: core.StockRef = core.NO_STOCK
+    pub path: Path = Path.Scan
+    /// The print of the parameters does not fit the negative: the default print is used.
+    pub replaced: bool = false
+}
+
+/// Stocks of a parameter set. None: no film (no camera stock).
+pub fn System.resolve(sys: System, p: core.FilmParams) -> Option<Pair> {
+    let .Some(neg) = sys.find_stock(p.stock) else { return .None }
+    if !neg.is_camera() { return .None }
+    let pair = Pair { neg: neg.ref }
+    if sys.find_stock(p.print) is .Some(prt) {
+        if prt.is_print() {
+            // An incoherent pair would mix the wrong dyes: use the negative's own print.
+            // Pre-v2 edits keep the pair they were made with.
+            if pair_problem(neg, prt) is .Some(_) && !p.is_legacy() {
+                pair.replaced = true
+                if sys.default_print_of(neg) is .Some(d) { pair.prt = d.ref }
+            } else {
+                pair.prt = prt.ref
+            }
+        }
+    }
+    if neg.kind == .Reversal {
+        pair.prt = core.NO_STOCK
+        pair.path = .Slide
+    } else if !pair.prt.is_none() {
+        pair.path = .Print
+    }
+    .Some(pair)
+}
+
+/// Print stock families (engine.md).
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum PrintFamily {
+    /// Print film.
+    Cinema
+    /// Colour paper.
+    Photo
+    /// Black-and-white paper.
+    BW
+}
+
+/// Print family of a negative and print kind, None where there is no stock.
+pub fn family_of(neg: Option<StockKind>, prt: Option<StockKind>) -> PrintFamily {
+    if neg == .Some(.BWNegative) || prt == .Some(.BWPaper) { return .BW }
+    if prt == .Some(.Paper) { .Photo } else { .Cinema }
+}
+
+/// Print family from the parameters alone (develop's dodge reads it).
+pub fn System.print_family_of(sys: System, p: core.FilmParams) -> PrintFamily { family_of(sys.kind_of(p.stock), sys.kind_of(p.print)) }
+
+priv fn System.kind_of(sys: System, ref: core.StockRef) -> Option<StockKind> { if sys.find_stock(ref) is .Some(s) { .Some(s.kind) } else { .None } }

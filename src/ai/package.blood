@@ -1,0 +1,13 @@
+/// Local AI: ONNX Runtime, the model list and its downloads, masks, faces, objects,
+/// generative remove and super resolution.
+Package {
+    name: "ai"
+    deps: [Dep { name: "core" }]
+    test_caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler, .Net]
+    ffi: Ffi {
+        symbols: ["ghest_ort_*"]
+        common: Link { include_dirs: ["."] }
+        macos: Link { c_sources: ["ort.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+        windows: Link { c_sources: ["ort.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+    }
+}

@@ -1,0 +1,451 @@
+/// The Develop workspace: the photo with its toolbar, and around it cards with tabs that the user
+/// can move. dock_tree.blood has the tree of the cards, dock_file.blood its file, dock_drag.blood
+/// the drag of a tab, dock_layouts.blood the layouts.
+namespace app
+
+const DOCK_STRIP_H: f32 = 26.0
+priv const DEVELOP_TOOLBAR_H: f32 = 32.0
+/// Width of a tool that has no card to show in.
+priv const TOOL_COLUMN_W: f32 = 300.0
+priv const DOCK_ADD_MENU: ui.Id = ui.Id { n: 0xd0c1 }
+priv const DOCK_TAB_MENU: ui.Id = ui.Id { n: 0xd0c2 }
+
+@derive(Copy, Eq, std.Enum)
+pub enum Panel {
+    Photo, Filmstrip, Nodes, Scopes, Basic, Wheels, Curve, Mixer, Points, Calibration, Film, Lut, Effects, Detail, Optics, Geometry, Presets, History,
+    Inspector
+}
+
+/// The name of a panel for the user.
+pub fn panel_name(p: Panel) -> str {
+    match p {
+        .Points => "Point Color"
+        .Lut => "LUT"
+        .Photo => "Photo"
+        .Filmstrip => "Filmstrip"
+        .Nodes => "Nodes"
+        .Scopes => "Scopes"
+        .Basic => "Basic"
+        .Wheels => "Wheels"
+        .Curve => "Curve"
+        .Mixer => "Mixer"
+        .Calibration => "Calibration"
+        .Film => "Film"
+        .Effects => "Effects"
+        .Detail => "Detail"
+        .Optics => "Optics"
+        .Geometry => "Geometry"
+        .Presets => "Presets"
+        .History => "History"
+        .Inspector => "Inspector"
+    }
+}
+
+/// A tool that takes the place of a panel while it is on.
+@derive(Copy, Eq)
+enum DockTool { Crop, Masks, Retouch }
+
+pub struct DockState {
+    /// The photo area of the last frame, without its toolbar.
+    pub photo: core.Rect = core.Rect {}
+    /// Another tab of the host leaf covers the tool.
+    pub tool_hidden: bool = false
+    /// The built-in layouts and the ones of the user. The current one always has a tree.
+    layouts: Vec<DockLayout> = []
+    current: u64 = 0
+    locked: bool = false
+    /// The file is older than the layouts.
+    dirty: bool = false
+    /// The leaf that shows the tool.
+    host: Option<u64> = .None
+    /// The tool of the last frame.
+    tool: Option<DockTool> = .None
+    /// The tab of each panel in the last frame, empty when it had no room.
+    tab_rects: [core.Rect; 19] = [core.Rect {}; 19]
+    /// The panel of the tab that the mouse drags.
+    drag: Option<Panel> = .None
+    menu_leaf: u64 = 0
+    menu_panel: Panel = Panel.Filmstrip
+    name_buf: str = ""
+}
+
+/// The tree of the current layout.
+fn DockState.tree(d: DockState) -> view DockTree { d.layouts[d.current].tree }
+
+/// Gives the current layout its tree when it is a built-in that nobody used yet.
+fn DockState.build(mut d: DockState, win: core.Vec2) {
+    let i = d.current
+    if d.layouts[i].tree.nodes.is_empty() { d.layouts[i].tree = builtin_tree(d.layouts[i].builtin ?? .Grade, win) }
+}
+
+pub fn App.dock_find(a: App, p: Panel) -> Option<(u64, u64)> { a.dock.tree().find(p) }
+
+/// After a change of the structure.
+fn App.dock_changed(mut a: App) {
+    let i = a.dock.current
+    let root = a.dock.layouts[i].tree.root
+    a.dock.layouts[i].tree.normalize(root)
+    a.dock.dirty = true
+    a.redraw()
+}
+
+fn App.dock_close(mut a: App, p: Panel) {
+    if p == .Photo { return }
+    let i = a.dock.current
+    a.dock.layouts[i].tree.remove(p)
+    a.dock_changed()
+}
+
+/// Shows a panel: its tab comes to the front; a closed one opens beside its kind.
+pub fn App.dock_open(mut a: App, p: Panel) needs { AppSys } {
+    if p is .Presets | .History { a.develop_left = true }
+    a.hide_sides = false
+    let i = a.dock.current
+    if a.dock_find(p) is .Some((leaf, tab)) {
+        a.dock.layouts[i].tree.nodes[leaf].active = tab
+        if a.dock.host == .Some(leaf) { a.dock.tool_hidden = true }
+        a.dock.dirty = true
+        a.redraw()
+        return
+    }
+    a.dock.layouts[i].tree.open(p)
+    a.dock_changed()
+}
+
+/// Brings the panel to the front when the layout has it.
+pub fn App.dock_focus(mut a: App, p: Panel) -> bool needs { AppSys } {
+    let .Some((leaf, tab)) = a.dock_find(p) else { return false }
+    let i = a.dock.current
+    if a.dock.layouts[i].tree.nodes[leaf].active != tab { a.dock.dirty = true }
+    a.dock.layouts[i].tree.nodes[leaf].active = tab
+    a.redraw()
+    true
+}
+
+/// True when the panel draws this frame.
+pub fn App.dock_visible(a: App, p: Panel) -> bool needs { AppSys } {
+    if !(a.module is .Develop) { return false }
+    let .Some((leaf, tab)) = a.dock_find(p) else { return false }
+    let n: view DockNode = a.dock.tree().nodes[leaf]
+    n.shown && n.active == tab && (a.dock.host != .Some(leaf) || a.dock.tool_hidden)
+}
+
+pub fn App.dock_left_shown(a: App) -> bool needs { AppSys } { a.dock_visible(.Presets) || a.dock_visible(.History) }
+
+/// L and the button in the toolbar of the photo.
+pub fn App.dock_left_toggle(mut a: App) needs { AppSys } {
+    let at = a.dock_find(.Presets)
+    if at.is_none() { at = a.dock_find(.History) }
+    if at is .Some((leaf, _)) && a.dock.tree().nodes[leaf].is_left() { a.develop_left = !a.develop_left } else { a.dock_open(.Presets) }
+    a.prefs_dirty = true
+    a.redraw()
+}
+
+priv fn App.dock_view(a: App) -> DockView { DockView { photo_only: a.fullscreen || a.hide_all, no_sides: a.hide_sides, left: a.develop_left } }
+
+/// The photo area for a window that shows Develop (thumbnails render at its size).
+pub fn App.dock_photo_rect(a: App, win: core.Vec2) -> core.Rect needs { AppSys } {
+    let view = a.dock_view()
+    let top_t = a.top_t
+    if !(a.module is .Develop) {
+        view.photo_only = false
+        view.no_sides = false
+        top_t = 1.0
+    }
+    let r = core.rect(0.0, 0.0, win.x, win.y)
+    let _ = ui.cut_top(mut r, a.title_h() * ease(top_t))
+    let t = a.dock.tree().to_owned()
+    t.solve(r, view)
+    let photo = t.nodes[t.photo_leaf()].rect
+    let _ = ui.cut_top(mut photo, DEVELOP_TOOLBAR_H * ease(top_t))
+    photo
+}
+
+priv fn App.dock_tool_now(a: App) -> Option<DockTool> {
+    if a.crop.active { .Some(.Crop) } else if a.masks.active { .Some(.Masks) } else if a.retouch.active { .Some(.Retouch) } else { .None }
+}
+
+/// The whole workspace under the title row. The photo draws last: the view renders the values that
+/// the panels set this frame.
+pub fn App.dock_frame(mut a: App, area: core.Rect) needs { AppSys } {
+    let view = a.dock_view()
+    let cur = a.dock.current
+    a.dock.layouts[cur].tree.solve(area, view)
+    let root = a.dock.tree().root
+    let photo = a.dock.tree().nodes[a.dock.tree().photo_leaf()].rect
+
+    let tool = a.dock_tool_now()
+    if tool != a.dock.tool { a.dock.tool_hidden = false }
+    a.dock.tool = tool
+    a.dock.host = .None
+    let column = core.Rect {}
+    if tool.is_some() && !view.photo_only {
+        if a.dock.tree().host() is .Some(i) && a.dock.tree().nodes[i].shown {
+            a.dock.host = .Some(i)
+        } else {
+            column = ui.cut_right(mut photo, TOOL_COLUMN_W)
+            photo.w -= DOCK_GAP
+        }
+    }
+
+    a.ui.push_id("dock")
+    if !a.dock.locked && !view.photo_only { a.dock_resizers(root) }
+    if !a.edit.photo.is_none() { a.rows_refresh() }
+    for i in 0..a.dock.tree().nodes.len() {
+        let n: view DockNode = a.dock.tree().nodes[i]
+        if n.shown && !n.tabs.is_empty() && n.tabs[0] != .Photo { a.dock_card(i) }
+    }
+    if column.w > 0.0 {
+        draw_card(mut a.ui, column)
+        a.dock_tool_body(column)
+    }
+    if a.ui.popup_begin(DOCK_ADD_MENU) {
+        a.dock_add_menu()
+        a.ui.popup_end()
+    }
+    if a.ui.popup_begin(DOCK_TAB_MENU) {
+        a.dock_tab_menu()
+        a.ui.popup_end()
+    }
+    a.ui.pop_id()
+
+    let card = photo
+    let bar = ui.cut_top(mut photo, DEVELOP_TOOLBAR_H * ease(a.top_t))
+    if bar.h > 0.5 {
+        a.ui.push_clip(bar)
+        a.develop_toolbar(core.rect(bar.x, bar.y + bar.h - DEVELOP_TOOLBAR_H, bar.w, DEVELOP_TOOLBAR_H))
+        a.ui.pop_clip()
+    }
+    a.dock.photo = photo
+    if a.gray_surround { a.ui.draw_rect(photo, a.ui.theme.surround) }
+    a.develop_center(photo)
+    a.detail_render()
+    if !view.photo_only { a.ui.draw_frame(card, a.ui.theme.separator, radius: a.ui.theme.radius) }
+    a.dock_drag_frame(area)
+    if a.dock.dirty && a.ui.input.mouse_down.is_empty() { a.dock_save() }
+}
+
+priv fn draw_card(mut u: ui.Ui, r: core.Rect) { u.draw_rect(r, u.theme.panel, radius: u.theme.radius, border: u.px(), border_color: u.theme.separator) }
+
+/// The gaps of node i and of the nodes below it take a drag.
+priv fn App.dock_resizers(mut a: App, i: u64) needs { AppSys } {
+    let .Some((first, second)) = a.dock.tree().nodes[i].kids else { return }
+    if a.dock.tree().nodes[first].shown && a.dock.tree().nodes[second].shown { a.dock_resizer(i, first, second) }
+    a.dock_resizers(first)
+    a.dock_resizers(second)
+}
+
+priv fn App.dock_resizer(mut a: App, i: u64, first: u64, second: u64) needs { AppSys } {
+    let vertical = a.dock.tree().nodes[i].vertical
+    let r = a.dock.tree().nodes[first].rect
+    let hit = if vertical { core.rect(r.x, r.y + r.h - 1.5, r.w, DOCK_GAP + 3.0) } else { core.rect(r.x + r.w - 1.5, r.y, DOCK_GAP + 3.0, r.h) }
+    let id = ui.sub_id(a.ui.id("edge"), i)
+    let ia = a.ui.interact(id, hit)
+    let on = ia.hovered || ia.active
+    if on { a.platform_cursor(if vertical { .ResizeV } else { .ResizeH }) }
+    let h = a.ui.hover_fade(id, on)
+    if h > 0.0 {
+        let bar = if vertical { core.rect(r.x + 4.0, r.y + r.h + 1.0, r.w - 8.0, 1.0) } else { core.rect(r.x + r.w + 1.0, r.y + 4.0, 1.0, r.h - 8.0) }
+        a.ui.draw_rect(bar, a.ui.theme.accent.fade(h * 0.8))
+    }
+    if ia.pressed { a.ui.drag_value = if vertical { r.h } else { r.w } }
+    if !ia.active || !ia.dragged { return }
+    let d = a.ui.input.mouse_pos.sub(a.ui.drag_start)
+    let size = a.ui.drag_value + (if vertical { d.y } else { d.x })
+    let cur = a.dock.current
+    a.dock.layouts[cur].tree.resize(i, first, second, size)
+    a.dock.dirty = true
+}
+
+/// The card of a leaf: the tab row and the panel in front.
+priv fn App.dock_card(mut a: App, i: u64) needs { AppSys } {
+    let r = a.dock.tree().nodes[i].rect
+    if r.w < 8.0 || r.h < 8.0 { return }
+    draw_card(mut a.ui, r)
+    a.ui.push_clip(r)
+    let body = r
+    if a.dock.tree().nodes[i].is_film() {
+        if !a.dock.locked { a.dock_grip(ui.cut_left(mut body, 14.0)) }
+        a.filmstrip(ui.inset(body, 1.0, 1.0))
+    } else {
+        a.dock_strip(i, ui.cut_top(mut body, DOCK_STRIP_H))
+        body = core.rect(body.x + 1.0, body.y, body.w - 2.0, body.h - 1.0)
+        a.ui.push_clip(body)
+        if a.dock.host == .Some(i) && !a.dock.tool_hidden {
+            a.dock_tool_body(body)
+        } else {
+            let n: view DockNode = a.dock.tree().nodes[i]
+            let p = n.tabs[n.active]
+            a.panel_draw(p, body)
+        }
+        a.ui.pop_clip()
+    }
+    a.ui.pop_clip()
+}
+
+/// The filmstrip has no tab row: dots at its left take the drag and the menu.
+priv fn App.dock_grip(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let id = a.ui.id("film grip")
+    let ia = a.ui.interact(id, r)
+    let h = a.ui.hover_fade(id, ia.hovered || ia.active)
+    let c = th.text_disabled.lerp(th.text, h)
+    let m = r.center()
+    for y in [-5.0f32, 0.0, 5.0] { for x in [-2.0f32, 2.0] { a.ui.draw_circle(core.v2(m.x + x, m.y + y), 1.0, c) } }
+    a.dock_tab_input(.Filmstrip, ia, r)
+}
+
+/// The drag and the menu of a tab.
+priv fn App.dock_tab_input(mut a: App, p: Panel, ia: ui.Interaction, r: core.Rect) {
+    if ia.active && ia.dragged && !a.dock.locked { a.dock.drag = .Some(p) }
+    if a.ui.right_clicked(r) {
+        a.dock.menu_panel = p
+        a.ui.popup_open(DOCK_TAB_MENU, a.ui.input.mouse_pos)
+    }
+}
+
+/// One tab of a row: a panel, or the tool.
+priv struct DockTab {
+    panel: Option<Panel> = .None
+    name: str
+    w: f32 = 0.0
+}
+
+/// The tabs of a leaf, the tool first.
+priv fn App.dock_tabs(a: App, i: u64) -> Vec<DockTab> needs { AppSys } {
+    let tabs: Vec<DockTab> = []
+    if a.dock.host == .Some(i) && a.dock.tool is .Some(t) {
+        tabs.push(DockTab { name: match t { .Crop => "Crop", .Masks => "Mask", .Retouch => "Retouch" } })
+    }
+    // The node or mask is only on the front tab.
+    let leaf: view DockNode = a.dock.tree().nodes[i]
+    let front = if leaf.active < leaf.tabs.len() { leaf.tabs[leaf.active] } else { Panel.Photo }
+    for p in leaf.tabs { tabs.push(DockTab { panel: .Some(p), name: if p == front { a.panel_title(p) } else { panel_name(p) } }) }
+    for t in mut tabs { t.w = a.ui.measure(t.name, font: .Medium).x.ceil() }
+    tabs
+}
+
+/// Tab row of a leaf: the tool, the panels, then "+" while the mouse is on it.
+priv fn App.dock_strip(mut a: App, i: u64, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let line = core.rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 1.0)
+    a.ui.draw_rect(line, th.inset, radius: th.radius - 1.0)
+    a.ui.draw_rect(core.rect(line.x, line.y + 4.0, line.w, line.h - 4.0), th.inset)
+    let px = a.ui.px()
+    a.ui.draw_hline(line.x, line.x + line.w, line.y + line.h - px, th.separator)
+    let more = core.rect(line.x + line.w - 24.0, line.y, 24.0, line.h)
+
+    let tabs = a.dock_tabs(i)
+    let total = tabs.len()
+    let sum: f32 = 0.0
+    for t in tabs {
+        sum += t.w
+        if t.panel is .Some(p) { a.dock.tab_rects[p.index()] = core.Rect {} }
+    }
+    // Tabs get closer when the row is short; those that still do not fit are in the menu.
+    let pad = ((more.x - line.x - sum) / (2 * total).to_f32()).max(6.0).min(11.0)
+    let fit: u64 = 0
+    let x = line.x
+    while fit < total {
+        x += tabs[fit].w + 2.0 * pad
+        if x > more.x { break }
+        fit += 1
+    }
+    let active = a.dock.tree().nodes[i].active
+    let on = if a.dock.host != .Some(i) { active } else if a.dock.tool_hidden { active + 1 } else { 0 }
+    a.ui.push_id(i)
+    x = line.x
+    for place in 0..fit {
+        // The active tab always shows: it takes the last place.
+        let k = if place + 1 == fit && on >= fit { on } else { place }
+        let cell = core.rect(x, line.y, (tabs[k].w + 2.0 * pad).min(more.x - x), line.h)
+        x += cell.w
+        a.dock_tab(i, k, tabs[k], cell, k == on)
+    }
+    if !a.dock.locked || fit < total { a.dock_more_button(i, r, more, fit < total) }
+    a.ui.pop_id()
+}
+
+priv fn App.dock_tab(mut a: App, i: u64, k: u64, t: DockTab, cell: core.Rect, on: bool) needs { AppSys } {
+    let th = a.ui.theme
+    let id = a.ui.id(if t.panel is .Some(p) { panel_name(p) } else { "tool" })
+    let ia = a.ui.interact(id, cell)
+    let h = a.ui.hover_fade(id, ia.hovered)
+    if on {
+        a.ui.draw_rect(cell, th.panel)
+        a.ui.draw_rect(core.rect(cell.x, cell.y, cell.w, 1.5), th.accent)
+        a.ui.draw_vline(cell.x + cell.w, cell.y, cell.y + cell.h, th.separator)
+    }
+    let c = if t.panel is .Some(p) && a.panel_bypassed(p) { th.text_disabled } else if on { th.text_strong } else { th.text_dim.lerp(th.text, h) }
+    a.ui.draw_text_rect(t.name, cell, c, align: .Center, font: .Medium)
+    let .Some(p) = t.panel else {
+        if ia.pressed { a.dock.tool_hidden = false }
+        return
+    }
+    a.dock.tab_rects[p.index()] = cell
+    if a.panel_marked(p) { a.ui.draw_circle(core.v2(cell.x + cell.w - 4.5, cell.y + 6.5), 1.75, th.accent) }
+    if ia.pressed {
+        let host = a.dock.host == .Some(i)
+        let cur = a.dock.current
+        a.dock.layouts[cur].tree.nodes[i].active = if host { k - 1 } else { k }
+        if host { a.dock.tool_hidden = true }
+        a.dock.dirty = true
+    }
+    a.dock_tab_input(p, ia, cell)
+}
+
+/// "+", or a chevron when some tabs have no room. It opens the menu with the panels.
+priv fn App.dock_more_button(mut a: App, i: u64, strip: core.Rect, r: core.Rect, short: bool) needs { AppSys } {
+    let th = a.ui.theme
+    let id = a.ui.id("add")
+    let hot = a.ui.hoverable(strip) || short
+    let vis = a.ui.hover_fade(id, hot)
+    if vis <= 0.0 { return }
+    let ia = a.ui.interact(id, r)
+    let c = (if ia.hovered { th.text } else { th.text_faint }).fade(vis)
+    a.ui.draw_icon(if short { .ChevronDown } else { .Plus }, ui.center_square(r, 12.0), c)
+    if ia.clicked {
+        a.dock.menu_leaf = i
+        a.ui.popup_open(DOCK_ADD_MENU, core.v2(r.x, r.y + r.h), min_w: 150.0, owner: r)
+    }
+}
+
+/// The panels: those of the leaf have a check. A click shows one, or moves it here.
+priv fn App.dock_add_menu(mut a: App) needs { AppSys } {
+    let at = a.dock.menu_leaf
+    let cur = a.dock.current
+    if at >= a.dock.tree().nodes.len() || a.dock.tree().nodes[at].tabs.is_empty() { return }
+    for p in Panel.values() {
+        if p == .Photo { continue }
+        let tab = a.dock.tree().nodes[at].tabs.find_index({ x => x == p })
+        if a.dock.locked && tab.is_none() { continue }
+        if !a.ui.menu_item(panel_name(p), checked: tab.is_some()) { continue }
+        if a.dock.host == .Some(at) { a.dock.tool_hidden = true }
+        if tab is .Some(k) {
+            a.dock.layouts[cur].tree.nodes[at].active = k
+            a.dock.dirty = true
+            a.redraw()
+        } else {
+            a.dock.layouts[cur].tree.remove(p)
+            a.dock.layouts[cur].tree.append_tab(at, p)
+            a.dock_changed()
+        }
+        return
+    }
+}
+
+priv fn App.dock_tab_menu(mut a: App) needs { AppSys } {
+    let p = a.dock.menu_panel
+    if a.panel_can_reset(p) {
+        if a.ui.menu_item("Reset") { a.panel_reset(p) }
+        a.ui.menu_separator()
+    }
+    if detail_in(p) && a.ui.menu_item("1:1 View", checked: a.detail.on) { a.detail_toggle() }
+    if a.ui.menu_item(if a.dock.locked { "Unlock Layout" } else { "Lock Layout" }) { a.dock_lock_toggle() }
+    if a.ui.menu_item("Close") { a.dock_close(p) }
+}
+
+fn App.dock_lock_toggle(mut a: App) {
+    a.dock.locked = !a.dock.locked
+    a.dock.dirty = true
+}

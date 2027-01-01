@@ -1,0 +1,231 @@
+/// Presets: the built-in ones, and those of the user, one file each: <support>/presets/<name>.json.
+namespace catalog
+
+/// Stock and print of each film preset ("" = a slide). The ids are file names of data/film/stocks.
+priv const FILM_LOOKS: [(str, str, str); 16] = [
+    ("Portra 400", "kodak_portra_400", "kodak_endura_premier"),
+    ("Portra 160", "kodak_portra_160", "kodak_endura_premier"),
+    ("Portra 800", "kodak_portra_800", "kodak_endura_premier"),
+    ("Gold 200", "kodak_gold_200", "kodak_endura_premier"),
+    ("Ultramax 400", "kodak_ultramax_400", "kodak_endura_premier"),
+    ("Ektar 100", "kodak_ektar_100", "kodak_endura_premier"),
+    ("Pro 400H", "fujifilm_pro_400h", "fujifilm_crystal_archive_typeii"),
+    ("Superia 400", "fujifilm_superia_xtra_400", "fujifilm_crystal_archive_typeii"),
+    ("CineStill 800T", "cinestill_800t", "kodak_endura_premier"),
+    ("Vision3 250D", "kodak_vision3_250d_5207", "kodak_2383"),
+    ("Vision3 500T", "kodak_vision3_500t_5219", "kodak_2383"),
+    ("Provia 100F", "fujifilm_provia_100f", ""),
+    ("Velvia 50", "fujifilm_velvia_50", ""),
+    ("Tri-X 400", "kodak_tri_x_400", "ilford_multigrade_rc"),
+    ("HP5 Plus", "ilford_hp5_plus", "ilford_multigrade_rc"),
+    ("Bleach Bypass", "kodak_vision3_250d_5207", "kodak_2383"),
+]
+
+pub fn Catalog.preset_find(c: Catalog, name: str) -> Option<view Preset> {
+    let .Some(i) = c.presets.find_index({ p => p.name == name }) else { return .None }
+    c.presets.get_view(i)
+}
+
+/// Merges the preset into params. Groups without Nodes go to the active node; with Nodes the
+/// graph is replaced.
+pub fn preset_apply(p: Preset, mut params: core.EditParams) {
+    let groups = p.groups
+    if groups.contains(.Nodes) {
+        apply_groups(mut params, p.params, groups)
+        return
+    }
+    if p.append_masks && groups.remove(.Masks) {
+        for i in 0..p.params.mask_count {
+            if params.mask_count >= core.MAX_MASK_GROUPS { break }
+            params.mask_groups[params.mask_count] = core.MaskGroup { node: params.node, ..p.params.mask_groups[i] }
+            params.mask_count += 1
+        }
+    }
+    let masks = groups.contains(.Masks)
+    apply_groups(mut params, p.params, groups)
+    // A preset without nodes sets the masks of the active node.
+    if masks { for i in 0..params.mask_count { params.mask_groups[i].node = params.node } }
+}
+
+/// Saves the groups of params as a preset of the user; it replaces one with the same name.
+pub fn Catalog.preset_save(
+    mut c: Catalog, name: str, params: core.EditParams, groups: std.Flags<EditGroup>
+) -> bool needs { std.sys.Fs } {
+    let p = Preset { name: trim_space(name), groups, params: params.whole() }
+    if p.name.is_empty() || groups.is_empty() || !preset_write(c, p) { return false }
+    c.presets_reload()
+    true
+}
+
+/// False when there is no such preset, or it is a built-in one.
+pub fn Catalog.preset_delete(mut c: Catalog, name: str) -> bool needs { std.sys.Fs } {
+    let .Some(p) = c.preset_find(name) else { return false }
+    if p.builtin { return false }
+    let _ = try std.sys.Fs.remove(c.preset_path(name))
+    c.presets_reload()
+    true
+}
+
+priv fn Catalog.preset_path(c: Catalog, name: str) -> str {
+    let file = ""
+    for r in name.chars() {
+        let bad = r is '/' | ':' | '\\' || r < ' ' || (std.os.target() is .Windows && r is '*' | '?' | '"' | '<' | '>' | '|')
+        std.text.push_scalar(mut file, if bad { '_' } else { r })
+    }
+    "${c.dirs.presets}/$file.json"
+}
+
+/// Writes the file of the preset; the caller reloads the list.
+priv fn preset_write(c: Catalog, p: Preset) -> bool needs { std.sys.Fs } {
+    write_file_atomic(c.preset_path(p.name), c.preset_to_json(p))
+}
+
+pub fn Catalog.preset_to_json(c: Catalog, p: Preset) -> str {
+    let b = "{\n\t\"name\": "
+    json_write_string(mut b, p.name)
+    if !p.category.is_empty() {
+        push_key(mut b, "category")
+        json_write_string(mut b, p.category)
+    }
+    if p.append_masks {
+        push_key(mut b, "append_masks")
+        b.push("true")
+    }
+    push_key(mut b, "groups")
+    write_names(mut b, [g.name() for g in EditGroup.values() if p.groups.contains(g)])
+    push_key(mut b, "params")
+    // The nested object is one level deeper.
+    b.push(c.edit_to_json(p.params, false, p.groups, .None).trim_end().replace("\n", "\n\t"))
+    b.push("\n}\n")
+    b
+}
+
+/// None when the text is no preset or has no group that this build knows.
+pub fn Catalog.preset_from_json(mut c: Catalog, data: [u8]) -> Option<Preset> {
+    let root = parse_json5(data)?
+    let .Some(.Str { value: name }) = root.get_view("name") else { return .None }
+    let p = Preset { name: name.clone(), category: get_str(root, "category"), append_masks: get_bool(root, "append_masks", false) }
+    for g in get_list(root, "groups")? {
+        if g.as_str_view() is .Some(key) && EditGroup.from_name(key) is .Some(group) { p.groups.insert(group) }
+    }
+    if p.groups.is_empty() { return .None }
+    if root.get_view("params") is .Some(params) && params is .Object { .. } { read_params(mut c, mut p.params, params, p.groups) }
+    .Some(p)
+}
+
+/// s in quotes, with all control characters escaped.
+priv fn json_write_string(mut b: str, s: str) {
+    b.push("\"")
+    for r in s.chars() {
+        match r {
+            '"' => b.push("\\\"")
+            '\\' => b.push("\\\\")
+            '\n' => b.push("\\n")
+            '\t' => b.push("\\t")
+            _ => if r < ' ' { b.push("\\u${std.text.fmt_hex_u64(r.to_u64(), 4)}") } else { std.text.push_scalar(mut b, r) }
+        }
+    }
+    b.push("\"")
+}
+
+/// Reads the list again: the built-in presets, then those of the user, sorted by name.
+pub fn Catalog.presets_reload(mut c: Catalog) needs { std.sys.Fs } {
+    let user: Vec<Preset> = []
+    for e in (try std.sys.Fs.list(c.dirs.presets)).ok() ?? [] {
+        if e.kind != .File || !e.name.ends_with(".json") { continue }
+        let .Ok(data) = try std.sys.Fs.read("${c.dirs.presets}/${e.name}") else { continue }
+        if c.preset_from_json(data) is .Some(p) { user.push(move p) }
+    }
+    user.sort_by { a, b => a.name.cmp(b.name) }
+    c.presets = c.builtin_presets()
+    c.presets.append_move(move user)
+}
+
+/// Presets tuned for files of the iPhone 14 Pro (HEIC, JPEG, ProRAW) and the Phase One IQ3.
+/// Values use Lightroom ranges.
+pub fn Catalog.builtin_presets(mut c: Catalog) -> Vec<Preset> {
+    let look = std.Flags.of(EditGroup.Tone).with(.Presence)
+    let list: Vec<Preset> = [
+        // iPhone files are already sharpened and contrasty: small lifts only.
+        Preset {
+            name: "Natural", groups: look
+            params: core.EditParams { clarity: 8.0, vibrance: 12.0, shadows: 10.0, highlights: -10.0 }
+        },
+        Preset {
+            name: "Punch", groups: look.with(.Curve)
+            params: core.EditParams {
+                contrast: 20.0, highlights: -30.0, shadows: 20.0, whites: 10.0, blacks: -10.0
+                texture: 10.0, clarity: 15.0, dehaze: 5.0, vibrance: 25.0, saturation: 5.0
+                curve_rgb: curve_from([(0.0, 0.0), (0.25, 0.22), (0.75, 0.79), (1.0, 1.0)])
+            }
+        },
+        Preset {
+            name: "Soft Film", groups: look.with(.Curve).with(.Grading).with(.Effects)
+            params: core.EditParams {
+                contrast: -10.0, highlights: -20.0, shadows: 15.0, clarity: -5.0, vibrance: -5.0, saturation: -10.0
+                // Faded blacks, soft whites.
+                curve_rgb: curve_from([(0.0, 0.07), (0.25, 0.27), (0.75, 0.76), (1.0, 0.96)])
+                grade_shadows: core.GradeWheel { hue: 200.0, saturation: 8.0 }
+                grade_highlights: core.GradeWheel { hue: 45.0, saturation: 12.0 }
+                grade_balance: 10.0, grain_amount: 18.0, grain_size: 30.0, vignette_amount: -8.0
+            }
+        },
+        Preset {
+            name: "B&W Classic", groups: look.with(.HSL)
+            params: core.EditParams {
+                saturation: -100.0, contrast: 10.0, clarity: 5.0
+                // Skin and sky.
+                hsl: band_luminance([(.Orange, 10.0), (.Blue, -15.0)])
+            }
+        },
+        Preset {
+            name: "B&W Contrast", groups: look.with(.HSL).with(.Curve).with(.Effects)
+            params: core.EditParams {
+                saturation: -100.0, contrast: 35.0, highlights: -20.0, shadows: -10.0, whites: 15.0, blacks: -20.0
+                clarity: 20.0, texture: 10.0, vignette_amount: -12.0
+                hsl: band_luminance([(.Blue, -35.0), (.Aqua, -20.0), (.Red, 10.0), (.Orange, 15.0)])
+                curve_rgb: curve_from([(0.0, 0.0), (0.25, 0.2), (0.75, 0.82), (1.0, 1.0)])
+            }
+        },
+        // Night mode files of the iPhone have noisy shadows: lift them and clean up.
+        Preset {
+            name: "Night", groups: look.with(.Detail)
+            params: core.EditParams {
+                exposure: 0.3, highlights: -40.0, shadows: 35.0, blacks: 5.0, clarity: 5.0, dehaze: 5.0, vibrance: 10.0
+                sharpen_amount: 25.0, sharpen_masking: 40.0, nr_luminance: 30.0, nr_color: 35.0
+            }
+        },
+        // Phase One product and still life: neutral rendering, fine detail, no vignette.
+        Preset {
+            name: "Studio Neutral", groups: look.with(.Detail).with(.Effects)
+            params: core.EditParams {
+                contrast: 5.0, highlights: -10.0, whites: 5.0, texture: 10.0
+                sharpen_amount: 30.0, sharpen_radius: 0.8, sharpen_detail: 35.0, sharpen_masking: 20.0, nr_color: 10.0
+            }
+        },
+    ]
+    for (name, stock, print) in FILM_LOOKS {
+        let film = core.FilmParams { enabled: true, stock: c.register_stock_id(stock), print: c.register_stock_id(print) }
+        // The print film of the cinema: its negatives are cine film too.
+        if print == "kodak_2383" { film.format = .Cine35 }
+        if name == "Bleach Bypass" {
+            film.bleach_bypass = 0.6
+            film.bleach_target = .Print
+        }
+        list.push(Preset { name: name.clone(), groups: std.Flags.of(EditGroup.Film), category: "Film", params: core.EditParams { film } })
+    }
+    for i in 0..list.len() { list[i].builtin = true }
+    list
+}
+
+priv fn band_luminance(bands: [(core.HslBand, f32)]) -> [core.HslAdjust; 8] {
+    let hsl: [core.HslAdjust; 8] = [core.HslAdjust {}; 8]
+    for (band, x) in bands { hsl[band.index()].luminance = x }
+    hsl
+}
+
+priv fn curve_from(points: [(f32, f32)]) -> core.ToneCurve {
+    let c = core.ToneCurve { count: points.len() }
+    for i in 0..points.len() { c.points[i] = core.Vec2 { x: points[i].0, y: points[i].1 } }
+    c
+}

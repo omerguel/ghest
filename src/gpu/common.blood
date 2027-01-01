@@ -1,0 +1,184 @@
+/// Paints core.DrawList into a window or a texture. The app owns one Renderer:
+///
+///     let c = r.begin_frame(size, dpi)   // text and develop encode into c
+///     r.render_draw_list(dl)
+///     r.end_frame()
+///
+/// Two painters give the same pixels: Tiles (compute, Metal) and Quads (render
+/// passes, all systems). See ARCHITECTURE.md, "Painter".
+namespace gpu
+
+pub const FRAMES_IN_FLIGHT: u64 = 3
+pub const MAX_TEXTURE_SIZE: u64 = 16384
+
+@derive(Copy, Eq)
+pub enum PainterKind {
+    /// Compute kernels per 16 px tile. Metal only.
+    Tiles
+    /// Instanced quads, repainted per scissor rect of changed tiles.
+    Quads
+}
+
+/// Painter numbers of the latest finished frame.
+@derive(Copy, Eq)
+pub struct Stats {
+    pub frame: u64 = 0
+    /// GPU commands after flattening.
+    pub commands: u64 = 0
+    pub tiles_total: u64 = 0
+    /// Tiles whose hash changed.
+    pub tiles_dirty: u64 = 0
+    /// Dirty tiles, or all tiles on a forced repaint.
+    pub tiles_painted: u64 = 0
+    /// Tiles with more commands than a tile list holds.
+    pub overflow_tiles: u64 = 0
+    /// Nothing changed: no binning, no paint, no present.
+    pub skipped: bool = false
+    /// Flatten, hash, upload, encode.
+    pub cpu_ms: f64 = 0.0
+    /// Painter command buffer: binning, hash, paint, composite (the whole frame
+    /// without keep_finished_stats).
+    pub gpu_ms: f64 = 0.0
+    /// The frame command buffer and the painter's.
+    pub frame_gpu_ms: f64 = 0.0
+    /// GPU end of the painter in seconds of mtl.Gpu.clock, 0 if unknown.
+    pub gpu_end: f64 = 0.0
+}
+
+/// A presented frame. See Renderer.take_presents.
+@derive(Copy, Eq)
+pub struct Present {
+    pub frame: u64 = 0
+    /// When it reached the display (s), 0 if it was never shown or much too late.
+    pub time: f64 = 0.0
+    /// Input read of the frame (same clock).
+    pub input: f64 = 0.0
+    /// When the renderer saw that it was shown.
+    pub seen: f64 = 0.0
+}
+
+/// Texture uploads since start (create_texture and update_texture), for perf runs.
+@derive(Copy, Eq)
+pub struct UploadCounts { pub count: u64 = 0, pub bytes: u64 = 0 }
+
+@derive(Copy, Eq)
+pub struct Debug {
+    /// Paints every tile each frame.
+    pub force_full_repaint: bool = false
+    /// Tints repainted tiles for a moment (the window then presents every frame, so
+    /// the tint fades).
+    pub show_dirty_tiles: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum TextureFormat {
+    RGBA8Srgb
+    /// sRGB curve, Display P3 primaries (develop output in 8 bits).
+    RGBA8SrgbP3
+    /// sRGB encoded.
+    RGBA16Unorm
+    /// Linear Display P3.
+    RGBA16Float
+    R8Unorm
+    R16Float
+}
+
+/// How the shader turns a texel into premultiplied linear Display P3. The order
+/// matches MODE_* of the shaders.
+@derive(Copy, Eq, std.Enum)
+priv enum ImageMode { SrgbHw, SrgbEncoded, LinearP3, Gray, PremulP3 }
+
+@derive(Copy)
+priv struct TextureSlot {
+    texture: mtl.Texture = mtl.Texture.none()
+    mode: ImageMode = ImageMode.SrgbHw
+    mipmapped: bool = false
+    mips_dirty: bool = false
+    /// Content revision for tile hashing; unique across slots.
+    revision: u64 = 0
+}
+
+/// The textures that draw commands name by core.TextureId.
+priv struct Textures {
+    slots: Vec<TextureSlot> = []
+    free: Vec<core.TextureId> = []
+    pending_mips: Vec<core.TextureId> = []
+    last_revision: u64 = 0
+    uploads: UploadCounts = UploadCounts {}
+}
+
+priv fn next_revision(mut t: Textures) -> u64 {
+    t.last_revision += 1
+    t.last_revision
+}
+
+priv fn add_slot(mut t: Textures, slot: TextureSlot) -> core.TextureId {
+    if (try t.free.pop()).ok() is .Some(id) {
+        t.slots[id.id.to_u64() - 1] = slot
+        return id
+    }
+    t.slots.push(slot)
+    core.TextureId { id: t.slots.len().to_u32() }
+}
+
+/// Index of the slot of id, if it holds a texture.
+@inline
+priv fn slot_index(t: Textures, id: core.TextureId) -> Option<u64> {
+    if id.id == 0 { return .None }
+    let i = id.id.to_u64() - 1
+    if i >= t.slots.len() || t.slots[i].texture.is_none() { return .None }
+    .Some(i)
+}
+
+/// Content revision of a texture slot as used for tile hashing: the slot's own
+/// revision (create, update) mixed with the revision passed in draw commands.
+@overflow(wrap)
+priv fn texture_revision(t: Textures, f: Flat, slot: u64) -> u64 {
+    let r = t.slots[slot].revision * 0x9e37_79b9_7f4a_7c15
+    (r ^ (r >> 29)) + f.used_rev[slot]
+}
+
+/// Hash of 32 bit words, in four lanes: the commands of a frame are up to
+/// megabytes.
+priv fn hash_words(xs: [u32], seed: u64) -> u64 {
+    let a = seed ^ 0xa076_1d64_78bd_642f
+    let b = seed ^ 0xe703_7ed1_a0b4_28db
+    let c = seed ^ 0x8ebc_6af0_9c88_c6e3
+    let d = seed ^ 0x5899_65cc_7537_4cc3
+    let n = xs.len()
+    let i: u64 = 0
+    while i + 16 <= n {
+        let w = xs[i..i + 16]
+        a = std.hash.wymix(pair(w[0], w[1]) ^ 0xa076_1d64_78bd_642f, pair(w[2], w[3]) ^ a)
+        b = std.hash.wymix(pair(w[4], w[5]) ^ 0xe703_7ed1_a0b4_28db, pair(w[6], w[7]) ^ b)
+        c = std.hash.wymix(pair(w[8], w[9]) ^ 0x8ebc_6af0_9c88_c6e3, pair(w[10], w[11]) ^ c)
+        d = std.hash.wymix(pair(w[12], w[13]) ^ 0x5899_65cc_7537_4cc3, pair(w[14], w[15]) ^ d)
+        i += 16
+    }
+    while i < n {
+        a = std.hash.wymix(xs[i].to_u64() ^ 0xa076_1d64_78bd_642f, a ^ 0xe703_7ed1_a0b4_28db)
+        i += 1
+    }
+    std.hash.wymix(std.hash.wymix(a ^ 0x9e37_79b9_7f4a_7c15, b) ^ n, std.hash.wymix(c ^ 0x9e37_79b9_7f4a_7c15, d))
+}
+
+@inline
+priv fn pair(lo: u32, hi: u32) -> u64 { lo.to_u64() | hi.to_u64() << 32 }
+
+/// Hash of everything that decides the painter output, for the whole-painter skip.
+priv fn frame_hash(f: Flat, t: Textures, size: [u64; 2], clear: [f32; 4]) -> u64 {
+    let h = hash_words(f.words[0..f.n * CMD_WORDS], 0x6768657374)
+    for slot in f.used {
+        let r = texture_revision(t, f, slot.to_u64())
+        h = std.hash.wymix(h ^ slot.to_u64(), r ^ 0x9e37_79b9_7f4a_7c15)
+    }
+    let extra: [u32; 6] = [size[0].to_u32(), size[1].to_u32(), clear[0].to_bits(), clear[1].to_bits(), clear[2].to_bits(), clear[3].to_bits()]
+    hash_words(extra, h)
+}
+
+@inline
+priv fn to_u8(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+/// Milliseconds since start, a std.perf.now_ns time.
+@inline
+priv fn ms_since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() * 0.000001 }

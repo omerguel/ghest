@@ -1,0 +1,306 @@
+/// The GPU, in the shape of Metal. All packages encode through this package, so
+/// the same code runs on Metal (Gpu.Metal) and on Direct3D 11 (Gpu.D3d11). Call
+/// the methods of the handles; the ops of the service are for the two layers.
+///
+/// Shaders are assets: "shaders/<name>.metallib" and "shaders/<name>.hlsl" with
+/// the same entry names. The binding indexes are those of Metal; the HLSL register
+/// rules are in src/mtl/HLSL.md.
+///
+/// A thread that uses the GPU for one job wraps it in a pool:
+/// `let p = mtl.Gpu.pool_push()`, then `defer mtl.Gpu.pool_pop(p)`.
+namespace mtl
+
+pub shareable service Gpu {
+    /// Why there is no usable GPU, for a message to the user; "" = all is good.
+    fn problem() -> str
+    fn device_name() -> str
+    /// Bytes of all GPU buffers and textures of the process.
+    fn allocated_bytes() -> u64
+    /// Frees the temporary objects that a thread made since pool_push.
+    fn pool_push() -> u64
+    fn pool_pop(pool: u64)
+    /// Seconds, the clock of gpu_start and presented_time.
+    fn clock() -> f64
+
+    fn new_queue() -> Queue
+    fn new_buffer(size: u64, storage: Storage) -> Buffer
+    /// A shared buffer over the memory of xs, without a copy. none() when that is not
+    /// possible (the memory does not start on a page, or Direct3D): then the caller copies.
+    /// The caller keeps xs alive and unchanged until the GPU is done with the buffer and it
+    /// is released.
+    fn buffer_over_u16(xs: [u16]) -> Buffer
+    fn new_texture(d: TextureDesc) -> Texture
+    /// A view of a range of levels and slices, for shader reads.
+    fn new_texture_view(t: Texture, format: PixelFormat, kind: TextureKind, level: u64, levels: u64, slice: u64, slices: u64) -> Texture
+    fn new_sampler(d: SamplerDesc) -> Sampler
+    fn new_library(name: str) -> Library fails { GpuError }
+    fn new_pipeline(l: Library, entry: str) -> Pipeline fails { GpuError }
+    fn new_render_pipeline(l: Library, vertex: str, fragment: str, format: PixelFormat, blend: Blend) -> RenderPipeline fails { GpuError }
+
+    fn retain(object: u64)
+    fn release(object: u64)
+    /// A release that does not wait for the driver to unmap a large object.
+    fn release_large(object: u64)
+
+    fn buffer_size(b: Buffer) -> u64
+    fn buffer_write(b: Buffer, at: u64, bytes: [u8])
+    fn buffer_write_u16(b: Buffer, at: u64, xs: [u16])
+    fn buffer_write_u32(b: Buffer, at: u64, xs: [u32])
+    fn buffer_write_f32(b: Buffer, at: u64, xs: [f32])
+    fn buffer_read(b: Buffer, at: u64, mut out: [u8])
+    fn buffer_read_u16(b: Buffer, at: u64, mut out: [u16])
+    fn buffer_read_u32(b: Buffer, at: u64, mut out: [u32])
+    fn buffer_read_f32(b: Buffer, at: u64, mut out: [f32])
+    fn buffer_deferred(b: Buffer)
+    fn buffer_fetch(c: CommandBuffer, b: Buffer)
+
+    fn texture_info(t: Texture) -> TextureInfo
+    fn texture_id(t: Texture) -> u64
+    fn texture_write(t: Texture, r: Region, level: u64, slice: u64, bytes: [u8], row: u64)
+    fn texture_write_u16(t: Texture, r: Region, level: u64, slice: u64, xs: [u16], row: u64)
+    fn texture_write_f32(t: Texture, r: Region, level: u64, slice: u64, xs: [f32], row: u64)
+
+    fn max_group(p: Pipeline) -> u64
+    fn simd_width(p: Pipeline) -> u64
+
+    fn new_commands(q: Queue) -> CommandBuffer
+    fn commit(c: CommandBuffer)
+    fn wait(c: CommandBuffer)
+    fn status(c: CommandBuffer) -> Status
+    fn error_text(c: CommandBuffer) -> str
+    fn gpu_start(c: CommandBuffer) -> f64
+    fn gpu_end(c: CommandBuffer) -> f64
+    fn queue_of(c: CommandBuffer) -> Queue
+
+    fn compute(c: CommandBuffer) -> ComputeEncoder
+    fn blit(c: CommandBuffer) -> BlitEncoder
+    fn render(c: CommandBuffer, target: Texture, load: Load) -> RenderEncoder
+
+    fn compute_pipeline(e: ComputeEncoder, p: Pipeline)
+    fn compute_buffer(e: ComputeEncoder, b: Buffer, offset: u64, i: u64)
+    fn compute_bytes(e: ComputeEncoder, bytes: [u8], i: u64)
+    fn compute_texture(e: ComputeEncoder, t: Texture, i: u64)
+    fn compute_sampler(e: ComputeEncoder, s: Sampler, i: u64)
+    fn compute_group_memory(e: ComputeEncoder, size: u64, i: u64)
+    fn compute_use(e: ComputeEncoder, ts: [Texture])
+    fn compute_threads(e: ComputeEncoder, grid: [u64; 3], group: [u64; 3])
+    fn compute_groups(e: ComputeEncoder, groups: [u64; 3], group: [u64; 3])
+    fn compute_indirect(e: ComputeEncoder, b: Buffer, offset: u64, group: [u64; 3])
+    fn compute_end(e: ComputeEncoder)
+
+    fn blit_copy(e: BlitEncoder, src: Texture, dst: Texture)
+    fn blit_copy_region(e: BlitEncoder, src: Texture, src_level: u64, r: Region, dst: Texture, dst_level: u64, x: u64, y: u64, z: u64)
+    fn blit_to_buffer(e: BlitEncoder, src: Texture, level: u64, r: Region, dst: Buffer, offset: u64, row: u64)
+    fn blit_from_buffer(e: BlitEncoder, src: Buffer, offset: u64, row: u64, dst: Texture, level: u64, r: Region)
+    fn blit_buffer(e: BlitEncoder, src: Buffer, src_at: u64, dst: Buffer, dst_at: u64, size: u64)
+    fn blit_fill(e: BlitEncoder, b: Buffer, at: u64, size: u64, value: u8)
+    fn blit_mips(e: BlitEncoder, t: Texture)
+    fn blit_end(e: BlitEncoder)
+
+    fn render_pipeline(e: RenderEncoder, p: RenderPipeline)
+    fn render_vertex_buffer(e: RenderEncoder, b: Buffer, offset: u64, i: u64)
+    fn render_vertex_bytes(e: RenderEncoder, bytes: [u8], i: u64)
+    fn render_fragment_buffer(e: RenderEncoder, b: Buffer, offset: u64, i: u64)
+    fn render_fragment_bytes(e: RenderEncoder, bytes: [u8], i: u64)
+    fn render_fragment_texture(e: RenderEncoder, t: Texture, i: u64)
+    fn render_use(e: RenderEncoder, ts: [Texture])
+    fn render_scissor(e: RenderEncoder, x: u64, y: u64, w: u64, h: u64)
+    fn render_draw(e: RenderEncoder, shape: Shape, first: u64, count: u64, instances: u64, base_instance: u64)
+    fn render_end(e: RenderEncoder)
+
+    fn new_surface(native: u64, readable: bool) -> Surface
+    fn surface_size(s: Surface) -> [u64; 2]
+    fn surface_resize(s: Surface, w: u64, h: u64)
+    fn surface_release(s: Surface)
+    fn surface_edr(s: Surface, on: bool)
+    fn surface_ready(s: Surface, timeout_ms: u64) -> bool
+    fn next_drawable(s: Surface) -> Drawable
+    fn drawable_texture(d: Drawable) -> Texture
+    fn drawable_present(c: CommandBuffer, d: Drawable)
+    fn presented_time(d: Drawable) -> f64
+}
+
+// Objects. release() gives back one reference, retain() takes one more.
+@inline pub fn Texture.release(t: Texture) needs { Gpu } { Gpu.release(t.raw) }
+@inline pub fn Texture.retain(t: Texture) needs { Gpu } { Gpu.retain(t.raw) }
+/// release() on another thread when the texture is large: the driver can take
+/// tens of milliseconds to unmap it.
+@inline pub fn Texture.release_large(t: Texture) needs { Gpu } { Gpu.release_large(t.raw) }
+@inline pub fn Buffer.release(b: Buffer) needs { Gpu } { Gpu.release(b.raw) }
+@inline pub fn Buffer.retain(b: Buffer) needs { Gpu } { Gpu.retain(b.raw) }
+@inline pub fn Buffer.release_large(b: Buffer) needs { Gpu } { Gpu.release_large(b.raw) }
+@inline pub fn Library.release(l: Library) needs { Gpu } { Gpu.release(l.raw) }
+@inline pub fn Pipeline.release(p: Pipeline) needs { Gpu } { Gpu.release(p.raw) }
+@inline pub fn RenderPipeline.release(p: RenderPipeline) needs { Gpu } { Gpu.release(p.raw) }
+@inline pub fn Sampler.release(s: Sampler) needs { Gpu } { Gpu.release(s.raw) }
+@inline pub fn Queue.release(q: Queue) needs { Gpu } { Gpu.release(q.raw) }
+@inline pub fn CommandBuffer.release(c: CommandBuffer) needs { Gpu } { Gpu.release(c.raw) }
+@inline pub fn CommandBuffer.retain(c: CommandBuffer) needs { Gpu } { Gpu.retain(c.raw) }
+@inline pub fn Drawable.release(d: Drawable) needs { Gpu } { Gpu.release(d.raw) }
+@inline pub fn Drawable.retain(d: Drawable) needs { Gpu } { Gpu.retain(d.raw) }
+
+/// A shared buffer with a copy of bytes.
+pub fn new_buffer_with(bytes: [u8]) -> Buffer needs { Gpu } {
+    let b = Gpu.new_buffer(std.num.max(bytes.len(), 16), .Shared)
+    Gpu.buffer_write(b, 0, bytes)
+    b
+}
+
+/// A shared buffer with a copy of xs.
+pub fn new_buffer_of<T: Raw>(xs: [T]) -> Buffer needs { Gpu } { new_buffer_with(raw_slice(xs)) }
+
+pub fn new_buffer_f32(xs: [f32]) -> Buffer needs { Gpu } {
+    let b = Gpu.new_buffer(std.num.max(xs.len() * 4, 16), .Shared)
+    Gpu.buffer_write_f32(b, 0, xs)
+    b
+}
+
+/// A shared buffer over the memory of xs, or none(): then copy xs to a new buffer. The size is
+/// rounded up to whole pages. Keep xs unchanged, and in a field, until the GPU is done and the
+/// buffer is released: Blood frees a local after its last use, also when that is this call.
+/// When the GPU writes to the buffer, read it back into xs with Gpu.buffer_read_u16: the
+/// compiler does not see the change of the memory.
+@inline pub fn buffer_over_u16(xs: [u16]) -> Buffer needs { Gpu } { Gpu.buffer_over_u16(xs) }
+
+// Buffers. Offsets are bytes. Write before commit, read after wait.
+@inline pub fn Buffer.size(b: Buffer) -> u64 needs { Gpu } { Gpu.buffer_size(b) }
+@inline pub fn Buffer.write(b: Buffer, at: u64, bytes: [u8]) needs { Gpu } { Gpu.buffer_write(b, at, bytes) }
+@inline pub fn Buffer.write_of<T: Raw>(b: Buffer, at: u64, xs: [T]) needs { Gpu } { Gpu.buffer_write(b, at, raw_slice(xs)) }
+@inline pub fn Buffer.write_u16(b: Buffer, at: u64, xs: [u16]) needs { Gpu } { Gpu.buffer_write_u16(b, at, xs) }
+@inline pub fn Buffer.write_u32(b: Buffer, at: u64, xs: [u32]) needs { Gpu } { Gpu.buffer_write_u32(b, at, xs) }
+@inline pub fn Buffer.write_f32(b: Buffer, at: u64, xs: [f32]) needs { Gpu } { Gpu.buffer_write_f32(b, at, xs) }
+@inline pub fn Buffer.read(b: Buffer, at: u64, mut out: [u8]) needs { Gpu } { Gpu.buffer_read(b, at, mut out) }
+
+/// n bytes from the byte offset at.
+pub fn Buffer.to_u8(b: Buffer, at: u64, n: u64) -> Vec<u8> needs { Gpu } {
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    Gpu.buffer_read(b, at, mut out.items.slice_mut(0, n))
+    out
+}
+
+/// n values from the byte offset at.
+pub fn Buffer.to_u16(b: Buffer, at: u64, n: u64) -> Vec<u16> needs { Gpu } {
+    let out: Vec<u16> = Vec.filled(n, 0)
+    Gpu.buffer_read_u16(b, at, mut out.items.slice_mut(0, n))
+    out
+}
+
+/// n values from the byte offset at.
+pub fn Buffer.to_u32(b: Buffer, at: u64, n: u64) -> Vec<u32> needs { Gpu } {
+    let out: Vec<u32> = Vec.filled(n, 0)
+    Gpu.buffer_read_u32(b, at, mut out.items.slice_mut(0, n))
+    out
+}
+
+/// n values from the byte offset at.
+pub fn Buffer.to_f32(b: Buffer, at: u64, n: u64) -> Vec<f32> needs { Gpu } {
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    Gpu.buffer_read_f32(b, at, mut out.items.slice_mut(0, n))
+    out
+}
+
+/// A large result that many command buffers write and the CPU reads once: on
+/// Windows only fetch() copies it back.
+@inline pub fn Buffer.defer_readback(b: Buffer) needs { Gpu } { Gpu.buffer_deferred(b) }
+/// Before the last commit: brings a defer_readback buffer to the CPU.
+@inline pub fn CommandBuffer.fetch(c: CommandBuffer, b: Buffer) needs { Gpu } { Gpu.buffer_fetch(c, b) }
+
+// Textures.
+@inline pub fn Texture.info(t: Texture) -> TextureInfo needs { Gpu } { Gpu.texture_info(t) }
+@inline pub fn Texture.width(t: Texture) -> u64 needs { Gpu } { Gpu.texture_info(t).width }
+@inline pub fn Texture.height(t: Texture) -> u64 needs { Gpu } { Gpu.texture_info(t).height }
+/// What a shader reads from a buffer to reach the texture without a binding (Metal only).
+@inline pub fn Texture.resource_id(t: Texture) -> u64 needs { Gpu } { Gpu.texture_id(t) }
+/// Copies pixels into a level of a Shared texture. row: bytes of one row of the source.
+@inline pub fn Texture.write(t: Texture, r: Region, level: u64, bytes: [u8], row: u64) needs { Gpu } { Gpu.texture_write(t, r, level, 0, bytes, row) }
+@inline pub fn Texture.write_u16(t: Texture, r: Region, level: u64, xs: [u16], row: u64) needs { Gpu } { Gpu.texture_write_u16(t, r, level, 0, xs, row) }
+@inline pub fn Texture.write_f32(t: Texture, r: Region, level: u64, xs: [f32], row: u64) needs { Gpu } { Gpu.texture_write_f32(t, r, level, 0, xs, row) }
+
+/// Threads of the largest thread group.
+@inline pub fn Pipeline.max_group(p: Pipeline) -> u64 needs { Gpu } { Gpu.max_group(p) }
+@inline pub fn Pipeline.simd_width(p: Pipeline) -> u64 needs { Gpu } { Gpu.simd_width(p) }
+
+// Command buffers.
+/// A new command buffer. Release it after commit; the GPU keeps what it runs.
+@inline pub fn Queue.commands(q: Queue) -> CommandBuffer needs { Gpu } { Gpu.new_commands(q) }
+@inline pub fn CommandBuffer.commit(c: CommandBuffer) needs { Gpu } { Gpu.commit(c) }
+@inline pub fn CommandBuffer.wait(c: CommandBuffer) needs { Gpu } { Gpu.wait(c) }
+@inline pub fn CommandBuffer.status(c: CommandBuffer) -> Status needs { Gpu } { Gpu.status(c) }
+@inline pub fn CommandBuffer.is_done(c: CommandBuffer) -> bool needs { Gpu } { Gpu.status(c) is .Done | .Failed }
+@inline pub fn CommandBuffer.error_text(c: CommandBuffer) -> str needs { Gpu } { Gpu.error_text(c) }
+/// Seconds of the GPU clock; valid after it is done.
+@inline pub fn CommandBuffer.gpu_start(c: CommandBuffer) -> f64 needs { Gpu } { Gpu.gpu_start(c) }
+@inline pub fn CommandBuffer.gpu_end(c: CommandBuffer) -> f64 needs { Gpu } { Gpu.gpu_end(c) }
+@inline pub fn CommandBuffer.gpu_ms(c: CommandBuffer) -> f64 needs { Gpu } { (Gpu.gpu_end(c) - Gpu.gpu_start(c)) * 1000.0 }
+@inline pub fn CommandBuffer.queue(c: CommandBuffer) -> Queue needs { Gpu } { Gpu.queue_of(c) }
+@inline pub fn CommandBuffer.compute(c: CommandBuffer) -> ComputeEncoder needs { Gpu } { Gpu.compute(c) }
+@inline pub fn CommandBuffer.blit(c: CommandBuffer) -> BlitEncoder needs { Gpu } { Gpu.blit(c) }
+@inline pub fn CommandBuffer.render(c: CommandBuffer, target: Texture, load: Load) -> RenderEncoder needs { Gpu } { Gpu.render(c, target, load) }
+
+// Compute encoder. Buffers and bytes share one index space, textures have their own.
+@inline pub fn ComputeEncoder.pipeline(e: ComputeEncoder, p: Pipeline) needs { Gpu } { Gpu.compute_pipeline(e, p) }
+@inline pub fn ComputeEncoder.buffer(e: ComputeEncoder, b: Buffer, i: u64) needs { Gpu } { Gpu.compute_buffer(e, b, 0, i) }
+/// Uniform bytes, at most 4 KB.
+@inline pub fn ComputeEncoder.bytes(e: ComputeEncoder, bytes: [u8], i: u64) needs { Gpu } { Gpu.compute_bytes(e, bytes, i) }
+/// A uniform struct (`@derive(mtl.Raw)` and `@repr(C)`), at most 4 KB.
+@inline pub fn ComputeEncoder.value<T: Raw>(e: ComputeEncoder, v: T, i: u64) needs { Gpu } { Gpu.compute_bytes(e, raw_bytes(v), i) }
+@inline pub fn ComputeEncoder.texture(e: ComputeEncoder, t: Texture, i: u64) needs { Gpu } { Gpu.compute_texture(e, t, i) }
+/// ts at the indexes first, first + 1, ...
+pub fn ComputeEncoder.textures(e: ComputeEncoder, ts: [Texture], first: u64) needs { Gpu } { for i in 0..ts.len() { Gpu.compute_texture(e, ts[i], first + i) } }
+@inline pub fn ComputeEncoder.sampler(e: ComputeEncoder, s: Sampler, i: u64) needs { Gpu } { Gpu.compute_sampler(e, s, i) }
+/// Thread group memory of index i; the size is a multiple of 16 (Metal only).
+@inline pub fn ComputeEncoder.group_memory(e: ComputeEncoder, size: u64, i: u64) needs { Gpu } { Gpu.compute_group_memory(e, size, i) }
+/// Makes textures resident that the shader reaches by resource_id.
+@inline pub fn ComputeEncoder.use_textures(e: ComputeEncoder, ts: [Texture]) needs { Gpu } { Gpu.compute_use(e, ts) }
+/// Runs grid threads. Windows rounds up to whole groups: kernels check their bounds.
+@inline pub fn ComputeEncoder.threads(e: ComputeEncoder, grid: [u64; 3], group: [u64; 3]) needs { Gpu } { Gpu.compute_threads(e, grid, group) }
+@inline pub fn ComputeEncoder.groups(e: ComputeEncoder, groups: [u64; 3], group: [u64; 3]) needs { Gpu } { Gpu.compute_groups(e, groups, group) }
+/// The group count comes from three u32 of b at offset.
+@inline pub fn ComputeEncoder.groups_indirect(e: ComputeEncoder, b: Buffer, offset: u64, group: [u64; 3]) needs { Gpu } { Gpu.compute_indirect(e, b, offset, group) }
+@inline pub fn ComputeEncoder.end(e: ComputeEncoder) needs { Gpu } { Gpu.compute_end(e) }
+
+// Blit encoder.
+/// Copies all of src; same size and format.
+@inline pub fn BlitEncoder.copy_all(e: BlitEncoder, src: Texture, dst: Texture) needs { Gpu } { Gpu.blit_copy(e, src, dst) }
+/// Copies the region r of src to x, y of dst.
+@inline pub fn BlitEncoder.copy_region(e: BlitEncoder, src: Texture, r: Region, dst: Texture, x: u64, y: u64) needs { Gpu } { Gpu.blit_copy_region(e, src, 0, r, dst, 0, x, y, 0) }
+/// Copies the region r of level 0 into dst; row: bytes of one row there.
+@inline pub fn BlitEncoder.to_buffer(e: BlitEncoder, src: Texture, r: Region, dst: Buffer, offset: u64, row: u64) needs { Gpu } { Gpu.blit_to_buffer(e, src, 0, r, dst, offset, row) }
+@inline pub fn BlitEncoder.from_buffer(e: BlitEncoder, src: Buffer, offset: u64, row: u64, dst: Texture, r: Region) needs { Gpu } { Gpu.blit_from_buffer(e, src, offset, row, dst, 0, r) }
+@inline pub fn BlitEncoder.copy_buffer(e: BlitEncoder, src: Buffer, src_at: u64, dst: Buffer, dst_at: u64, size: u64) needs { Gpu } { Gpu.blit_buffer(e, src, src_at, dst, dst_at, size) }
+@inline pub fn BlitEncoder.fill(e: BlitEncoder, b: Buffer, at: u64, size: u64, value: u8) needs { Gpu } { Gpu.blit_fill(e, b, at, size, value) }
+@inline pub fn BlitEncoder.mipmaps(e: BlitEncoder, t: Texture) needs { Gpu } { Gpu.blit_mips(e, t) }
+@inline pub fn BlitEncoder.end(e: BlitEncoder) needs { Gpu } { Gpu.blit_end(e) }
+
+// Render encoder.
+@inline pub fn RenderEncoder.pipeline(e: RenderEncoder, p: RenderPipeline) needs { Gpu } { Gpu.render_pipeline(e, p) }
+@inline pub fn RenderEncoder.vertex_buffer(e: RenderEncoder, b: Buffer, offset: u64, i: u64) needs { Gpu } { Gpu.render_vertex_buffer(e, b, offset, i) }
+@inline pub fn RenderEncoder.vertex_value<T: Raw>(e: RenderEncoder, v: T, i: u64) needs { Gpu } { Gpu.render_vertex_bytes(e, raw_bytes(v), i) }
+@inline pub fn RenderEncoder.fragment_buffer(e: RenderEncoder, b: Buffer, offset: u64, i: u64) needs { Gpu } { Gpu.render_fragment_buffer(e, b, offset, i) }
+@inline pub fn RenderEncoder.fragment_value<T: Raw>(e: RenderEncoder, v: T, i: u64) needs { Gpu } { Gpu.render_fragment_bytes(e, raw_bytes(v), i) }
+@inline pub fn RenderEncoder.fragment_texture(e: RenderEncoder, t: Texture, i: u64) needs { Gpu } { Gpu.render_fragment_texture(e, t, i) }
+@inline pub fn RenderEncoder.use_textures(e: RenderEncoder, ts: [Texture]) needs { Gpu } { Gpu.render_use(e, ts) }
+@inline pub fn RenderEncoder.scissor(e: RenderEncoder, x: u64, y: u64, w: u64, h: u64) needs { Gpu } { Gpu.render_scissor(e, x, y, w, h) }
+@inline pub fn RenderEncoder.draw(e: RenderEncoder, shape: Shape, first: u64, count: u64) needs { Gpu } { Gpu.render_draw(e, shape, first, count, 1, 0) }
+@inline pub fn RenderEncoder.draw_instances(e: RenderEncoder, shape: Shape, first: u64, count: u64, instances: u64, base: u64) needs { Gpu } { Gpu.render_draw(e, shape, first, count, instances, base) }
+@inline pub fn RenderEncoder.end(e: RenderEncoder) needs { Gpu } { Gpu.render_end(e) }
+
+// Windows.
+/// Pixels of a drawable.
+@inline pub fn Surface.size(s: Surface) -> [u64; 2] needs { Gpu } { Gpu.surface_size(s) }
+@inline pub fn Surface.resize(s: Surface, w: u64, h: u64) needs { Gpu } { Gpu.surface_resize(s, w, h) }
+/// Before the window closes: Windows then frees the buffers of the window. On a Mac
+/// they belong to the layer of the window, and this does nothing.
+@inline pub fn Surface.release(s: Surface) needs { Gpu } { Gpu.surface_release(s) }
+/// Values above 1 reach the headroom of the display.
+@inline pub fn Surface.set_edr(s: Surface, on: bool) needs { Gpu } { Gpu.surface_edr(s, on) }
+/// Windows: waits until the display took the latest present, false after timeout_ms.
+/// Metal: always true, see Drawable.presented_time.
+@inline pub fn Surface.wait_ready(s: Surface, timeout_ms: u64) -> bool needs { Gpu } { Gpu.surface_ready(s, timeout_ms) }
+/// Blocks while all drawables wait for the display. The caller releases it.
+@inline pub fn Surface.next_drawable(s: Surface) -> Drawable needs { Gpu } { Gpu.next_drawable(s) }
+@inline pub fn Drawable.texture(d: Drawable) -> Texture needs { Gpu } { Gpu.drawable_texture(d) }
+/// Shows d after the command buffer ran. Before commit.
+@inline pub fn CommandBuffer.present(c: CommandBuffer, d: Drawable) needs { Gpu } { Gpu.drawable_present(c, d) }
+/// When d came on the display, 0 = not yet or never.
+@inline pub fn Drawable.presented_time(d: Drawable) -> f64 needs { Gpu } { Gpu.presented_time(d) }

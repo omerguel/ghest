@@ -1,0 +1,662 @@
+/// Control by agents: the full state of an edit as JSON, checked patches of a part of it, and a
+/// schema of every control. The app applies patches on the main thread, so the UI, the history
+/// and the sidecar stay one state.
+namespace catalog
+
+/// Why a patch was refused, for the agent: "film.grain: 9 outside [0, 3]".
+pub struct PatchError { pub text: str }
+
+/// The range of a number without limits.
+priv const NO_LIMIT: (f32, f32) = (std.f32.NEG_INFINITY, std.f32.INFINITY)
+
+priv fn value_f32(key: str, v: std.json.Value) -> f32 fails { PatchError } {
+    let .Some(x) = num(v) else { fail PatchError { text: "$key: expected a finite number" } }
+    x
+}
+
+priv fn value_in(key: str, v: std.json.Value, range: (f32, f32)) -> f32 fails { PatchError } {
+    let x = value_f32(key, v)?
+    let (lo, hi) = range
+    if x < lo || x > hi { fail PatchError { text: "$key: ${f32_text(x)} outside [${f32_text(lo)}, ${f32_text(hi)}]" } }
+    x
+}
+
+priv fn value_bool(key: str, v: std.json.Value) -> bool fails { PatchError } {
+    let .Bool { value } = v else { fail PatchError { text: "$key: expected true or false" } }
+    value
+}
+
+/// A whole number. "2.0000001" counts as 2.
+priv fn value_int(v: std.json.Value) -> Option<i64> {
+    let .Number { value } = v else { return .None }
+    let x = json_number(value.text)
+    if !x.is_finite() || (x - x.round()).abs() > 0.000001 { return .None }
+    .Some(x.round().to_i64())
+}
+
+priv fn value_u32(key: str, v: std.json.Value) -> u32 fails { PatchError } {
+    let n = value_int(v) ?? -1
+    if n < 0 || n > 0xffff_ffff { fail PatchError { text: "$key: expected an integer 0..4294967295" } }
+    n.to_u32()
+}
+
+/// A 64-bit id: hex text ("" = 0, "0x" is allowed) or a whole number.
+priv fn value_id(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Str { value } => {
+            let s = value.trim()
+            if s.is_empty() { return .Some(0) }
+            if s.starts_with("0x") || s.starts_with("0X") { parse_hex(s[2..]) } else { parse_hex(s) }
+        }
+        .Number { value } => {
+            let x = json_number(value.text)
+            if x >= 0.0 && x == x.round() && x <= 18446744073709551616.0 { .Some(x.to_u64()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// The items of an array of 2 numbers.
+priv fn value_pair(key: str, v: std.json.Value) -> [f32; 2] fails { PatchError } {
+    let .Some(xs) = as_list(v) else { fail PatchError { text: "$key: expected an array of 2 numbers" } }
+    if xs.len() != 2 { fail PatchError { text: "$key: expected an array of 2 numbers" } }
+    [value_f32("$key[0]", xs[0])?, value_f32("$key[1]", xs[1])?]
+}
+
+priv fn has_name(names: [str], name: str) -> bool { names.any({ s => s == name }) }
+
+/// The index of a name. Upper and lower case are the same.
+priv fn find_name(names: [str], name: str) -> Option<u64> { names.find_index({ s => s.eq_ignore_ascii_case(name) }) }
+
+/// The case of an enum with that name. Upper and lower case are the same.
+priv fn find_case<E: std.Variants + std.Name>(name: str) -> Option<E> {
+    let i: u64 = 0
+    while std.Variants.at<E>(i) is .Some(e) {
+        if e.name().eq_ignore_ascii_case(name) { return .Some(e) }
+        i += 1
+    }
+    .None
+}
+
+/// Fails when v is not an object, or has a key that is not in known.
+priv fn check_object(label: str, v: std.json.Value, known: [str]) fails { PatchError } {
+    let .Object { keys, .. } = v else { fail PatchError { text: "$label: expected an object" } }
+    for k in keys.view_of() { if !has_name(known, k) { fail PatchError { text: "$label: unknown key ${quoted(k)}" } } }
+}
+
+/// The number under key of an object, old when it does not have the key.
+priv fn patch_num(label: str, obj: std.json.Value, key: str, old: f32, range: (f32, f32)) -> f32 fails { PatchError } {
+    let .Some(v) = obj.get_view(key) else { return old }
+    value_in("$label.$key", v, range)?
+}
+
+/// The flag under key of an object, old when it does not have the key.
+priv fn patch_flag(label: str, obj: std.json.Value, key: str, old: bool) -> bool fails { PatchError } {
+    let .Some(v) = obj.get_view(key) else { return old }
+    value_bool("$label.$key", v)?
+}
+
+/// The points of a tone curve: 2 to 16, x from left to right.
+priv fn patch_curve(label: str, items: [std.json.Value]) -> core.ToneCurve fails { PatchError } {
+    let c = core.ToneCurve { count: items.len() }
+    for i in 0..items.len() {
+        let .Some(pt) = as_list(items[i]) else { fail PatchError { text: "$label[$i]: expected [x, y]" } }
+        if pt.len() != 2 { fail PatchError { text: "$label[$i]: expected [x, y]" } }
+        let .Some(x) = num(pt[0]) else { fail PatchError { text: "$label[$i]: points must be finite numbers" } }
+        let .Some(y) = num(pt[1]) else { fail PatchError { text: "$label[$i]: points must be finite numbers" } }
+        if x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 { fail PatchError { text: "$label[$i]: x and y must be in 0..1" } }
+        if i > 0 && x <= c.points[i - 1].x { fail PatchError { text: "$label: x must increase" } }
+        c.points[i] = core.Vec2 { x, y }
+    }
+    c
+}
+
+/// Hue (up to hue.1), saturation and luminance of a color band or a wheel.
+priv fn patch_color(label: str, v: std.json.Value, old: [f32; 3], hue: (f32, f32), saturation: (f32, f32)) -> [f32; 3] fails { PatchError } {
+    check_object(label, v, ["hue", "saturation", "luminance"])?
+    [
+        patch_num(label, v, "hue", old[0], hue)?, patch_num(label, v, "saturation", old[1], saturation)?,
+        patch_num(label, v, "luminance", old[2], (-100.0, 100.0))?,
+    ]
+}
+
+/// The stock of an id. "#hex" is the stored form of a stock that this build does not know: it
+/// stays, so an edit survives a round trip.
+priv fn value_stock(key: str, v: std.json.Value, c: Catalog) -> core.StockRef fails { PatchError } {
+    let .Str { value: id } = v else { fail PatchError { text: "$key: expected a stock id string" } }
+    if id.is_empty() { return core.NO_STOCK }
+    if parse_stock_hex(id) is .Some(r) {
+        if r.is_none() { fail PatchError { text: "$key: invalid stock id ${quoted(id)}" } }
+        return r
+    }
+    for s in c.film_stocks { if s.id == id { return s.ref } }
+    fail PatchError { text: "$key: unknown stock id ${quoted(id)}" }
+}
+
+/// The index of a choice, from its name or its number.
+priv fn value_choice(key: str, v: std.json.Value, f: FilmField) -> u64 fails { PatchError } {
+    let is_format = f is .Format
+    match v {
+        .Str { value: name } => {
+            let .Some(i) = find_choice(f, name, true) else {
+                fail PatchError { text: "$key: unknown ${if is_format { "format" } else { "value" }} ${quoted(name)}" }
+            }
+            i
+        }
+        .Number { .. } => {
+            let n = value_int(v)
+            if n is .Some(i) && i >= 0 && f.choice(i.to_u64()).is_some() { return i.to_u64() }
+            if is_format { fail PatchError { text: "$key: unknown format" } }
+            let .Some(i) = n else { fail PatchError { text: "$key: invalid enum value" } }
+            fail PatchError { text: "$key: unknown enum value $i" }
+        }
+        _ => fail PatchError { text: if is_format { "$key: expected a format name" } else { "$key: expected a name or number" } }
+    }
+}
+
+priv fn patch_film(c: Catalog, mut f: core.FilmParams, v: std.json.Value) fails { PatchError } {
+    let names: Vec<str> = [fld.name() for fld in FilmField.values()]
+    check_object("film", v, names)?
+    for (fld, _, limits) in FILM_FIELDS {
+        let .Some(x) = v.get_view(fld.name()) else { continue }
+        let key = "film.${fld.name()}"
+        let range = limits ?? NO_LIMIT
+        // Bookkeeping: written in the full state, never changed by hand.
+        if fld is .PipelineVersion | .StockDataHash {
+            value_u32(key, x)?
+            continue
+        }
+        let value = match fld.get(f) {
+            .Num(_) => FilmValue.Num(value_in(key, x, range)?)
+            .Triple(_) => {
+                let .Some(xs) = as_list(x) else { fail PatchError { text: "$key: expected an array of 3 numbers" } }
+                if xs.len() != 3 { fail PatchError { text: "$key: expected an array of 3 numbers" } }
+                FilmValue.Triple([value_in(key, xs[0], range)?, value_in(key, xs[1], range)?, value_in(key, xs[2], range)?])
+            }
+            .Flag(_) => FilmValue.Flag(value_bool(key, x)?)
+            .Count(_) => FilmValue.Count(value_u32(key, x)?)
+            .Stock(_) => FilmValue.Stock(value_stock(key, x, c)?)
+            .Choice(_) => FilmValue.Choice(value_choice(key, x, fld)?)
+        }
+        fld.set(mut f, value)
+    }
+    if f.enabled && f.stock.is_none() { fail PatchError { text: "film.stock: required when film.enabled is true" } }
+}
+
+/// The members of a Point Color sample: OkLab, shifts, widths, softness.
+priv const POINT_KEYS: [str; 10] = ["l", "a", "b", "hue", "sat", "lum", "range_hue", "range_sat", "range_lum", "variance"]
+
+priv fn patch_points(mut p: core.EditParams, v: std.json.Value) fails { PatchError } {
+    let .Some(items) = as_list(v) else { fail PatchError { text: "points: expected an array" } }
+    if items.len() > core.MAX_POINT_SAMPLES { fail PatchError { text: "points: at most ${core.MAX_POINT_SAMPLES} samples" } }
+    let out = [core.PointSample {}; 8]
+    for i in 0..items.len() {
+        let label = "points[$i]"
+        check_object(label, items[i], POINT_KEYS)?
+        let x: [f32; 10] = [0.0; 10]
+        for k in 0..POINT_KEYS.len() {
+            let range: (f32, f32) = if k < 3 { NO_LIMIT } else if k < 6 { (-100.0, 100.0) } else { (0.0, 100.0) }
+            x[k] = patch_num(label, items[i], POINT_KEYS[k], 0.0, range)?
+        }
+        for k in 0..3u64 { if items[i].get_view(POINT_KEYS[k]).is_none() { fail PatchError { text: "$label: missing ${POINT_KEYS[k]}" } } }
+        out[i] = core.PointSample { lab: [x[0], x[1], x[2]], shift: [x[3], x[4], x[5]], range: [x[6], x[7], x[8]], variance: x[9] }
+    }
+    p.points = out
+    p.point_count = items.len()
+}
+
+priv fn patch_crop(mut c: core.Crop, v: std.json.Value) fails { PatchError } {
+    check_object("crop", v, ["x", "y", "w", "h", "angle", "aspect"])?
+    let r = core.Rect {
+        x: patch_num("crop", v, "x", c.rect.x, NO_LIMIT)?
+        y: patch_num("crop", v, "y", c.rect.y, NO_LIMIT)?
+        w: patch_num("crop", v, "w", c.rect.w, NO_LIMIT)?
+        h: patch_num("crop", v, "h", c.rect.h, NO_LIMIT)?
+    }
+    c.rect = r
+    c.angle_deg = patch_num("crop", v, "angle", c.angle_deg, (-45.0, 45.0))?
+    if v.get_view("aspect") is .Some(x) {
+        c.aspect = value_f32("crop.aspect", x)?
+        if c.aspect < 0.0 { fail PatchError { text: "crop.aspect: must be >= 0" } }
+    }
+    if r.x < 0.0 || r.y < 0.0 || r.w <= 0.0 || r.h <= 0.0 || r.w > 1.0 || r.h > 1.0 || r.x + r.w > 1.0001 || r.y + r.h > 1.0001 {
+        fail PatchError { text: "crop: rectangle ${f32_text(r.x)},${f32_text(r.y)} ${f32_text(r.w)}x${f32_text(r.h)} must stay inside 0..1" }
+    }
+}
+
+priv fn patch_lut(c: Catalog, mut l: core.LutRef, v: std.json.Value) fails { PatchError } {
+    check_object("lut", v, ["id", "amount", "space"])?
+    if v.get_view("id") is .Some(x) {
+        let .Some(id) = value_id(x) else { fail PatchError { text: "lut.id: expected a hex id string or 0" } }
+        let known = id == 0 || (c.lut_find(id) is .Some(e) && !e.missing)
+        if !known { fail PatchError { text: "lut.id: unknown LUT ${std.text.fmt_hex_u64(id, 16)}" } }
+        l.id = id
+    }
+    l.amount = patch_num("lut", v, "amount", l.amount, (0.0, 100.0))?
+    if v.get_view("space") is .Some(x) {
+        let .Str { value: name } = x else { fail PatchError { text: "lut.space: expected a name" } }
+        // The long name of the space "p3" is good too.
+        let key: str = if name.eq_ignore_ascii_case("display_p3") { "p3" } else { name.clone() }
+        let .Some(i) = find_name(LUT_SPACE_KEYS, key) else { fail PatchError { text: "lut.space: unknown value ${quoted(name)}" } }
+        l.space = core.LutSpace.at(i) ?? l.space
+    }
+    if l.id == 0 { l = core.LutRef {} }
+}
+
+/// The keys of a patch that are not in Scalar, CURVE_KEYS, WHEEL_KEYS or PAIR_KEYS.
+priv const PATCH_KEYS: [str; 20] = [
+    "ghest_edit", "brush_rev", "hsl", "profile_look", "camera_profile_id", "points", "crop", "rotate_quarters", "flip_h",
+    "lens_profile_enable", "lens_profile_ca", "lens_profile_id", "tf_constrain", "film", "lut", "masks", "spots", "bypass",
+    "nodes", "node_out",
+]
+
+priv fn is_patch_key(k: str) -> bool {
+    Scalar.from_name(k).is_some() || has_name(CURVE_KEYS, k) || has_name(COLOR_CURVE_KEYS, k) || has_name(WHEEL_KEYS, k) || has_name(PAIR_KEYS, k) || has_name(PATCH_KEYS, k)
+}
+
+priv fn value_scalar(f: Scalar, v: std.json.Value, is_raw: bool) -> f32 fails { PatchError } {
+    let key = f.name()
+    if f is .LensBlurShape && v is .Str { value: name } {
+        let s = name.trim().ascii_lower_str()
+        if s == "circle" { return 0.0 }
+        if s == "bubble" { return 1.0 }
+        if s == "blades" || s == "five_blades" || s == "5_blades" { return 2.0 }
+        fail PatchError { text: "$key: unknown value ${quoted(name)}" }
+    }
+    if f is .LensBlurFocus && v is .Str { value: name } {
+        let .Some(focus) = core.BlurFocus.from_name(name.trim().ascii_lower_str()) else { fail PatchError { text: "$key: unknown value ${quoted(name)}" } }
+        return focus.index().to_f32()
+    }
+    if f is .Temperature && is_raw {
+        // 0 = as shot.
+        let x = value_f32(key, v)?
+        let (lo, hi) = f.range(true)
+        if x != 0.0 && (x < lo || x > hi) { fail PatchError { text: "$key: ${f32_text(x)} must be 0 or 2000..12000" } }
+        return x
+    }
+    value_in(key, v, f.range(is_raw))?
+}
+
+/// Applies a part of an edit in JSON to p. Keys that are not known and bad values are refused, and
+/// p changes only when all of the patch is good.
+pub fn Catalog.edit_apply_patch_json(c: Catalog, mut p: core.EditParams, data: [u8], is_raw: bool) fails { PatchError } {
+    let parsed = try parse_json(data)
+    let root = match move parsed {
+        .Ok(v) => v
+        .Err(e) => fail PatchError { text: "invalid JSON: ${e.name()}" }
+    }
+    let .Object { keys, .. } = root else { fail PatchError { text: "patch must be a JSON object" } }
+    for k in keys.view_of() { if !is_patch_key(k) { fail PatchError { text: "unknown key: ${quoted(k)}" } } }
+
+    let np = p
+    for f in Scalar.values() { if root.get_view(f.name()) is .Some(v) { f.set(mut np, value_scalar(f, v, is_raw)?) } }
+    for i in 0..CURVE_KEYS.len() {
+        let key = CURVE_KEYS[i]
+        let .Some(v) = root.get_view(key) else { continue }
+        let .Some(items) = as_list(v) else { fail PatchError { text: "$key: expected an array of [x, y] points" } }
+        if items.len() < 2 || items.len() > core.MAX_CURVE_POINTS { fail PatchError { text: "$key: must have 2..${core.MAX_CURVE_POINTS} points" } }
+        set_curve(mut np, i, patch_curve(key, items)?)
+    }
+    for i in 0..COLOR_CURVE_KEYS.len() {
+        let key = COLOR_CURVE_KEYS[i]
+        let .Some(v) = root.get_view(key) else { continue }
+        let .Some(items) = as_list(v) else { fail PatchError { text: "$key: expected an array of [x, y] points" } }
+        if items.len() > core.MAX_CURVE_POINTS { fail PatchError { text: "$key: must have at most ${core.MAX_CURVE_POINTS} points" } }
+        np.color_curves[i] = patch_curve(key, items)?
+    }
+    if root.get_view("hsl") is .Some(v) {
+        let .Object { keys: bands, values } = v else { fail PatchError { text: "hsl: expected an object" } }
+        for i in 0..bands.len() {
+            let name = bands.get(i)
+            let .Some(band) = find_case<core.HslBand>(name) else { fail PatchError { text: "hsl: unknown band ${quoted(name)}" } }
+            let old = np.hsl[band.index()]
+            let x = patch_color("hsl.$name", values.get(i), [old.hue, old.saturation, old.luminance], (-100.0, 100.0), (-100.0, 100.0))?
+            np.hsl[band.index()] = core.HslAdjust { hue: x[0], saturation: x[1], luminance: x[2] }
+        }
+    }
+    for i in 0..WHEEL_KEYS.len() {
+        let .Some(v) = root.get_view(WHEEL_KEYS[i]) else { continue }
+        let old = wheel_at(np, i)
+        let x = patch_color(WHEEL_KEYS[i], v, [old.hue, old.saturation, old.luminance], (0.0, 360.0), (0.0, 100.0))?
+        set_wheel(mut np, i, core.GradeWheel { hue: x[0], saturation: x[1], luminance: x[2] })
+    }
+    if root.get_view("profile_look") is .Some(v) {
+        np.profile_look = match v {
+            .Str { value: name } => {
+                let .Some(look) = find_case<core.ProfileLook>(name) else {
+                    fail PatchError { text: "profile_look: unknown value ${quoted(name)}" }
+                }
+                look
+            }
+            .Number { .. } => {
+                let n = value_int(v) ?? -1
+                if n < 0 { fail PatchError { text: "profile_look: invalid value" } }
+                let .Some(look) = core.ProfileLook.at(n.to_u64()) else { fail PatchError { text: "profile_look: invalid value" } }
+                look
+            }
+            _ => fail PatchError { text: "profile_look: expected a name" }
+        }
+    }
+    if root.get_view("camera_profile_id") is .Some(v) {
+        let .Some(id) = value_id(v) else { fail PatchError { text: "camera_profile_id: expected a hex id string" } }
+        np.camera_profile_id = id
+    }
+    if root.get_view("points") is .Some(v) { patch_points(mut np, v)? }
+    if root.get_view("crop") is .Some(v) { patch_crop(mut np.crop, v)? }
+    if root.get_view("rotate_quarters") is .Some(v) {
+        let n = value_int(v) ?? -1
+        if n < 0 || n > 3 { fail PatchError { text: "rotate_quarters: expected an integer 0..3" } }
+        np.rotate_quarters = n.to_u64()
+    }
+    if root.get_view("flip_h") is .Some(v) { np.flip_h = value_bool("flip_h", v)? }
+    for i in 0..PAIR_KEYS.len() {
+        let key = PAIR_KEYS[i]
+        let .Some(v) = root.get_view(key) else { continue }
+        let .Some(xs) = as_list(v) else { fail PatchError { text: "$key: expected [start, end]" } }
+        if xs.len() != 2 { fail PatchError { text: "$key: expected [start, end]" } }
+        set_pair(mut np, i, [value_in(key, xs[0], (0.0, 100.0))?, value_in(key, xs[1], (0.0, 100.0))?])
+    }
+    if root.get_view("lens_profile_enable") is .Some(v) { np.lens_profile_enable = value_bool("lens_profile_enable", v)? }
+    if root.get_view("lens_profile_ca") is .Some(v) { np.lens_profile_ca = value_bool("lens_profile_ca", v)? }
+    if root.get_view("tf_constrain") is .Some(v) { np.tf_constrain = value_bool("tf_constrain", v)? }
+    if root.get_view("lens_profile_id") is .Some(v) {
+        let .Some(id) = value_id(v) else { fail PatchError { text: "lens_profile_id: expected a hex id string" } }
+        np.lens_profile_id = id
+    }
+    if root.get_view("film") is .Some(v) { patch_film(c, mut np.film, v)? }
+    if root.get_view("lut") is .Some(v) { patch_lut(c, mut np.lut, v)? }
+    if root.get_view("bypass") is .Some(v) {
+        let stages = read_stages(root, "bypass")
+        if !(v is .List { .. }) || stages.count() != (get_list(root, "bypass") ?? []).len() {
+            fail PatchError { text: "bypass: expected an array of detail, basic, lut, curve, color, wheels, effects" }
+        }
+        np.bypass = stages
+    }
+    if root.get_view("masks") is .Some(v) { patch_masks(mut np, v)? }
+    if root.get_view("spots") is .Some(v) { patch_spots(mut np, v)? }
+    if root.get_view("nodes") is .Some(v) {
+        let .List { .. } = v else { fail PatchError { text: "nodes: expected a list of nodes" } }
+        let .Some(g) = read_nodes(v, np.grade(), np.node) else { fail PatchError { text: "nodes: no node in the list" } }
+        np.graph = g
+    }
+    if root.get_view("node_out") is .Some(v) {
+        let w = read_wire(v)
+        if !np.graph.can_connect(w, .Output) { fail PatchError { text: "node_out: not a possible output" } }
+        np.graph.out = w
+    }
+    if !np.graph.can_connect(np.graph.out, .Output) || (np.graph.out is .None && root.get_view("node_out").is_none()) {
+        default_out(mut np.graph)
+    }
+    if root.get_view("brush_rev") is .Some(v) {
+        let n = value_int(v) ?? -1
+        if n < 0 || n > 0xffff_ffff { fail PatchError { text: "brush_rev: expected an integer" } }
+        np.brush_rev = n.to_u32()
+    }
+    if root.get_view("ghest_edit") is .Some(v) && value_int(v).is_none() { fail PatchError { text: "ghest_edit: expected an integer" } }
+    p = np
+}
+
+/// Every value of an edit, also the defaults, with the keys that a patch takes. Masks and spots
+/// look as in the sidecar.
+pub fn Catalog.edit_to_full_json(c: Catalog, p: core.EditParams) -> str {
+    let b: str = "{"
+    for f in Scalar.values() {
+        push_member(mut b, f.name())
+        write_num(mut b, f.get(p))
+    }
+    for i in 0..CURVE_KEYS.len() {
+        push_member(mut b, CURVE_KEYS[i])
+        write_curve(mut b, curve_at(p, i))
+    }
+    for i in 0..COLOR_CURVE_KEYS.len() {
+        push_member(mut b, COLOR_CURVE_KEYS[i])
+        write_curve(mut b, p.color_curves[i])
+    }
+    push_member(mut b, "hsl")
+    b.push("{")
+    for band in core.HslBand.values() {
+        let h = p.hsl[band.index()]
+        push_member(mut b, band.name())
+        write_obj(mut b, [("hue", h.hue), ("saturation", h.saturation), ("luminance", h.luminance)], [])
+    }
+    b.push("}")
+    for i in 0..WHEEL_KEYS.len() {
+        let w = wheel_at(p, i)
+        push_member(mut b, WHEEL_KEYS[i])
+        write_obj(mut b, [("hue", w.hue), ("saturation", w.saturation), ("luminance", w.luminance)], [])
+    }
+    push_member(mut b, "profile_look")
+    b.push("\"${p.profile_look.name()}\"")
+    push_member(mut b, "camera_profile_id")
+    write_hex(mut b, p.camera_profile_id, 16)
+    push_member(mut b, "points")
+    b.push("[")
+    for i in 0..std.num.min(p.point_count, core.MAX_POINT_SAMPLES) {
+        let s = p.points[i]
+        push_sep(mut b)
+        write_exact(mut b, POINT_KEYS, [
+            s.lab[0], s.lab[1], s.lab[2], s.shift[0], s.shift[1], s.shift[2], s.range[0], s.range[1], s.range[2], s.variance,
+        ])
+    }
+    b.push("]")
+    push_member(mut b, "crop")
+    let r = p.crop.rect
+    write_exact(mut b, ["x", "y", "w", "h", "angle", "aspect"], [r.x, r.y, r.w, r.h, p.crop.angle_deg, p.crop.aspect])
+    push_member(mut b, "rotate_quarters")
+    b.push("${p.rotate_quarters}")
+    push_member(mut b, "flip_h")
+    b.push("${p.flip_h}")
+    for i in 0..PAIR_KEYS.len() {
+        push_member(mut b, PAIR_KEYS[i])
+        write_nums(mut b, pair_at(p, i))
+    }
+    push_member(mut b, "lens_profile_enable")
+    b.push("${p.lens_profile_enable}")
+    push_member(mut b, "lens_profile_ca")
+    b.push("${p.lens_profile_ca}")
+    push_member(mut b, "lens_profile_id")
+    write_hex(mut b, p.lens_profile_id, 16)
+    push_member(mut b, "tf_constrain")
+    b.push("${p.tf_constrain}")
+    push_member(mut b, "film")
+    write_film(mut b, c, p.film, true)
+    push_member(mut b, "lut")
+    b.push("{\"id\": ")
+    write_hex(mut b, p.lut.id, 16)
+    b.push(", \"amount\": ${num_text(p.lut.amount)}, \"space\": \"${lut_space_key(p.lut.space)}\"}")
+    push_member(mut b, "bypass")
+    write_stages(mut b, p.bypass)
+    push_member(mut b, "masks")
+    write_masks(mut b, p)
+    push_member(mut b, "spots")
+    write_spots(mut b, p)
+    push_member(mut b, "brush_rev")
+    b.push("${p.brush_rev}")
+    write_graph(mut b, p, all_groups(), false)
+    b.push("}\n")
+    b
+}
+
+/// An object of numbers. A number that is not finite stays as it is.
+priv fn write_exact(mut b: str, keys: [str], xs: [f32]) {
+    b.push("{")
+    for i in 0..keys.len() {
+        push_member(mut b, keys[i])
+        write_f32(mut b, xs[i])
+    }
+    b.push("}")
+}
+
+/// Starts a field of a schema: {"type": "number"
+priv fn push_field(mut b: str, key: str, kind: str) {
+    push_member(mut b, key)
+    b.push("{\"type\": \"$kind\"")
+}
+
+priv fn push_range(mut b: str, range: (f32, f32)) { b.push(", \"min\": ${num_text(range.0)}, \"max\": ${num_text(range.1)}") }
+
+/// Every control that an agent can change, with ranges and defaults. kelvin: the as shot
+/// temperature of a raw photo, 0 when it is not known. node0: the grade belongs to the first
+/// node; the white balance of other nodes of a raw photo is relative (-100..100).
+pub fn Catalog.edit_schema_json(c: Catalog, is_raw: bool, kelvin: f32 = 0.0, node0: bool = true) -> str {
+    let p = core.EditParams.defaults(is_raw)
+    let b: str = "{\"is_raw\": $is_raw, \"fields\": {"
+    for f in Scalar.values() {
+        let wb_raw = is_raw && (node0 || (f != .Temperature && f != .Tint))
+        push_field(mut b, f.name(), "number")
+        b.push(", \"label\": \"${f.label()}\", \"group\": \"${f.group().name()}\"")
+        push_range(mut b, f.range(wb_raw))
+        if f is .LensBlurShape { b.push(r#", "values": ["circle", "bubble", "blades"]"#) }
+        if f is .LensBlurFocus { b.push(r#", "values": ["depth", "round", "band"], "note": "round and band need no depth model""#) }
+        if f is .LensBlurX | .LensBlurY { b.push(r#", "note": "center of round and band, stored normalized as the masks""#) }
+        if f is .LensBlurWidth | .LensBlurHeight { b.push(r#", "note": "radius of the sharp part, fraction of the stored width""#) }
+        if f is .Temperature && wb_raw {
+            b.push(r#", "note": "Kelvin, or 0 for as shot""#)
+            if kelvin > 0.0 { b.push(", \"as_shot\": ${f32_text(kelvin)}") }
+        }
+        b.push(", \"default\": ${num_text(f.get(p))}}")
+    }
+    push_field(mut b, "hsl", "object")
+    b.push(", \"bands\": ")
+    write_names(mut b, [band.name() for band in core.HslBand.values()])
+    b.push(r#", "properties": ["hue", "saturation", "luminance"], "min": -100, "max": 100, "default": 0}"#)
+    push_field(mut b, "curves", "object")
+    b.push(", \"keys\": ")
+    write_names(mut b, CURVE_KEYS)
+    b.push(", \"point_format\": \"[x, y]\", \"min_points\": 2, \"max_points\": ${core.MAX_CURVE_POINTS}")
+    b.push(r#", "min": 0, "max": 1, "default": [[0, 0], [1, 1]]}"#)
+    push_field(mut b, "color_curves", "object")
+    b.push(", \"keys\": ")
+    write_names(mut b, COLOR_CURVE_KEYS)
+    b.push(", \"point_format\": \"[x, y]\", \"min_points\": 0, \"max_points\": ${core.MAX_CURVE_POINTS}")
+    b.push(r#", "min": 0, "max": 1, "default": [], "note": "y 0.5 = no change; hue axes are periodic"}"#)
+    push_field(mut b, "grading", "object")
+    b.push(", \"wheels\": ")
+    write_names(mut b, WHEEL_KEYS)
+    b.push(r#", "properties": {"hue": {"min": 0, "max": 360, "default": 0}, "saturation": {"min": 0, "max": 100, "default": 0}"#)
+    b.push(r#", "luminance": {"min": -100, "max": 100, "default": 0}}}"#)
+    push_field(mut b, "profile_look", "enum")
+    b.push(", \"values\": ")
+    write_names(mut b, [look.name() for look in core.ProfileLook.values()])
+    b.push(r#", "default": "standard"}"#)
+    write_points_schema(mut b)
+    write_crop_schema(mut b)
+    push_member(mut b, "rotate_quarters")
+    b.push(r#"{"type": "integer", "min": 0, "max": 3, "default": 0}"#)
+    push_member(mut b, "flip_h")
+    b.push(r#"{"type": "boolean", "default": false}"#)
+    for i in 0..PAIR_KEYS.len() {
+        push_field(mut b, PAIR_KEYS[i], "array")
+        b.push(r#", "length": 2, "min": 0, "max": 100, "default": "#)
+        write_nums(mut b, pair_at(p, i))
+        b.push("}")
+    }
+    push_member(mut b, "lens_profile_enable")
+    b.push("{\"type\": \"boolean\", \"default\": ${p.lens_profile_enable}}")
+    push_member(mut b, "lens_profile_ca")
+    b.push("{\"type\": \"boolean\", \"default\": ${p.lens_profile_ca}}")
+    push_member(mut b, "lens_profile_id")
+    b.push(r#"{"type": "hex", "default": "0000000000000000"}"#)
+    push_member(mut b, "camera_profile_id")
+    b.push(r#"{"type": "hex", "default": "0000000000000000"}"#)
+    push_member(mut b, "tf_constrain")
+    b.push(r#"{"type": "boolean", "default": false}"#)
+    write_film_schema(mut b)
+    push_member(mut b, "lut")
+    b.push(r#"{"type": "object", "id": {"type": "hex", "default": "0000000000000000"}"#)
+    b.push(r#", "amount": {"type": "number", "min": 0, "max": 100, "default": 100}, "space": {"type": "enum", "values": "#)
+    write_names(mut b, LUT_SPACE_KEYS)
+    b.push(r#", "default": "srgb"}}"#)
+    push_field(mut b, "bypass", "array")
+    b.push(", \"items\": ")
+    write_names(mut b, [s.name() for s in core.Stage.values()])
+    b.push(r#", "default": [], "note": "nodes that are off; their values stay"}"#)
+    write_masks_schema(mut b)
+    write_spots_schema(mut b)
+    push_member(mut b, "brush_rev")
+    b.push(r#"{"type": "integer", "min": 0, "default": 0, "readOnly": true, "note": "last brush stroke in use (brush store revision)"}"#)
+    b.push("}, \"film_stocks\": [")
+    for s in c.film_stocks {
+        push_sep(mut b)
+        json_write_string(mut b, s.id)
+    }
+    b.push("]}\n")
+    b
+}
+
+priv fn write_points_schema(mut b: str) {
+    push_field(mut b, "points", "array")
+    b.push(", \"max\": ${core.MAX_POINT_SAMPLES}")
+    b.push(r#", "default": [], "description": "Point Color samples: picked OkLab color and hue/saturation/luminance shifts over ranges.""#)
+    b.push(r#", "required": ["l", "a", "b"], "item": {"#)
+    for (key, text) in [("l", "OkLab L"), ("a", "OkLab a"), ("b", "OkLab b")] {
+        push_field(mut b, key, "number")
+        b.push(", \"description\": \"$text\", \"default\": 0}")
+    }
+    for k in 3..POINT_KEYS.len() {
+        push_field(mut b, POINT_KEYS[k], "number")
+        b.push(if k < 6 { r#", "min": -100, "max": 100, "default": 0}"# } else { r#", "min": 0, "max": 100, "default": 0}"# })
+    }
+    b.push("}}")
+}
+
+priv fn write_crop_schema(mut b: str) {
+    push_field(mut b, "crop", "object")
+    b.push(r#", "coordinates": "straightened normalized image space 0..1; x, y = top-left, w, h = size; x + w <= 1 and y + h <= 1""#)
+    b.push(r#", "required": [], "x": {"type": "number", "min": 0, "max": 1, "default": 0}"#)
+    b.push(r#", "y": {"type": "number", "min": 0, "max": 1, "default": 0}"#)
+    b.push(r#", "w": {"type": "number", "min": 0, "max": 1, "exclusive_min": true, "default": 1}"#)
+    b.push(r#", "h": {"type": "number", "min": 0, "max": 1, "exclusive_min": true, "default": 1}"#)
+    b.push(r#", "angle": {"type": "number", "unit": "degrees", "min": -45, "max": 45, "default": 0}"#)
+    b.push(r#", "aspect": {"type": "number", "min": 0, "default": 0, "note": "0 = free; else locked width/height"}}"#)
+}
+
+priv fn write_film_schema(mut b: str) {
+    let d = core.FilmParams {}
+    push_member(mut b, "film")
+    b.push(r#"{"type": "object", "fields": {"#)
+    for (fld, _, limits) in FILM_FIELDS {
+        let key = fld.name()
+        if fld is .PipelineVersion | .StockDataHash {
+            push_field(mut b, key, "integer")
+            b.push(", \"read_only\": true, \"default\": ${if fld is .PipelineVersion { core.FILM_PIPELINE_VERSION } else { 0 }}}")
+            continue
+        }
+        match fld.get(d) {
+            .Num(x) => {
+                push_field(mut b, key, "number")
+                if limits is .Some(range) { push_range(mut b, range) }
+                b.push(", \"default\": ${num_text(x)}")
+            }
+            .Triple(xs) => {
+                push_field(mut b, key, "array")
+                b.push(", \"length\": 3")
+                if limits is .Some(range) { push_range(mut b, range) }
+                b.push(", \"default\": ")
+                write_nums(mut b, xs)
+            }
+            .Flag(x) => {
+                push_field(mut b, key, "boolean")
+                b.push(", \"default\": $x")
+            }
+            .Count(x) => {
+                push_field(mut b, key, "integer")
+                b.push(", \"default\": $x")
+            }
+            .Stock(_) => {
+                push_field(mut b, key, "stock")
+                b.push(r#", "values_from": "film_stocks", "default": """#)
+            }
+            .Choice(i) => {
+                push_field(mut b, key, "enum")
+                b.push(", \"values\": ")
+                let names: Vec<str> = []
+                while fld.choice(names.len()) is .Some(name) { names.push(name) }
+                write_names(mut b, names)
+                b.push(", \"default\": \"${names[i]}\"")
+            }
+        }
+        b.push("}")
+    }
+    b.push("}}")
+}

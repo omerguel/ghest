@@ -1,0 +1,158 @@
+/// The parts of the control server that need no window: the patches of a client, the text of the answers, the checks of a
+/// request and the pixels of a region mask.
+namespace app
+
+priv fn test_catalog() -> catalog.Catalog {
+    let id = "kodak_portra_400"
+    catalog.Catalog { film_stocks: [catalog.FilmStock { id: id.clone(), ref: core.stock_ref(id), data_hash: 7 }] }
+}
+
+priv fn test_json(text: str) -> std.json.Value { (try std.json.Value.parse(text)).unwrap_or(.Null) }
+
+/// The error text of a request, "" when it is good.
+priv fn mask_error(text: str) -> str { if (try mask_request(test_json(text))) is .Err(e) { e.text } else { "" } }
+
+priv fn ask(text: str, token: str) -> str { if (try read_request(std.bytes.Bytes.from_vec(std.bytes.of_str(text)), token)) is .Err(e) { e.text } else { "" } }
+
+/// The text in base64, "bad" when it is not valid.
+priv fn unpacked(text: str) -> str { if base64_bytes(text) is .Some(b) { std.text.from_utf8_lossy(b) } else { "bad" } }
+
+priv fn region_error(text: str) -> str { if (try region_request(test_json(text))) is .Err(e) { e.text } else { "" } }
+
+test "a patch sets what it names, and a refused patch changes nothing" {
+    let c = test_catalog()
+    let p = core.EditParams {}
+    let patch = "{\"exposure\": 0.5, \"hsl\": {\"red\": {\"saturation\": -20}}, \"curve_rgb\": [[0, 0], [0.5, 0.6], [1, 1]], \"grade_shadows\": {\"hue\": 210, \"saturation\": 20}, \"film\": {\"enabled\": true, \"stock\": \"kodak_portra_400\"}}"
+    assert (try c.edit_apply_patch_json(mut p, patch, false)).is_ok()
+    assert p.exposure == 0.5 && p.hsl[core.HslBand.Red.index()].saturation == -20.0
+    assert p.film.enabled && p.film.stock == core.stock_ref("kodak_portra_400")
+
+    let before = p
+    for bad in ["{\"exposure\": 99}", "{\"bogus\": 1}", "{\"curve_rgb\": [[0, 0], [0.5, 2]]}"] {
+        assert (try c.edit_apply_patch_json(mut p, bad, false)).is_err() && p == before
+    }
+}
+
+test "a full edit is a patch that gives the same edit" {
+    let c = test_catalog()
+    let p = core.EditParams { exposure: 0.7, rotate_quarters: 1 }
+    p.film.enabled = true
+    p.film.stock = core.stock_ref("kodak_portra_400")
+    let full = c.edit_to_full_json(p)
+    assert test_json(full).is_object()
+    let q = core.EditParams {}
+    assert (try c.edit_apply_patch_json(mut q, full, false)).is_ok() && q == p
+}
+
+test "the schema has the controls" {
+    let schema = test_json(test_catalog().edit_schema_json(false))
+    let fields = schema.get_view("fields") ?? schema
+    assert fields.len() > 60
+    for key in ["film", "hsl", "exposure"] { assert fields.get_view(key).is_some() }
+}
+
+test "a patch goes to the catalog with the numbers and the text of the Odin version" {
+    let text = ""
+    push_json(mut text, test_json("{\"a\": [0.3, -5600, 1e-5], \"\": 1, \"b\": {\"on\": true, \"no\": null}, \"c\": \"\\\"\\\\\\n\\u00e9\\u03a9\\ud83d\\ude00\\u007f\"}"))
+    assert text == "{\"a\":[0.3000000000000000,-5600.0000000000000000,0.0000100000000000],\"b\":{\"on\":true,\"no\":null},\"c\":\"\\\"\\\\\\n\u{e9}\\u03a9\\ud83d\\ude00\\u007f\"}"
+    assert json_text("a\"\\\n\r\t\u{1}\u{e9}") == "\"a\\\"\\\\\\n\\r\\t\\u0001\u{e9}\""
+}
+
+test "a request needs the token of this run, one time each key" {
+    assert ask("{\"token\": \"abc\", \"method\": \"ping\"}", "abc") == ""
+    assert ask("{\"token\": \"abd\", \"method\": \"ping\"}", "abc") == "invalid token"
+    assert ask("{\"method\": \"ping\"}", "abc") == "invalid token"
+    assert ask("{\"token\": 1}", "abc") == "invalid token"
+    assert ask("[1]", "abc") == "request must be a JSON object"
+    assert ask("{\"token\": \"abc\"", "abc") == "invalid request JSON"
+    assert ask("{\"token\": \"abc\", \"params\": {\"a\": 1, \"a\": 2}}", "abc") == "invalid request JSON"
+}
+
+test "only a mask request makes a tile" {
+    let tile = core.Mask { kind: .Brush, visible: true, amount: 100.0, uid: 3 }
+    let group = core.MaskGroup { visible: true, amount: 100.0, count: 1 }
+    group.masks[0] = tile
+    let base = core.EditParams { mask_count: 1 }
+    base.mask_groups[0] = group
+
+    let moved = core.EditParams { mask_count: 2 }
+    moved.mask_groups[1] = group
+    assert (try check_tiles(base, moved)).is_ok()
+    let copied = moved
+    copied.mask_groups[0] = group
+    assert (try check_tiles(base, copied)).is_err()
+    let renamed = base
+    renamed.mask_groups[0].masks[0].uid = 4
+    assert (try check_tiles(base, renamed)).is_err()
+    let painted = core.EditParams { brush_rev: 1, ..base }
+    assert (try check_tiles(base, painted)).is_err()
+}
+
+test "base64 is read as the Odin version reads it" {
+    assert unpacked("QUJD") == "ABC" && unpacked("QUI=") == "AB" && unpacked("QUI") == "AB" && unpacked("QQ==") == "A"
+    // What is left after the last whole byte is not read.
+    assert unpacked("QUJDQ") == "ABC" && unpacked("QUJDQ==") == "ABC"
+    assert unpacked("QU D") == "bad" && unpacked("QU=D") == "bad" && unpacked("Q===") == "bad" && unpacked("Q_-D") == "bad"
+    assert unpacked("") == "" && unpacked("Q") == ""
+}
+
+test "a mask request says what is wrong with it" {
+    assert mask_error("{}") == "" && mask_error("{\"point\": [0.5, 0.5]}") == ""
+    assert mask_error("{\"kind\": \"sky\", \"point\": [0.5, 0.5]}") == "point and box prompts are only for kind object"
+    assert mask_error("{\"kind\": \"object\"}") == "object mask needs point [x, y] or box [x, y, w, h]"
+    assert mask_error("{\"kind\": \"sky\", \"opts\": {\"type\": \" SKY \"}}") == ""
+    assert mask_error("{\"kind\": \"sky\", \"opts\": {\"type\": \"people\"}}") == "conflicting kind values"
+    assert mask_error("{\"kind\": \"linear\", \"from\": [0, 0], \"to\": [3, 0]}") == "to values must be -1..2"
+    assert mask_error("{\"kind\": \"radial\", \"center\": [0.5, 0.5], \"radius\": [0, 1]}") == "radius values must be 0.001..4"
+    assert mask_error("{\"opts\": {\"feather\": 101}}") == "opts.feather must be 0..100"
+    assert mask_error("{\"box\": [0.5, 0.5, 0.6, 0.1]}") == "box must stay inside the normalized 0..1 image"
+    assert region_error("{\"target\": \"wood\"}") == "unknown target \"wood\" (use depth, skin, vegetation or raster)"
+    assert region_error("{\"target\": \"depth\"}") == "depth target needs range [lo, hi] in 0..1"
+    assert region_error("{\"target\": \"skin\", \"upright\": true}") == "upright only applies to raster"
+    assert region_error("{\"target\": \"raster\", \"data\": \"QUJD\", \"width\": 2, \"height\": 2}") == "raster data needs width*height grayscale bytes (4), got 3"
+}
+
+test "the blur is the mean of the window" {
+    let (w, h, r): (u64, u64, u64) = (7, 5, 2)
+    let p: Vec<f32> = [((i * 37) % 11).to_f32() for i in 0..w * h]
+    let q = p.clone()
+    box_blur(mut q, w, h, r)
+    for y in 0..h {
+        for x in 0..w {
+            let sum: f32 = 0.0
+            let n: f32 = 0.0
+            for v in y.saturating_sub(r)..std.num.min(y + r + 1, h) {
+                for u in x.saturating_sub(r)..std.num.min(x + r + 1, w) {
+                    sum += p[v * w + u]
+                    n += 1.0
+                }
+            }
+            assert (q[y * w + x] - sum / n).abs() < 0.0001
+        }
+    }
+}
+
+test "a depth range is open at 0 and 1" {
+    let depth: [u8; 3] = [0, 128, 255]
+    assert depth_mask(depth, [0.0, 1.0], 0.0) == [1.0, 1.0, 1.0]
+    assert depth_mask(depth, [0.25, 1.0], 0.0) == [0.0, 1.0, 1.0]
+    assert depth_mask(depth, [0.0, 0.25], 0.0) == [1.0, 0.0, 0.0]
+}
+
+test "a node request names a node that is in use" {
+    let g = core.Graph {}
+    let _ = g.add(.Grade, core.v2(1.0, 0.0))
+    let ok = match try control_node(test_json("{}"), g) {
+        .Ok(v) => v ?? 9
+        .Err(_) => 9
+    }
+    let one = match try control_node(test_json("{\"node\": 1}"), g) {
+        .Ok(v) => v ?? 9
+        .Err(_) => 9
+    }
+    assert ok == 0 && one == 1
+    let bad = if (try control_node(test_json("{\"node\": 5}"), g)) is .Err(e) { e.text } else { "" }
+    assert bad == "node 5 is not in use"
+    let bad2 = if (try control_node(test_json("{\"node\": -1}"), g)) is .Err(e) { e.text } else { "" }
+    assert bad2 == "node must be an integer node slot"
+}

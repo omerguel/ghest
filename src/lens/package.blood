@@ -1,0 +1,6 @@
+/// Lens profiles from the lensfun database: the match of a photo and the correction model.
+Package {
+    name: "lens"
+    deps: [Dep { name: "core" }, Dep { name: "xml", source: .Blood }]
+    test_caps: [.Fs]
+}

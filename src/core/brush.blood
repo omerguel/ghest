@@ -1,0 +1,118 @@
+namespace core
+
+/// Raster base tile of a brush component (e.g. a depth or color-cue region
+/// mask): the pixel mask of the component at the develop tile content size.
+/// The raster is not a stroke and brush_rev undo and redo do not change it;
+/// strokes of the same component paint over it.
+pub struct BrushTile {
+    /// Mask.uid of the brush component.
+    pub uid: u32
+    pub w: u64
+    pub h: u64
+    /// w * h R8 texels.
+    pub data: Vec<u8>
+    /// Cached sidecar encoding of this immutable tile.
+    pub encoded: str = ""
+}
+
+@derive(Copy, Eq, Default)
+pub struct BrushStroke {
+    pub id: u32 = 0
+    /// Mask.uid of the brush component.
+    pub comp: u32 = 0
+    /// Radius, fraction of the photo's long edge.
+    pub size: f32 = 0.0
+    /// 0..1, falloff band outside the size ring (fraction of the radius).
+    pub feather: f32 = 0.0
+    /// 0..1, share of the way to the target that each dab moves.
+    pub flow: f32 = 0.0
+    /// 0..1, value the paint moves to (erase moves to 0).
+    pub density: f32 = 0.0
+    pub erase: bool = false
+    /// Auto mask: paints only where the photo is like reference.
+    pub auto: bool = false
+    /// Auto mask: Oklab of the photo under the stroke start (the drag's first point).
+    pub reference: [f32; 3] = [0.0; 3]
+    /// points[first..first + count].
+    pub first: u32 = 0
+    pub count: u32 = 0
+}
+
+/// Brush strokes of the masking tool. Strokes are too big for EditParams, so
+/// they live in one store per photo (catalog, sidecar key "brush").
+///
+/// The store is append-only. Ids come from one counter per photo (next) and
+/// never repeat, and they ascend in the list. A history step keeps only
+/// EditParams.brush_rev, the id of the last stroke in use: the strokes in use
+/// are those with id <= brush_rev. Undo moves brush_rev back and the strokes
+/// above it stay in the store. A new stroke drops the strokes above the
+/// current brush_rev (their history is gone) and takes a new id. So a given
+/// brush_rev always names the same strokes, and a cache keyed by brush_rev
+/// never holds stale content. Mask components take their uid from the same
+/// counter, so a stroke finds its component after undo and redo.
+///
+/// Points are in stored normalized coordinates (as Mask geometry).
+pub struct BrushStore {
+    /// Last id issued (uids and strokes).
+    pub next: u32 = 0
+    pub strokes: Vec<BrushStroke> = []
+    pub points: Vec<[f32; 2]> = []
+    /// Durable raster base tiles by component uid.
+    pub tiles: Vec<BrushTile> = []
+}
+
+pub fn BrushStore.new_id(mut s: BrushStore) -> u32 {
+    s.next += 1
+    s.next
+}
+
+/// Number of strokes in use at rev.
+pub fn BrushStore.in_use(s: BrushStore, rev: u32) -> u64 {
+    let n: u64 = 0
+    while n < s.strokes.len() && s.strokes[n].id <= rev { n += 1 }
+    n
+}
+
+/// Drops the strokes above rev and their points, before a new stroke is added.
+pub fn BrushStore.truncate(mut s: BrushStore, rev: u32) {
+    let n = s.in_use(rev)
+    if n == s.strokes.len() { return }
+    let end = s.strokes[n].first.to_u64()
+    s.strokes.truncate(n)
+    s.points.truncate(end)
+}
+
+/// Appends a stroke over pts (at least one point). Returns its id.
+pub fn BrushStore.add(mut s: BrushStore, stroke: BrushStroke, pts: [[f32; 2]]) -> u32 {
+    let id = s.new_id()
+    s.strokes.push(BrushStroke { id, first: s.points.len().to_u32(), count: pts.len().to_u32(), ..stroke })
+    append(mut s.points, pts)
+    id
+}
+
+/// Sets the durable raster base tile of component uid (data is copied).
+/// False when the size is wrong or the component has a tile.
+pub fn BrushStore.set_tile(mut s: BrushStore, uid: u32, w: u64, h: u64, data: [u8]) -> bool {
+    if w == 0 || h == 0 || data.len() != w * h || uid == 0 { return false }
+    for t in s.tiles { if t.uid == uid { return false } }
+    s.tiles.push(BrushTile { uid, w, h, data: data.to_vec() })
+    s.next = std.num.max(s.next, uid)
+    true
+}
+
+/// The base tile of component uid at w x h. A tile of a different size is
+/// resampled: pasted masks keep their normalized coordinates on a different
+/// aspect ratio.
+pub fn BrushStore.tile(s: BrushStore, uid: u32, w: u64, h: u64) -> Option<Vec<u8>> {
+    for t in s.tiles {
+        if t.uid != uid { continue }
+        if t.w == w && t.h == h { return .Some(t.data.clone()) }
+        let out: Vec<u8> = Vec.with_capacity(w * h)
+        for y in 0..h {
+            let sy = (2 * y + 1) * t.h / (2 * h)
+            for x in 0..w { out.push(t.data[sy * t.w + (2 * x + 1) * t.w / (2 * w)]) }
+        }
+        return .Some(move out)
+    }
+    .None
+}

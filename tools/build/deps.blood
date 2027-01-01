@@ -1,0 +1,306 @@
+namespace build
+
+/// One download of the Windows build.
+pub struct Dep {
+    pub name: str
+    pub version: str
+    /// Name in the download directory.
+    pub file: str
+    pub url: str
+    pub sha256: str
+    pub license: str
+    /// The source code of this version, for the notices.
+    pub source: str
+    /// The directory in the archive that `take` starts from.
+    pub root: str
+    pub take: Vec<Take>
+}
+
+/// Files of a download. `from` is a path below the root of the archive: a file, a name with
+/// `*`, or a directory. `to` is a directory in build/deps if it ends with `/`, else a file.
+pub struct Take { pub from: str, pub to: str }
+
+/// All that the Windows app needs. To change a version, change its row: version, file, url,
+/// sha256 and root. macOS takes the same libraries from Homebrew.
+///
+/// FFmpeg: the project FFmpeg-Builds keeps the last build of each month for two years and
+/// deletes daily builds after 14 days, so take a build from the end of a month.
+pub fn windows_deps() -> Vec<Dep> {
+    [
+        Dep {
+            name: "SDL", version: "3.4.18", file: "sdl-3.4.18.zip",
+            url: "https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-devel-3.4.18-VC.zip",
+            sha256: "78d84602ae616cfe26b33a73b7d3b9b6b56e8a6650e53d92c9c6ca938f747acd",
+            license: "zlib license", source: "https://github.com/libsdl-org/SDL/tree/release-3.4.18",
+            root: "SDL3-3.4.18",
+            take: [
+                Take { from: "lib/x64/SDL3.lib", to: "lib/" },
+                Take { from: "lib/x64/SDL3.dll", to: "bin/" },
+                Take { from: "LICENSE.txt", to: "licenses/SDL.txt" },
+            ],
+        },
+        Dep {
+            name: "FFmpeg", version: "9.0.2-39-g7adfbe40dc", file: "ffmpeg-9.0.2-39-g7adfbe40dc.zip",
+            url: "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0.zip",
+            sha256: "e907b01fa4783913151237e37df2a10fa97d99a1598a021bf59d4ae62ffed4c0",
+            license: "LGPL, shared build of https://github.com/FFmpeg-Builds/FFmpeg-Builds",
+            source: "https://github.com/FFmpeg/FFmpeg/tree/7adfbe40dc",
+            root: "ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0",
+            take: [
+                Take { from: "include", to: "include/" },
+                Take { from: "lib/avformat.lib", to: "lib/" },
+                Take { from: "lib/avcodec.lib", to: "lib/" },
+                Take { from: "lib/avutil.lib", to: "lib/" },
+                Take { from: "lib/swscale.lib", to: "lib/" },
+                Take { from: "bin/avformat-*.dll", to: "bin/" },
+                Take { from: "bin/avcodec-*.dll", to: "bin/" },
+                Take { from: "bin/avutil-*.dll", to: "bin/" },
+                Take { from: "bin/swscale-*.dll", to: "bin/" },
+                Take { from: "bin/swresample-*.dll", to: "bin/" },
+                Take { from: "LICENSE.txt", to: "licenses/FFmpeg.txt" },
+            ],
+        },
+        // The installer is an archive for 7-Zip. It is never started.
+        Dep {
+            name: "libjpeg-turbo", version: "3.2.0", file: "turbojpeg-3.2.0.exe",
+            url: "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.0/libjpeg-turbo-3.2.0-vc-x64.exe",
+            sha256: "662761d8ba8dae04aec74023ebaeceb856c2b56b9b59cfd180759d26300dda42",
+            license: "IJG and BSD licenses", source: "https://github.com/libjpeg-turbo/libjpeg-turbo/tree/3.2.0",
+            root: "",
+            take: [
+                Take { from: "include/turbojpeg.h", to: "include/" },
+                Take { from: "include/j*.h", to: "include/" },
+                Take { from: "lib/turbojpeg.lib", to: "lib/" },
+                Take { from: "lib/jpeg-static.lib", to: "lib/" },
+                Take { from: "bin/turbojpeg.dll", to: "bin/" },
+                Take { from: "doc/LICENSE.md", to: "licenses/TurboJPEG-LICENSE.md" },
+                Take { from: "doc/README.ijg", to: "licenses/TurboJPEG-README.ijg" },
+            ],
+        },
+        // The app opens this library at run time. Its version is the one of the C header in src/ai.
+        Dep {
+            name: "ONNX Runtime", version: "1.22.0", file: "onnxruntime-1.22.0.zip",
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip",
+            sha256: "174c616efc0271194488642a72f1a514e01487da4dfe84c49296d66e40ebe0da",
+            license: "MIT license", source: "https://github.com/microsoft/onnxruntime/tree/v1.22.0",
+            root: "onnxruntime-win-x64-1.22.0",
+            take: [
+                Take { from: "lib/onnxruntime.dll", to: "bin/" },
+                Take { from: "lib/onnxruntime_providers_shared.dll", to: "bin/" },
+                Take { from: "LICENSE", to: "licenses/ONNXRuntime.txt" },
+            ],
+        },
+        // ONNX Runtime and the app need these DLLs. The file is a zip of the Visual Studio installer.
+        Dep {
+            name: "Microsoft Visual C++ runtime", version: "14.44.35211", file: "msvc-runtime-14.44.35211.vsix",
+            url: "https://download.visualstudio.microsoft.com/download/pr/45d3b8dd-bced-4b37-9974-142f748d710c/4aaf54db0bfc9435f7c3660e1a00237a4b556042bfeea64bde44c2e0194e6ee5/Microsoft.VC.14.44.17.14.CRT.Redist.X64.base.vsix",
+            sha256: "4aaf54db0bfc9435f7c3660e1a00237a4b556042bfeea64bde44c2e0194e6ee5",
+            license: "Microsoft redistributable files",
+            source: "https://learn.microsoft.com/visualstudio/releases/2022/redistribution",
+            root: "Contents/VC/Redist/MSVC/14.44.35112/x64/Microsoft.VC143.CRT",
+            take: [Take { from: "*.dll", to: "bin/" }],
+        },
+        // Source code, a part of libraw.dll.
+        Dep {
+            name: ZLIB, version: "1.4", file: "zlib-1.4.tar.gz",
+            url: "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+            sha256: "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+            license: "zlib license", source: "https://github.com/madler/zlib/tree/v1.4",
+            root: "zlib-1.4",
+            take: [
+                Take { from: "zlib.h", to: "include/" },
+                Take { from: "zconf.h", to: "include/" },
+                Take { from: "LICENSE", to: "licenses/zlib.txt" },
+            ],
+        },
+        // Source code. `build_libraw` makes libraw.dll and raw_r.lib.
+        Dep {
+            name: LIBRAW, version: "0.22.2", file: "libraw-0.22.2.tar.gz",
+            url: "https://github.com/LibRaw/LibRaw/archive/refs/tags/0.22.2.tar.gz",
+            sha256: "627928088300ecde6ca91ffd202e189203f04ad61ad12f0fe9dc57b9a7a0fb3c",
+            license: "LGPL 2.1", source: "https://github.com/LibRaw/LibRaw/tree/0.22.2",
+            root: "LibRaw-0.22.2",
+            take: [
+                Take { from: "libraw", to: "include/libraw/" },
+                Take { from: "LICENSE.LGPL", to: "licenses/LibRaw-LGPL.txt" },
+            ],
+        },
+    ]
+}
+
+const ZLIB: str = "zlib"
+const LIBRAW: str = "LibRaw"
+/// Options of clang-cl for the libraries that come as source code. The C runtime is inside.
+/// LibRaw reads lossy and floating point DNG files only with JPEG and ZLIB.
+const SOURCE_FLAGS: str = "--target=x86_64-pc-windows-msvc /nologo /O2 /MT /w /EHsc /DWIN32 /DLIBRAW_BUILDLIB /DUSE_JPEG /DUSE_ZLIB"
+/// The Windows libraries for the build: include, lib, bin and licenses.
+const DEPS: str = "build/deps"
+
+/// The text of build/deps/stamp.txt. When it changes, build/deps is made again.
+priv fn deps_stamp(deps: Vec<Dep>) -> str {
+    let out = "$SOURCE_FLAGS\n"
+    for d in deps { out.push("${d.name} ${d.version} ${d.sha256}\n") }
+    out
+}
+
+/// The licenses of the Windows package as one text, from the table and notices.txt.
+priv fn notices(deps: Vec<Dep>, others: str) -> str {
+    let out = "Ghest Windows dependencies\n\n"
+    for d in deps { out.push("${d.name} ${d.version}: ${d.license}.\nSource: ${d.source}\n") }
+    "$out$others"
+}
+
+/// Downloads, unpacks and builds the Windows libraries if build/deps does not match the table.
+priv fn setup_deps(mut c: Console, w: Windows) needs { Host } fails { Stop, std.sys.IoError } {
+    let deps = windows_deps()
+    let stamp = deps_stamp(deps)
+    if read_or_empty("$DEPS/stamp.txt") == stamp { return }
+    std.sys.Fs.remove_tree(DEPS)?
+    for d in deps {
+        let work = "build/unpack"
+        let archive = download(mut c, d)?
+        c.step("deps", "${d.name} ${d.version}")
+        std.sys.Fs.remove_tree(work)?
+        std.sys.Fs.make_dir_all(work)?
+        unpack(d, archive, work)?
+        for t in d.take { take_files(d, t, std.path.join(work, d.root))? }
+        let dir = std.path.join(work, d.root)
+        if d.name == ZLIB { build_zlib(w, dir)? }
+        if d.name == LIBRAW { build_libraw(w, dir)? }
+        std.sys.Fs.remove_tree(work)?
+        c.done("")
+    }
+    let _ = write_changed("$DEPS/stamp.txt", stamp)?
+}
+
+/// The path of a downloaded file with the right content.
+priv fn download(mut c: Console, d: Dep) -> str needs { Host } fails { Stop, std.sys.IoError } {
+    let dir = std.sys.Env.var_non_empty("GHEST_DOWNLOADS") ?? "build/downloads"
+    let path = std.path.join(dir, d.file)
+    if exists(path) && sha256_of(path)? == d.sha256 { return path }
+    std.sys.Fs.make_dir_all(dir)?
+    c.step("download", d.file)
+    let part = "$path.part"
+    run(command("curl", ["-sSfL", "--retry", "3", "-o", part.clone(), d.url.clone()]))?
+    let sum = sha256_of(part)?
+    if sum != d.sha256 {
+        std.sys.Fs.remove(part)?
+        fail Stop { why: "${d.file} has the wrong SHA-256: $sum, not ${d.sha256}" }
+    }
+    std.sys.Fs.rename(part, path)?
+    c.done("")
+    path
+}
+
+priv fn sha256_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new()
+    let part = std.bytes.Bytes.with_capacity(1 << 20)
+    loop {
+        part.clear()
+        if std.sys.Fs.read_some(fd, mut part)? == 0 { break }
+        h.update(part)
+    }
+    std.enc.hex_32(h.finish())
+}
+
+/// Unpacks the files of `take`, or all files of source code.
+priv fn unpack(d: Dep, archive: str, work: str) needs { Host } fails { Stop } {
+    if d.file.ends_with(".exe") {
+        let args: Vec<str> = ["x", "-y", "-o$work", archive.clone()]
+        for t in d.take { args.push(t.from.clone()) }
+        run(command(seven_zip()?, move args))?
+        return
+    }
+    let args: Vec<str> = ["-xf", archive.clone(), "-C", work.clone()]
+    if d.name != LIBRAW && d.name != ZLIB { for t in d.take { args.push("${d.root}/${t.from}") } }
+    run(command(tar_path(), move args))?
+}
+
+/// The tar of the system. GNU tar, often first on the PATH, cannot read or write zip files.
+priv fn tar_path() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\tar.exe" } else { "/usr/bin/tar" }
+}
+
+priv fn seven_zip() -> str needs { Host } fails { Stop } {
+    for name in ["7zz", "7z"] { if std.sys.which(name, .BinaryOnly) is .Some(path) { return path } }
+    let installed = "${std.sys.Env.var("ProgramFiles") ?? ""}\\7-Zip\\7z.exe"
+    if exists(installed) { return installed }
+    fail Stop { why: if std.os.target() is .Windows { "7-Zip is not installed; run: winget install 7zip.7zip" } else { "7zz is not installed; run: brew install sevenzip" } }
+}
+
+/// Copies the files of one `Take` to build/deps.
+priv fn take_files(d: Dep, t: Take, root: str) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let from = std.path.join(root, t.from)
+    let to = "$DEPS/${t.to}"
+    let dir = parent(from)
+    let pattern = file_name(t.from)
+    let found = false
+    if exists(dir) {
+        for e in entries(dir)? {
+            if !matches(pattern, e.name) { continue }
+            found = true
+            if e.kind is .Dir { copy_tree("$dir/${e.name}", to)? }
+            else { sync_file("$dir/${e.name}", if to.ends_with("/") { "$to${e.name}" } else { to.clone() })? }
+        }
+    }
+    if !found { fail Stop { why: "${d.file} has no ${t.from}" } }
+}
+
+/// Adds the files of a directory to another one.
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for e in entries(from)? {
+        let a = std.path.join(from, e.name)
+        let b = std.path.join(to, e.name)
+        if e.kind is .Dir { copy_tree(a, b)? } else { sync_file(a, b)? }
+    }
+}
+
+/// The source files of libraw.dll, from the lines of Makefile.msvc that compile them:
+/// `$(CC) $(COPT) /DLIBRAW_BUILDLIB /Fo"object\\crx.obj" /c src\decoders\crx.cpp`
+priv fn libraw_sources(makefile: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in makefile.lines() {
+        if !line.contains("$$(COPT) /DLIBRAW_BUILDLIB /Fo") { continue }
+        let at = line.find(" /c ") catch { NotFound { .. } => continue }
+        let path = line[at + 4..].trim().replace("\\", "/")
+        if !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+/// Builds libraw.dll with the libraries that it needs, from the source list of Makefile.msvc.
+priv fn build_libraw(w: Windows, dir: str) needs { Host } fails { Stop, std.sys.IoError } {
+    let sources = libraw_sources(read_or_empty("$dir/Makefile.msvc"))
+    if sources.is_empty() { fail Stop { why: "Makefile.msvc of LibRaw has no source files" } }
+    let link: Vec<str> = ["/nologo", "/dll", "/machine:x64", "/out:$DEPS/bin/libraw.dll", "/implib:$DEPS/lib/raw_r.lib"]
+    link.append_move(compile_sources(w, dir, sources)?)
+    link.append_move(["$DEPS/lib/jpeg-static.lib", "$DEPS/lib/zlib.lib", "ws2_32.lib"])
+    run(w.command(w.lld_link, move link))?
+}
+
+/// Builds zlib.lib without the functions for gzip files.
+priv fn build_zlib(w: Windows, dir: str) needs { Host } fails { Stop, std.sys.IoError } {
+    let sources = [e.name.clone() for e in entries(dir)? if e.name.ends_with(".c") && !e.name.starts_with("gz")]
+    let link: Vec<str> = ["/lib", "/nologo", "/machine:x64", "/out:$DEPS/lib/zlib.lib"]
+    link.append_move(compile_sources(w, dir, sources)?)
+    run(w.command(w.lld_link, move link))?
+}
+
+/// Compiles C and C++ files below dir and gives the paths of the object files.
+priv fn compile_sources(w: Windows, dir: str, sources: [str]) -> Vec<str> needs { Host } fails { Stop, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/object")?
+    let jobs: Vec<std.sys.Command> = []
+    let objects: Vec<str> = []
+    for s in sources {
+        let object = "$dir/object/${file_name(s)}.obj"
+        let args = SOURCE_FLAGS.split(" ")
+        args.append_move(["/I$dir", "/I$DEPS/include", "/c", "$dir/$s", "/Fo$object"])
+        jobs.push(w.command(w.clang_cl, move args))
+        objects.push(object)
+    }
+    let _ = run_all(jobs)?
+    objects
+}

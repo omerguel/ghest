@@ -1,0 +1,64 @@
+/// Ctrl+C, SIGTERM, Ctrl+Break and closing the console ask the app to quit, so it saves and
+/// shuts down. SDL's own SIGINT handler only sets a flag that is read at the next event, so
+/// it does nothing while the app sleeps in wait_events. A second signal ends the process at
+/// once, in case the shutdown hangs.
+namespace platform
+
+/// Starts to watch the signals. It stays until the process ends.
+priv fn watch_signals() needs { Native } {
+    Sdl.set_hint(c"SDL_NO_SIGNAL_HANDLERS", c"1")
+    if std.os.target() is .Windows {
+        Win.on_console_event(Win.console_event_fn(), 1)
+    } else {
+        // One queue, so the handlers never run at the same time.
+        let queue = Cocoa.new_queue(c"ghest.signals", 0)
+        // DISPATCH_SOURCE_TYPE_SIGNAL, in RTLD_DEFAULT
+        let kind = Cocoa.find_symbol(-2, c"_dispatch_source_type_signal")
+        // SIGINT, SIGTERM
+        for sig in [2i32, 15] {
+            // The source sees a signal that the process ignores (SIG_IGN is 1). If it is
+            // ignored already, then the parent wants that, or an earlier Platform watches it.
+            if Cocoa.signal(sig, 1) == 1 { continue }
+            let source = Cocoa.new_source(kind, sig.to_u64(), 0, queue)
+            Cocoa.set_source_handler(source, Cocoa.quit_signal_fn())
+            Cocoa.resume(source)
+        }
+    }
+}
+
+/// Counts the signals. True for the first one.
+priv fn first_signal() -> bool needs { Sdl } {
+    let props = Sdl.global_properties()
+    Sdl.lock_properties(props)
+    let n = Sdl.number_property(props, c"ghest.quit_signals", 0)
+    Sdl.set_number_property(props, c"ghest.quit_signals", n + 1)
+    Sdl.unlock_properties(props)
+    n == 0
+}
+
+/// Runs on a thread of the system.
+@target(os: "macos")
+@c_fn("ghest_quit_signal")
+priv fn quit_signal(user: u64) {
+    provide { Sdl, Cocoa } {
+        if !first_signal() { Cocoa.exit_now(130) }
+        let e = RawEvent { kind: QUIT_EVENT }
+        Sdl.push(mut e)
+    }
+}
+
+/// Runs on a thread that the system makes for it.
+@target(os: "windows")
+@c_fn("ghest_console_event")
+priv fn console_event(kind: u32) -> i32 {
+    // CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT
+    if kind > 2 { return 0 }
+    provide { Sdl, Win } {
+        if !first_signal() { Win.exit_now(130) }
+        let e = RawEvent { kind: QUIT_EVENT }
+        Sdl.push(mut e)
+        // The process ends when this returns; give the main loop time to save.
+        if kind == 2 { Win.sleep(4000) }
+    }
+    1
+}

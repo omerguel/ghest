@@ -1,0 +1,212 @@
+/// The bodies of the Develop panels. The rows are the ones of the inspector; the wheels, the curve
+/// and the mixer (color_panels.blood) fill their panel. With a local node selected, Wheels and
+/// Curve edit that node.
+namespace app
+
+/// Above and below the rows.
+const PANEL_PAD: f32 = 10.0
+/// A longer slider is no better.
+const PANEL_COLUMN_MAX_W: f32 = 480.0
+
+/// The most rows of each group of a panel. The groups share the columns by them, so the number of
+/// groups is the one of the rules in the rows.
+fn panel_groups(p: Panel) -> Vec<f32> {
+    match p {
+        .Basic => [4.0, 7.0, 3.0, 4.0]
+        .Points => [4.0, 5.0]
+        .Calibration => [2.0, 2.0, 2.0, 1.0]
+        .Effects => [5.0, 3.0, 5.0]
+        .Detail => [4.0, 2.0]
+        .Optics => [5.0, 3.0, 7.0]
+        .Geometry => [5.0, 4.0]
+        _ => []
+    }
+}
+
+/// The band that has the rows of a panel.
+priv fn panel_band(p: Panel) -> Option<PanelSection> {
+    match p {
+        .Basic => .Some(.Basic)
+        .Wheels | .Curve | .Mixer | .Points | .Calibration => .Some(.Color)
+        .Film => .Some(.Film)
+        .Lut => .Some(.Lut)
+        .Effects => .Some(.Effects)
+        .Detail => .Some(.Detail)
+        .Optics => .Some(.Optics)
+        .Geometry => .Some(.Geometry)
+        _ => .None
+    }
+}
+
+pub fn panel_section(p: Panel) -> PanelSection { panel_band(p) ?? .Basic }
+
+/// The panel that shows a band of the inspector (Cmd+1..8).
+fn section_panel(s: PanelSection) -> Panel {
+    match s {
+        .Basic => .Basic
+        .Color => .Mixer
+        .Effects => .Effects
+        .Detail => .Detail
+        .Optics => .Optics
+        .Geometry => .Geometry
+        .Film => .Film
+        .Lut => .Lut
+    }
+}
+
+/// The selected local node, when the mask tool is on.
+fn App.panel_local(a: App) -> Option<u64> needs { AppSys } {
+    if !a.masks.active || a.edit.photo.is_none() || a.edit.params.node != 0 { return .None }
+    a.masks_group_index(a.edit.params)
+}
+
+/// The number or the name of the active node, when the photo has more than one node.
+fn App.node_tag(a: App) -> str needs { AppSys } {
+    if a.edit.photo.is_none() { return "" }
+    let p = a.edit.params
+    if p.graph.len() <= 1 || !p.graph.has(p.node) { return "" }
+    let name = p.graph.nodes[p.node].title()
+    if !name.is_empty() { return name }
+    "${p.graph.number(p.node)}"
+}
+
+/// The text of a tab.
+fn App.panel_title(a: App, p: Panel) -> str needs { AppSys } {
+    if p is .Wheels | .Curve && a.panel_local() is .Some(i) { return "${panel_name(p)} · ${a.edit.params.mask_groups[i].title()}" }
+    let t = panel_name(p)
+    // Only the panels with values of a node.
+    if !(p is .Basic | .Wheels | .Curve | .Mixer | .Points | .Calibration | .Lut | .Effects) { return t }
+    let tag = a.node_tag()
+    if tag.is_empty() { return t }
+    "$t · $tag"
+}
+
+/// The dot of a tab: the panel holds a change.
+pub fn App.panel_marked(a: App, p: Panel) -> bool needs { AppSys } {
+    if a.edit.photo.is_none() { return false }
+    let e: view core.EditParams = a.edit.params
+    let parts = a.rows.part_marks[PanelSection.Color.index()]
+    match p {
+        .Mixer => e.hsl != [core.HslAdjust {}; 8]
+        .Wheels => {
+            let none = core.GradeWheel {}
+            e.grade_shadows != none || e.grade_midtones != none || e.grade_highlights != none || e.grade_global != none || e.grade_blending != 50.0
+                || e.grade_balance != 0.0 || e.rolloff_highlights != 0.0 || e.rolloff_shadows != 0.0
+        }
+        .Points => parts & 1 != 0
+        .Curve => parts & 2 != 0
+        .Calibration => parts & 4 != 0
+        _ => panel_band(p) is .Some(s) && a.rows.band_count[s.index()] > 0
+    }
+}
+
+/// The node of the panel is off: its values stay but do nothing (the tab dims).
+fn App.panel_bypassed(a: App, p: Panel) -> bool needs { AppSys } {
+    if a.edit.photo.is_none() || (p is .Wheels | .Curve && a.panel_local().is_some()) { return false }
+    let stage: core.Stage = match p {
+        .Basic => .Basic
+        .Wheels => .Wheels
+        .Curve => .Curve
+        .Mixer | .Points | .Calibration => .Color
+        .Lut => .Lut
+        .Effects => .Effects
+        .Detail => .Detail
+        _ => return false
+    }
+    a.edit.params.bypass.contains(stage)
+}
+
+fn App.panel_can_reset(a: App, p: Panel) -> bool { !a.edit.photo.is_none() && panel_band(p).is_some() }
+
+pub fn App.panel_reset(mut a: App, p: Panel) needs { AppSys } {
+    let e = a.edit.params
+    let d = a.edit_defaults()
+    match p {
+        .Mixer => { e.hsl = d.hsl }
+        .Points => {
+            e.points = d.points
+            e.point_count = d.point_count
+        }
+        .Curve => { catalog.apply_groups(mut e, d, std.Flags.of(.Curve)); e.color_curves = d.color_curves }
+        .Wheels => {
+            catalog.apply_groups(mut e, d, std.Flags.of(.Grading))
+            e.rolloff_highlights = d.rolloff_highlights
+            e.rolloff_shadows = d.rolloff_shadows
+        }
+        .Calibration => catalog.apply_groups(mut e, d, std.Flags.of(.Calibration))
+        _ => {
+            a.band_reset(panel_section(p))
+            return
+        }
+    }
+    a.edit_set(e, "Reset ${panel_name(p)}")
+}
+
+/// The body of a panel.
+fn App.panel_draw(mut a: App, p: Panel, r: core.Rect) needs { AppSys } {
+    a.ui.push_id(panel_name(p))
+    a.row_place(0)
+    if p == .Filmstrip { a.filmstrip(r) } else if !a.edit.photo.is_none() && !a.current.is_none() { a.panel_body(p, r) }
+    a.ui.pop_id()
+}
+
+priv fn App.panel_body(mut a: App, p: Panel, r: core.Rect) needs { AppSys } {
+    match p {
+        .Photo | .Filmstrip => {}
+        .Nodes => a.nodes_panel(r)
+        .Scopes => a.scopes_panel(r)
+        .Inspector => a.inspector_panel(r)
+        .Presets | .History => a.side_panel(p, r)
+        .Wheels => a.wheels_panel(r)
+        .Curve => a.curve_panel(r)
+        .Mixer => a.mixer_panel(r)
+        .Lut => a.lut_panel(r)
+        .Basic => {
+            let rest = r
+            a.develop_actions(ui.cut_bottom(mut rest, DEVELOP_ACTIONS_H))
+            a.panel_rows(p, rest)
+        }
+        .Film => a.film_panel(r)
+        .Points | .Calibration | .Effects | .Detail | .Optics | .Geometry => a.panel_rows(p, r)
+    }
+}
+
+/// The groups of rows, side by side in a wide panel. The photo at 1:1 is in the room below them.
+priv fn App.panel_rows(mut a: App, p: Panel, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let groups = panel_groups(p)
+    let columns = ui.ColumnsOpts { max_w: PANEL_COLUMN_MAX_W, gutter: th.revert_w }
+    let rest = r
+    if detail_in(p) {
+        let h = a.ui.column_plan(groups, r.w - 2.0 * th.pad, columns).h + 2.0 * PANEL_PAD
+        a.detail_below(mut rest, h, panel_section(p))
+    }
+    a.ui.scroll_begin("rows", rest, core.v2(th.pad, PANEL_PAD))
+    a.ui.columns_begin(groups, columns)
+    match p {
+        .Points => a.point_rows()
+        .Calibration => calibration_rows(mut a.ui, mut a.edit.params)
+        .Effects => a.effects_body()
+        .Detail => a.detail_body()
+        .Optics => a.optics_body()
+        .Geometry => a.geometry_body()
+        _ => {
+            a.head_row()
+            a.basic_body()
+        }
+    }
+    a.ui.columns_end()
+    a.ui.scroll_end()
+}
+
+/// The panel of the active tool. It has the histogram when no Scopes panel shows.
+fn App.dock_tool_body(mut a: App, r: core.Rect) needs { AppSys } {
+    if a.edit.photo.is_none() { return }
+    let rest = r
+    a.edit.peek = .None
+    if !a.dock_visible(.Scopes) { a.histogram_block(ui.cut_top(mut rest, HISTOGRAM_BLOCK_H), false) }
+    a.ui.scroll_begin(if a.crop.active { "develop crop" } else if a.masks.active { "develop masks" } else { "develop retouch" }, rest)
+    if a.crop.active { a.crop_panel() } else if a.masks.active { a.masks_inspector() } else { a.retouch_panel() }
+    a.ui.space(a.ui.theme.row_h)
+    a.ui.scroll_end()
+}

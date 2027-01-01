@@ -1,0 +1,376 @@
+/// Frames of the window. Without a window the frames paint only into ui_texture().
+namespace gpu
+
+pub struct Options {
+    /// None: Tiles on Metal, Quads on Direct3D.
+    pub painter: Option<PainterKind> = .None
+}
+
+@derive(Copy)
+priv struct FrameRecord {
+    stats: Stats = Stats {}
+    /// The painter command buffer, retained; none if the frame was skipped.
+    cmd: mtl.CommandBuffer = mtl.CommandBuffer.none()
+    /// The frame command buffer before the painter, retained.
+    pre: mtl.CommandBuffer = mtl.CommandBuffer.none()
+    /// GPU numbers not read yet.
+    pending: bool = false
+}
+
+pub struct Renderer {
+    queue: mtl.Queue
+    surface: Option<mtl.Surface> = .None
+    /// See set_edr.
+    edr: bool = false
+    pipes: Pipes
+    slot: u64 = 0
+    /// Last command buffer of each frame slot, retained. A slot is free again when
+    /// the GPU is done with it.
+    slot_cmds: [mtl.CommandBuffer; 3] = [mtl.CommandBuffer.none(); 3]
+    /// The last command buffer that end_frame committed; slot_cmds holds it.
+    last_cmd: mtl.CommandBuffer = mtl.CommandBuffer.none()
+
+    // The current frame, valid between begin_frame and end_frame.
+    cmd: mtl.CommandBuffer = mtl.CommandBuffer.none()
+    drawable: Option<mtl.Drawable> = .None
+    pool: u64 = 0
+    size: [u64; 2] = [1; 2]
+    dpi_scale: f32 = 1.0
+    /// render_draw_list painted or presented.
+    changed: bool = false
+
+    clear_color: core.Color = core.rgba(0.1, 0.1, 0.1, 1.0)
+    textures: Textures = Textures {}
+    flat: Flat = Flat {}
+    /// Persistent UI texture and tile caches.
+    window: Painter = Painter {}
+    /// For render_to_texture.
+    offscreen: Painter = Painter {}
+    /// Composite target of the frames without a window.
+    headless: mtl.Texture = mtl.Texture.none()
+    ui_id: core.TextureId = core.NO_TEXTURE
+    debug: Debug = Debug {}
+    /// Debug.show_dirty_tiles of the last present.
+    shown_dirty: bool = false
+
+    frame: u64 = 0
+    records: [FrameRecord; 3] = [FrameRecord {}; 3]
+    latest: Stats = Stats {}
+    keep_finished: bool = false
+    /// Stats of every finished frame, see keep_finished_stats.
+    finished: Vec<Stats> = []
+
+    /// GHEST_DUMP_DRAWABLE, see dump_write.
+    dump_path: str = ""
+    dump_buf: mtl.Buffer = mtl.Buffer.none()
+    pace: Pace = Pace {}
+    aux: Aux = Aux {}
+}
+
+/// native: the CAMetalLayer or the HWND of the window, 0 for headless use. When it
+/// fails, GpuError.what is a text for the user.
+pub fn Renderer.new(native: u64, o: Options) -> Renderer needs { mtl.Gpu, std.sys.Env } fails { mtl.GpuError } {
+    let problem = mtl.Gpu.problem()
+    if problem != "" { fail mtl.GpuError { what: problem } }
+    let kind = o.painter ?? (if std.os.target() is .Windows { PainterKind.Quads } else { PainterKind.Tiles })
+    let pipes = new_pipes(kind)?
+    let r = Renderer { queue: mtl.Gpu.new_queue(), pipes: move pipes }
+    r.edr = std.sys.Env.var_non_empty("GHEST_EDR").is_some()
+    r.pace.mode = pace_mode()
+    if native != 0 {
+        r.dump_path = std.sys.Env.var_non_empty("GHEST_DUMP_DRAWABLE") ?? ""
+        let s = mtl.Gpu.new_surface(native, r.dump_path != "")
+        if s.is_none() { fail mtl.GpuError { what: "Ghest cannot draw into its window." } }
+        s.set_edr(r.edr)
+        r.surface = .Some(s)
+    }
+    r
+}
+
+/// on: values above 1 reach the display's headroom (EDR). Off: the window server clips
+/// them at SDR white and composites the window as SDR content. The layer stays half
+/// float extended linear Display P3 either way, so SDR colors look the same. Turn it on
+/// only while the view renders with a headroom above 1.
+pub fn Renderer.set_edr(mut r: Renderer, on: bool) needs { mtl.Gpu } {
+    if on == r.edr { return }
+    r.edr = on
+    if r.surface is .Some(s) { s.set_edr(on) }
+}
+
+/// Waits for the GPU and frees all, before the window closes. The renderer cannot draw
+/// after it.
+pub fn Renderer.shutdown(mut r: Renderer) needs { mtl.Gpu } {
+    for c in r.slot_cmds { if !c.is_none() { c.wait(); c.release() } }
+    r.slot_cmds = [mtl.CommandBuffer.none(); 3]
+    for f in r.records { release_record(f) }
+    r.records = [FrameRecord {}; 3]
+    r.aux_destroy()
+    release_pace(mut r.pace)
+    for t in r.textures.slots { t.texture.release() }
+    r.textures = Textures {}
+    release_painter(mut r.window)
+    release_painter(mut r.offscreen)
+    r.headless.release()
+    r.dump_buf.release()
+    release_pipes(r.pipes)
+    r.queue.release()
+    if r.surface is .Some(s) { s.release() }
+    r.surface = .None
+}
+
+priv fn release_record(f: FrameRecord) needs { mtl.Gpu } {
+    f.cmd.release()
+    f.pre.release()
+}
+
+/// Queue of the frames: work committed here runs after the frames before it.
+pub fn Renderer.frame_queue(r: Renderer) -> mtl.Queue { r.queue }
+
+/// Painter numbers of the newest frame whose GPU work has finished.
+pub fn Renderer.stats(mut r: Renderer) -> Stats needs { mtl.Gpu } {
+    collect_stats(mut r, false)
+    r.latest
+}
+
+/// Keeps the stats of every finished frame until take_finished_stats (perf runs). The
+/// painter then gets its own command buffer, so its GPU time can be measured.
+pub fn Renderer.keep_finished_stats(mut r: Renderer, on: bool) { r.keep_finished = on }
+
+/// The stats of the frames finished since the last call.
+pub fn Renderer.take_finished_stats(mut r: Renderer) -> Vec<Stats> { std.mem.take(mut r.finished) }
+
+/// True if the last render_draw_list painted or presented anything.
+pub fn Renderer.frame_changed(r: Renderer) -> bool { r.changed }
+
+/// Index of the last frame that render_draw_list took (Stats.frame, Present.frame).
+pub fn Renderer.frame_index(r: Renderer) -> u64 { r.frame }
+
+pub fn Renderer.set_debug(mut r: Renderer, d: Debug) { r.debug = d }
+
+/// Color under the draw list (straight sRGB).
+pub fn Renderer.set_clear_color(mut r: Renderer, c: core.Color) { r.clear_color = c }
+
+/// The persistent UI texture (premultiplied linear Display P3). Its id stays the same
+/// across resizes. Mostly for headless tests.
+pub fn Renderer.ui_texture(r: Renderer) -> core.TextureId { r.ui_id }
+
+/// Waits until all committed frames are done on the GPU.
+pub fn Renderer.wait_idle(mut r: Renderer) needs { mtl.Gpu } {
+    if !r.last_cmd.is_none() { r.last_cmd.wait() }
+    collect_stats(mut r, true)
+}
+
+/// Waits for a free frame slot, then returns the frame command buffer. Compute work
+/// (text, develop) encodes into it before render_draw_list. size is in pixels.
+pub fn Renderer.begin_frame(mut r: Renderer, size: core.Vec2, dpi_scale: f32) -> mtl.CommandBuffer needs { mtl.Gpu } {
+    r.pool = mtl.Gpu.pool_push()
+    r.slot = (r.slot + 1) % FRAMES_IN_FLIGHT
+    let old = r.slot_cmds[r.slot]
+    if !old.is_none() { old.wait() }
+    collect_stats(mut r, false)
+    old.release()
+    r.slot_cmds[r.slot] = mtl.CommandBuffer.none()
+    r.size = [upper(size.x, 1.0).to_u64(), upper(size.y, 1.0).to_u64()]
+    r.dpi_scale = if dpi_scale > 0.0 { dpi_scale } else { 1.0 }
+    r.changed = false
+    if r.surface is .Some(s) { if s.size() != r.size { s.resize(r.size[0], r.size[1]) } }
+    r.cmd = r.queue.commands()
+    flush_pending_mips(mut r.textures, r.cmd)
+    r.cmd
+}
+
+/// Commits a frame command buffer and gives a new one of its queue, so a profiler can time parts
+/// of the frame. retain() the old one before. The renderer needs the new one: set_frame_commands.
+pub fn split_commands(cmd: mtl.CommandBuffer) -> mtl.CommandBuffer needs { mtl.Gpu } {
+    let next = cmd.queue().commands()
+    cmd.commit()
+    cmd.release()
+    next
+}
+
+/// The rest of the frame goes into cmd, the result of split_commands.
+pub fn Renderer.set_frame_commands(mut r: Renderer, cmd: mtl.CommandBuffer) {
+    // Only between begin_frame and end_frame.
+    assert !r.cmd.is_none()
+    r.cmd = cmd
+}
+
+/// The last command buffer that end_frame committed. It stays valid for two more
+/// frames; retain() it to keep it longer.
+pub fn Renderer.last_frame_cmd(r: Renderer) -> mtl.CommandBuffer { r.last_cmd }
+
+/// Paints the draw list into the persistent UI texture and presents it. Only tiles
+/// whose content changed are painted; when nothing changed, nothing is presented.
+/// Call it once per frame, between begin_frame and end_frame.
+pub fn Renderer.render_draw_list(mut r: Renderer, dl: core.DrawList) needs { mtl.Gpu, core.Trace, std.sys.Clock } {
+    assert !r.cmd.is_none()
+    let start = std.perf.now_ns()
+    flush_pending_mips(mut r.textures, r.cmd)
+    r.frame += 1
+
+    let size: [u64; 2] = [std.num.min(r.size[0], MAX_TEXTURE_SIZE), std.num.min(r.size[1], MAX_TEXTURE_SIZE)]
+    resize_painter(mut r.window, r.pipes, size, true)
+    update_ui_slot(mut r.textures, mut r.ui_id, r.window.target)
+
+    flatten(mut r.flat, r.textures, dl, size, r.dpi_scale)
+    let clear = color_p3(r.clear_color)
+    let h = frame_hash(r.flat, r.textures, size, clear)
+    let force = !r.window.valid || r.window.last_dpi != r.dpi_scale || r.debug.force_full_repaint
+    let changed = force || h != r.window.last_hash
+    // The tint of the dirty tiles fades: it presents also when nothing changed.
+    let present = changed || r.debug.show_dirty_tiles || r.shown_dirty
+    // The composite of Tiles reads the commands of its frame, so each present paints.
+    let paint = changed || (present && r.pipes.kind == .Tiles)
+
+    let slot = r.slot
+    release_record(r.records[slot])
+    r.records[slot] = FrameRecord { stats: Stats { frame: r.frame, commands: r.flat.n, tiles_total: r.window.tiles[0] * r.window.tiles[1], skipped: !paint } }
+
+    if present {
+        if r.keep_finished {
+            r.cmd.commit()
+            r.records[slot].pre = r.cmd
+            r.cmd = r.queue.commands()
+        }
+        r.cmd.retain()
+        r.records[slot].cmd = r.cmd
+        r.records[slot].pending = true
+    }
+    let o = Pass { c: r.cmd, slot, target: r.window.target, clear, force, frame: r.frame.to_u32(), show_dirty: r.debug.show_dirty_tiles, under: true }
+    if paint {
+        let st = encode_paint(mut r.window, r.pipes, r.textures, r.flat, o)
+        r.records[slot].stats.tiles_painted = st.tiles_painted
+        r.records[slot].stats.tiles_dirty = st.tiles_dirty
+        r.records[slot].stats.overflow_tiles = st.overflow_tiles
+        r.window.valid = true
+        r.window.last_hash = h
+        r.window.last_dpi = r.dpi_scale
+    }
+    if present {
+        let target = present_target(mut r, size)
+        if !target.is_none() {
+            encode_composite(mut r.window, r.pipes, r.flat, Pass { target, ..o })
+            r.shown_dirty = r.debug.show_dirty_tiles
+        }
+    }
+    r.changed = present
+    r.records[slot].stats.cpu_ms = ms_since(start)
+    if !present {
+        r.latest = r.records[slot].stats
+        if r.keep_finished { r.finished.push(r.latest) }
+    }
+}
+
+/// The next drawable of the window, or the texture of a headless frame.
+priv fn present_target(mut r: Renderer, size: [u64; 2]) -> mtl.Texture needs { mtl.Gpu, core.Trace, std.sys.Clock } {
+    if r.surface is .Some(s) {
+        // Blocks while all drawables wait for the display.
+        let scope = core.Trace.begin(.Main, .Wait, "Drawable", "", 0)
+        make_room(mut r.pace)
+        let d = s.next_drawable()
+        core.Trace.end(scope)
+        if d.is_none() { return mtl.Texture.none() }
+        r.drawable = .Some(d)
+        return d.texture()
+    }
+    if r.headless.is_none() || r.headless.width() != size[0] || r.headless.height() != size[1] {
+        r.headless.release()
+        r.headless = mtl.Gpu.new_texture(mtl.TextureDesc { format: .RGBA16Float, width: size[0], height: size[1], target: true })
+    }
+    r.headless
+}
+
+/// Presents the drawable, if render_draw_list took one, and commits the frame.
+pub fn Renderer.end_frame(mut r: Renderer) needs { mtl.Gpu, std.sys.Fs } {
+    if r.cmd.is_none() { return }
+    let c = r.cmd
+    if r.drawable is .Some(d) {
+        let dump = r.dump_path != ""
+        if dump { dump_encode(mut r.dump_buf, c, d.texture()) }
+        c.present(d)
+        c.commit()
+        if dump { dump_write(r.dump_buf, r.dump_path, c, d.texture()) }
+        // The pacing takes the reference of d.
+        pace_present(mut r.pace, d, c, r.frame)
+        r.drawable = .None
+    } else {
+        c.commit()
+    }
+    r.slot_cmds[r.slot] = c
+    r.last_cmd = c
+    r.cmd = mtl.CommandBuffer.none()
+    mtl.Gpu.pool_pop(r.pool)
+    r.pool = 0
+}
+
+/// Reads the GPU numbers of finished frames into r.latest (the newest wins).
+priv fn collect_stats(mut r: Renderer, wait: bool) needs { mtl.Gpu } {
+    let best: Option<Stats> = .None
+    for i in 0..FRAMES_IN_FLIGHT {
+        let f = r.records[i]
+        if !f.pending { continue }
+        if wait { f.cmd.wait() }
+        if f.cmd.status() != .Done { continue }
+        let st = f.stats
+        if !st.skipped && r.pipes.kind == .Tiles { read_tile_counters(r.window.t, i, mut st) }
+        st.gpu_ms = f.cmd.gpu_ms()
+        st.frame_gpu_ms = st.gpu_ms
+        st.gpu_end = f.cmd.gpu_end()
+        if !f.pre.is_none() && f.pre.status() == .Done { st.frame_gpu_ms += f.pre.gpu_ms() }
+        release_record(f)
+        r.records[i] = FrameRecord { stats: st }
+        if r.keep_finished { r.finished.push(st) }
+        if best is .Some(b) { if st.frame > b.frame { best = .Some(st) } } else { best = .Some(st) }
+    }
+    if best is .Some(b) { if b.frame > r.latest.frame { r.latest = b } }
+}
+
+/// Keeps ui_texture() on the current persistent texture.
+priv fn update_ui_slot(mut t: Textures, mut id: core.TextureId, tex: mtl.Texture) needs { mtl.Gpu } {
+    if slot_index(t, id) is .Some(i) {
+        if t.slots[i].texture == tex { return }
+        t.slots[i].texture.release()
+        tex.retain()
+        t.slots[i].texture = tex
+        t.slots[i].revision = next_revision(mut t)
+        return
+    }
+    tex.retain()
+    let revision = next_revision(mut t)
+    id = add_slot(mut t, TextureSlot { texture: tex, mode: .PremulP3, revision })
+}
+
+// GHEST_DUMP_DRAWABLE=PATH writes each presented drawable to PATH (color tests of the
+// layer modes): u32 width, height, bytes per pixel, Metal pixel format, then the
+// rows. Each frame then waits for the GPU.
+
+priv fn dump_encode(mut b: mtl.Buffer, c: mtl.CommandBuffer, tex: mtl.Texture) needs { mtl.Gpu } {
+    let info = tex.info()
+    let row = info.width * info.format.size()
+    ensure_buffer(mut b, row * info.height, .Shared)
+    let blit = c.blit()
+    blit.to_buffer(tex, mtl.Region { w: info.width, h: info.height }, b, 0, row)
+    blit.end()
+}
+
+priv fn dump_write(b: mtl.Buffer, path: str, c: mtl.CommandBuffer, tex: mtl.Texture) needs { mtl.Gpu, std.sys.Fs } {
+    c.wait()
+    let info = tex.info()
+    let bpp = info.format.size()
+    let number: u32 = match info.format {
+        .RGBA8Unorm => 70
+        .RGBA8Srgb => 71
+        .BGRA8Unorm => 80
+        .BGRA8Srgb => 81
+        .RGBA16Float => 115
+        _ => 0
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(16 + info.width * info.height * bpp)
+    out.put_u32_le(0, info.width.to_u32())
+    out.put_u32_le(4, info.height.to_u32())
+    out.put_u32_le(8, bpp.to_u32())
+    out.put_u32_le(12, number)
+    b.read(0, mut out.items.slice_mut(16, out.len()))
+    // A color test without its file sees that itself.
+    let _ = try std.sys.Fs.write_atomic(path, out)
+}

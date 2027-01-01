@@ -1,0 +1,339 @@
+/// Survey (N) and compare (C) in the Library. Survey lays the selected photos out to fit the
+/// area. Compare shows two photos side by side with one zoom and pan. Both draw develop renders
+/// of the sources of the photos (sources.blood), so they match the Develop view; zoom in compare
+/// loads full resolution. The slideshow draws with the same cells.
+namespace app
+
+priv const SURVEY_GAP: f32 = 8.0
+priv const COMPARE_BAR_H: f32 = 36.0
+priv const COMPARE_ZOOM_MAX: f32 = 8.0
+
+/// Compare: ids[0] is the reference, ids[1] the candidate.
+@derive(Copy)
+pub struct ComparePair {
+    pub ids: [catalog.PhotoId; 2] = [catalog.NO_PHOTO; 2]
+    /// For both photos, 1 = fit.
+    pub zoom: f32 = 1.0
+    priv pan: core.Vec2 = core.Vec2 {}
+}
+
+/// A develop render of one photo. develop keeps one target for all renders, so the view is
+/// copied into a texture of its own, and drawn again only when its inputs change.
+@derive(Copy)
+pub struct GroupCell {
+    /// catalog.thumb_key of the edit that params came from.
+    priv params_key: Option<u64> = .None
+    priv params: core.EditParams = core.EditParams {}
+    /// Hash of the inputs of tex.
+    priv key: u64 = 0
+    priv tex: mtl.Texture = mtl.Texture.none()
+    priv id: core.TextureId = core.NO_TEXTURE
+    priv rev: u64 = 0
+}
+
+/// Photos of the open slideshow, survey or compare: their sources stay loaded.
+pub fn App.group_ids(a: App) -> Vec<catalog.PhotoId> {
+    if a.slideshow.active { return a.slideshow.loaded.clone() }
+    if a.lib.survey { return a.lib.survey_ids.clone() }
+    if a.lib.compare { [id for id in a.lib.pair.ids] } else { [] }
+}
+
+/// A zoomed compare needs full resolution of both photos.
+pub fn App.group_full(a: App, id: catalog.PhotoId) -> bool { a.lib.compare && a.lib.pair.zoom > 1.0 && (a.lib.pair.ids[0] == id || a.lib.pair.ids[1] == id) }
+
+priv fn App.free_cell(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    let .Some(c) = a.lib_cells.remove(id) else { return }
+    a.gpu.unregister_texture(c.id)
+    if !c.tex.is_none() { c.tex.release() }
+}
+
+/// Frees the cells of photos that left the group.
+pub fn App.group_cells_sync(mut a: App) needs { AppSys } {
+    let keep = a.group_ids()
+    for id in a.lib_cells.keys() { if !keep.contains(id) { a.free_cell(id) } }
+}
+
+pub fn App.group_cells_clear(mut a: App) needs { AppSys } { for id in a.lib_cells.keys() { a.free_cell(id) } }
+
+/// The edit of a photo as a source can show it (see source_params).
+priv fn App.group_params(mut a: App, id: catalog.PhotoId, mut c: GroupCell, raw_source: bool) -> Option<core.EditParams> needs { AppSys } {
+    let .Some(p) = a.cat.photo(id) else { return .None }
+    let key = catalog.thumb_key(p)
+    let raw = p.kind.is_raw()
+    if c.params_key != .Some(key) {
+        c.params = a.photo_params(id)
+        c.params_key = .Some(key)
+    }
+    let out = c.params
+    if raw && !raw_source {
+        out.temperature = 0.0
+        out.tint = 0.0
+    }
+    .Some(out)
+}
+
+/// How a cell draws: zoom 1 = fit, else times the fit, moved by pan (points).
+@derive(Copy)
+pub struct CellLook {
+    pub zoom: f32 = 1.0
+    pub pan: core.Vec2 = core.Vec2 {}
+    /// Of the corners.
+    pub radius: f32 = 0.0
+    pub alpha: f32 = 1.0
+}
+
+/// Draws the develop render of a photo into r (points). Gives the image rect inside r, or None
+/// while no source of the photo is ready; the caller then draws the thumbnail.
+pub fn App.group_render(mut a: App, r: core.Rect, id: catalog.PhotoId, o: CellLook = CellLook {}) -> Option<core.Rect> needs { AppSys } {
+    let .Some(e) = a.srcs.entry(id) else { return .None }
+    let kind: SrcKind = if e.full.is_ready() && (o.zoom > 1.0 || !e.preview.is_ready()) { .Full } else { .Preview }
+    let slot = e.slot(kind)
+    if !slot.is_ready() { return .None }
+    let c = a.lib_cells.lookup(id) ?? GroupCell {}
+    let .Some(params) = a.group_params(id, mut c, slot.raw) else { return .None }
+
+    let s = a.ui.input.dpi_scale
+    let size = [device_px(r.w, s), device_px(r.h, s)]
+    let view = develop.View { size, pan: [0.5; 2], hdr_headroom: 1.0, proof: a.proof_view() }
+    if o.zoom > 1.0 { a.zoom_cell_view(mut view, slot.src, params, o) }
+
+    let k = core.HASH_SEED
+    core.hash_mix(mut k, slot.src)
+    core.hash_mix(mut k, kind)
+    core.hash_mix(mut k, params)
+    core.hash_mix(mut k, view)
+    core.hash_mix(mut k, a.dev.cube_generation())
+    if k != c.key {
+        let tex = a.dev.render(mut a.cmd, slot.src, params, a.cat.brush(id), view)
+        a.gpu.set_frame_commands(a.cmd)
+        if tex.is_none() {
+            a.lib_cells.insert(id, c)
+            return .None
+        }
+        if c.tex.is_none() || develop.texture_size(c.tex) != size {
+            a.gpu.unregister_texture(c.id)
+            if !c.tex.is_none() { c.tex.release() }
+            c.tex = view_copy_texture(size[0], size[1])
+            c.id = a.gpu.register_texture(c.tex)
+        }
+        copy_view_texture(a.cmd, tex, c.tex, size[0], size[1])
+        c.key = k
+        c.rev += 1
+    }
+    a.lib_cells.insert(id, c)
+    a.ui.draw_image(r, c.id, tint: core.WHITE.fade(o.alpha), radius: o.radius, version: c.rev)
+    let ir = a.view_image_rect(slot.src, params, view)
+    .Some(core.rect(r.x + ir.x / s, r.y + ir.y / s, ir.w / s, ir.h / s))
+}
+
+/// Zoom in device px per image px. The pan moves the image, so the center of the view moves the
+/// other way (0..1 of the frame, as develop.View.pan).
+priv fn App.zoom_cell_view(a: App, mut view: develop.View, src: develop.SourceId, params: core.EditParams, o: CellLook) needs { AppSys } {
+    let frame = a.view_image_rect(src, params, develop.View { size: view.size, zoom: 1.0 })
+    let w = view.size[0].to_f32()
+    let h = view.size[1].to_f32()
+    view.zoom = (w / frame.w.max(1.0)).min(h / frame.h.max(1.0)) * o.zoom
+    let px = core.v2(frame.w, frame.h).scale(view.zoom)
+    let d = o.pan.scale(a.ui.input.dpi_scale)
+    view.pan = [clamp_pan(0.5 - d.x / px.x, px.x, w), clamp_pan(0.5 - d.y / px.y, px.y, h)]
+}
+
+// Survey
+
+/// N: survey of the selection (two or more photos).
+pub fn App.survey_toggle_command(mut a: App) needs { AppSys } {
+    if a.lib.survey {
+        a.survey_close()
+        return
+    }
+    let ids = a.target_ids()
+    if ids.len() < 2 { return }
+    a.group_cells_clear()
+    a.lib.compare = false
+    a.lib.survey = true
+    let first = ids[0]
+    let has_current = ids.contains(a.current)
+    a.lib.survey_ids = move ids
+    if !has_current { a.set_current(first) }
+    a.redraw()
+}
+
+pub fn App.survey_close(mut a: App) needs { AppSys } {
+    a.lib.survey = false
+    a.lib.survey_ids.clear()
+    a.group_cells_clear()
+    a.redraw()
+}
+
+/// Left and Right in the survey: the next or previous photo of the set.
+pub fn App.survey_step(mut a: App, delta: i64) needs { AppSys } {
+    let n = a.lib.survey_ids.len().to_i64()
+    if n == 0 { return }
+    let i = (a.lib.survey_ids.find_index({ id => id == a.current }) ?? 0).to_i64()
+    let id = a.lib.survey_ids[std.num.clamp(i + delta, 0, n - 1).to_u64()]
+    a.set_current(id)
+    a.redraw()
+}
+
+/// Removes one photo from the survey set and the selection. The set closes when it is empty.
+priv fn App.survey_drop(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    a.lib.survey_ids.retain { x => x != id }
+    let _ = a.selected.remove(id)
+    if a.lib.survey_ids.is_empty() {
+        a.survey_close()
+        return
+    }
+    if id == a.current { let first = a.lib.survey_ids[0]; a.set_current(first) }
+    a.redraw()
+}
+
+/// Columns and rows that give n cells the longest short edge in r.
+priv fn survey_layout(r: core.Rect, n: u64) -> (u64, u64) {
+    let best: f32 = -1.0
+    let cols: u64 = 1
+    for c in 1..n + 1 {
+        let (cw, ch) = survey_cell_size(r, c, (n + c - 1) / c)
+        if cw > 0.0 && ch > 0.0 && cw.min(ch) > best {
+            best = cw.min(ch)
+            cols = c
+        }
+    }
+    (cols, (n + cols - 1) / cols)
+}
+
+priv fn survey_cell_size(r: core.Rect, cols: u64, rows: u64) -> (f32, f32) {
+    ((r.w - SURVEY_GAP * (cols - 1).to_f32()) / cols.to_f32(), (r.h - SURVEY_GAP * (rows - 1).to_f32()) / rows.to_f32())
+}
+
+pub fn App.survey_view(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let n = a.lib.survey_ids.len()
+    if n == 0 {
+        a.survey_close()
+        return
+    }
+    a.group_cells_sync()
+    let (cols, rows) = survey_layout(r, n)
+    let (cw, ch) = survey_cell_size(r, cols, rows)
+    let gone: Option<catalog.PhotoId> = .None
+    for i in 0..n {
+        let id = a.lib.survey_ids[i]
+        let cell = core.rect(r.x + (i % cols).to_f32() * (cw + SURVEY_GAP), r.y + (i / cols).to_f32() * (ch + SURVEY_GAP), cw, ch)
+        a.ui.push_id(i)
+        let ia = a.ui.interact(a.ui.id("survey cell"), cell)
+        if ia.clicked { a.set_current(id) }
+        let img = if a.group_render(cell, id, radius: 2.0) is .Some(at) { at } else {
+            let t = a.thumb_get(id, PRIO_VISIBLE)
+            draw_thumb(mut a.ui, t, cell, .Fit, 2.0, 1.0)
+        }
+        let current = id == a.current
+        if current { a.ui.draw_frame(ui.inset(img, -3.0, -3.0), th.accent, radius: 4.0, width: 2.0) }
+        // Drop from the set: a small close button at the top right of the photo.
+        let xr = core.rect(img.x + img.w - 24.0, img.y + 4.0, 20.0, 20.0)
+        let drop = a.ui.interact(a.ui.id("survey drop"), xr)
+        if ia.hovered || drop.hovered || current {
+            a.ui.draw_rect(xr, th.bg.fade(0.9), radius: th.radius_sm)
+            a.ui.draw_icon(.Close, ui.inset(xr, 4.0, 4.0), th.text)
+        }
+        if drop.clicked { gone = .Some(id) }
+        a.ui.pop_id()
+    }
+    if gone is .Some(id) { a.survey_drop(id) }
+}
+
+// Compare
+
+/// C: compare of the current photo with the next selected one (or the next photo).
+pub fn App.lib_compare_toggle(mut a: App) needs { AppSys } {
+    if a.lib.compare {
+        a.lib_compare_close()
+        return
+    }
+    let first = a.current
+    if first.is_none() { return }
+    let other = [id for id in a.target_ids() if id != first]
+    if other.is_empty() { if a.current_index() is .Some(i) && i + 1 < a.ids.len() { other.push(a.ids[i + 1]) } }
+    if other.is_empty() { return }
+    a.lib.survey = false
+    a.lib.compare = true
+    a.lib.pair = ComparePair { ids: [first, other[0]] }
+    a.redraw()
+}
+
+pub fn App.lib_compare_close(mut a: App) needs { AppSys } {
+    a.lib.compare = false
+    a.group_cells_clear()
+    a.redraw()
+}
+
+/// Right and Left: the candidate moves through the grid.
+pub fn App.lib_compare_step(mut a: App, delta: i64) {
+    let i = (a.index_of.lookup(a.lib.pair.ids[1]) ?? 0).to_i64() + delta
+    let n = a.ids.len().to_i64()
+    if i >= 0 && i < n && a.ids[i.to_u64()] == a.lib.pair.ids[0] { i += delta }
+    if i < 0 || i >= n { return }
+    a.lib.pair.ids[1] = a.ids[i.to_u64()]
+    a.redraw()
+}
+
+pub fn App.lib_compare_view(mut a: App, r: core.Rect) needs { AppSys } {
+    let pair = a.lib.pair
+    if a.cat.at(pair.ids[0]).is_none() || a.cat.at(pair.ids[1]).is_none() {
+        a.lib_compare_close()
+        return
+    }
+    a.group_cells_sync()
+    let bh = COMPARE_BAR_H
+    a.ui.push_clip(core.rect(r.x, r.y, r.w, bh))
+    a.ui.set_next_rect(core.rect(r.x + r.w - 2.0 * bh, r.y, bh, bh))
+    if icon_button(mut a.ui, "compare swap", .Swap, false) {
+        a.lib.pair.ids = [pair.ids[1], pair.ids[0]]
+        a.redraw()
+    }
+    a.ui.set_next_rect(core.rect(r.x + r.w - bh, r.y, bh, bh))
+    if icon_button(mut a.ui, "compare close", .Close, false) { a.lib_compare_close() }
+    a.ui.pop_clip()
+
+    let area = core.rect(r.x, r.y + bh, r.w, r.h - bh)
+    a.compare_input(area)
+    let half = (area.w - SURVEY_GAP) / 2.0
+    a.compare_half(core.rect(area.x, area.y, half, area.h), a.lib.pair.ids[0])
+    a.compare_half(core.rect(area.x + half + SURVEY_GAP, area.y, half, area.h), a.lib.pair.ids[1])
+    let line = a.ui.theme.separator
+    a.ui.draw_vline(area.x + half + SURVEY_GAP / 2.0, area.y, area.y + area.h, line)
+}
+
+/// Zoom and pan of both photos.
+priv fn App.compare_input(mut a: App, area: core.Rect) {
+    let ia = a.ui.interact(a.ui.id("compare area"), area)
+    let v = a.lib.pair
+    if a.ui.hoverable(area) {
+        let ticks = a.ui.input.wheel_ticks.y
+        if a.ui.input.pinch != 0.0 { v.zoom *= 1.0 + a.ui.input.pinch }
+        if ticks != 0.0 { v.zoom *= 1.15f32.pow(ticks) }
+        v.zoom = v.zoom.max(1.0).min(COMPARE_ZOOM_MAX)
+        if v.zoom > 1.0 { v.pan = v.pan.sub(a.ui.input.scroll) }
+    }
+    if ia.active && ia.dragged && v.zoom > 1.0 { v.pan = v.pan.add(a.ui.input.mouse_delta) }
+    if v.zoom <= 1.0 { v.pan = core.Vec2 {} }
+    a.lib.pair = v
+}
+
+/// One photo of the compare, fit to its half and zoomed around the center with the shared pan.
+priv fn App.compare_half(mut a: App, r: core.Rect, id: catalog.PhotoId) needs { AppSys } {
+    let v = a.lib.pair
+    a.ui.push_clip(r)
+    if a.group_render(r, id, zoom: v.zoom, pan: v.pan).is_none() {
+        let t = a.thumb_get(id, PRIO_VISIBLE)
+        if t.tex.is_none() {
+            let _ = draw_thumb(mut a.ui, t, ui.inset(r, 8.0, 8.0), .Fit, 2.0, 1.0)
+        } else {
+            let at = ui.image_placement(r, core.v2(t.size[0].to_f32(), t.size[1].to_f32()), .Fit)
+            let c = at.dst.center().add(v.pan)
+            let w = at.dst.w * v.zoom
+            let h = at.dst.h * v.zoom
+            a.ui.draw_image(core.rect(c.x - w / 2.0, c.y - h / 2.0, w, h), t.tex, uv: at.uv, version: t.rev)
+        }
+    }
+    a.ui.pop_clip()
+}

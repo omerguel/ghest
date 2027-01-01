@@ -1,0 +1,2 @@
+/// Color text for the color inspector. Pure code.
+Package { name: "colorinspect" }

@@ -1,0 +1,108 @@
+/// Zoom input for the Loupe and Develop views. Zoom changes multiply (log space) and keep the
+/// image point under the cursor in place.
+///
+/// Notched wheel: a fixed step per notch whatever the acceleration of the system, eased toward
+/// the target (with film: at once). Trackpad scroll and pinch: direct, exp(delta * k).
+namespace app
+
+pub const ZOOM_MAX: f32 = 32.0
+/// Per notch.
+priv const WHEEL_ZOOM_STEP: f32 = 1.15
+/// Notches per frame.
+priv const WHEEL_ZOOM_MAX_TICKS: f32 = 3.0
+/// Seconds; settles in about 100 ms.
+priv const WHEEL_ZOOM_TAU: f32 = 0.03
+/// Per point of trackpad scroll.
+pub const SCROLL_ZOOM_K: f32 = 0.006
+/// Per unit of magnification.
+pub const PINCH_ZOOM_K: f32 = 1.4
+/// Width in log zoom of the 100% detent for continuous gestures.
+priv const ZOOM_DETENT: f32 = 0.08
+/// A continuous gesture after this pause starts again from the current zoom.
+priv const ZOOM_GESTURE_GAP: f64 = 0.3
+
+pub struct ZoomAnim {
+    pub active: bool = false
+    /// Log zoom.
+    pub target: f32 = 0.0
+    /// Points.
+    priv anchor: core.Vec2 = core.Vec2 {}
+    /// Viewer.zoom after our last change; any other value means it was set elsewhere.
+    priv applied: f32 = 0.0
+    /// Continuous gesture: log zoom before the detent.
+    priv raw: f32 = 0.0
+    /// Time of the last continuous change.
+    priv last: f64 = 0.0
+}
+
+/// Lowest and highest log zoom.
+priv fn App.zoom_bounds(a: App) -> (f32, f32) needs { AppSys } {
+    let fit = a.viewer_fit_zoom()
+    (fit.ln(), ZOOM_MAX.max(fit).ln())
+}
+
+priv fn App.zoom_apply(mut a: App, lz: f32, anchor: core.Vec2) needs { AppSys } {
+    a.viewer_set_zoom(lz.exp(), anchor)
+    a.zoom_anim.applied = a.viewer.zoom
+}
+
+/// The detent maps a band of raw log zoom around 0 (100%) to exactly 0.
+priv fn zoom_detent(r: f32) -> f32 {
+    let h = ZOOM_DETENT / 2.0
+    if r > h { r - h } else if r < -h { r + h } else { 0.0 }
+}
+
+priv fn zoom_undetent(z: f32) -> f32 {
+    let h = ZOOM_DETENT / 2.0
+    if z > 0.0 { z + h } else if z < 0.0 { z - h } else { 0.0 }
+}
+
+/// Notched wheel. ticks > 0 zooms in.
+pub fn App.viewer_zoom_wheel(mut a: App, ticks: f32, anchor: core.Vec2) needs { AppSys } {
+    if a.viewer.src.is_none() { return }
+    let base = if a.zoom_anim.active && a.viewer.zoom == a.zoom_anim.applied { a.zoom_anim.target } else { a.viewer_current_zoom().ln() }
+    let n = ticks.max(-WHEEL_ZOOM_MAX_TICKS).min(WHEEL_ZOOM_MAX_TICKS)
+    let t = base + n * WHEEL_ZOOM_STEP.ln()
+    // A notch that passes 100% stops on it.
+    let eps: f32 = 1e-3
+    if (base < -eps && t > 0.0) || (base > eps && t < 0.0) { t = 0.0 }
+    let (lo, hi) = a.zoom_bounds()
+    a.zoom_anim.active = true
+    a.zoom_anim.target = t.max(lo).min(hi)
+    a.zoom_anim.anchor = anchor
+    a.zoom_anim.applied = a.viewer.zoom
+    a.zoom_anim.last = 0.0
+}
+
+/// Trackpad scroll or pinch: multiplies the zoom by exp(dlog) at once.
+pub fn App.viewer_zoom_by(mut a: App, dlog: f32, anchor: core.Vec2) needs { AppSys } {
+    if a.viewer.src.is_none() { return }
+    let now = a.ui.input.time
+    if a.zoom_anim.active || a.viewer.zoom != a.zoom_anim.applied || now - a.zoom_anim.last > ZOOM_GESTURE_GAP { a.zoom_anim.raw = zoom_undetent(a.viewer_current_zoom().ln()) }
+    a.zoom_anim.active = false
+    a.zoom_anim.last = now
+    let (lo, hi) = a.zoom_bounds()
+    a.zoom_anim.raw = (a.zoom_anim.raw + dlog).max(zoom_undetent(lo)).min(zoom_undetent(hi))
+    a.zoom_apply(zoom_detent(a.zoom_anim.raw).max(lo).min(hi), anchor)
+}
+
+/// Moves the wheel zoom toward its target. Call once per frame.
+pub fn App.viewer_zoom_animate(mut a: App) needs { AppSys } {
+    if !a.zoom_anim.active { return }
+    if a.viewer.src.is_none() || a.viewer.zoom != a.zoom_anim.applied {
+        a.zoom_anim.active = false
+        return
+    }
+    let target = a.zoom_anim.target
+    let cur = a.viewer_current_zoom().ln()
+    let k = 1.0 - (-a.ui.input.dt / WHEEL_ZOOM_TAU).exp()
+    // A film render at a new zoom takes several frames (in parts): each eased step would start
+    // one that is never seen for long.
+    let lz = if a.dev.film_active(a.viewer.params, false) { target } else { cur + (target - cur) * k }
+    if (target - lz).abs() < 2e-3 {
+        lz = target
+        a.zoom_anim.active = false
+    }
+    a.zoom_apply(lz, a.zoom_anim.anchor)
+    if a.zoom_anim.active { a.ui.animating = true }
+}

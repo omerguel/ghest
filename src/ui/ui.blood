@@ -1,0 +1,363 @@
+namespace ui
+
+// Units are logical points. Rects are snapped to device pixels with
+// input.dpi_scale so that 1 px lines stay crisp.
+
+/// Text measurement and glyph layout, from the text engine of the app.
+pub service Font {
+    /// Size of one line of text.
+    fn measure(font: core.FontId, size: f32, text: str) -> core.Vec2
+    /// Appends the glyphs of one line of text to out. pos is its top left corner.
+    fn layout(font: core.FontId, size: f32, text: str, pos: core.Vec2, mut out: Vec<core.GlyphQuad>)
+    /// The texture of the glyphs.
+    fn atlas() -> core.TextureId
+    /// Changes when the atlas resets.
+    fn generation() -> u64
+}
+
+/// The clipboard of the system.
+pub service Clipboard {
+    /// The text of it, "" when it holds no text. None = there is no clipboard.
+    fn get() -> Option<str>
+    /// False when there is no clipboard.
+    fn set(text: str) -> bool
+}
+
+/// What the widgets need from the app.
+pub bundle Host = { Font, Clipboard }
+
+/// Points the mouse moves before a press is a drag.
+pub const DRAG_THRESHOLD: f32 = 3.0
+priv const ANIM_EPSILON: f32 = 0.002
+priv const STATE_TTL_FRAMES: u64 = 600
+pub const MAX_OVERLAYS: u64 = 32
+
+@derive(Copy, Eq)
+pub struct Interaction {
+    pub hovered: bool = false
+    /// The left button went down on the item this frame.
+    pub pressed: bool = false
+    /// The press is the second click of a double click.
+    pub double_clicked: bool = false
+    /// The item holds the mouse capture.
+    pub active: bool = false
+    pub released: bool = false
+    /// Released over the item without a drag.
+    pub clicked: bool = false
+    /// Moved more than DRAG_THRESHOLD since the press.
+    pub dragged: bool = false
+}
+
+@derive(Copy)
+pub struct Item {
+    pub id: Id = NO_ID
+    pub rect: core.Rect = core.Rect {}
+    pub hovered: bool = false
+}
+
+@derive(Copy)
+priv struct AnimState { value: f32 = 0.0, frame: u64 = 0 }
+
+@derive(Copy)
+priv struct OverlayRect { rect: core.Rect, depth: u64 }
+
+/// The state of one window. The app owns it, fills input, runs begin, the
+/// widgets and end, and gives dl to the painter. dl is valid until the next begin.
+pub struct Ui {
+    pub theme: Theme = Theme {}
+    /// Scroll panels and sections emit cached layers.
+    pub auto_layers: bool = true
+    /// Optional hue/saturation disk for color wheels (see wheel_image). Vector
+    /// rings are drawn when it is none.
+    pub wheel_texture: core.TextureId = core.NO_TEXTURE
+
+    /// The input of this frame. A widget takes the keys it uses out of it.
+    pub input: core.Input = core.Input {}
+    /// The commands of this frame. Between overlay calls it is the list that
+    /// draws now; end() leaves the whole frame in it.
+    pub dl: core.DrawList = core.DrawList {}
+    pub scale: f32 = 1.0
+    /// The pixel grid of other scales than 1 and 2 is inexact: a coordinate on a
+    /// half pixel must round the same way at every offset.
+    priv snap_bias: f32 = 0.0
+    pub frame: u64 = 0
+    pub time: f64 = 0.0
+    pub dt: f32 = 0.0
+
+    pub hot: Id = NO_ID
+    priv hot_next: Id = NO_ID
+    /// The item that holds the mouse.
+    pub active: Id = NO_ID
+    priv active_seen: bool = false
+    /// The text field or curve that gets the keys.
+    pub focus: Id = NO_ID
+    priv focus_seen: bool = false
+    priv focus_order: Vec<Id> = []
+    priv focus_move: i64 = 0
+    pub drag_start: core.Vec2 = core.Vec2 {}
+    pub drag_value: f32 = 0.0
+    priv drag_moved: bool = false
+    /// Ignore drag motion until release (after a reset).
+    pub drag_lock: bool = false
+    pub hover_id: Id = NO_ID
+    pub hover_start: f64 = 0.0
+    priv hover_seen: bool = false
+    pub last_item: Item = Item {}
+    priv next: Option<core.Rect> = .None
+
+    priv ids: Vec<Id> = [Id { n: FNV_OFFSET }]
+    priv clips: Vec<core.Rect> = []
+    /// The current layout; its parents are on a stack.
+    pub layout: Layout = Layout {}
+    priv layouts: Vec<Layout> = []
+    priv layers: Vec<LayerFrame> = []
+    priv scroll_stack: Vec<Id> = []
+    priv section_stack: Vec<SectionFrame> = []
+    priv popup_stack: Vec<PopupFrame> = []
+
+    priv anims: Map<Id, AnimState> = Map.new()
+    priv sections: Map<Id, SectionState> = Map.new()
+    priv scrolls: Map<Id, ScrollState> = Map.new()
+    priv curves: Map<Id, CurveState> = Map.new()
+    pub popups: Map<Id, PopupState> = Map.new()
+
+    priv scroll_target: Id = NO_ID
+    priv scroll_target_next: Id = NO_ID
+
+    /// The focused text field. Set edit.id to NO_ID to start its edit again.
+    pub edit: TextEdit = TextEdit {}
+
+    /// The command lists of the popups of this frame. While one draws, its
+    /// slot holds the list that waits.
+    priv overlays: Vec<Vec<core.DrawCmd>> = []
+    priv overlay_count: u64 = 0
+    /// 0 = the main list, i + 1 = overlay i.
+    priv target: u64 = 0
+    priv depth: u64 = 0
+    priv overlay_rects: Vec<OverlayRect> = []
+    priv overlay_rects_prev: Vec<OverlayRect> = []
+
+    pub tooltip_text: str = ""
+    pub tooltip_alpha: f32 = 0.0
+    pub toasts: Vec<Toast> = []
+    priv toast_click: u64 = 0
+
+    pub animating: bool = false
+    priv wake: Option<f32> = .None
+    /// A revert icon or a double-click reset fired this frame.
+    pub reverted: bool = false
+    /// The clicks on the header of the last section_begin.
+    pub section_hit: SectionHit = SectionHit {}
+
+    // Row gate, see rows.blood. Everything but the Develop stack stays on .Draw.
+    pub row_mode: RowMode = RowMode.Draw
+    pub row_band: u8 = 0
+    /// The part of the band (a named group of rows), -1 = none.
+    pub row_part: i8 = -1
+    /// The rows of the collect pass.
+    pub rows: Vec<RowInfo> = []
+    /// The rows a filter draws, by row_key. None = all.
+    pub row_pass: Option<Set<u64>> = .None
+
+    /// The band stack of the inspector, see stack.blood.
+    pub stack: StackState = StackState {}
+    priv stack_frame: StackFrame = StackFrame {}
+}
+
+pub fn Ui.new() -> Ui { Ui {} }
+
+/// Starts a frame with the input in u.input.
+pub fn Ui.begin(mut u: Ui) {
+    u.dl.reset()
+    u.target = 0
+    u.scale = if u.input.dpi_scale > 0.0 { u.input.dpi_scale } else { 1.0 }
+    u.snap_bias = if u.scale == 1.0 || u.scale == 2.0 { 0.0 } else { 1.0 / 256.0 }
+    u.frame += 1
+    u.time = u.input.time
+    u.dt = clamped(u.input.dt, 0.0, 0.1)
+    u.animating = false
+    u.wake = .None
+    u.reverted = false
+    u.hot = u.hot_next
+    u.hot_next = NO_ID
+    u.active_seen = false
+    u.hover_seen = false
+    u.focus_seen = false
+    u.focus_move = 0
+    u.tooltip_text = ""
+    u.scroll_target = u.scroll_target_next
+    u.scroll_target_next = NO_ID
+    u.next = .None
+    u.last_item = Item {}
+    u.depth = 0
+    u.overlay_count = 0
+    std.mem.swap(mut u.overlay_rects, mut u.overlay_rects_prev)
+    u.overlay_rects.clear()
+    u.focus_order.clear()
+    u.ids.clear()
+    u.clips.clear()
+    u.layouts.clear()
+
+    u.ids.push(Id { n: FNV_OFFSET })
+    let win = u.window_rect()
+    u.clips.push(win)
+    u.layout_push(win)
+}
+
+/// Ends the frame: tooltip, toasts, focus, and the overlays go into dl.
+pub fn Ui.end(mut u: Ui) needs { Font } {
+    // A begin without its end.
+    assert u.layers.len() == 0
+    assert u.popup_stack.len() == 0
+    assert u.section_stack.len() == 0
+    assert u.scroll_stack.len() == 0
+
+    draw_tooltip(mut u)
+    draw_toasts(mut u)
+
+    if !u.active_seen { u.active = NO_ID }
+    if !u.hover_seen { u.hover_id = NO_ID }
+    if !u.focus.is_none() && !u.focus_seen {
+        u.focus = NO_ID
+        u.edit.id = NO_ID // hidden inline text must never reach a different value
+    }
+
+    // Tab navigation between text fields.
+    let n = u.focus_order.len()
+    if u.focus_move != 0 && n > 0 {
+        let at: Option<u64> = .None
+        for i in 0..n {
+            if u.focus_order[i] == u.focus { at = .Some(i) }
+        }
+        let next: u64 = match at {
+            .Some(i) => if u.focus_move > 0 { (i + 1) % n } else { (i + n - 1) % n },
+            .None => 0,
+        }
+        u.focus = u.focus_order[next]
+        u.edit.id = NO_ID
+    }
+
+    // Deferred overlays go on top in creation order.
+    for i in 0..u.overlay_count {
+        u.dl.cmds.append_copy(u.overlays[i])
+        u.overlays[i].clear()
+    }
+    u.overlay_count = 0
+
+    if u.frame % 120 == 0 { gc_state(mut u) }
+}
+
+/// True while an animation runs or the user interacts. When false, the app
+/// can sleep until the next input event or until wake_in seconds pass.
+pub fn Ui.wants_redraw(u: Ui) -> bool { u.animating || !u.active.is_none() }
+
+/// Seconds until a timed redraw is needed (caret blink, tooltip delay).
+pub fn Ui.wake_in(u: Ui) -> Option<f32> { u.wake }
+
+pub fn Ui.request_wake(mut u: Ui, seconds: f32) {
+    let s = seconds.max(0.0)
+    u.wake = match u.wake {
+        .Some(w) => .Some(w.min(s)),
+        .None => .Some(s),
+    }
+}
+
+@inline
+pub fn Ui.window_rect(u: Ui) -> core.Rect { core.rect(0.0, 0.0, u.input.window_size.x, u.input.window_size.y) }
+
+/// True when k was pressed this frame (also by key repeat).
+@inline
+pub fn Ui.key_pressed(u: Ui, k: core.Key) -> bool { u.input.keys_pressed.contains(k) }
+
+/// Drops the state of widgets that did not show for a time. The open state of
+/// sections is kept for the whole session.
+priv fn gc_state(mut u: Ui) {
+    let now = u.frame
+    u.anims.retain { _, v => now - v.frame <= STATE_TTL_FRAMES }
+    u.scrolls.retain { _, v => now - v.frame <= STATE_TTL_FRAMES }
+    u.curves.retain { _, v => now - v.frame <= STATE_TTL_FRAMES }
+    u.popups.retain { _, v => now - v.frame <= STATE_TTL_FRAMES }
+}
+
+/// Mouse is over r, inside the current clip, and no overlay above covers it.
+pub fn Ui.hoverable(u: Ui, r: core.Rect) -> bool {
+    let m = u.input.mouse_pos
+    if !r.contains(m) || !u.current_clip().contains(m) { return false }
+    if u.stack_frame.body_on && u.depth == u.stack_frame.body_depth && !u.stack_frame.body_clip.contains(m) { return false }
+    for o in u.overlay_rects_prev {
+        if o.depth > u.depth && o.rect.contains(m) { return false }
+    }
+    true
+}
+
+/// Standard hover / press / drag / click logic with mouse capture.
+pub fn Ui.interact(mut u: Ui, id: Id, r: core.Rect) -> Interaction {
+    let res = Interaction {}
+    let over = u.hoverable(r)
+    if over && (u.active.is_none() || u.active == id) {
+        res.hovered = true
+        u.hot_next = id
+        if u.hover_id != id {
+            u.hover_id = id
+            u.hover_start = u.time
+        }
+        u.hover_seen = true
+    }
+    if res.hovered && u.active.is_none() && u.input.mouse_pressed.contains(.Left) {
+        u.active = id
+        u.drag_start = u.input.mouse_pos
+        u.drag_moved = false
+        u.drag_lock = false
+        res.pressed = true
+        res.double_clicked = u.input.double_click
+    }
+    if u.active == id {
+        u.active_seen = true
+        res.active = true
+        let d = u.input.mouse_pos.sub(u.drag_start)
+        if d.x * d.x + d.y * d.y > DRAG_THRESHOLD * DRAG_THRESHOLD { u.drag_moved = true }
+        res.dragged = u.drag_moved
+        if u.input.mouse_released.contains(.Left) || (!u.input.mouse_down.contains(.Left) && !res.pressed) {
+            res.released = true
+            res.clicked = over && !u.drag_moved
+            u.active = NO_ID
+        }
+    }
+    u.last_item = Item { id, rect: r, hovered: res.hovered }
+    res
+}
+
+/// Right-click on r (for context menus).
+pub fn Ui.right_clicked(u: Ui, r: core.Rect) -> bool {
+    u.input.mouse_pressed.contains(.Right) && u.active.is_none() && u.hoverable(r)
+}
+
+/// Moves an animated value toward target with an exponential ease-out. The
+/// first call gives target. speed is the approach rate in 1/s (28 = about
+/// 110 ms to 95 %), 0 = the hover speed of the theme.
+pub fn Ui.animate<K: Key>(mut u: Ui, key: K, target: f32, speed: f32 = 0.0) -> f32 {
+    let id = u.id(key)
+    let known = u.anims.len()
+    let i = u.anims.ensure(id, AnimState { value: target })
+    let v = u.anims.values_view()[i].value
+    if u.anims.len() == known { u.approach(mut v, target, if speed > 0.0 { speed } else { u.theme.hover_speed }) }
+    let slots = u.anims.values_view_mut()
+    slots[i] = AnimState { value: v, frame: u.frame }
+    v
+}
+
+/// Exponential ease toward target with a linear tail, so it settles within a
+/// few frames instead of crawling through tiny steps that each repaint.
+pub fn Ui.approach(mut u: Ui, mut v: f32, target: f32, speed: f32) {
+    let d = target - v
+    let step = d * (1.0 - exp32(-speed * u.dt))
+    let tail = speed * u.dt * 0.05
+    if step.abs() < tail { step = clamped(d, -tail, tail) }
+    v += step
+    if (target - v).abs() < ANIM_EPSILON { v = target } else { u.animating = true }
+}
+
+/// Value for a hover fade of the given widget.
+pub fn Ui.hover_fade(mut u: Ui, id: Id, on: bool) -> f32 {
+    u.animate(sub_id(id, 0xfade), if on { 1.0 } else { 0.0 }, u.theme.hover_speed)
+}

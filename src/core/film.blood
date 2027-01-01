@@ -1,0 +1,432 @@
+namespace core
+
+/// Stable reference to a stock: FNV-1a 32 of the stock id string ("kodak_portra_400").
+/// 0 = none.
+@derive(Copy, Eq, Hash, Default)
+pub struct StockRef { pub id: u32 = 0 }
+
+pub const NO_STOCK: StockRef = StockRef {}
+
+pub fn stock_ref(id: view str) -> StockRef { StockRef { id: std.hash.fnv1a32(id) } }
+
+@inline
+pub fn StockRef.is_none(s: StockRef) -> bool { s.id == 0 }
+
+/// Bump on any change to the colour stages that moves pixels. v3: no
+/// automatic dodge and burn, no viewing flare by default (catalog read_film
+/// keeps both for older edits). v5: skin hue/chroma protection for all positive
+/// styles, adapted Full paper tone, less Character black lift and tint.
+/// v6: confidence-based raw preparation and soft skin chroma compression.
+pub const FILM_PIPELINE_VERSION: u32 = 6
+/// pipeline_version of an edit saved before v2 (no version in its sidecar).
+/// 0 in memory is an edit made now: it saves as FILM_PIPELINE_VERSION.
+pub const FILM_PIPELINE_LEGACY: u32 = 1
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum FilmFormat {
+    /// 36 x 24 mm (default).
+    F135
+    /// 18 x 24 mm.
+    HalfFrame
+    /// 56 x 41.5 mm.
+    F645
+    F6x6
+    F6x7
+    F6x9
+    /// 4 x 5 in sheet.
+    F4x5
+    F8x10
+    Super8
+    F16
+    Super16
+    /// Super 35, 24.89 mm wide.
+    Cine35
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum FilmBalance {
+    /// Neutralize the scene light to the stock's balance.
+    AsShot
+    /// Keep the colour cast of the scene light on the stock.
+    Film
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Antihalation {
+    Stock
+    /// CineStill-like, rem-jet removed.
+    None
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum HalationProfile {
+    /// Total internal reflection ring.
+    Ring
+    /// Sum of Gaussians.
+    Soft
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum BloomFilter {
+    None
+    ProMist
+    Glimmer
+    BlackSatin
+    CineBloom
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum BleachTarget {
+    Negative
+    Print
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum PaperWhite {
+    /// Paper / base white maps to display white.
+    Relative
+    /// Keep the paper tint.
+    Absolute
+}
+
+/// How a projected print film or a slide maps to the display.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum FilmDisplay {
+    /// Adapted: dark surround and exposure of the projection or light table, mid gray at L* ~47.
+    Viewing
+    /// Colorimetric: the viewed medium with its own white as display white.
+    Absolute
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ViewingLight {
+    /// The default of the print stock.
+    Stock
+    D50
+    D65
+    /// Xenon.
+    Projector
+    /// For reversal.
+    LightTable
+}
+
+/// Which part of the print's gray scale Neutralize corrects.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum NeutralizeMode {
+    /// From the gray card (none) to paper white (full): neutral whites, the stock's shadows kept.
+    Highlights
+    All
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Scanner {
+    Neutral
+    Frontier
+    Noritsu
+    Flextight
+}
+
+/// Camera lens filter on a B&W negative, by Kodak Wratten number.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum BWFilter {
+    None
+    Yellow8
+    DeepYellow15
+    Orange21
+    Red25
+    YellowGreen11
+    Green58
+    Blue47
+}
+
+/// Toner of a B&W print.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Toning {
+    None
+    /// Purple-brown, shadows first, deeper blacks.
+    Selenium
+    /// Sulfide brown, all tones.
+    Sepia
+    /// Blue-black.
+    Gold
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum FilmBorder {
+    None
+    Rebate135
+    Rebate120
+    SheetNotch
+    FiledCarrier
+}
+
+/// What the film node outputs (engine.md).
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum FilmMode {
+    Full
+    /// The negative as a Cineon-like log scan: code = 95 + 500 D, /1023.
+    NegativeOnly
+}
+
+/// Colour science family of the print (engine.md).
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum PrintSystem {
+    /// The measured print of the stock pair.
+    Cinema
+    /// A tone curve on the negative scan, no print colour.
+    TelecineCurve
+    /// Retained for old edits: renders as Cinema with Full style.
+    CinemaLegacy
+}
+
+/// Preset over the four print style weights; Custom reads the print_* fields.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum PrintStyle {
+    /// Rich finished print (pre-v5: unadapted contact print).
+    Full
+    /// Between print and scan.
+    Standard
+    /// Toward a scan / telecine.
+    Extended
+    Custom
+}
+
+/// White balance as density (engine.md): the mode limits the sign of the offset.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum WbMode {
+    Neutral
+    AddDensity
+    SubtractDensity
+}
+
+/// Tonal weight of the density white balance.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum WbWeight {
+    LinearFree
+    LinearFixed
+    Mids
+    Highs
+    Shadows
+}
+
+/// Where the scan tone curve acts (engine.md).
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum RenderMode {
+    /// The scanner preset's own mix.
+    Stock
+    /// One joint per-channel curve: hue moves with tone.
+    Dramatic
+    /// The curve through luminance masks: hue stays.
+    Clean
+    /// Clean on thin negatives, else Stock.
+    Auto
+}
+
+/// Film emulation parameters. See docs/film/DESIGN.md and docs/film/science.md 5.9.
+/// Values marked "x stock" are multipliers of the stock's own value (1 = stock).
+/// Zero-cost when enabled is false. `FilmParams {}` is the look of a new edit.
+///
+/// Pipeline v2 look: the lab print scale and a gentler grain. Edits saved before
+/// keep Full and grain 1 (catalog read_film).
+/// Pipeline v3: a lab machine print or scan, as the reference scans (ghest-inspo)
+/// and the camera's own rendering show: no hand dodging and burning (it lifted the
+/// frame's black from L* 9 to 13), no viewing flare of a print in a lit room (the
+/// display adds its own). Both stay sliders.
+/// Pipeline v4: the stock's character as lab scans show it (film look).
+@derive(Copy, Eq, Hash)
+pub struct FilmParams {
+    pub enabled: bool = false
+    /// Negative, reversal or B&W negative.
+    pub stock: StockRef = NO_STOCK
+    /// Print film or paper; 0 = scan path (negatives) / light table (reversal).
+    pub print: StockRef = NO_STOCK
+    pub format: FilmFormat = FilmFormat.F135
+    // Camera and negative
+    /// EV on the negative, -5..5.
+    pub exposure: f32 = 0.0
+    /// Stops of push/pull development, -2..3.
+    pub push: f32 = 0.0
+    pub balance: FilmBalance = FilmBalance.AsShot
+    /// Uses EXIF shutter time.
+    pub reciprocity: bool = true
+    /// DIR interimage amount, 0..2 (1 = stock).
+    pub interlayer: f32 = 1.0
+    /// x stock, 0.25..5.
+    pub inhibitor_radius: f32 = 1.0
+    /// Negative gamma, x stock, 0.5..1.5.
+    pub contrast: f32 = 1.0
+    /// Adjacency amount, 0..2 (1 = stock).
+    pub acutance: f32 = 1.0
+    /// x stock, 0.25..5.
+    pub acutance_radius: f32 = 1.0
+    /// MTF scale, 0..2 (1 = datasheet).
+    pub sharpness: f32 = 1.0
+    // Light spread
+    /// 0..4 (1 = stock).
+    pub halation: f32 = 1.0
+    /// x stock, 0.5..3.
+    pub halation_radius: f32 = 1.0
+    /// Per-layer share R G B (like grain_rgb), x stock, 0..2.
+    pub halation_color: [f32; 3] = [1.0, 1.0, 1.0]
+    pub halation_profile: HalationProfile = HalationProfile.Ring
+    pub antihalation: Antihalation = Antihalation.Stock
+    /// EV, 0..6, energy for clipped sources.
+    pub highlight_boost: f32 = 0.0
+    /// In-emulsion irradiation, 0..3 (1 = stock).
+    pub scatter: f32 = 1.0
+    /// Diffusion filter strength, 0..2.
+    pub bloom: f32 = 0.0
+    pub bloom_filter: BloomFilter = BloomFilter.None
+    /// Optical falloff before the film, -100..100.
+    pub vignette: f32 = 0.0
+    // Grain
+    /// Amplitude, 0..3 (1 = datasheet granularity).
+    pub grain: f32 = 0.7
+    /// x stock, 0.5..2.
+    pub grain_size: f32 = 1.0
+    /// x stock, 0..2.
+    pub grain_softness: f32 = 1.0
+    /// Clumping, -1..1.
+    pub grain_roughness: f32 = 0.0
+    /// Layer independence, 0..1.
+    pub grain_color: f32 = 1.0
+    /// Per-layer amplitude, 0..2.
+    pub grain_rgb: [f32; 3] = [1.0, 1.0, 1.0]
+    /// 0 = derived from the photo.
+    pub grain_seed: u32 = 0
+    // Process
+    /// 0..1.
+    pub bleach_bypass: f32 = 0.0
+    pub bleach_target: BleachTarget = BleachTarget.Negative
+    // Print
+    /// R G B points, 1..50, 25 = nominal; 0.025 logH per point.
+    pub printer_lights: [f32; 3] = [25.0, 25.0, 25.0]
+    /// EV, -3..3 (12 neutral points per EV).
+    pub print_exposure: f32 = 0.0
+    /// x stock, 0.5..1.5 (B&W: see bw_grade).
+    pub print_contrast: f32 = 1.0
+    /// Multigrade 0..5, 2 = normal.
+    pub bw_grade: f32 = 2.0
+    /// 0..0.05 of paper exposure.
+    pub preflash: f32 = 0.0
+    pub paper_white: PaperWhite = PaperWhite.Relative
+    /// x stock Dmax, 0.5..1.
+    pub paper_black: f32 = 1.0
+    /// Viewing flare, x stock, 0..4.
+    pub flare: f32 = 0.0
+    pub viewing_light: ViewingLight = ViewingLight.Stock
+    /// Print film and slides.
+    pub display: FilmDisplay = FilmDisplay.Viewing
+    /// Print: gray balance across density (no crossover); legacy full strength.
+    pub neutralize: bool = false
+    // Scan path (print = 0, negative stocks)
+    pub scanner: Scanner = Scanner.Neutral
+    /// 0..1, lab auto balance of negatives (scanner, or printer timing).
+    pub auto_balance: f32 = 1.0
+    // Frame
+    pub border: FilmBorder = FilmBorder.None
+    pub edge_print: bool = false
+    // B&W negatives
+    /// Lens filter; the exposure follows its filter factor.
+    pub bw_filter: BWFilter = BWFilter.None
+    // B&W prints
+    pub toning: Toning = Toning.None
+    /// 0..1.
+    pub toning_amount: f32 = 1.0
+    // Additive
+    /// Print: Neutralize strength 0..1 (blend of the stock and the neutral print curves).
+    pub neutralize_amount: f32 = 0.0
+    pub neutralize_mode: NeutralizeMode = NeutralizeMode.Highlights
+    /// Stock character (film/look.blood): black lift, tints, hue moves, x stock, 0..2.
+    pub character: f32 = 1.0
+    /// Printer's dodge and burn (slides: the scan's shadow lift), x automatic, 0..2; 0 = straight print / light table.
+    pub dodge: f32 = 0.0
+    // Pipeline v2 (engine.md)
+    pub mode: FilmMode = FilmMode.Full
+    pub print_system: PrintSystem = PrintSystem.Cinema
+    pub print_style: PrintStyle = PrintStyle.Standard
+    /// -1..1, 0 = system tone; +1 toward a digital display transform.
+    pub print_tone_blend: f32 = 0.0
+    /// -1..1, 0 = print colour; +1 toward a neutral axis.
+    pub print_color_blend: f32 = 0.0
+    /// 0..1, removes the cold-shadow / warm-highlight bias.
+    pub print_neutral_balance: f32 = 0.0
+    /// 0..1, 1 = lifted print black, 0 = display zero.
+    pub print_black_point: f32 = 1.0
+    /// 0..1, Telecine_Curve: low = hard clip, high = long roll-off.
+    pub telecine_rolloff: f32 = 0.5
+    /// 0..1, Telecine_Curve: restrained print-like hues.
+    pub telecine_printlike: f32 = 0.0
+    /// 0..1, Telecine_Curve; 0 = from the stock.
+    pub telecine_black_point: f32 = 0.0
+    // Lab (DI zone, density between negative and print)
+    pub lab_enabled: bool = true
+    /// -1..1, highlight-weighted offset (not `contrast`).
+    pub lab_contrast: f32 = 0.0
+    /// -1..1.
+    pub lab_richness: f32 = 0.0
+    /// -1..1.
+    pub lab_vibrance: f32 = 0.0
+    /// 0..2, 1 = neutral.
+    pub lab_hisat: f32 = 1.0
+    /// 0..1.
+    pub lab_de_fog: f32 = 0.0
+    /// 0..1.
+    pub split_intensity: f32 = 0.0
+    /// 0..1, 0.5 default.
+    pub split_hue: f32 = 0.5
+    /// -1..1.
+    pub split_high: f32 = 0.0
+    /// -1..1.
+    pub split_shadow: f32 = 0.0
+    /// -1..1.
+    pub split_pivot: f32 = 0.0
+    /// 0..1.
+    pub split_dead_zone: f32 = 0.0
+    // Density white balance and region colour (scan and print)
+    pub wb_mode: WbMode = WbMode.Neutral
+    pub wb_weight: WbWeight = WbWeight.LinearFree
+    /// Cyan, magenta, yellow density offset, -0.5..0.5.
+    pub wb_density: [f32; 3] = [0.0; 3]
+    /// C M Y density offsets.
+    pub region_shadows: [f32; 3] = [0.0; 3]
+    pub region_mids: [f32; 3] = [0.0; 3]
+    pub region_highs: [f32; 3] = [0.0; 3]
+    /// x window width, 0.25..2.
+    pub region_range: f32 = 1.0
+    pub render_mode: RenderMode = RenderMode.Stock
+    /// Log; > 0 limits the auto balance to +-bound around the stock neutral; 0 = off.
+    pub balance_bound: f32 = 0.0
+    // Texture
+    pub aura_enabled: bool = false
+    /// -1..1, multiplies the halation radius (~3x at +1).
+    pub aura_radius: f32 = 0.0
+    /// -1..1.
+    pub aura_strength: f32 = 0.0
+    /// -1..1, amber <-> red.
+    pub aura_green: f32 = 0.0
+    /// 0..2, 1 = neutral.
+    pub halation_saturation: f32 = 1.0
+    /// -1..1, offset of the scatter's softening from the stock.
+    pub halation_mtf: f32 = 0.0
+    /// Shadows, mids, highlights grain displacement, -1..1.
+    pub grain_bands: [f32; 3] = [0.0; 3]
+    /// -1..1, bright tail shaping.
+    pub grain_gran_bright: f32 = 0.0
+    /// -1..1, dark tail shaping.
+    pub grain_gran_dark: f32 = 0.0
+    /// 0..1, mix with the film-off render in OKLab (develop pass).
+    pub amount: f32 = 1.0
+    // Bookkeeping (written on save, compared on load)
+    pub pipeline_version: u32 = 0
+    pub stock_data_hash: u32 = 0
+}
+
+/// Edit saved before pipeline v2: renders as it did then where v2 changed a choice.
+pub fn FilmParams.is_legacy(f: FilmParams) -> bool { f.pipeline_version != 0 && f.pipeline_version < 2 }
+
+/// Neutralize strength and mode in effect: the legacy switch is full strength over the whole scale.
+pub fn FilmParams.neutralize_in_effect(f: FilmParams) -> (f32, NeutralizeMode) {
+    if f.neutralize { return (1.0, NeutralizeMode.All) }
+    (f.neutralize_amount.clamp(0.0, 1.0), f.neutralize_mode)
+}

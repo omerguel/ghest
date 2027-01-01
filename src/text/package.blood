@@ -1,0 +1,11 @@
+/// The text engine: the system fonts, shaping with kb_text_shape, outlines with stb_truetype, and
+/// one atlas of glyphs that the GPU rasterizes.
+Package {
+    name: "text"
+    deps: [Dep { name: "core" }, Dep { name: "mtl", allow_ffi: true }]
+    test_caps: [.Fs, .Env]
+    ffi: Ffi {
+        symbols: ["ghtext_*"]
+        common: Link { c_sources: ["native.c"], include_dirs: ["."], c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"] }
+    }
+}

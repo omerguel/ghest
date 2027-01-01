@@ -1,0 +1,494 @@
+/// Upright (Transform): Level, Vertical, Auto and Full find the lines of the
+/// photo, Guided takes the lines the user draws. Lines are found on the source
+/// proxy at two scales (Sobel gradients, a Hough vote over the normal angle and
+/// offset, a least squares refit, then the longest run of edges on each line,
+/// bridging gaps). Collinear pieces are merged. Each segment is mapped from the
+/// decoded photo to the oriented frame, so EXIF orientation and quarter turns
+/// count. The Rotate and Vertical sliders (transform_proj) are then set by a grid
+/// search that minimizes the angle of the lines: horizontal lines for Level,
+/// vertical lines for Vertical, both for Auto. Horizontal keystone and the other
+/// transform sliders are kept, except in Full and Guided with 3 or more lines.
+/// Each solve sets Constrain, so the frame has no empty corners.
+namespace develop
+
+pub const UPRIGHT_PROXY_EDGE: u64 = 800
+/// Lines kept per scale.
+priv const UPRIGHT_PEAKS: u64 = 40
+/// Hough bins tried per scale, strongest first.
+priv const UPRIGHT_CANDIDATES: u64 = 400
+/// Normal angles over 0..180 degrees, 0.5 degree steps.
+priv const UPRIGHT_ANGLE_STEPS: u64 = 360
+/// Degrees: a detected line tilted more from both axes is a diagonal and is not used.
+priv const UPRIGHT_MAX_TILT: f32 = 20.0
+/// A solve at a slider limit (within this) is not trusted: the lines do not fix it.
+priv const UPRIGHT_LIMIT: f32 = 0.1
+/// Hough votes of a peak, fraction of the long edge.
+priv const UPRIGHT_MIN_VOTES: f32 = 0.12
+/// Px from a line to count an edge on it.
+priv const UPRIGHT_BAND: f32 = 1.5
+/// Longest gap between edges of one segment, fraction of the long edge.
+priv const UPRIGHT_GAP: f32 = 0.06
+/// Segment length, fraction of the long edge.
+priv const UPRIGHT_MIN_LENGTH: f32 = 0.10
+/// Edge pixels per px of segment length.
+priv const UPRIGHT_MIN_DENSITY: f32 = 0.45
+/// Lines within these limits are one line: 1 degree, and fractions of the long edge.
+priv const UPRIGHT_MERGE_COS: f32 = 0.9998476951563913
+priv const UPRIGHT_MERGE_OFFSET: f32 = 0.006
+priv const UPRIGHT_MERGE_GAP: f32 = 0.25
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum UprightMode {
+    Level
+    Vertical
+    Auto
+    /// Auto, then horizontal keystone.
+    Full
+}
+
+/// Lines a mode needs (detected lines, merged). Each slider fitted to the lines
+/// can zero a few of them, so a mode with more sliders needs more lines.
+pub fn UprightMode.min_lines(m: UprightMode) -> u64 {
+    match m {
+        .Auto => 4
+        .Full => 6
+        .Level | .Vertical => 1
+    }
+}
+
+/// A line in oriented full-size px, with its length (weight).
+@derive(Copy, Eq)
+pub struct UprightLine {
+    pub a: core.Vec2
+    pub b: core.Vec2
+    pub length: f32
+    /// The family: lines nearer to horizontal than to vertical.
+    pub horizontal: bool
+}
+
+/// A detected line, or one that the user drew, in oriented px. Its family follows the angle.
+pub fn UprightLine.new(a: core.Vec2, b: core.Vec2) -> UprightLine { UprightLine { a, b, length: b.sub(a).length(), horizontal: tilt(a, b, true).abs() < tilt(a, b, false).abs() } }
+
+/// Angle of a segment from vertical (horizontal = false) or horizontal (true), degrees.
+priv fn tilt(a: core.Vec2, b: core.Vec2, horizontal: bool) -> f32 {
+    let d = b.sub(a)
+    let x = d.x.to_f64()
+    let y = d.y.to_f64()
+    let ang = (if horizontal { y.atan2(x) } else { x.atan2(y) }).to_f32() * 57.29577951308232
+    // A segment has no direction: fold into -90..90.
+    if ang > 90.0 { ang -= 180.0 }
+    if ang < -90.0 { ang += 180.0 }
+    ang
+}
+
+/// Lines of the proxy of s in oriented full-size px, from two scales (the proxy, then
+/// its half: the fine scale finds detail, the coarse one long straight edges), merged.
+pub fn Source.upright_lines(s: Source, px: Proxy, p: core.EditParams) -> Vec<UprightLine> {
+    // A map of normalized points. It has only flips and quarter turns, so in px just its
+    // offset changes.
+    let oriented = stored_from_oriented(s.orientation, p).inverse()
+    let size = s.oriented_size(p)
+    oriented.t = core.v2(oriented.t.x * size.x, oriented.t.y * size.y)
+    let lum: Vec<f32> = [0.2627 * px.pix[3 * i] + 0.6780 * px.pix[3 * i + 1] + 0.0593 * px.pix[3 * i + 2] for i in 0..px.w * px.h]
+    let w = px.w
+    let h = px.h
+    let found: Vec<UprightLine> = []
+    for k in 0..2 {
+        if k > 0 {
+            lum = halve(lum, w, h)
+            w = std.num.max(w / 2, 1)
+            h = std.num.max(h / 2, 1)
+        }
+        // Proxy px -> decoded px (stored) -> oriented px.
+        let kpx = w.to_f32() / std.num.max(s.full_w, 1).to_f32()
+        for sg in upright_detect(lum, w, h) {
+            let a = oriented.apply(core.v2(sg.a.x / kpx, sg.a.y / kpx))
+            let b = oriented.apply(core.v2(sg.b.x / kpx, sg.b.y / kpx))
+            if tilt(a, b, true).abs().min(tilt(a, b, false).abs()) <= UPRIGHT_MAX_TILT { found.push(UprightLine.new(a, b)) }
+        }
+    }
+    merge_lines(move found, std.num.max(s.full_w, s.full_h).to_f32())
+}
+
+/// Half size of a luminance image (2x2 box average).
+priv fn halve(lum: [f32], w: u64, h: u64) -> Vec<f32> {
+    let w2 = std.num.max(w / 2, 1)
+    let h2 = std.num.max(h / 2, 1)
+    let out: Vec<f32> = Vec.with_capacity(w2 * h2)
+    for y in 0..h2 {
+        let r0 = std.num.min(2 * y, h - 1) * w
+        let r1 = std.num.min(2 * y + 1, h - 1) * w
+        for x in 0..w2 {
+            let x0 = std.num.min(2 * x, w - 1)
+            let x1 = std.num.min(x0 + 1, w - 1)
+            out.push(0.25 * (lum[r0 + x0] + lum[r0 + x1] + lum[r1 + x0] + lum[r1 + x1]))
+        }
+    }
+    out
+}
+
+/// A straight segment of a luminance image, ends in its px.
+@derive(Copy, Eq)
+pub struct UprightSeg { pub a: core.Vec2, pub b: core.Vec2 }
+
+/// Edge pixel: position and unit gradient. claimed: on an accepted segment.
+@derive(Copy)
+priv struct UprightEdge { at: core.Vec2, n: core.Vec2, claimed: bool = false }
+
+/// The line of the points q with n q = rho; n is its unit normal.
+@derive(Copy)
+priv struct NormalLine { n: core.Vec2, rho: f32 }
+
+/// An edge counts for a line when it is on the line and its gradient crosses it.
+@inline
+priv fn NormalLine.holds(l: NormalLine, e: UprightEdge) -> bool { !e.claimed && (e.at.dot(l.n) - l.rho).abs() <= UPRIGHT_BAND && e.n.dot(l.n).abs() >= 0.8 }
+
+/// Hough bin: angle step of the normal, offset step, votes.
+@derive(Copy)
+priv struct HoughPeak { t: u64, r: u64, votes: u32 }
+
+/// Straight segments of a w x h luminance image (see upright_lines). Edges are the
+/// strongest 2 % of the Sobel magnitudes. Hough peaks (normal angle and offset)
+/// are refined by a least squares fit of their edges, and each segment is the
+/// longest run of those edges whose gaps stay below UPRIGHT_GAP.
+pub fn upright_detect(lum: [f32], w: u64, h: u64) -> Vec<UprightSeg> {
+    let segs: Vec<UprightSeg> = []
+    let edges = upright_edges(lum, w, h)
+    if edges.len() < 16 { return segs }
+    // Hough over the normal angle (0..180 degrees) and the offset from -diag to diag.
+    let diag = (w * w + h * h).to_f32().sqrt()
+    let nr = (2.0 * diag).to_u64() + 1
+    let normals: Vec<core.Vec2> = [normal_at(t.to_f32() * std.f32.PI / UPRIGHT_ANGLE_STEPS.to_f32()) for t in 0..UPRIGHT_ANGLE_STEPS]
+    let votes: Vec<u32> = Vec.filled(UPRIGHT_ANGLE_STEPS * nr, 0)
+    for t in 0..UPRIGHT_ANGLE_STEPS { vote(mut votes[t * nr..(t + 1) * nr], edges, normals[t], diag) }
+
+    // Candidates: every bin with enough votes, strongest first.
+    let long = std.num.max(w, h).to_f32()
+    let min_votes = (UPRIGHT_MIN_VOTES * long).to_u32()
+    let peaks: Vec<HoughPeak> = []
+    for i in 0..votes.len() { if votes[i] >= min_votes { peaks.push(HoughPeak { t: i / nr, r: i % nr, votes: votes[i] }) } }
+    peaks.sort_by { a, b => b.votes.cmp(a.votes) }
+    let accepted: Vec<NormalLine> = []
+    for i in 0..std.num.min(peaks.len(), UPRIGHT_CANDIDATES) {
+        if segs.len() >= UPRIGHT_PEAKS { break }
+        let l = refine_line(edges, NormalLine { n: normals[peaks[i].t], rho: peaks[i].r.to_f32() - diag })
+        // The same line as a stronger one (within 2 degrees and 8 px): skip.
+        let clash = false
+        for q in accepted { if l.n.dot(q.n).abs() > 0.9993908270190958 && (l.rho - q.rho).abs() < 8.0 { clash = true } }
+        if clash { continue }
+        let .Some(seg) = longest_run(edges, l, long) else { continue }
+        claim_edges(mut edges, seg)
+        accepted.push(NormalLine { n: normal_at(l.n.y.to_f64().atan2(l.n.x.to_f64()).to_f32()), rho: l.rho })
+        segs.push(seg)
+    }
+    segs
+}
+
+priv fn normal_at(angle: f32) -> core.Vec2 {
+    let (c, s) = cos_sin(angle)
+    core.v2(c, s)
+}
+
+/// The votes for one normal: only edges whose gradient is near it (edges are lines across it).
+priv fn vote(mut row: [u32], edges: [UprightEdge], n: core.Vec2, diag: f32) {
+    for e in edges {
+        if e.n.dot(n).abs() < 0.8 { continue }
+        let r = (e.at.dot(n) + diag).round()
+        if r < 0.0 { continue }
+        let i = r.to_u64()
+        if i < row.len() { row[i] += 1 }
+    }
+}
+
+/// Sobel gradient of a luminance image at (x, y); the image repeats its last px outside.
+@inline
+priv fn sobel(lum: [f32], w: u64, h: u64, x: u64, y: u64) -> core.Vec2 {
+    let r0 = (if y > 0 { y - 1 } else { 0 }) * w
+    let r1 = y * w
+    let r2 = std.num.min(y + 1, h - 1) * w
+    let x0 = if x > 0 { x - 1 } else { 0 }
+    let x2 = std.num.min(x + 1, w - 1)
+    core.v2(
+        (lum[r0 + x2] + 2.0 * lum[r1 + x2] + lum[r2 + x2]) - (lum[r0 + x0] + 2.0 * lum[r1 + x0] + lum[r2 + x0]),
+        (lum[r2 + x0] + 2.0 * lum[r2 + x] + lum[r2 + x2]) - (lum[r0 + x0] + 2.0 * lum[r0 + x] + lum[r0 + x2]),
+    )
+}
+
+/// The edges are the strongest 2 % of the Sobel magnitudes.
+priv fn upright_edges(lum: [f32], w: u64, h: u64) -> Vec<UprightEdge> {
+    let edges: Vec<UprightEdge> = []
+    let mag: Vec<f32> = Vec.with_capacity(w * h)
+    let top: f32 = 0.0
+    for y in 0..h {
+        for x in 0..w {
+            let m = sobel(lum, w, h, x, y).length()
+            mag.push(m)
+            top = top.max(m)
+        }
+    }
+    if top <= 0.0 { return edges }
+    let hist: Vec<u32> = Vec.filled(256, 0)
+    for m in mag { hist[std.num.min((m / top * 255.0).to_u64(), 255)] += 1 }
+    let limit: f32 = 0.0
+    let acc: u32 = 0
+    for i in 0..256 {
+        acc += hist[255 - i]
+        if acc.to_f32() >= (w * h).to_f32() * 0.02 {
+            limit = (255 - i).to_f32() / 255.0 * top
+            break
+        }
+    }
+    for y in 1..std.num.max(h, 2) - 1 {
+        for x in 1..std.num.max(w, 2) - 1 {
+            let m = mag[y * w + x]
+            if m < limit || m <= 0.0 { continue }
+            let g = sobel(lum, w, h, x, y)
+            edges.push(UprightEdge { at: core.v2(x.to_f32(), y.to_f32()), n: core.v2(g.x / m, g.y / m) })
+        }
+    }
+    edges
+}
+
+/// Least squares line through the unclaimed edges on the line: the principal
+/// axis of their positions. Keeps the line when the fit turns it by more than 3
+/// degrees or has fewer than 8 edges.
+priv fn refine_line(edges: [UprightEdge], l: NormalLine) -> NormalLine {
+    let n: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sxx: f64 = 0.0
+    let sxy: f64 = 0.0
+    let syy: f64 = 0.0
+    for e in edges {
+        if !l.holds(e) { continue }
+        let x = e.at.x.to_f64()
+        let y = e.at.y.to_f64()
+        n += 1.0
+        sx += x
+        sy += y
+        sxx += x * x
+        sxy += x * y
+        syy += y * y
+    }
+    if n < 8.0 { return l }
+    let mx = sx / n
+    let my = sy / n
+    let phi = 0.5 * (2.0 * (sxy / n - mx * my)).atan2((sxx / n - mx * mx) - (syy / n - my * my))
+    let (c, s) = cos_sin(phi.to_f32())
+    let m = core.v2(-s, c)
+    if m.y < 0.0 { m = m.neg() }
+    if l.n.dot(m).abs() < 0.9986295347545738 { return l }
+    NormalLine { n: m, rho: mx.to_f32() * m.x + my.to_f32() * m.y }
+}
+
+/// The longest run of unclaimed edges on the line whose gaps are at most
+/// UPRIGHT_GAP of the long edge. .None when it is not long enough or not dense enough.
+priv fn longest_run(edges: [UprightEdge], l: NormalLine, long: f32) -> Option<UprightSeg> {
+    let along = core.v2(-l.n.y, l.n.x)
+    let ts: Vec<f32> = []
+    for e in edges { if l.holds(e) { ts.push(e.at.dot(along)) } }
+    if ts.len() < 8 { return .None }
+    ts.sort_by { a, b => a.cmp(b) }
+    let gap = UPRIGHT_GAP * long
+    let lo = ts[0]
+    let hi = lo
+    let count: u64 = 0
+    let best = (lo, hi, count)
+    for t in ts {
+        if t - hi > gap {
+            if hi - lo > best.1 - best.0 { best = (lo, hi, count) }
+            lo = t
+            count = 0
+        }
+        hi = t
+        count += 1
+    }
+    if hi - lo > best.1 - best.0 { best = (lo, hi, count) }
+    let extent = best.1 - best.0
+    if extent < UPRIGHT_MIN_LENGTH * long || best.2.to_f32() < UPRIGHT_MIN_DENSITY * extent { return .None }
+    let foot = l.n.scale(l.rho)
+    .Some(UprightSeg { a: foot.add(along.scale(best.0)), b: foot.add(along.scale(best.1)) })
+}
+
+/// Marks the edges on a segment, so a later line through the same edges is not found again.
+priv fn claim_edges(mut edges: [UprightEdge], seg: UprightSeg) {
+    let d = seg.b.sub(seg.a)
+    let ln = d.length()
+    if ln <= 0.0 { return }
+    let n = core.v2(-d.y / ln, d.x / ln)
+    let along = core.v2(d.x / ln, d.y / ln)
+    for i in 0..edges.len() {
+        let q = edges[i].at.sub(seg.a)
+        if q.dot(n).abs() > UPRIGHT_BAND { continue }
+        let t = q.dot(along)
+        if t < -UPRIGHT_BAND || t > ln + UPRIGHT_BAND { continue }
+        if edges[i].n.dot(n).abs() >= 0.8 { edges[i].claimed = true }
+    }
+}
+
+/// Joins lines of one family that are collinear: a short line within the angle, offset
+/// and gap limits of a longer one is absorbed by it. The longer line keeps its place.
+/// Longest first.
+priv fn merge_lines(move lines: Vec<UprightLine>, long: f32) -> Vec<UprightLine> {
+    lines.sort_by { a, b => b.length.cmp(a.length) }
+    let out: Vec<UprightLine> = []
+    for l in lines {
+        let merged = false
+        for i in 0..out.len() {
+            if absorb(mut out[i], l, long) {
+                merged = true
+                break
+            }
+        }
+        if !merged { out.push(l) }
+    }
+    out
+}
+
+/// Makes m long enough to hold l when both are one line.
+priv fn absorb(mut m: UprightLine, l: UprightLine, long: f32) -> bool {
+    if m.horizontal != l.horizontal { return false }
+    let md = m.b.sub(m.a)
+    let ml = md.length()
+    let ld = l.b.sub(l.a)
+    let ll = ld.length()
+    if ml <= 0.0 || ll <= 0.0 { return false }
+    let dm = core.v2(md.x / ml, md.y / ml)
+    let dl = core.v2(ld.x / ll, ld.y / ll)
+    if dm.dot(dl).abs() < UPRIGHT_MERGE_COS { return false }
+    let mid = core.v2((l.a.x + l.b.x) / 2.0, (l.a.y + l.b.y) / 2.0).sub(m.a)
+    if (dm.x * mid.y - dm.y * mid.x).abs() > UPRIGHT_MERGE_OFFSET * long { return false }
+    let ta = l.a.sub(m.a).dot(dm)
+    let tb = l.b.sub(m.a).dot(dm)
+    let t0 = ta.min(tb)
+    let t1 = ta.max(tb)
+    if (t0 - ml).max(-t1) > UPRIGHT_MERGE_GAP * long { return false }
+    let lo = t0.min(0.0)
+    let hi = t1.max(ml)
+    let from = m.a
+    m.a = from.add(dm.scale(lo))
+    m.b = from.add(dm.scale(hi))
+    m.length = hi - lo
+    true
+}
+
+/// Solves the transform of the photo from its detected lines (see upright_fit). False
+/// when the photo has no usable lines; p is then unchanged. Waits for the GPU.
+pub fn Develop.upright_solve(d: Develop, id: SourceId, mut p: core.EditParams, mode: UprightMode) -> bool needs { mtl.Gpu } {
+    let .Some(s) = d.source(id) else { return false }
+    let lines = s.upright_lines(s.read_proxy(d.passes.kernels, d.queue, UPRIGHT_PROXY_EDGE), p)
+    lines.len() >= mode.min_lines() && s.upright_fit(mut p, lines, mode)
+}
+
+/// Guided: the transform from lines the user drew (oriented px). Two lines set
+/// Rotate and Vertical, three or more also set Horizontal (Full). A keystone needs
+/// two vertical lines and a rotation one horizontal line (upright_fit).
+pub fn Source.upright_guided(s: Source, mut p: core.EditParams, lines: [UprightLine]) -> bool { lines.len() >= 2 && s.upright_fit(mut p, lines, if lines.len() >= 3 { .Full } else { .Auto }) }
+
+/// Solves the sliders for the lines and sets Constrain, so the frame has no empty
+/// corners (the Scale slider is raised by the constrain factor). False when the
+/// lines need no change; p is then unchanged.
+///
+/// Auto is Level, then Vertical on the result: the rotation comes from the horizons
+/// and the keystone from the verticals, so a lean shared by the verticals is left
+/// to the keystone. Full adds Horizontal, with both families of lines; Auto stays in
+/// any case.
+pub fn Source.upright_fit(s: Source, mut p: core.EditParams, lines: [UprightLine], mode: UprightMode) -> bool {
+    let size = s.oriented_size(p)
+    let done = false
+    if mode != .Vertical && solve_slider(mut p, .Rotate, size, lines) { done = true }
+    if mode != .Level && solve_slider(mut p, .Vertical, size, lines) { done = true }
+    if !done { return false }
+    if mode == .Full { solve_slider(mut p, .Horizontal, size, lines) }
+    p.tf_constrain = true
+    true
+}
+
+/// A transform slider that a solve sets.
+@derive(Copy, Eq)
+priv enum UprightSlider {
+    /// Moves on the horizontal lines.
+    Rotate
+    /// Vertical keystone, moves on the vertical lines.
+    Vertical
+    /// Horizontal keystone, moves on all lines.
+    Horizontal
+}
+
+priv fn UprightSlider.get(k: UprightSlider, p: core.EditParams) -> f32 { match k { .Rotate => p.tf_rotate, .Vertical => p.tf_vertical, .Horizontal => p.tf_horizontal } }
+
+priv fn UprightSlider.set(k: UprightSlider, mut p: core.EditParams, v: f32) {
+    match k {
+        .Rotate => p.tf_rotate = v
+        .Vertical => p.tf_vertical = v
+        .Horizontal => p.tf_horizontal = v
+    }
+}
+
+/// Moves one slider to the least cost: a coarse grid over its range, then a pattern
+/// search whose steps are halved on no gain. False, with p unchanged, when the lines do
+/// not fix it: too few lines, no gain worth a change (under 2 %), or a solve at a limit.
+priv fn solve_slider(mut p: core.EditParams, k: UprightSlider, size: core.Vec2, lines: [UprightLine]) -> bool {
+    let horizontals: u64 = 0
+    for l in lines { if l.horizontal { horizontals += 1 } }
+    let limit: f32 = if k == .Rotate { 10.0 } else { 100.0 }
+    let step: f32 = if k == .Rotate { 0.5 } else { 4.0 }
+    match k {
+        // Level needs a horizontal line. Vertical needs two vertical lines, else the
+        // keystone is set by the position of one line (ill posed).
+        .Rotate => if horizontals < 1 || p.tf_vertical.abs() >= 100.0 - UPRIGHT_LIMIT { return false }
+        .Vertical => if lines.len() < horizontals + 2 || p.tf_rotate.abs() >= 10.0 - UPRIGHT_LIMIT { return false }
+        .Horizontal => {}
+    }
+    let before = k.get(p)
+    let best = before
+    let least = tilt_cost(mut p, k, before, size, lines)
+    let start = least
+    let v = -limit
+    while v <= limit {
+        let c = tilt_cost(mut p, k, v, size, lines)
+        if c < least {
+            least = c
+            best = v
+        }
+        v += step
+    }
+    // Horizontal ends at a finer step.
+    let halvings: u64 = if k == .Horizontal { 9 } else { 6 }
+    for _ in 0..(if k == .Horizontal { 40u64 } else { 60 }) {
+        let improved = false
+        for d in [step, -step] {
+            let x = (best + d).clamp(-limit, limit)
+            let c = tilt_cost(mut p, k, x, size, lines)
+            if c < least {
+                least = c
+                best = x
+                improved = true
+            }
+        }
+        if improved { continue }
+        step *= 0.5
+        halvings -= 1
+        if halvings == 0 { break }
+    }
+    let ok = least < start * 0.98 && best.abs() < limit - UPRIGHT_LIMIT
+    k.set(mut p, if ok { best } else { before })
+    ok
+}
+
+/// Sum of the squared angles (degrees) of the lines a slider moves on, weighted with
+/// their lengths, after the transform of p with the slider at v. The lines map through
+/// the inverse of transform_proj: source px -> output px.
+priv fn tilt_cost(mut p: core.EditParams, k: UprightSlider, v: f32, size: core.Vec2, lines: [UprightLine]) -> f32 {
+    k.set(mut p, v)
+    let inv = transform_proj(p, size, 1.0).inverse()
+    let horizontal: f32 = 0.0
+    let vertical: f32 = 0.0
+    for l in lines {
+        if k == .Rotate && !l.horizontal || k == .Vertical && l.horizontal { continue }
+        let ang = tilt(inv.apply(l.a), inv.apply(l.b), l.horizontal)
+        let c = l.length * ang * ang
+        if l.horizontal { horizontal += c } else { vertical += c }
+    }
+    horizontal + vertical
+}

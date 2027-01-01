@@ -1,0 +1,794 @@
+{
+  "stock_id": "ilford_hp5_plus",
+  "name": "Ilford HP5 Plus",
+  "maker": "Harman technology (Ilford Photo)",
+  "documents": [
+    {
+      "title": "HP5 Plus technical information",
+      "revision": "2018-11",
+      "url": "https://www.ilfordphoto.com/amfile/file/download/file/1903/product/691",
+      "retrieved_from": "https://web.archive.org/web/2024id_/https://www.ilfordphoto.com/amfile/file/download/file/1903/product/691",
+      "pages": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "title": "ILFORD HP5 PLUS technical information (July 2004)",
+      "url": "https://www.125px.com/docs/film/ilford/HP5+-200407.pdf",
+      "revision": "2004-07",
+      "pages": [
+        1
+      ]
+    }
+  ],
+  "method": "raster trace of embedded bitmaps (column scan of dark runs), axes from grid lines and tick marks",
+  "log_h_axis": "relative log exposure (no absolute exposure printed)",
+  "log_h_ref": null,
+  "densitometry": "not printed (density)",
+  "facts": {
+    "iso": 400,
+    "ei_range": [
+      400,
+      3200
+    ],
+    "base_thickness_um": {
+      "135": 125,
+      "120": 110,
+      "sheet": 180
+    },
+    "base": {
+      "135": "acetate",
+      "120": "clear acetate",
+      "sheet": "polyester"
+    },
+    "antihalation": {
+      "135": "not stated",
+      "120": "anti-halation backing, clears in development",
+      "sheet": "anti-halation backing, clears in development"
+    },
+    "rms48_at_1": null,
+    "pgi": null,
+    "gray_card_density": null,
+    "reciprocity_formula": "Ta = Tm^1.31 for exposures longer than 1/2 s; none from 1/2 to 1/10000 s",
+    "reciprocity": [
+      {
+        "t_s": 1,
+        "adjusted_t_s": 1.0,
+        "stops": 0.0,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 2,
+        "adjusted_t_s": 2.5,
+        "stops": 0.31,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 4,
+        "adjusted_t_s": 6.1,
+        "stops": 0.62,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 8,
+        "adjusted_t_s": 15.2,
+        "stops": 0.93,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 15,
+        "adjusted_t_s": 34.7,
+        "stops": 1.21,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 30,
+        "adjusted_t_s": 86.1,
+        "stops": 1.52,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 60,
+        "adjusted_t_s": 213.5,
+        "stops": 1.83,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 120,
+        "adjusted_t_s": 529.3,
+        "stops": 2.14,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      }
+    ],
+    "push_table": {
+      "note": "35 mm and roll film; spiral tank / deep tank / dip and dunk, intermittent agitation; continuous agitation or rotary: reduce by up to 15%",
+      "20c": [
+        {
+          "ei": 400,
+          "developer": "ILFOTEC DD-X",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 9
+        },
+        {
+          "ei": 800,
+          "developer": "ILFOTEC DD-X",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 10
+        },
+        {
+          "ei": 1600,
+          "developer": "ILFOTEC DD-X",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 13
+        },
+        {
+          "ei": 3200,
+          "developer": "ILFOTEC DD-X",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 20
+        },
+        {
+          "ei": 200,
+          "developer": "ILFOSOL 3",
+          "dilution": "1+9",
+          "temp_c": 20,
+          "minutes": 5
+        },
+        {
+          "ei": 400,
+          "developer": "ILFOSOL 3",
+          "dilution": "1+9",
+          "temp_c": 20,
+          "minutes": 6.5
+        },
+        {
+          "ei": 800,
+          "developer": "ILFOSOL 3",
+          "dilution": "1+9",
+          "temp_c": 20,
+          "minutes": 13.5
+        },
+        {
+          "ei": 200,
+          "developer": "ILFOSOL 3",
+          "dilution": "1+14",
+          "temp_c": 20,
+          "minutes": 7
+        },
+        {
+          "ei": 400,
+          "developer": "ILFOSOL 3",
+          "dilution": "1+14",
+          "temp_c": 20,
+          "minutes": 11
+        },
+        {
+          "ei": 800,
+          "developer": "ILFOSOL 3",
+          "dilution": "1+14",
+          "temp_c": 20,
+          "minutes": 19.5
+        },
+        {
+          "ei": 400,
+          "developer": "ILFOTEC HC",
+          "dilution": "1+15",
+          "temp_c": 20,
+          "minutes": 3.5
+        },
+        {
+          "ei": 800,
+          "developer": "ILFOTEC HC",
+          "dilution": "1+15",
+          "temp_c": 20,
+          "minutes": 5
+        },
+        {
+          "ei": 1600,
+          "developer": "ILFOTEC HC",
+          "dilution": "1+15",
+          "temp_c": 20,
+          "minutes": 7.5
+        },
+        {
+          "ei": 3200,
+          "developer": "ILFOTEC HC",
+          "dilution": "1+15",
+          "temp_c": 20,
+          "minutes": 11
+        },
+        {
+          "ei": 400,
+          "developer": "ILFOTEC HC",
+          "dilution": "1+31",
+          "temp_c": 20,
+          "minutes": 6.5
+        },
+        {
+          "ei": 800,
+          "developer": "ILFOTEC HC",
+          "dilution": "1+31",
+          "temp_c": 20,
+          "minutes": 9.5
+        },
+        {
+          "ei": 1600,
+          "developer": "ILFOTEC HC",
+          "dilution": "1+31",
+          "temp_c": 20,
+          "minutes": 14
+        },
+        {
+          "ei": 400,
+          "developer": "ILFOTEC LC29",
+          "dilution": "1+9",
+          "temp_c": 20,
+          "minutes": 3.5
+        },
+        {
+          "ei": 800,
+          "developer": "ILFOTEC LC29",
+          "dilution": "1+9",
+          "temp_c": 20,
+          "minutes": 5
+        },
+        {
+          "ei": 1600,
+          "developer": "ILFOTEC LC29",
+          "dilution": "1+9",
+          "temp_c": 20,
+          "minutes": 7.5
+        },
+        {
+          "ei": 3200,
+          "developer": "ILFOTEC LC29",
+          "dilution": "1+9",
+          "temp_c": 20,
+          "minutes": 11
+        },
+        {
+          "ei": 400,
+          "developer": "ILFOTEC LC29",
+          "dilution": "1+19",
+          "temp_c": 20,
+          "minutes": 6.5
+        },
+        {
+          "ei": 800,
+          "developer": "ILFOTEC LC29",
+          "dilution": "1+19",
+          "temp_c": 20,
+          "minutes": 9.5
+        },
+        {
+          "ei": 1600,
+          "developer": "ILFOTEC LC29",
+          "dilution": "1+19",
+          "temp_c": 20,
+          "minutes": 14
+        },
+        {
+          "ei": 400,
+          "developer": "ILFOTEC LC29",
+          "dilution": "1+29",
+          "temp_c": 20,
+          "minutes": 9
+        },
+        {
+          "ei": 400,
+          "developer": "ID-11",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 7.5
+        },
+        {
+          "ei": 800,
+          "developer": "ID-11",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 10.5
+        },
+        {
+          "ei": 1600,
+          "developer": "ID-11",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 14
+        },
+        {
+          "ei": 400,
+          "developer": "ID-11",
+          "dilution": "1+1",
+          "temp_c": 20,
+          "minutes": 13
+        },
+        {
+          "ei": 800,
+          "developer": "ID-11",
+          "dilution": "1+1",
+          "temp_c": 20,
+          "minutes": 16.5
+        },
+        {
+          "ei": 400,
+          "developer": "ID-11",
+          "dilution": "1+3",
+          "temp_c": 20,
+          "minutes": 20
+        },
+        {
+          "ei": 400,
+          "developer": "MICROPHEN",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 6.5
+        },
+        {
+          "ei": 800,
+          "developer": "MICROPHEN",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 8
+        },
+        {
+          "ei": 1600,
+          "developer": "MICROPHEN",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 11
+        },
+        {
+          "ei": 3200,
+          "developer": "MICROPHEN",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 16
+        },
+        {
+          "ei": 400,
+          "developer": "MICROPHEN",
+          "dilution": "1+1",
+          "temp_c": 20,
+          "minutes": 12
+        },
+        {
+          "ei": 800,
+          "developer": "MICROPHEN",
+          "dilution": "1+1",
+          "temp_c": 20,
+          "minutes": 15
+        },
+        {
+          "ei": 400,
+          "developer": "MICROPHEN",
+          "dilution": "1+3",
+          "temp_c": 20,
+          "minutes": 23
+        },
+        {
+          "ei": 250,
+          "developer": "PERCEPTOL",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 13
+        },
+        {
+          "ei": 320,
+          "developer": "PERCEPTOL",
+          "dilution": "1+1",
+          "temp_c": 20,
+          "minutes": 18
+        },
+        {
+          "ei": 320,
+          "developer": "PERCEPTOL",
+          "dilution": "1+3",
+          "temp_c": 20,
+          "minutes": 25
+        },
+        {
+          "ei": 400,
+          "developer": "Acufine",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 4.5
+        },
+        {
+          "ei": 800,
+          "developer": "Acufine",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 6.5
+        },
+        {
+          "ei": 1600,
+          "developer": "Acufine",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 9.5
+        },
+        {
+          "ei": 400,
+          "developer": "Agfa Rodinal",
+          "dilution": "1+25",
+          "temp_c": 20,
+          "minutes": 6
+        },
+        {
+          "ei": 800,
+          "developer": "Agfa Rodinal",
+          "dilution": "1+25",
+          "temp_c": 20,
+          "minutes": 8
+        },
+        {
+          "ei": 400,
+          "developer": "Agfa Rodinal",
+          "dilution": "1+50",
+          "temp_c": 20,
+          "minutes": 11
+        },
+        {
+          "ei": 400,
+          "developer": "Kodak D-76",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 7.5
+        },
+        {
+          "ei": 800,
+          "developer": "Kodak D-76",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 9.5
+        },
+        {
+          "ei": 1600,
+          "developer": "Kodak D-76",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 12.5
+        },
+        {
+          "ei": 400,
+          "developer": "Kodak D-76",
+          "dilution": "1+1",
+          "temp_c": 20,
+          "minutes": 11
+        },
+        {
+          "ei": 800,
+          "developer": "Kodak D-76",
+          "dilution": "1+1",
+          "temp_c": 20,
+          "minutes": 13
+        },
+        {
+          "ei": 400,
+          "developer": "Kodak D-76",
+          "dilution": "1+3",
+          "temp_c": 20,
+          "minutes": 22
+        },
+        {
+          "ei": 400,
+          "developer": "Kodak HC-110",
+          "dilution": "A",
+          "temp_c": 20,
+          "minutes": 2.5
+        },
+        {
+          "ei": 800,
+          "developer": "Kodak HC-110",
+          "dilution": "A",
+          "temp_c": 20,
+          "minutes": 3.75
+        },
+        {
+          "ei": 1600,
+          "developer": "Kodak HC-110",
+          "dilution": "A",
+          "temp_c": 20,
+          "minutes": 5.5
+        },
+        {
+          "ei": 3200,
+          "developer": "Kodak HC-110",
+          "dilution": "A",
+          "temp_c": 20,
+          "minutes": 9.5
+        },
+        {
+          "ei": 400,
+          "developer": "Kodak HC-110",
+          "dilution": "B",
+          "temp_c": 20,
+          "minutes": 5
+        },
+        {
+          "ei": 800,
+          "developer": "Kodak HC-110",
+          "dilution": "B",
+          "temp_c": 20,
+          "minutes": 7.5
+        },
+        {
+          "ei": 1600,
+          "developer": "Kodak HC-110",
+          "dilution": "B",
+          "temp_c": 20,
+          "minutes": 11
+        },
+        {
+          "ei": 400,
+          "developer": "Kodak T-Max",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 6.5
+        },
+        {
+          "ei": 800,
+          "developer": "Kodak T-Max",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 8
+        },
+        {
+          "ei": 1600,
+          "developer": "Kodak T-Max",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 9.5
+        },
+        {
+          "ei": 3200,
+          "developer": "Kodak T-Max",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 11.5
+        },
+        {
+          "ei": 400,
+          "developer": "Tetenal Ultrafin SF",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 7.5
+        },
+        {
+          "ei": 800,
+          "developer": "Tetenal Ultrafin SF",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 10
+        },
+        {
+          "ei": 400,
+          "developer": "Tetenal Ultrafin SF",
+          "dilution": "1+1",
+          "temp_c": 20,
+          "minutes": 16
+        },
+        {
+          "ei": 400,
+          "developer": "Tetenal Ultrafin Plus",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 7
+        },
+        {
+          "ei": 800,
+          "developer": "Tetenal Ultrafin Plus",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 10
+        },
+        {
+          "ei": 1600,
+          "developer": "Tetenal Ultrafin Plus",
+          "dilution": "1+4",
+          "temp_c": 20,
+          "minutes": 13
+        },
+        {
+          "ei": 400,
+          "developer": "Kodak Xtol",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 8
+        },
+        {
+          "ei": 800,
+          "developer": "Kodak Xtol",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 11
+        },
+        {
+          "ei": 1600,
+          "developer": "Kodak Xtol",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 14
+        },
+        {
+          "ei": 3200,
+          "developer": "Kodak Xtol",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 19
+        },
+        {
+          "ei": 400,
+          "developer": "Kodak Xtol",
+          "dilution": "1+1",
+          "temp_c": 20,
+          "minutes": 12
+        },
+        {
+          "ei": 800,
+          "developer": "Kodak Xtol",
+          "dilution": "1+1",
+          "temp_c": 20,
+          "minutes": 17
+        }
+      ],
+      "dip_and_dunk_24c": [
+        {
+          "ei": 400,
+          "developer": "ILFOTEC DD",
+          "dilution": "1+4",
+          "temp_c": 24,
+          "minutes": 7
+        },
+        {
+          "ei": 800,
+          "developer": "ILFOTEC DD",
+          "dilution": "1+4",
+          "temp_c": 24,
+          "minutes": 10
+        },
+        {
+          "ei": 1600,
+          "developer": "ILFOTEC DD",
+          "dilution": "1+4",
+          "temp_c": 24,
+          "minutes": 14
+        },
+        {
+          "ei": 3200,
+          "developer": "ILFOTEC DD",
+          "dilution": "1+4",
+          "temp_c": 24,
+          "minutes": 18
+        },
+        {
+          "ei": 400,
+          "developer": "Kodak T-Max RS",
+          "dilution": "stock",
+          "temp_c": 24,
+          "minutes": 4.5
+        },
+        {
+          "ei": 800,
+          "developer": "Kodak T-Max RS",
+          "dilution": "stock",
+          "temp_c": 24,
+          "minutes": 5
+        },
+        {
+          "ei": 1600,
+          "developer": "Kodak T-Max RS",
+          "dilution": "stock",
+          "temp_c": 24,
+          "minutes": 7
+        },
+        {
+          "ei": 400,
+          "developer": "Kodak Xtol",
+          "dilution": "stock",
+          "temp_c": 24,
+          "minutes": 7.5
+        },
+        {
+          "ei": 800,
+          "developer": "Kodak Xtol",
+          "dilution": "stock",
+          "temp_c": 24,
+          "minutes": 9.5
+        },
+        {
+          "ei": 1600,
+          "developer": "Kodak Xtol",
+          "dilution": "stock",
+          "temp_c": 24,
+          "minutes": 12
+        },
+        {
+          "ei": 3200,
+          "developer": "Kodak Xtol",
+          "dilution": "stock",
+          "temp_c": 24,
+          "minutes": 16
+        }
+      ],
+      "rt_rapid_26c_seconds": {
+        "1+1+2": {
+          "400": 60,
+          "800": 75,
+          "1600": 91,
+          "3200": 108
+        },
+        "1+1+5": {
+          "400": 70,
+          "800": 95,
+          "1600": 120,
+          "3200": 166
+        }
+      },
+      "accidental_low_ei": [
+        {
+          "ei": 50,
+          "developer": "PERCEPTOL",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 9
+        },
+        {
+          "ei": 100,
+          "developer": "PERCEPTOL",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 9
+        },
+        {
+          "ei": 200,
+          "developer": "PERCEPTOL",
+          "dilution": "stock",
+          "temp_c": 20,
+          "minutes": 11
+        }
+      ]
+    },
+    "other": "Temperature conversion chart (p4) not digitized; sheet example: 6 min at 20 C -> 4 1/2 min at 23 C, 9 min at 16 C. EI range is from practical evaluation, not ISO foot speed.",
+    "dev_times": {
+      "curves_dev6.5_ilfotechc_1+31.csv": {
+        "developer": "ILFORD ILFOTEC HC",
+        "dilution": "1+31",
+        "temp_c": 20,
+        "minutes": 6.5,
+        "agitation": "intermittent",
+        "page": 5
+      }
+    }
+  },
+  "notes": "Official sheet from ilfordphoto.com (direct download returns HTTP 403 to scripts); the copy used is the Internet Archive capture of the same official URL. p5: one characteristic curve, ILFOTEC HC 1+31, 6 1/2 min, 20 C, intermittent agitation (35 mm; 'also representative of roll and sheet'); written as curves.csv and curves_dev6.5_ilfotechc_1+31.csv. x axis is relative log exposure 0..4.5 (grid every 0.5); the zero is arbitrary. p1: wedge spectrogram to tungsten light 2850 K, y axis 'Sensitivity' with ticks 0.5 and 1.0 only (relative, assumed linear in the printed units; zero taken at the frame bottom which matches the tick spacing); not equal-energy log sensitivity. The spectrogram bitmap is byte-identical to the one in the XP2 Super sheet. No MTF, no granularity, no contrast-time chart, no per-time curve family in this sheet. Reciprocity rows are computed from the printed formula.",
+  "calibration": [
+    "p5 curves: bitmap (488, 344), grid cols [8.0, 53.0, 98.0, 144.0, 189.0, 234.0, 279.0, 324.0, 370.0, 414.0], rows [7.0, 53.0, 98.0, 142.0, 186.0, 231.0, 276.0]; axis fit max resid x 0.0067, y 0.0092; points [346]",
+    "p1 sensitivity: bitmap (515, 264), grid cols [13.0, 418.0], rows [11.0, 186.0]; axis fit max resid x 0.3408, y 0.0000; points [347]"
+  ],
+  "sensitivity_source": "sensitivity.csv: vector trace of the 'Wedge spectrogram to tungsten light (2850K)' in ILFORD HP5 PLUS technical information (July 2004) p1 (x from the 400-650 nm tick marks, fit resid 0.14 nm; y in the printed relative 'Sensitivity' units from the 0.5 / 1.0 tick marks). Still relative units and still including the 2850 K source spectrum; the 2018 raster trace is kept as sensitivity_raster2018.csv for comparison"
+}

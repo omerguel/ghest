@@ -1,0 +1,410 @@
+/// Draw list to GPU commands: fixed size, clipped, in device pixels.
+namespace gpu
+
+/// Words of one command, the Cmd of the shaders:
+///
+///     0..4    a: 4 f32
+///     4..8    b: 4 f32
+///     8..10   color: 4 f16
+///     10..12  color2: 4 f16
+///     12..14  clip: 4 u16, x0 y0 x1 y1 in quarter pixels
+///     14      info: kind | image mode << 8 | texture slot << 16
+///     15      param: f32
+///
+/// Positions in device pixels, colors premultiplied linear Display P3. See
+/// painter.metal for the meaning of a, b and param per kind.
+priv const CMD_WORDS: u64 = 16
+
+priv const KIND_RECT: u32 = 0
+priv const KIND_CIRCLE: u32 = 1
+priv const KIND_LINE: u32 = 2
+priv const KIND_TRIANGLE: u32 = 3
+priv const KIND_AREA: u32 = 4
+priv const KIND_IMAGE: u32 = 5
+priv const KIND_GLYPH: u32 = 6
+/// Alpha barrier begin, param = opacity.
+priv const KIND_BEGIN: u32 = 7
+priv const KIND_END: u32 = 8
+
+/// Flat.under without an underlay, as in painter.metal.
+priv const NO_UNDER: u32 = 0xffff_ffff
+
+/// A layer is an opacity group. Opacity 1 only clips to the layer rect. Opacity
+/// < 1 becomes an alpha barrier: the painter composites the members into a second
+/// accumulator and applies the opacity once, so overlapping members do not show
+/// through each other. Only one barrier is active at a time: a fading group nested
+/// inside it collapses into it, and its own opacity multiplies the alpha of each of
+/// its members (they can then show through each other). Opacity 0 skips the group.
+@derive(Copy)
+priv struct Group {
+    /// The active alpha barrier.
+    barrier: bool
+    clip: [f32; 4]
+    clip_len: u64
+    alpha_mul: f32
+    /// Command index of the barrier begin.
+    begin: u64 = 0
+}
+
+/// Flattened draw list of one frame. Rects are x0, y0, x1, y1.
+priv struct Flat {
+    /// Commands; only the first n are of this frame.
+    words: Vec<u32> = []
+    /// Pixel bounds of each command: x0 | y0 << 16, x1 | y1 << 16 (exclusive), clipped to
+    /// the target.
+    bounds: Vec<u32> = []
+    n: u64 = 0
+    /// Texture slots sampled this frame.
+    used: Vec<u32> = []
+    /// Per slot: max revision of its draw commands this frame.
+    used_rev: Vec<u64> = []
+    /// Per slot: stamp of the last frame that used it.
+    used_mark: Vec<u32> = []
+    stamp: u32 = 0
+    /// Command index of the underlay (the first DrawImage.under outside an alpha
+    /// barrier). Tiles where it is the top command are composited.
+    under: u32 = NO_UNDER
+
+    // Working state.
+    size: [f32; 2] = [0.0; 2]
+    dpi: f32 = 1.0
+    clip: [f32; 4] = [0.0; 4]
+    /// clip in whole quarter pixels inside the target.
+    clip_px: [f32; 4] = [0.0; 4]
+    clip_words: [u32; 2] = [0; 2]
+    clips: Vec<[f32; 4]> = []
+    groups: Vec<Group> = []
+    alpha_mul: f32 = 1.0
+    in_barrier: bool = false
+    /// Bounds of the active barrier members.
+    members: [f32; 4] = [0.0; 4]
+    // Converted colors by a hash of the straight one: a frame has few colors, and the
+    // conversion is most of the work of a small command. The zero entries are right.
+    color_in: [[u32; 4]; 64] = [[0; 4]; 64]
+    color_out: [[u32; 2]; 64] = [[0; 2]; 64]
+}
+
+priv fn srgb_to_linear(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) } }
+
+/// Straight sRGB to premultiplied linear Display P3.
+priv fn color_p3(c: core.Color) -> [f32; 4] {
+    let r = srgb_to_linear(c.r)
+    let g = srgb_to_linear(c.g)
+    let b = srgb_to_linear(c.b)
+    let a = c.a.clamp(0.0, 1.0)
+    [
+        (0.8224621 * r + 0.1775380 * g) * a,
+        (0.0331941 * r + 0.9668058 * g) * a,
+        (0.0170827 * r + 0.0723974 * g + 0.9105199 * b) * a,
+        a,
+    ]
+}
+
+/// Four f16 in two words.
+priv fn half4(c: [f32; 4]) -> [u32; 2] {
+    [half(c[0]) | half(c[1]) << 16, half(c[2]) | half(c[3]) << 16]
+}
+
+@inline
+priv fn half(x: f32) -> u32 { x.to_f16().to_bits().to_u32() }
+
+/// The color of a command, with the opacity of a nested group.
+@inline
+@overflow(wrap)
+priv fn flat_color(mut f: Flat, color: core.Color) -> [u32; 2] {
+    let c = core.Color { a: color.a * f.alpha_mul, ..color }
+    let key: [u32; 4] = [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+    let i = ((key[0] ^ key[1].rotate_left(7) ^ key[2].rotate_left(14) ^ key[3].rotate_left(21)) * 0x9e37_79b1 >> 26).to_u64()
+    if f.color_in[i] != key {
+        f.color_in[i] = key
+        f.color_out[i] = half4(color_p3(c))
+    }
+    f.color_out[i]
+}
+
+@inline
+priv fn lower(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+@inline
+priv fn upper(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline
+priv fn to_px(r: core.Rect, dpi: f32) -> [f32; 4] { [r.x * dpi, r.y * dpi, (r.x + r.w) * dpi, (r.y + r.h) * dpi] }
+
+@inline
+priv fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0 = upper(a[0], b[0])
+    let y0 = upper(a[1], b[1])
+    [x0, y0, upper(lower(a[2], b[2]), x0), upper(lower(a[3], b[3]), y0)]
+}
+
+priv fn set_clip(mut f: Flat, r: [f32; 4]) {
+    f.clip = r
+    let q: [f32; 4] = [0.0; 4]
+    for i in 0..4 { q[i] = (upper(0.0, lower(r[i], f.size[i & 1])) * 4.0).round() }
+    f.clip_px = [q[0] / 4.0, q[1] / 4.0, q[2] / 4.0, q[3] / 4.0]
+    f.clip_words = [q[0].to_u32() | q[1].to_u32() << 16, q[2].to_u32() | q[3].to_u32() << 16]
+}
+
+/// Room for one more command.
+@inline(never)
+priv fn grow(mut f: Flat) {
+    let cap = std.num.max(f.n * 2, 1024)
+    let words: Vec<u32> = Vec.filled(cap * CMD_WORDS, 0)
+    let bounds: Vec<u32> = Vec.filled(cap * 2, 0)
+    words.items.copy_from_slice(0, f.words, 0, f.n * CMD_WORDS)
+    bounds.items.copy_from_slice(0, f.bounds, 0, f.n * 2)
+    f.words = move words
+    f.bounds = move bounds
+}
+
+/// Appends a command that paints nothing: a barrier end.
+priv fn push_barrier(mut f: Flat, kind: u32, param: f32, bounds: [u32; 2]) {
+    if f.n * 2 >= f.bounds.len() { grow(mut f) }
+    let w = f.words.items.slice_mut(f.n * CMD_WORDS, f.n * CMD_WORDS + CMD_WORDS)
+    for i in 0..14 { w[i] = 0 }
+    w[14] = kind
+    w[15] = param.to_bits()
+    f.bounds[f.n * 2] = bounds[0]
+    f.bounds[f.n * 2 + 1] = bounds[1]
+    f.n += 1
+}
+
+/// Clips and appends a command. shape is its geometric extent in pixels; one pixel
+/// is added for anti-aliasing. Returns false if nothing is visible.
+@inline
+priv fn emit(mut f: Flat, shape: [f32; 4], a: [f32; 4], b: [f32; 4], color: [u32; 2], color2: [u32; 2], info: u32, param: f32) -> bool {
+    let r = intersect([shape[0] - 1.0, shape[1] - 1.0, shape[2] + 1.0, shape[3] + 1.0], f.clip_px)
+    let x0 = r[0].floor()
+    let y0 = r[1].floor()
+    let x1 = r[2].ceil()
+    let y1 = r[3].ceil()
+    if x1 <= x0 || y1 <= y0 { return false }
+    let n = f.n
+    if n * 2 >= f.bounds.len() { grow(mut f) }
+    let w = f.words.items.slice_mut(n * CMD_WORDS, n * CMD_WORDS + CMD_WORDS)
+    w[0] = a[0].to_bits()
+    w[1] = a[1].to_bits()
+    w[2] = a[2].to_bits()
+    w[3] = a[3].to_bits()
+    w[4] = b[0].to_bits()
+    w[5] = b[1].to_bits()
+    w[6] = b[2].to_bits()
+    w[7] = b[3].to_bits()
+    w[8] = color[0]
+    w[9] = color[1]
+    w[10] = color2[0]
+    w[11] = color2[1]
+    w[12] = f.clip_words[0]
+    w[13] = f.clip_words[1]
+    w[14] = info
+    w[15] = param.to_bits()
+    let q = f.bounds.items.slice_mut(n * 2, n * 2 + 2)
+    q[0] = x0.to_u32() | y0.to_u32() << 16
+    q[1] = x1.to_u32() | y1.to_u32() << 16
+    f.n = n + 1
+    if f.in_barrier {
+        let m = f.members
+        f.members = [lower(m[0], x0), lower(m[1], y0), upper(m[2], x1), upper(m[3], y1)]
+    }
+    true
+}
+
+priv fn use_texture(mut f: Flat, slot: u64, revision: u64) {
+    if f.used_mark[slot] != f.stamp {
+        f.used_mark[slot] = f.stamp
+        f.used_rev[slot] = revision
+        f.used.push(slot.to_u32())
+    } else {
+        f.used_rev[slot] = std.num.max(f.used_rev[slot], revision)
+    }
+}
+
+/// Flattens the draw list into GPU commands for a target of size pixels.
+priv fn flatten(mut f: Flat, t: Textures, dl: core.DrawList, size: [u64; 2], dpi: f32) {
+    f.n = 0
+    f.used.clear()
+    f.clips.clear()
+    f.groups.clear()
+    f.under = NO_UNDER
+    if f.stamp == 0xffff_ffff {
+        for m in mut f.used_mark { m = 0 }
+        f.stamp = 0
+    }
+    f.stamp += 1
+    while f.used_mark.len() < t.slots.len() {
+        f.used_mark.push(0)
+        f.used_rev.push(0)
+    }
+    f.size = [size[0].to_f32(), size[1].to_f32()]
+    f.dpi = dpi
+    set_clip(mut f, [0.0, 0.0, f.size[0], f.size[1]])
+    f.alpha_mul = 1.0
+    f.in_barrier = false
+    // Depth inside an invisible (opacity 0) layer.
+    let skip: u64 = 0
+
+    for cmd in dl.cmds {
+        if skip > 0 {
+            if cmd is .LayerBegin(_) { skip += 1 } else if cmd is .LayerEnd { skip -= 1 }
+            continue
+        }
+        match cmd {
+            .Rect(c) => add_rect(mut f, c)
+            .Image(c) => add_image(mut f, t, c)
+            .Glyphs(c) => add_glyphs(mut f, t, c, dl.glyphs[c.first.to_u64()..c.first.to_u64() + c.count.to_u64()])
+            .Line(c) => add_line(mut f, c.a, c.b, c.width, c.color)
+            .Polyline(c) => add_polyline(mut f, c, dl.points[c.first.to_u64()..c.first.to_u64() + c.count.to_u64()])
+            .Circle(c) => add_circle(mut f, c)
+            .Triangle(c) => add_triangle(mut f, c)
+            .ClipPush(r) => {
+                f.clips.push(f.clip)
+                let clip = intersect(f.clip, to_px(r, dpi))
+                set_clip(mut f, clip)
+            }
+            .ClipPop => { if (try f.clips.pop()).ok() is .Some(clip) { set_clip(mut f, clip) } }
+            .LayerBegin(c) => { if c.opacity <= 0.0 { skip = 1 } else { begin_group(mut f, c) } }
+            .LayerEnd => { if f.groups.len() > 0 { end_group(mut f) } }
+        }
+    }
+    while f.groups.len() > 0 { end_group(mut f) }
+}
+
+priv fn add_rect(mut f: Flat, c: core.DrawRect) {
+    let border = c.border_width > 0.0 && c.border_color.a > 0.0
+    if c.color.a <= 0.0 && !border { return }
+    let r = to_px(c.rect, f.dpi)
+    let color = flat_color(mut f, c.color)
+    let color2: [u32; 2] = if border { flat_color(mut f, c.border_color) } else { [0, 0] }
+    let _ = emit(mut f, r, r, [c.radius * f.dpi, if border { c.border_width * f.dpi } else { 0.0 }, 0.0, 0.0], color, color2, KIND_RECT, 0.0)
+}
+
+priv fn add_circle(mut f: Flat, c: core.DrawCircle) {
+    let border = c.border_width > 0.0 && c.border_color.a > 0.0
+    if (c.color.a <= 0.0 && !border) || c.radius <= 0.0 { return }
+    let x = c.center.x * f.dpi
+    let y = c.center.y * f.dpi
+    let r = c.radius * f.dpi
+    let color = flat_color(mut f, c.color)
+    let color2: [u32; 2] = if border { flat_color(mut f, c.border_color) } else { [0, 0] }
+    let _ = emit(mut f, [x - r, y - r, x + r, y + r], [x, y, r, if border { c.border_width * f.dpi } else { 0.0 }], [0.0; 4], color, color2, KIND_CIRCLE, 0.0)
+}
+
+priv fn add_triangle(mut f: Flat, c: core.DrawTriangle) {
+    let p0 = c.p[0].scale(f.dpi)
+    let p1 = c.p[1].scale(f.dpi)
+    let p2 = c.p[2].scale(f.dpi)
+    let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
+    if c.color.a <= 0.0 || area.abs() < 0.0001 { return }
+    let shape: [f32; 4] = [
+        lower(lower(p0.x, p1.x), p2.x),
+        lower(lower(p0.y, p1.y), p2.y),
+        upper(upper(p0.x, p1.x), p2.x),
+        upper(upper(p0.y, p1.y), p2.y),
+    ]
+    let color = flat_color(mut f, c.color)
+    let _ = emit(mut f, shape, [p0.x, p0.y, p1.x, p1.y], [p2.x, p2.y, 0.0, 0.0], color, [0, 0], KIND_TRIANGLE, 0.0)
+}
+
+priv fn add_line(mut f: Flat, a: core.Vec2, b: core.Vec2, width: f32, color: core.Color) {
+    if color.a <= 0.0 || width <= 0.0 { return }
+    let p = a.scale(f.dpi)
+    let q = b.scale(f.dpi)
+    let w = width * f.dpi
+    // Lines thinner than a pixel draw one pixel wide with less alpha.
+    let hw = upper(w, 1.0) * 0.5
+    let c = flat_color(mut f, color)
+    let shape: [f32; 4] = [lower(p.x, q.x) - hw, lower(p.y, q.y) - hw, upper(p.x, q.x) + hw, upper(p.y, q.y) + hw]
+    let _ = emit(mut f, shape, [p.x, p.y, q.x, q.y], [hw, lower(w, 1.0), 0.0, 0.0], c, [0, 0], KIND_LINE, 0.0)
+}
+
+priv fn add_polyline(mut f: Flat, c: core.DrawPolyline, pts: [core.Vec2]) {
+    if pts.len() < 2 || c.color.a <= 0.0 { return }
+    if !c.fill {
+        for k in 1..pts.len() { add_line(mut f, pts[k - 1], pts[k], c.width, c.color) }
+        return
+    }
+    let color = flat_color(mut f, c.color)
+    let base = c.fill_base_y * f.dpi
+    for k in 1..pts.len() {
+        let p = pts[k - 1].scale(f.dpi)
+        let q = pts[k].scale(f.dpi)
+        if q.x < p.x { std.mem.swap(mut p, mut q) }
+        if q.x - p.x <= 0.0 { continue }
+        let shape: [f32; 4] = [p.x, lower(lower(p.y, q.y), base), q.x, upper(upper(p.y, q.y), base)]
+        let _ = emit(mut f, shape, [p.x, p.y, q.x, q.y], [base, 0.0, 0.0, 0.0], color, [0, 0], KIND_AREA, 0.0)
+    }
+}
+
+priv fn add_image(mut f: Flat, t: Textures, c: core.DrawImage) {
+    let .Some(slot) = slot_index(t, c.texture) else { return }
+    if c.tint.a <= 0.0 { return }
+    let uv = if c.uv.w == 0.0 && c.uv.h == 0.0 { core.UNIT_RECT } else { c.uv }
+    let r = to_px(c.rect, f.dpi)
+    let color = flat_color(mut f, c.tint)
+    let info = KIND_IMAGE | t.slots[slot].mode.index().to_u32() << 8 | slot.to_u32() << 16
+    if emit(mut f, r, r, [uv.x, uv.y, uv.x + uv.w, uv.y + uv.h], color, [0, 0], info, c.radius * f.dpi) {
+        use_texture(mut f, slot, c.revision)
+        if c.under && f.under == NO_UNDER && !f.in_barrier { f.under = (f.n - 1).to_u32() }
+    }
+}
+
+priv fn add_glyphs(mut f: Flat, t: Textures, c: core.DrawGlyphs, glyphs: [core.GlyphQuad]) {
+    let .Some(slot) = slot_index(t, c.atlas) else { return }
+    if c.color.a <= 0.0 { return }
+    let color = flat_color(mut f, c.color)
+    let luma = 0.2126 * c.color.r + 0.7152 * c.color.g + 0.0722 * c.color.b
+    let x = (luma / 0.6).clamp(0.0, 1.0)
+    let blend = x * x * (3.0 - 2.0 * x)
+    let info = KIND_GLYPH | slot.to_u32() << 16
+    let dpi = f.dpi
+    let visible = false
+    for g in glyphs {
+        let r = to_px(g.rect, dpi)
+        if emit(mut f, r, r, [g.uv.x, g.uv.y, g.uv.x + g.uv.w, g.uv.y + g.uv.h], color, [0, 0], info, blend) { visible = true }
+    }
+    if visible { use_texture(mut f, slot, c.revision) }
+}
+
+priv fn begin_group(mut f: Flat, c: core.DrawLayer) {
+    let g = Group { barrier: false, clip: f.clip, clip_len: f.clips.len(), alpha_mul: f.alpha_mul }
+    if c.rect.w > 0.0 && c.rect.h > 0.0 {
+        // A layer clips its content to its rect.
+        let clip = intersect(f.clip, to_px(c.rect, f.dpi))
+        set_clip(mut f, clip)
+    }
+    if c.opacity < 1.0 {
+        if f.in_barrier {
+            // One barrier at a time: a nested fade multiplies its members' alpha.
+            f.alpha_mul *= c.opacity
+        } else {
+            g.barrier = true
+            g.begin = f.n
+            f.in_barrier = true
+            f.members = [std.f32.MAX, std.f32.MAX, -std.f32.MAX, -std.f32.MAX]
+            push_barrier(mut f, KIND_BEGIN, c.opacity, [0, 0])
+        }
+    }
+    f.groups.push(g)
+}
+
+priv fn end_group(mut f: Flat) {
+    let .Some(g) = (try f.groups.pop()).ok() else { return }
+    set_clip(mut f, g.clip)
+    f.clips.truncate(g.clip_len)
+    // A layer that popped a clip from before it leaves an empty one.
+    while f.clips.len() < g.clip_len { f.clips.push([0.0; 4]) }
+    f.alpha_mul = g.alpha_mul
+    if !g.barrier { return }
+    f.in_barrier = false
+    if g.begin + 1 == f.n {
+        // No visible members.
+        f.n -= 1
+        return
+    }
+    let m = f.members
+    let b: [u32; 2] = [m[0].to_u32() | m[1].to_u32() << 16, m[2].to_u32() | m[3].to_u32() << 16]
+    f.bounds[g.begin * 2] = b[0]
+    f.bounds[g.begin * 2 + 1] = b[1]
+    push_barrier(mut f, KIND_END, 0.0, b)
+}

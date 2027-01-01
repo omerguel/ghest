@@ -1,0 +1,272 @@
+/// The toolbar over the photo in Develop, outside the title row of the system.
+namespace app
+
+priv const TOOLBAR_PAD: f32 = 10.0
+priv const TOOLBAR_GAP: f32 = 2.0
+priv const TOOLBAR_GROUP: f32 = 10.0
+priv const TOOLBAR_CHEVRON: f32 = 16.0
+priv const TOOLBAR_ZOOM: f32 = 36.0
+priv const CLIP_MENU: str = "clip menu"
+
+pub fn App.develop_toolbar(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let ready = !a.edit.photo.is_none() && !a.current.is_none()
+    let view_ready = ready && !a.crop.active
+    let h = th.button_h.min(r.h - 4.0)
+    let y = r.y + (r.h - h) / 2.0
+
+    // Words drop to icons when the row is too narrow, the tools first.
+    let split_w = h + TOOLBAR_CHEVRON
+    let base = 2.0 * TOOLBAR_PAD + h + 15.0 + 3.0 * split_w + h + 3.0 * TOOLBAR_ZOOM + 2.0 * TOOLBAR_GROUP + 4.0 * TOOLBAR_GROUP + 6.0 * TOOLBAR_GAP
+    let crop_w = tool_word_w(a.ui, "Crop")
+    let mask_w = tool_word_w(a.ui, "Mask")
+    let retouch_w = tool_word_w(a.ui, "Retouch")
+    let before_w = tool_word_w(a.ui, "Before")
+    let export_w = a.ui.measure("Export", font: .Medium, size: th.font_size_small).x + 20.0
+    let words = base + crop_w + mask_w + retouch_w + before_w + export_w <= r.w
+    let export_word = words || base + 4.0 * h + export_w <= r.w
+    if !words {
+        crop_w = h
+        mask_w = h
+        retouch_w = h
+        before_w = h
+    }
+    if !export_word { export_w = h }
+    let show = toolbar_fit(base + 4.0 * h + h - r.w, h, split_w)
+
+    a.ui.push_clip(r)
+    a.ui.draw_rect(r, th.panel)
+    let px = a.ui.px()
+    a.ui.draw_hline(r.x, r.x + r.w, r.y + r.h - px, th.separator)
+    let x = r.x + TOOLBAR_PAD
+    let left_shown = a.dock_left_shown()
+    if panel_toggle_button(mut a.ui, core.rect(x, y, h, h), left_shown, ready) { a.dock_left_toggle() }
+    a.ui.tooltip("Presets and History  L")
+    x += h + 6.0
+    a.ui.draw_vline(x, r.y + 8.0, r.y + r.h - 8.0, th.separator)
+    x += 9.0
+    if tool_item(mut a.ui, "Crop##focused", if words { "Crop" } else { "" }, core.rect(x, y, crop_w, h), .Crop, a.crop.active, ready, "Crop  R") { a.crop_toggle() }
+    x += crop_w + TOOLBAR_GAP
+    if tool_item(mut a.ui, "Mask##focused", if words { "Mask" } else { "" }, core.rect(x, y, mask_w, h), .Mask, a.masks.active, ready, "Mask  Shift+W") { a.masks_toggle() }
+    x += mask_w + TOOLBAR_GAP
+    if tool_item(mut a.ui, "Retouch##focused", if words { "Retouch" } else { "" }, core.rect(x, y, retouch_w, h), .Bandage, a.retouch.active, ready, "Retouch  Q") {
+        a.retouch_toggle()
+    }
+
+    // From the right.
+    x = r.x + r.w - TOOLBAR_PAD - export_w
+    if export_button(mut a.ui, core.rect(x, y, export_w, h), export_word, ready) { a.export_open() }
+    x -= TOOLBAR_GROUP
+    for (label, zoom, shown) in [("2:1##focused", 2.0f32, show.zoom2), ("1:1##focused", 1.0f32, show.zoom1)] {
+        if !shown { continue }
+        x -= TOOLBAR_ZOOM
+        let on = a.viewer.zoom > 0.0 && (a.viewer.zoom - zoom).abs() < 0.01
+        if a.workspace_button(label, core.rect(x, y, TOOLBAR_ZOOM, h), on, ready, true) {
+            a.viewer_request_full()
+            let anchor = a.viewer.image_rect.center()
+            a.viewer_set_zoom(zoom, anchor)
+        }
+    }
+    x -= TOOLBAR_ZOOM
+    let fit = a.viewer.zoom <= 0.0
+    if a.workspace_button("Fit##focused", core.rect(x, y, TOOLBAR_ZOOM, h), fit, ready, true) {
+        a.viewer_zoom_fit()
+    }
+
+    // The current zoom in numbers, when the row has room.
+    if words && a.viewer.zoom <= 0.0 && !a.viewer.src.is_none() {
+        let text = zoom_text(a.viewer_current_zoom())
+        let w = a.ui.measure(text, size: th.font_size_small).x
+        x -= w + 6.0
+        a.ui.draw_text_rect(text, core.rect(x, y, w + 1.0, h), th.text_dim, size: th.font_size_small)
+    }
+    if show.pick {
+        x -= TOOLBAR_GROUP + h
+        if tool_item(mut a.ui, "Pick##focused", "", core.rect(x, y, h, h), .Crosshair, a.picker.latched, ready, "Pick  I") { a.color_picker_toggle() }
+    }
+    let clip = SplitHit {}
+    let clip_r = core.Rect {}
+    if show.clip {
+        x -= TOOLBAR_GAP + split_w
+        clip_r = core.rect(x, y, split_w, h)
+        clip = split_button(mut a.ui, "Clip##focused", clip_r, .Clip, a.show_clipping || a.false_color, ready, "Clip  J")
+        if clip.clicked { if a.false_color { a.false_color_toggle() } else { a.clip_toggle() } }
+    }
+    let proof = SplitHit {}
+    let proof_r = core.Rect {}
+    if show.proof {
+        x -= TOOLBAR_GROUP + split_w
+        proof_r = core.rect(x, y, split_w, h)
+        proof = split_button(mut a.ui, "Proof##focused", proof_r, .Proof, a.proof.on, ready, "Proof  S")
+        if proof.clicked { a.proof_toggle() }
+    }
+    let compare = SplitHit {}
+    let compare_r = core.Rect {}
+    if show.compare {
+        x -= TOOLBAR_GAP + split_w
+        compare_r = core.rect(x, y, split_w, h)
+        let compare_on = !a.edit.before && a.edit.compare != .Off
+        compare = split_button(mut a.ui, "Compare##focused", compare_r, compare_icon(a.compare.last), compare_on, view_ready, "Compare  Y")
+        if compare.clicked { a.compare_toggle() }
+    }
+    if show.before {
+        x -= TOOLBAR_GAP + before_w
+        if tool_item(mut a.ui, "Before##focused", if words { "Before" } else { "" }, core.rect(x, y, before_w, h), .Before, a.edit.before, view_ready, "Before  \\") {
+            a.edit.before = !a.edit.before
+            a.redraw()
+        }
+    }
+    a.ui.pop_clip()
+
+    if compare.menu { a.toolbar_menu_toggle(COMPARE_MENU, compare_r, 0.0) }
+    if proof.menu {
+        a.proof_scan()
+        a.toolbar_menu_toggle(PROOF_POPUP, proof_r, 260.0)
+    }
+    if clip.menu { a.toolbar_menu_toggle(CLIP_MENU, clip_r, 0.0) }
+    a.compare_mode_menu()
+    a.clip_menu()
+    a.proof_popup()
+}
+
+/// The buttons of the toolbar that a narrow view drops. Their keys still work.
+@derive(Copy, Eq)
+priv struct ToolbarFit { pick: bool, clip: bool, proof: bool, zoom2: bool, compare: bool, before: bool, zoom1: bool }
+
+/// over: points that the row with all icons is too wide. The buttons go in the order of ToolbarFit.
+priv fn toolbar_fit(over: f32, h: f32, split_w: f32) -> ToolbarFit {
+    let widths = [h + TOOLBAR_GROUP, split_w + TOOLBAR_GAP, split_w + TOOLBAR_GROUP, TOOLBAR_ZOOM, split_w + TOOLBAR_GAP, h + TOOLBAR_GAP, TOOLBAR_ZOOM]
+    let on = [true; 7]
+    let left = over
+    for i in 0..7u64 {
+        if left <= 0.0 { break }
+        on[i] = false
+        left -= widths[i]
+    }
+    ToolbarFit { pick: on[0], clip: on[1], proof: on[2], zoom2: on[3], compare: on[4], before: on[5], zoom1: on[6] }
+}
+
+test "toolbar drops the buttons that do not fit, in order" {
+    assert toolbar_fit(0.0, 26.0, 42.0) == ToolbarFit { pick: true, clip: true, proof: true, zoom2: true, compare: true, before: true, zoom1: true }
+    assert toolbar_fit(60.0, 26.0, 42.0) == ToolbarFit { pick: false, clip: false, proof: true, zoom2: true, compare: true, before: true, zoom1: true }
+    assert !toolbar_fit(1000.0, 26.0, 42.0).zoom1
+}
+
+pub fn App.clip_toggle(mut a: App) needs { AppSys } {
+    a.show_clipping = !a.show_clipping
+    a.false_color = false
+    a.redraw()
+}
+
+pub fn App.false_color_toggle(mut a: App) needs { AppSys } {
+    a.false_color = !a.false_color
+    a.show_clipping = false
+    a.redraw()
+}
+
+/// Tools to judge the photo.
+priv fn App.clip_menu(mut a: App) needs { AppSys } {
+    if !a.ui.popup_begin(CLIP_MENU) { return }
+    if a.ui.menu_item("Clipping", checked: a.show_clipping, shortcut: "J") { a.clip_toggle() }
+    if a.ui.menu_item("False Color", checked: a.false_color, shortcut: "Shift+J") { a.false_color_toggle() }
+    a.ui.menu_separator()
+    if a.ui.menu_item("Gray Surround", checked: a.gray_surround) {
+        a.gray_surround = !a.gray_surround
+        a.prefs_dirty = true
+    }
+    a.ui.popup_end()
+}
+
+/// Opens the menu of a toolbar button under it, or closes it when it is open.
+priv fn App.toolbar_menu_toggle(mut a: App, label: str, r: core.Rect, min_w: f32) {
+    if a.ui.popup_is_open(label) {
+        a.ui.popup_close_id(label)
+    } else {
+        a.ui.popup_open(label, core.v2(r.x, r.y + r.h + 2.0), min_w: min_w, owner: r)
+    }
+    a.redraw()
+}
+
+/// Panel icon: a frame with a bar at its left. Bright while the panel shows.
+priv fn panel_toggle_button(mut u: ui.Ui, r: core.Rect, selected: bool, enabled: bool) -> bool {
+    let th = u.theme
+    let id = u.id("Presets and History##focused")
+    let ia = u.interact(id, r)
+    u.draw_button_bg(id, r, ia, .Ghost)
+    let c = if !enabled { th.text_disabled } else if ia.hovered { th.text } else if selected { th.text_strong } else { th.text_dim }
+    let frame = core.rect(r.x + (r.w - 14.0) / 2.0, r.y + (r.h - 12.0) / 2.0, 14.0, 12.0)
+    u.draw_rect(frame, core.CLEAR, radius: 2.0, border: th.icon_stroke, border_color: c)
+    u.draw_rect(core.rect(frame.x + 4.0 - th.icon_stroke / 2.0, frame.y, th.icon_stroke, frame.h), c)
+    enabled && ia.clicked
+}
+
+/// neutral: selected is a choice, not a tool that is on, so no accent.
+pub fn App.workspace_button(mut a: App, label: str, r: core.Rect, selected: bool, enabled: bool, neutral: bool = false) -> bool needs { AppSys } {
+    let th = a.ui.theme
+    let id = a.ui.id(label)
+    let ia = a.ui.interact(id, r)
+    a.ui.draw_button_bg(id, r, ia, .Ghost, selected)
+    let c = if !enabled { th.text_disabled } else if selected { if neutral { th.text_strong } else { th.accent } } else if ia.hovered { th.text } else { th.text_dim }
+    a.ui.draw_text_rect(ui.display_text(label), r, c, align: .Center, font: .Medium, size: th.font_size_small)
+    enabled && ia.clicked
+}
+
+pub fn App.workspace_icon(mut a: App, label: str, r: core.Rect, icon: AppIcon, selected: bool, enabled: bool) -> bool needs { AppSys } {
+    tool_item(mut a.ui, label, "", r, icon, selected, enabled, "")
+}
+
+priv fn tool_word_w(u: ui.Ui, word: str) -> f32 needs { ui.Font } { 35.0 + u.measure(word, font: .Medium, size: u.theme.font_size_small).x }
+
+/// Icon, and the word after it when word is set. Accent while selected.
+priv fn tool_item(mut u: ui.Ui, label: str, word: str, r: core.Rect, icon: AppIcon, selected: bool, enabled: bool, tip: str) -> bool needs { ui.Font } {
+    let id = u.id(label)
+    let ia = u.interact(id, r)
+    u.draw_button_bg(id, r, ia, .Ghost, selected)
+    let c = tool_color(u.theme, ia.hovered, selected, enabled)
+    if word == "" {
+        draw_app_icon(mut u, icon, ui.center_square(r, 15.0), c)
+    } else {
+        draw_app_icon(mut u, icon, core.rect(r.x + 6.0, r.y + (r.h - 15.0) / 2.0, 15.0, 15.0), c)
+        u.draw_text_rect(word, core.rect(r.x + 26.0, r.y, r.w - 26.0, r.h), c, font: .Medium, size: u.theme.font_size_small)
+    }
+    if tip != "" { u.tooltip(tip) }
+    enabled && ia.clicked
+}
+
+priv fn tool_color(th: ui.Theme, hovered: bool, selected: bool, enabled: bool) -> core.Color {
+    if !enabled { th.text_disabled } else if selected { th.accent } else if hovered { th.text } else { th.text_dim }
+}
+
+@derive(Copy)
+priv struct SplitHit { clicked: bool = false, menu: bool = false }
+
+/// Icon and chevron in one button: the icon acts, the chevron or a right click opens the menu.
+priv fn split_button(mut u: ui.Ui, label: str, r: core.Rect, icon: AppIcon, selected: bool, enabled: bool, tip: str) -> SplitHit {
+    let id = u.id(label)
+    let main = core.rect(r.x, r.y, r.w - TOOLBAR_CHEVRON, r.h)
+    let chevron = core.rect(main.x + main.w, r.y, TOOLBAR_CHEVRON, r.h)
+    let ia = u.interact(id, main)
+    u.tooltip(tip)
+    let ia_chevron = u.interact(ui.sub_id(id, 1), chevron)
+    u.tooltip(tip)
+    let both = ui.Interaction { hovered: ia.hovered || ia_chevron.hovered, active: ia.active || ia_chevron.active, ..ia }
+    u.draw_button_bg(id, r, both, .Ghost, selected)
+    draw_app_icon(mut u, icon, ui.center_square(main, 15.0), tool_color(u.theme, ia.hovered, selected, enabled))
+    u.draw_icon(.ChevronDown, core.rect(chevron.x + 1.0, chevron.y + (chevron.h - 10.0) / 2.0, 10.0, 10.0), tool_color(u.theme, ia_chevron.hovered, false, enabled))
+    SplitHit { clicked: enabled && ia.clicked, menu: enabled && (ia_chevron.clicked || u.right_clicked(r)) }
+}
+
+/// Export: a filled button, neutral.
+priv fn export_button(mut u: ui.Ui, r: core.Rect, word: bool, enabled: bool) -> bool needs { ui.Font } {
+    let id = u.id("Export##focused")
+    let ia = u.interact(id, r)
+    u.draw_button_bg(id, r, ia, .Normal)
+    let c = if enabled { u.theme.text } else { u.theme.text_disabled }
+    if word {
+        u.draw_text_rect("Export", r, c, align: .Center, font: .Medium, size: u.theme.font_size_small)
+    } else {
+        draw_app_icon(mut u, .Export, ui.center_square(r, 15.0), c)
+    }
+    u.tooltip("Export  Shift+Cmd+E")
+    enabled && ia.clicked
+}

@@ -1,0 +1,352 @@
+/// From the command line to one control request.
+namespace cli
+
+priv const USAGE: str = """
+    usage: ghest-cli [--root DIR] [--photo PATH|ID] [--timeout SECONDS] COMMAND [ARGS]
+
+    commands:
+      status                         app, current photo and module
+      photos                         catalog photos
+      schema                         every editable control, ranges and defaults
+      luts                           LUTs in the catalog
+      preview [PATH] [--max N] [--quality N] [--format jpg|png]
+                                     render the current photo with its edit to an
+                                     image file (default: Ghest cache/agent)
+      get [PHOTO]                    current edit values and history
+      set JSON | KEY=VALUE...        change controls (partial JSON patch)
+      reset [PHOTO]                  reset edit to defaults
+      undo | redo                    history step of current photo
+      history [PHOTO]                history steps of a photo
+      select PHOTO                   make a catalog photo (path or id) current in Develop
+      open PATH                      add a file or folder to the catalog
+      raw METHOD [JSON|-]            send any control method (- reads JSON from stdin)
+
+    The app answers a request when its work is done (a model run, a full size
+    export). --timeout is the longest wait for the answer: 60 seconds by default.
+
+    KEY is a sidecar key; dots nest objects (film.grain=0.8, hsl.red.saturation=-20,
+    grade_shadows.hue=210). VALUE is parsed as JSON when possible, else a string.
+    Values are validated against the same ranges as the Ghest sliders.
+    """
+
+/// The longest wait for an answer, in seconds.
+priv const DEFAULT_TIMEOUT: i64 = 60
+priv const MAX_STDIN: u64 = 15 * 1024 * 1024
+
+/// The command line is wrong: the message for stderr and the exit status.
+priv struct Refused { message: std.bytes.Bytes, status: u8 = 1 }
+
+priv struct Options {
+    help: bool = false
+    root: std.bytes.Bytes
+    photo: std.bytes.Bytes = std.bytes.Bytes.new()
+    timeout: i64 = DEFAULT_TIMEOUT
+    /// The command and its arguments.
+    words: Vec<std.bytes.Bytes> = []
+}
+
+/// `params` is JSON text.
+priv struct Request { method: std.bytes.Bytes, params: std.bytes.Bytes }
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    b
+}
+
+priv fn refused(message: str) -> Refused { Refused { message: bytes_of(message) } }
+
+/// The options can be anywhere on the command line. `root` is used if there is no `--root`.
+priv fn parse_options(args: [std.bytes.Bytes], move root: std.bytes.Bytes) -> Options fails { Refused } {
+    let o = Options { root }
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i].view_of()
+        i += 1
+        if arg.eq(b"--help") || arg.eq(b"-h") {
+            o.help = true
+            return o
+        }
+        if arg.eq(b"--timeout") {
+            if i == args.len { fail refused("--timeout needs a number of seconds") }
+            o.timeout = parse_timeout(args[i])?
+            i += 1
+        } else if arg.starts_with(b"--timeout=") {
+            o.timeout = parse_timeout(arg[10..])?
+        } else if arg.eq(b"--root") {
+            if i == args.len { fail refused("--root needs a folder") }
+            o.root = args[i].clone()
+            i += 1
+        } else if arg.starts_with(b"--root=") {
+            o.root = copy_of(arg[7..])
+        } else if arg.eq(b"--photo") {
+            if i == args.len { fail refused("--photo needs a path or id") }
+            o.photo = args[i].clone()
+            i += 1
+        } else if arg.starts_with(b"--photo=") {
+            o.photo = copy_of(arg[8..])
+        } else {
+            o.words.push(copy_of(arg))
+        }
+    }
+    o
+}
+
+priv fn copy_of(bytes: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(bytes.len)
+    b.push_bytes(bytes)
+    b
+}
+
+/// `_` between the digits is ignored. A number that is too big wraps around.
+priv fn parse_timeout(text: [u8]) -> i64 fails { Refused } {
+    let signed = text.len > 1 && (text[0] == '-' || text[0] == '+')
+    let digits = if signed { text[1..] } else { text }
+    let seconds: i64 = 0
+    let ok = digits.len > 0
+    for c in digits {
+        if c == '_' { continue }
+        if c < '0' || c > '9' {
+            ok = false
+            break
+        }
+        seconds = seconds.wrapping_mul(10).wrapping_add((c - '0').to_i64())
+    }
+    if signed && text[0] == '-' { seconds = seconds.wrapping_neg() }
+    if !ok || seconds < 1 || seconds > 3600 {
+        fail refused("--timeout needs a number of seconds from 1 to 3600")
+    }
+    seconds
+}
+
+/// Makes the request of a command. `words` is the command and its arguments, `photo` is the
+/// value of `--photo`.
+priv fn build_request(words: [std.bytes.Bytes], photo: [u8]) -> Request needs { std.sys.Stdio } fails { Refused } {
+    let rest = words[1..]
+    let first = if rest.len > 0 { rest[0].view_of() } else { b"" }
+    let target = if photo.len > 0 { photo } else { first }
+    let name = words[0].to_str() ?? ""
+    match name {
+        "status" | "ping" => request("status", bytes_of("{}")),
+        "photos" | "schema" | "luts" | "undo" | "redo" => request(name, bytes_of("{}")),
+        "preview" => request("preview", preview_params(rest)?),
+        "get" | "history" | "reset" => request(name, one_param("photo", target)),
+        "set" => {
+            if rest.len == 0 { fail refused("set needs JSON or KEY=VALUE pairs") }
+            request("set", set_params(rest, photo)?)
+        }
+        "select" => {
+            let target = if rest.len > 0 { first } else { photo }
+            if target.len == 0 { fail refused("select needs a photo path or id") }
+            request("select", one_param("photo", target))
+        }
+        "open" => {
+            let path = if rest.len > 0 { join_words(rest) } else { copy_of(photo) }
+            if path.is_empty() { fail refused("open needs a path") }
+            request("open", one_param("path", path))
+        }
+        "raw" => {
+            if rest.len == 0 { fail refused("raw needs a method") }
+            let params = if rest.len == 1 {
+                bytes_of("{}")
+            } else if rest.len == 2 && rest[1].view_of().eq(b"-") {
+                stdin_params()?
+            } else {
+                join_words(rest[1..])
+            }
+            Request { method: rest[0].clone(), params }
+        }
+        _ => {
+            let message = bytes_of("ghest-cli: unknown command ")
+            push_quoted(mut message, words[0], .Odin)
+            message.push_str("\n\n")
+            message.push_str(USAGE)
+            fail Refused { message, status: 2 }
+        }
+    }
+}
+
+priv fn request(method: str, move params: std.bytes.Bytes) -> Request {
+    Request { method: bytes_of(method), params }
+}
+
+priv fn join_words(words: [std.bytes.Bytes]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..words.len {
+        if i > 0 { out.push_byte(' ') }
+        out.push_bytes(words[i])
+    }
+    out
+}
+
+/// `{"name": "value"}`, or `{}` without a value.
+priv fn one_param(name: str, value: [u8]) -> std.bytes.Bytes {
+    if value.len == 0 { return bytes_of("{}") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_param(mut out, name)
+    push_text(mut out, value)
+    out.push_str("}")
+    out
+}
+
+/// Adds the name of the next parameter to an object that is open.
+priv fn push_param(mut out: std.bytes.Bytes, name: str) {
+    if out.len() > 1 { out.push_str(", ") }
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_str("\": ")
+}
+
+priv fn preview_params(args: [std.bytes.Bytes]) -> std.bytes.Bytes fails { Refused } {
+    let path: [u8] = b""
+    let max_size: [u8] = b""
+    let quality: [u8] = b""
+    let format: [u8] = b""
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i].view_of()
+        let has_value = i + 1 < args.len
+        if has_value && arg.eq(b"--max") {
+            i += 1
+            max_size = args[i].view_of()
+        } else if has_value && arg.eq(b"--quality") {
+            i += 1
+            quality = args[i].view_of()
+        } else if has_value && arg.eq(b"--format") {
+            i += 1
+            format = args[i].view_of()
+        } else if path.len == 0 && !arg.starts_with(b"--") {
+            path = arg
+        } else {
+            let message = bytes_of("preview: unknown argument ")
+            message.push_bytes(arg)
+            fail Refused { message }
+        }
+        i += 1
+    }
+    let out = bytes_of("{")
+    if path.len > 0 {
+        push_param(mut out, "path")
+        push_text(mut out, path)
+    }
+    if max_size.len > 0 {
+        push_param(mut out, "max_size")
+        out.push_bytes(max_size)
+    }
+    if quality.len > 0 {
+        push_param(mut out, "quality")
+        out.push_bytes(quality)
+    }
+    if format.len > 0 {
+        push_param(mut out, "format")
+        push_text(mut out, format)
+    }
+    out.push_byte('}')
+    out
+}
+
+priv fn set_params(args: [std.bytes.Bytes], photo: [u8]) -> std.bytes.Bytes fails { Refused } {
+    let .Some(patch) = build_patch(args) else { fail refused("set: invalid JSON or KEY=VALUE arguments") }
+    let out = bytes_of("{")
+    if photo.len > 0 {
+        push_param(mut out, "photo")
+        push_text(mut out, photo)
+    }
+    push_param(mut out, "patch")
+    push_json(mut out, patch)
+    out.push_byte('}')
+    out
+}
+
+/// The JSON of stdin, written again without spaces.
+priv fn stdin_params() -> std.bytes.Bytes needs { std.sys.Stdio } fails { Refused } {
+    let input = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut input) ?? 0) > 0 {
+        if input.len() > MAX_STDIN { fail refused("request too large") }
+    }
+    let value = parse_json(input, .Json) catch { _ => fail refused("invalid stdin JSON") }
+    let out = std.bytes.Bytes.new()
+    push_json(mut out, value)
+    out
+}
+
+/// One JSON5 object, or `KEY=VALUE` pairs. None if they are wrong.
+priv fn build_patch(args: [std.bytes.Bytes]) -> Option<Json> {
+    if trim_space(args[0]).starts_with(b"{") {
+        return match move try parse_json(join_words(args), .Json5) {
+            .Ok(value) => if value is .Object(_) { .Some(value) } else { .None },
+            .Err(_) => .None,
+        }
+    }
+    let root: Map<Vec<u8>, Json> = Map.new()
+    for pair in args {
+        let arg = pair.view_of()
+        let .Some(eq) = arg.find_byte_opt('=') else { return .None }
+        let key = trim_space(arg[..eq])
+        if key.len == 0 { return .None }
+        let text = arg[eq + 1..]
+        let value = parse_json(text, .Json) ?? Json.Text(text.to_vec())
+        set_nested(mut root, key, move value)
+    }
+    .Some(.Object(root))
+}
+
+/// Puts `value` at `path`, where a dot goes one object deeper. A value on the way that is not an
+/// object is replaced.
+priv fn set_nested(mut object: Map<Vec<u8>, Json>, path: [u8], move value: Json) {
+    let .Some(dot) = path.find_byte_opt('.') else {
+        object.insert(path.to_vec(), move value)
+        return
+    }
+    let at = object.ensure(path[..dot].to_vec(), .Null)
+    let values = object.values_view_mut()
+    let inner: Map<Vec<u8>, Json> = match move std.mem.replace(mut values[at], Json.Null) {
+        .Object(members) => members,
+        _ => Map.new(),
+    }
+    set_nested(mut inner, path[dot + 1..], move value)
+    values[at] = .Object(inner)
+}
+
+/// Without the white space of Unicode at both ends.
+priv fn trim_space(text: [u8]) -> [u8] {
+    let from: u64 = 0
+    while from < text.len {
+        let (rune, width) = decode_rune(text, from)
+        if !is_space(rune) { break }
+        from += width
+    }
+    let to = text.len
+    let at = from
+    let end = from
+    while at < to {
+        let (rune, width) = decode_rune(text, at)
+        at += width
+        if !is_space(rune) { end = at }
+    }
+    text[from..end]
+}
+
+priv fn is_space(r: i32) -> bool {
+    r == ' ' || (r >= '\t' && r <= '\r') || r == 0x85 || r == 0xa0 || r == 0x1680
+        || (r >= 0x2000 && r <= 0x200a) || r == 0x2028 || r == 0x2029 || r == 0x202f || r == 0x205f || r == 0x3000
+}
+
+/// Writes `s` as JSON text. Only quotes, backslashes and control characters get an escape, all
+/// other bytes are sent as they are.
+priv fn push_text(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    for c in s {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ if c < 0x20 => push_hex_escape(mut out, 'u', c.to_u32(), 4),
+            _ => out.push_byte(c),
+        }
+    }
+    out.push_byte('"')
+}

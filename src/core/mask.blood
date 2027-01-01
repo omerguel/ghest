@@ -1,0 +1,151 @@
+/// Local adjustments. A mask group ("Mask 1") holds components that combine
+/// with add, subtract or intersect, and one set of local adjustments. Group
+/// values are fixed size so EditParams stays a plain value (history, compare).
+namespace core
+
+pub const MAX_MASK_GROUPS: u64 = 16
+/// Per group. Component data goes to a buffer, not the uniforms (develop mask).
+pub const MAX_MASK_COMPONENTS: u64 = 6
+pub const MAX_RANGE_COLORS: u64 = 5
+pub const MASK_NAME_LEN: u64 = 24
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum MaskKind {
+    LinearGradient
+    RadialGradient
+    Brush
+    LuminanceRange
+    ColorRange
+    /// AI model masks: atlas tiles like brush strokes (develop brush).
+    Subject
+    /// The inverse of the subject mask.
+    Background
+    People
+    /// AI model mask (tile like Subject).
+    Sky
+    /// AI model mask from a box prompt: a, b = the box corners (stored normalized).
+    Objects
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum MaskOp { Add, Subtract, Intersect }
+
+/// One component. Geometry is in stored (decoded, unrotated) normalized
+/// coordinates, so a mask stays on the same photo content through orientation,
+/// quarter turns, straighten, crop, transform, lens correction and zoom.
+/// Linear: a = start (full effect), b = end (no effect). Radial: a = center,
+/// b = radii x / y, angle in degrees.
+/// Luminance range: range = lo, hi (0..100, display luma), feather 0..100.
+/// Color range: colors (sRGB, up to 5 samples), range[0] = amount (0..100) of
+/// tolerance.
+/// AI kinds (Subject, Background, People, Sky, Objects): ai_soften = edge soften
+/// 0..100, ai_expand = edge grow (+) or shrink (-) in tile px, -64..64.
+@derive(Copy, Eq, Hash, Default)
+pub struct Mask {
+    pub kind: MaskKind = MaskKind.LinearGradient
+    pub op: MaskOp = MaskOp.Add
+    pub invert: bool = false
+    pub visible: bool = false
+    /// 0..100.
+    pub amount: f32 = 0.0
+    /// 0..100, radial and luminance range.
+    pub feather: f32 = 0.0
+    pub a: [f32; 2] = [0.0; 2]
+    pub b: [f32; 2] = [0.0; 2]
+    pub angle: f32 = 0.0
+    /// 0..100, AI tile edge soften.
+    pub ai_soften: f32 = 0.0
+    /// -64..64, AI tile edge expand in tile px.
+    pub ai_expand: f32 = 0.0
+    /// Luminance: lo, hi; color: [0] = tolerance (0..100).
+    pub range: [f32; 2] = [0.0; 2]
+    /// Color range samples, sRGB encoded.
+    pub colors: [[u8; 3]; 5] = [[0; 3]; 5]
+    pub ncolors: u8 = 0
+    /// Stable id of the component (brush strokes name it, see BrushStore).
+    pub uid: u32 = 0
+}
+
+/// True for the kinds that an AI model makes.
+pub fn MaskKind.is_ai(k: MaskKind) -> bool { k is .Subject | .Background | .People | .Sky | .Objects }
+
+/// The local adjustments of a group, in uniform order (develop mask packs them
+/// into float4 uniforms). The ranges are the Lightroom ranges.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Local {
+    /// -100..100.
+    Temperature
+    /// -100..100.
+    Tint
+    /// EV, -5..5.
+    Exposure
+    /// -100..100.
+    Contrast
+    Highlights
+    Shadows
+    Whites
+    Blacks
+    Texture
+    Clarity
+    Dehaze
+    /// -100..100.
+    Hue
+    Saturation
+    /// -100..100, local sharpen (negative softens).
+    Sharpness
+    /// 0..100, local luminance noise reduction.
+    Noise
+    /// 0..360, color tint.
+    ColorHue
+    /// 0..100, color tint (0 = off).
+    ColorSat
+    /// -100..100, added to the global grain amount.
+    Grain
+}
+
+pub const LOCAL_COUNT: u64 = 18
+
+/// One value for each Local. 0 is neutral.
+@derive(Copy, Eq, Hash, Default)
+pub struct LocalAdjust { pub v: [f32; 18] = [0.0; 18] }
+
+@inline
+pub fn LocalAdjust.get(a: LocalAdjust, l: Local) -> f32 { a.v[l.index()] }
+
+@inline
+pub fn LocalAdjust.set(mut a: LocalAdjust, l: Local, x: f32) { a.v[l.index()] = x }
+
+@derive(Copy, Eq, Hash)
+pub struct MaskGroup {
+    /// Zero terminated.
+    pub name: [u8; 24] = [0; 24]
+    pub visible: bool = false
+    /// The node of the group (EditParams.graph). In the first node a group has the local adjustments
+    /// below; in any other node the groups together are the mask of the grade.
+    pub node: u64 = 0
+    /// With no component it acts on the whole image.
+    pub whole: bool = false
+    /// 0..100: scales the whole mask (its weight and so its adjustments); 100 at creation.
+    pub amount: f32 = 0.0
+    /// Components in use: masks[..count].
+    pub count: u64 = 0
+    pub masks: [Mask; 6] = [Mask {}; 6]
+    pub adjust: LocalAdjust = LocalAdjust {}
+    /// Local tone curve on sRGB encoded values; count < 2 = none.
+    pub curve: ToneCurve = ToneCurve {}
+}
+
+/// True when the group acts on the photo: it has components, or it is a node.
+pub fn MaskGroup.acts(g: MaskGroup) -> bool { g.visible && (g.count > 0 || g.whole) }
+
+pub fn MaskGroup.title(g: MaskGroup) -> str {
+    let n: u64 = 0
+    while n < g.name.len() && g.name[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(g.name[..n])
+}
+
+/// Copies s into the fixed name (cut to MASK_NAME_LEN - 1 bytes).
+pub fn MaskGroup.set_title(mut g: MaskGroup, s: view str) {
+    g.name = [0; 24]
+    for i in 0..std.num.min(s.len(), MASK_NAME_LEN - 1) { g.name[i] = s.byte(i) }
+}

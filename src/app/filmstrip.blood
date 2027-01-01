@@ -1,0 +1,128 @@
+/// The strip of photos below the photo.
+namespace app
+
+pub struct Filmstrip {
+    /// Points scrolled.
+    priv offset: f32 = 0.0
+    priv last_current: catalog.PhotoId = catalog.NO_PHOTO
+    priv viewport_w: f32 = 0.0
+    /// Inputs of starts.
+    priv key: u64 = 0
+    /// x of each cell, and one more entry at the end.
+    priv starts: Vec<f32> = [0.0]
+}
+
+priv const FILM_GAP: f32 = 6.0
+/// Alpha of thumbnails that are neither current nor hovered.
+priv const FILM_DIM: f32 = 0.72
+
+pub fn App.filmstrip(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    a.ui.draw_rect(r, th.bg)
+    a.ui.draw_hline(r.x, r.x + r.w, r.y, th.separator)
+
+    let pad: f32 = if r.h <= 80.0 { 6.0 } else { 8.0 }
+    let h = (r.h - 2.0 * pad).max(0.0)
+    let n = a.ids.len()
+    a.film_layout(h)
+    if a.ui.hoverable(r) { a.film.offset -= a.ui.input.scroll.x + a.ui.input.scroll.y }
+    if a.film.last_current != a.current || a.film.viewport_w != r.w {
+        a.film.last_current = a.current
+        a.film.viewport_w = r.w
+        if a.current_index() is .Some(i) {
+            let x0 = pad + a.film.starts[i]
+            let x1 = pad + a.film.starts[i + 1] - FILM_GAP
+            if x0 < a.film.offset || x1 > a.film.offset + r.w { a.film.offset = (x0 + x1) / 2.0 - r.w / 2.0 }
+        }
+    }
+    let content = (a.film.starts[n] - FILM_GAP).max(0.0) + 2.0 * pad
+    a.film.offset = a.film.offset.min((content - r.w).max(0.0)).max(0.0)
+
+    a.ui.push_clip(r)
+    let at = a.film.index_at(a.film.offset)
+    let first = std.num.min(if at > 0 { at - 1 } else { 0 }, n)
+    let last = std.num.min(a.film.index_at(a.film.offset + r.w) + 1, n)
+    // Neighbors first and the cells in view last: newest requests run first.
+    a.thumbs_screen_range(first, last)
+    a.thumbs_batch_begin()
+    for i in first - std.num.min(first, 8)..first {
+        let id = a.ids[i]
+        let _ = a.thumb_get(id, PRIO_PREFETCH, false)
+    }
+    a.thumbs_request_down(last, std.num.min(last + 8, n), PRIO_PREFETCH)
+    a.thumbs_request_down(first, last, PRIO_FILMSTRIP)
+    a.thumbs_batch_end()
+    for i in first..last {
+        let x = a.film.starts[i]
+        let w = a.film.starts[i + 1] - FILM_GAP - x
+        a.film_cell(i, core.rect(r.x + pad + x - a.film.offset, r.y + pad, w, h))
+    }
+    a.ui.pop_clip()
+}
+
+/// Cell x positions for strip height h: each cell is as wide as its image. Made again when the
+/// list, the height or a thumbnail aspect changes.
+priv fn App.film_layout(mut a: App, h: f32) {
+    let n = a.ids.len()
+    let key = core.HASH_SEED
+    core.hash_mix(mut key, h)
+    core.hash_mix(mut key, n)
+    core.hash_mix(mut key, a.query_gen)
+    core.hash_mix(mut key, a.thumbs.aspect_gen)
+    core.hash_mix(mut key, a.cat.generation)
+    if key == a.film.key && a.film.starts.len() == n + 1 { return }
+    a.film.key = key
+    let starts: Vec<f32> = Vec.with_capacity(n + 1)
+    let x: f32 = 0.0
+    starts.push(x)
+    for id in a.ids {
+        x += h * a.photo_aspect(id) + FILM_GAP
+        starts.push(x)
+    }
+    a.film.starts = move starts
+}
+
+/// First index whose cell starts at or after x (the number of cells when none does).
+priv fn Filmstrip.index_at(f: Filmstrip, x: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = f.starts.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.starts[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn App.film_cell(mut a: App, i: u64, r: core.Rect) needs { AppSys } {
+    let id = a.ids[i]
+    let .Some(m) = a.cell_marks(id) else { return }
+    let th = a.ui.theme
+    let cid = ui.sub_id(ui.Id { n: id.raw }, 0xf11)
+    let ia = a.ui.interact(cid, r)
+    if ia.hovered { a.srcs.hover = id }
+    let h = a.ui.hover_fade(cid, ia.hovered)
+    let current = id == a.current
+
+    let alpha = if current { 1.0 } else { ui.lerp(FILM_DIM, 1.0, h) }
+    if m.flag == .Reject { alpha *= 0.35 }
+    let t = a.thumb_get(id, PRIO_FILMSTRIP)
+    let img = draw_thumb(mut a.ui, t, r, .Fit, 2.0, alpha)
+    if current {
+        a.ui.draw_frame(ui.inset(img, -4.0, -4.0), th.accent, radius: 2.0, width: 2.0)
+    } else if a.is_selected(id) {
+        a.ui.draw_frame(img, th.text_dim, radius: 2.0, width: 1.0)
+    }
+    if m.label != .None { a.ui.draw_rect(core.rect(img.x + 4.0, img.y + img.h - 5.0, img.w - 8.0, 2.0), label_color(m.label), radius: 1.0) }
+    if m.flag == .Pick {
+        let badge = core.rect(img.x + img.w - 20.0, img.y + 4.0, 16.0, 16.0)
+        a.ui.draw_rect(badge, th.bg.fade(0.9), radius: th.radius_sm)
+        a.ui.draw_icon(.Flag, ui.inset(badge, 3.0, 3.0), th.text)
+    }
+
+    if a.ui.right_clicked(r) { a.photo_menu_open(id) }
+    if !ia.pressed { return }
+    if ia.double_clicked && a.module is .Library { a.open_loupe() } else {
+        let mods = a.ui.input.modifiers
+        a.click_photo(i, mods)
+    }
+}

@@ -1,0 +1,269 @@
+/// The title row that the app draws. The window has no system title bar there.
+///
+/// macOS: the content view fills the whole window, the title bar is transparent and an
+/// empty compact toolbar makes it TITLEBAR_H tall with the window buttons centered. A press
+/// in the row that the app did not claim (set_title_row) starts a native window drag, a
+/// double click does the system title bar action.
+///
+/// Windows: a borderless window. The hit test gives free title row space back to the
+/// system, so the move, snap, double click and window menu are the system's. The resize
+/// borders are inside the window. The minimize, maximize and close buttons are at the right
+/// of the row: the app draws them from window_buttons, the platform does their clicks.
+namespace platform
+
+/// Height of the title row in window points at 100 %. See title_row_height for the
+/// height in interface points.
+pub const TITLEBAR_H: f32 = 40.0
+
+/// Window buttons and their margin at the left of the title row on macOS, in window points.
+priv const MAC_BUTTONS_W: f32 = 80.0
+/// Margin at the left of the title row on Windows (no buttons there).
+priv const WINDOWS_MARGIN_W: f32 = 12.0
+/// One window button at the right of the title row on Windows.
+priv const WINDOW_BUTTON_W: f32 = 46.0
+/// Resize border inside the window on Windows, in points.
+priv const RESIZE_BORDER: f32 = 6.0
+
+/// Window buttons that the app draws in the title row when the system does not (Windows).
+@derive(Copy, Eq, std.Enum)
+pub enum WindowButton {
+    Minimize
+    /// Restore when the window is maximized.
+    Maximize
+    Close
+}
+
+@derive(Copy)
+pub struct WindowButtonState {
+    pub button: WindowButton
+    /// In points.
+    pub rect: core.Rect
+    pub hovered: bool
+    pub pressed: bool
+}
+
+priv const MAX_CLAIMED: u64 = 64
+
+/// The title row and what else the callbacks of SDL need. It is in the memory of C, because
+/// a callback runs while SDL works for a method that borrows the Platform. Only the main
+/// thread uses it.
+@derive(Copy)
+@repr(C)
+priv struct Shared {
+    window: u64 = 0
+    /// ID of the second window, 0 = closed.
+    aux_id: u32 = 0
+    ui_scale: f32 = 1.0
+    /// Height of the title row the app draws, 0 = none.
+    height: f32 = 0.0
+    /// Window button under the mouse, NO_BUTTON = none.
+    hover: u32 = NO_BUTTON
+    /// Window button that holds the mouse button, NO_BUTTON = none.
+    pressed: u32 = NO_BUTTON
+    buttons_visible: u32 = 1
+    count: u32 = 0
+    /// x, y, w, h of the app's widgets in the title row.
+    claimed: [f32; 256] = [0.0; 256]
+}
+
+priv const NO_BUTTON: u32 = 255
+
+priv fn load_shared(at: u64) -> Shared needs { Sdl } {
+    let s = Shared {}
+    Sdl.load_shared(mut s, at, std.mem.size_of<Shared>())
+    s
+}
+
+priv fn store_shared(at: u64, s: Shared) needs { Sdl } { Sdl.store_shared(at, s, std.mem.size_of<Shared>()) }
+
+/// The height of the title row in interface points. AppKit draws the title bar and its
+/// buttons at their native size, so on macOS they get smaller as the interface scale goes
+/// up. On Windows the app draws them, so they scale with the interface.
+pub fn title_row_height(ui_scale: f32) -> f32 {
+    if std.os.target() is .Windows { TITLEBAR_H } else { TITLEBAR_H / ui_scale.max(0.01) }
+}
+
+/// The space for the window buttons at the left of the title row, in interface points.
+pub fn window_buttons_width(ui_scale: f32) -> f32 {
+    if std.os.target() is .Windows { WINDOWS_MARGIN_W } else { MAC_BUTTONS_W / ui_scale.max(0.01) }
+}
+
+/// The space for the window buttons at the right of the title row, in interface points.
+pub fn window_buttons_right_width() -> f32 {
+    if std.os.target() is .Windows { 3.0 * WINDOW_BUTTON_W } else { 0.0 }
+}
+
+/// Window coordinates in points; k is window coordinates per point.
+priv fn points(x: f32, y: f32, k: f32) -> core.Vec2 { core.v2(x / k, y / k) }
+
+/// Sets the title row and the rects of the app's widgets there (at most 64).
+priv fn set_row(mut s: Shared, height: f32, claimed: [core.Rect]) {
+    s.height = height
+    let n = std.num.min(claimed.len(), MAX_CLAIMED)
+    s.count = n.to_u32()
+    for i in 0..n {
+        s.claimed[i * 4] = claimed[i].x
+        s.claimed[i * 4 + 1] = claimed[i].y
+        s.claimed[i * 4 + 2] = claimed[i].w
+        s.claimed[i * 4 + 3] = claimed[i].h
+    }
+}
+
+/// True when p (points) is in the title row and on no app widget, so a press there
+/// moves the window.
+priv fn row_free(s: Shared, p: core.Vec2) -> bool {
+    if p.y < 0.0 || p.y >= s.height { return false }
+    for i in 0..s.count.to_u64() {
+        if core.rect(s.claimed[i * 4], s.claimed[i * 4 + 1], s.claimed[i * 4 + 2], s.claimed[i * 4 + 3]).contains(p) { return false }
+    }
+    true
+}
+
+/// True when a press at p moves the window. p is in window coordinates, k is window
+/// coordinates per interface point.
+priv fn row_drags(s: Shared, p: core.Vec2, k: f32) -> bool { k > 0.0 && row_free(s, points(p.x, p.y, k)) }
+
+/// Whether the app draws window buttons now. flags are those of the SDL window.
+priv fn buttons_shown(s: Shared, flags: u64) -> bool { s.buttons_visible != 0 && s.height > 0.0 && flags & FULLSCREEN == 0 }
+
+/// Rect of window button i in a window that is width points wide.
+priv fn button_rect(s: Shared, i: u64, width: f32) -> core.Rect {
+    core.rect(width - (3 - i).to_f32() * WINDOW_BUTTON_W, 0.0, WINDOW_BUTTON_W, s.height.min(TITLEBAR_H))
+}
+
+/// Index of the window button at p (points), or NO_BUTTON.
+priv fn button_at(s: Shared, p: core.Vec2, width: f32, flags: u64) -> u32 {
+    if buttons_shown(s, flags) {
+        for i in 0..3 { if button_rect(s, i, width).contains(p) { return i.to_u32() } }
+    }
+    NO_BUTTON
+}
+
+/// SDL_HitTestResult of a point of the window on Windows. p and size are in points, s.hover
+/// is the window button at p.
+priv fn hit(s: Shared, p: core.Vec2, size: core.Vec2, flags: u64) -> i32 {
+    if flags & FULLSCREEN != 0 { return 0 }
+    if flags & MAXIMIZED == 0 {
+        let left = p.x < RESIZE_BORDER
+        let right = p.x >= size.x - RESIZE_BORDER
+        let top = p.y < RESIZE_BORDER
+        let bottom = p.y >= size.y - RESIZE_BORDER
+        // SDL_HITTEST_RESIZE_*: TOPLEFT 2, TOP 3, TOPRIGHT 4, RIGHT 5, BOTTOMRIGHT 6,
+        // BOTTOM 7, BOTTOMLEFT 8, LEFT 9.
+        if top && left { return 2 }
+        if top && right { return 4 }
+        if bottom && left { return 8 }
+        if bottom && right { return 6 }
+        if left { return 9 }
+        if right { return 5 }
+        if bottom { return 7 }
+        if top && s.hover == NO_BUTTON { return 3 }
+    }
+    // SDL_HITTEST_DRAGGABLE or SDL_HITTEST_NORMAL.
+    if s.hover == NO_BUTTON && row_free(s, p) { 1 } else { 0 }
+}
+
+/// What a mouse button event does to the window buttons.
+@derive(Copy, Eq)
+priv enum ButtonClick {
+    /// It is for the app.
+    Pass
+    /// It is on a window button or ends a press there. The app does not see it.
+    Taken
+    Act(WindowButton)
+}
+
+/// A button acts on release over the same button, like the system buttons. at is the
+/// window button at the mouse.
+priv fn button_click(mut s: Shared, button: u8, down: bool, at: u32) -> ButtonClick {
+    if down {
+        if at == NO_BUTTON { return .Pass }
+        if button == BUTTON_LEFT { s.pressed = at }
+        return .Taken
+    }
+    if button != BUTTON_LEFT || s.pressed == NO_BUTTON { return if at == NO_BUTTON { .Pass } else { .Taken } }
+    let was = s.pressed
+    s.pressed = NO_BUTTON
+    if at != was { return .Taken }
+    match WindowButton.at(at.to_u64()) {
+        .Some(b) => .Act(b)
+        .None => .Taken
+    }
+}
+
+/// Windows: the clicks of the window buttons. True when the app must not see the event.
+/// at is in points.
+priv fn window_button_event(p: Platform, mut input: core.Input, button: u8, down: bool, at: core.Vec2) -> bool needs { Native } {
+    let s = load_shared(p.shared_at)
+    let click = button_click(mut s, button, down, button_at(s, at, window_points(p).x, Sdl.flags(p.window)))
+    store_shared(p.shared_at, s)
+    match click {
+        .Pass => return false
+        .Taken => ()
+        .Act(.Minimize) => { Sdl.minimize_window(p.window) }
+        .Act(.Maximize) => toggle_maximized(p.window)
+        .Act(.Close) => input.quit_requested = true
+    }
+    true
+}
+
+/// Windows: the hover state of the window buttons. at is in points, .None when the mouse left.
+priv fn window_button_hover(p: Platform, at: Option<core.Vec2>) needs { Native } {
+    let s = load_shared(p.shared_at)
+    s.hover = match at {
+        .Some(q) => button_at(s, q, window_points(p).x, Sdl.flags(p.window))
+        .None => NO_BUTTON
+    }
+    store_shared(p.shared_at, s)
+}
+
+priv fn toggle_maximized(window: u64) needs { Sdl } {
+    if Sdl.flags(window) & MAXIMIZED != 0 { Sdl.restore_window(window) } else { Sdl.maximize_window(window) }
+}
+
+/// Height of the title row the app draws (0 = none) and the rects of its widgets there.
+/// Call once per frame after the UI is built.
+pub fn Platform.set_title_row(p: Platform, height: f32, claimed: [core.Rect]) needs { Native } {
+    let s = load_shared(p.shared_at)
+    set_row(mut s, height, claimed)
+    store_shared(p.shared_at, s)
+}
+
+/// True when a press at a point moves the window. at is in window coordinates, k is
+/// window coordinates per interface point.
+pub fn Platform.title_row_drags(p: Platform, at: core.Vec2, k: f32) -> bool needs { Native } { row_drags(load_shared(p.shared_at), at, k) }
+
+/// Shows or hides the close, minimize and zoom buttons.
+pub fn Platform.set_window_buttons_visible(p: Platform, visible: bool) needs { Native } {
+    if p.window == 0 { return }
+    if std.os.target() is .Windows {
+        let s = load_shared(p.shared_at)
+        s.buttons_visible = if visible { 1 } else { 0 }
+        if !visible {
+            s.hover = NO_BUTTON
+            s.pressed = NO_BUTTON
+        }
+        store_shared(p.shared_at, s)
+    } else {
+        mac_buttons_visible(p.window, visible)
+    }
+}
+
+/// Rects and state of the window buttons. .None when the app should not draw them: on
+/// macOS, in full screen and with a hidden title row.
+pub fn Platform.window_buttons(p: Platform) -> Option<[WindowButtonState; 3]> needs { Native } {
+    if !(std.os.target() is .Windows) || p.window == 0 { return .None }
+    let s = load_shared(p.shared_at)
+    if !buttons_shown(s, Sdl.flags(p.window)) { return .None }
+    let width = window_points(p).x
+    .Some([button_state(s, .Minimize, width), button_state(s, .Maximize, width), button_state(s, .Close, width)])
+}
+
+priv fn button_state(s: Shared, b: WindowButton, width: f32) -> WindowButtonState {
+    let i = b.index().to_u32()
+    WindowButtonState { button: b, rect: button_rect(s, b.index(), width), hovered: s.hover == i, pressed: s.pressed == i && s.hover == i }
+}
+
+pub fn Platform.is_fullscreen(p: Platform) -> bool needs { Native } { p.window != 0 && Sdl.flags(p.window) & FULLSCREEN != 0 }
+
+pub fn Platform.is_maximized(p: Platform) -> bool needs { Native } { p.window != 0 && Sdl.flags(p.window) & MAXIMIZED != 0 }

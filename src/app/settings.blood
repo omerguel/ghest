@@ -1,0 +1,142 @@
+/// The Settings dialog, and the scale of the interface.
+namespace app
+
+pub const UI_SCALE_MIN: f32 = 0.9
+pub const UI_SCALE_MAX: f32 = 1.5
+/// Interface scales of the shortcuts, in order.
+priv const SCALE_STEPS: [f32; 5] = [0.9, 1.0, 1.1, 1.25, 1.5]
+
+/// Thumbnail textures kept on the GPU, per cache setting.
+pub const THUMB_CACHE_MAX: [u64; 3] = [300, 700, 1000]
+priv const THUMB_CACHE_NAMES: [str; 3] = ["Small", "Normal", "Large"]
+
+/// Zoom range of the pixel view (smooth to nearest, pixel grid).
+const PIXEL_ZOOM_MIN: f32 = 1.0
+const PIXEL_ZOOM_MAX: f32 = ZOOM_MAX
+pub const PIXEL_SMOOTH_DEFAULT: [f32; 2] = [2.0, 4.0]
+pub const PIXEL_ZOOM_DEFAULT: [f32; 2] = [8.0, 24.0]
+
+priv const SETTINGS_W: f32 = 400.0
+priv const SETTINGS_TABS: [str; 4] = ["General", "Auto Import", "Editor", "Zoom"]
+/// Before the first tab was open.
+priv const SETTINGS_ROWS_H: f32 = 200.0
+pub const SETTINGS_LABEL_W: f32 = 130.0
+pub const SETTINGS_VALUE_W: f32 = 44.0
+
+pub struct SettingsState {
+    /// Slider value of the interface scale in percent, while it is dragged.
+    priv scale: f32 = 100.0
+    priv scale_changed: bool = false
+    /// Index into SETTINGS_TABS.
+    priv tab: u64 = 0
+    /// Height of the rows of the first tab, the longest one.
+    priv rows_h: f32 = 0.0
+}
+
+pub fn App.set_interface_scale(mut a: App, k: f32) needs { AppSys } {
+    a.ui_scale = k.max(UI_SCALE_MIN).min(UI_SCALE_MAX)
+    a.prefs_dirty = true
+    a.win.set_ui_scale(a.ui_scale)
+}
+
+/// dir is +1 for a larger interface, -1 for a smaller one.
+pub fn App.step_interface_scale(mut a: App, dir: i64) needs { AppSys } {
+    let best: u64 = 0
+    for i in 0..SCALE_STEPS.len() { if (SCALE_STEPS[i] - a.ui_scale).abs() < (SCALE_STEPS[best] - a.ui_scale).abs() { best = i } }
+    let i = std.num.clamp(best.to_i64() + dir, 0, SCALE_STEPS.len().to_i64() - 1)
+    a.set_interface_scale(SCALE_STEPS[i.to_u64()])
+}
+
+pub fn App.settings_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_SETTINGS, core.v2(SETTINGS_W, 0.0)) { return }
+    let h = a.ui.theme.button_h
+    let _ = a.ui.tabs("settings tab", SETTINGS_TABS, mut a.settings.tab)
+    a.ui.space(6.0)
+    let top = a.ui.layout_remaining().y
+    match a.settings.tab {
+        1 => a.auto_import_settings_rows()
+        2 => a.editor_settings_rows()
+        3 => a.pixel_settings_rows()
+        _ => a.general_settings_rows()
+    }
+    // The dialog has the height of its longest tab, so the tabs stay in place.
+    let used = a.ui.layout_remaining().y - top
+    if a.settings.tab == 0 { a.settings.rows_h = used }
+    a.ui.space((a.settings.rows_h.max(SETTINGS_ROWS_H) - used).max(0.0) + 6.0)
+
+    a.ui.row(h, [.Fill, .Fixed(84.0)])
+    let _ = a.ui.next_rect()
+    if a.ui.button("Done", primary: true) || a.ui.key_pressed(.Escape) || a.ui.key_pressed(.Enter) { a.ui.modal_close() }
+    a.ui.modal_end()
+}
+
+priv fn App.general_settings_rows(mut a: App) needs { AppSys } {
+    let h = a.ui.theme.button_h
+    a.settings_scale_row()
+    a.settings_label("Thumbnail cache")
+    if a.ui.dropdown("thumbnail cache", THUMB_CACHE_NAMES, mut a.thumb_cache) { a.prefs_dirty = true }
+    a.settings_label("Catalog backup")
+    let every = a.backup_every.index()
+    if a.ui.dropdown("catalog backup", [e.name() for e in catalog.BackupEvery.values()], mut every) {
+        a.backup_every = catalog.BackupEvery.at(every) ?? .Weekly
+        a.prefs_dirty = true
+    }
+    a.ui.row(h, [.Fill])
+    if a.ui.toggle("Confirm remove", mut a.ask_remove) { a.prefs_dirty = true }
+    a.ui.row(h, [.Fill])
+    if a.ui.toggle("Lens profile for new photos", mut a.cat.lens_profile_new) {
+        a.edit_defaults_update()
+        a.prefs_dirty = true
+    }
+    a.slideshow_settings_rows()
+    a.faces_settings_rows()
+}
+
+/// How single pixels show at a high zoom.
+priv fn App.pixel_settings_rows(mut a: App) needs { AppSys } {
+    let smooth = zoom_range_rows(mut a.ui, ["Sharp pixels from", "Sharp pixels to"], mut a.pixel_smooth, PIXEL_SMOOTH_DEFAULT)
+    a.ui.row(a.ui.theme.button_h, [.Fill])
+    let on = a.ui.toggle("Pixel grid", mut a.pixel_grid)
+    let grid = zoom_range_rows(mut a.ui, ["Grid from", "Grid to"], mut a.pixel_zoom, PIXEL_ZOOM_DEFAULT)
+    if smooth || on || grid { a.prefs_dirty = true }
+}
+
+/// Starts a row of the dialog: a label, then one control.
+pub fn App.settings_label(mut a: App, text: str) needs { AppSys } {
+    a.ui.row(a.ui.theme.button_h, [.Fixed(SETTINGS_LABEL_W), .Fill])
+    a.ui.label(text, dim: true)
+}
+
+/// Two zoom thresholds of the pixel view, in times. They stay in order: the start never passes
+/// the end.
+priv fn zoom_range_rows(mut u: ui.Ui, labels: [str], mut pair: [f32; 2], default: [f32; 2]) -> bool needs { ui.Host } {
+    let changed = false
+    for i in 0..2u64 {
+        u.row(u.theme.button_h, [.Fixed(SETTINGS_LABEL_W), .Fill, .Fixed(SETTINGS_VALUE_W)])
+        u.label(labels[i], dim: true)
+        let v = pair[i]
+        if u.slider(labels[i], mut v, PIXEL_ZOOM_MIN, PIXEL_ZOOM_MAX, bare: true, default: default[i], decimals: 0) {
+            pair = if i == 0 { [v, pair[1].max(v)] } else { [pair[0].min(v), v] }
+            changed = true
+        }
+        u.label("${pair[i].to_i64()}×", dim: true, align: .Right)
+    }
+    changed
+}
+
+/// Slider in percent. A drag only moves the draft; the scale applies once the mouse is up, so the
+/// dialog does not move under the cursor.
+priv fn App.settings_scale_row(mut a: App) needs { AppSys } {
+    if a.ui.input.mouse_down.is_empty() {
+        if a.settings.scale_changed {
+            a.settings.scale_changed = false
+            let k = a.settings.scale / 100.0
+            a.set_interface_scale(k)
+        }
+        a.settings.scale = (a.ui_scale * 100.0).round()
+    }
+    a.ui.row(a.ui.theme.button_h, [.Fixed(SETTINGS_LABEL_W), .Fill, .Fixed(SETTINGS_VALUE_W)])
+    a.ui.label("Interface scale", dim: true)
+    if a.ui.slider("interface scale", mut a.settings.scale, UI_SCALE_MIN * 100.0, UI_SCALE_MAX * 100.0, bare: true, default: 100.0, decimals: 0) { a.settings.scale_changed = true }
+    a.ui.label("${a.settings.scale.to_i64()}%", dim: true, align: .Right)
+}

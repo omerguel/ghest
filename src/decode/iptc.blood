@@ -1,0 +1,50 @@
+/// IPTC-IIM text of JPEG files: the Photoshop resource 0x0404 in APP13.
+/// Title, caption, copyright, creator and keywords. XMP is not read.
+namespace decode
+
+const IPTC_HEADER: [u8; 14] = b"Photoshop 3.0\x00"
+
+/// Reads the IPTC text of an APP13 segment into out.
+priv fn iptc_text(app13: [u8], mut out: core.PhotoText) {
+    if !std.bytes.starts_with(app13, IPTC_HEADER) { return }
+    let pos: u64 = 14
+    while pos + 12 <= app13.len() {
+        if !std.bytes.eq(app13[pos..pos + 4], b"8BIM") { break }
+        let id = std.bytes.load_u16_be(app13, pos + 4)
+        // Pascal name: a length byte and the name, padded to an even size.
+        let name = 1 + app13[pos + 6].to_u64()
+        let p = pos + 6 + name + (name & 1)
+        if p + 4 > app13.len() { break }
+        let size = std.bytes.load_u32_be(app13, p).to_u64()
+        p += 4
+        if p + size > app13.len() { break }
+        if id == 0x0404 { iptc_datasets(app13[p..p + size], mut out) }
+        pos = p + size + (size & 1)
+    }
+}
+
+/// Reads the record 2 datasets of an IIM block.
+priv fn iptc_datasets(d: [u8], mut out: core.PhotoText) {
+    let keywords: Vec<str> = []
+    let pos: u64 = 0
+    while pos + 5 <= d.len() && d[pos] == 0x1C {
+        let record = d[pos + 1]
+        let dataset = d[pos + 2]
+        let n = std.bytes.load_u16_be(d, pos + 3).to_u64()
+        pos += 5
+        // Extended lengths (high bit set) are not used for text.
+        if n & 0x8000 != 0 || pos + n > d.len() { break }
+        let value = trim_space(d[pos..pos + n])
+        pos += n
+        if record != 2 || value.len() == 0 { continue }
+        match dataset {
+            5 => if out.title == "" { out.title = lossy(value) }
+            120 => if out.caption == "" { out.caption = lossy(value) }
+            116 => if out.copyright == "" { out.copyright = lossy(value) }
+            80 => if out.creator == "" { out.creator = lossy(value) }
+            25 => keywords.push(lossy(value))
+            _ => {}
+        }
+    }
+    if keywords.len() > 0 { out.keywords = move keywords }
+}

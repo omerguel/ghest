@@ -1,0 +1,409 @@
+/// Multigrade paper as two emulsions (science.md 2.4): a blue-sensitive high contrast one
+/// (H) and a green-sensitive low contrast one (W). Their silver adds. The yellow / magenta
+/// filtration of a grade changes only how much light each emulsion gets, so a grade g is
+///
+///     D_g(L) = H(L + a_g) + W(L + b_g)
+///
+/// with a_g, b_g the log exposure of each emulsion through the grade's filter. H and W
+/// (three normal-CDF terms each) and the filtrations are fitted to the grade rows of the
+/// stock (push_pull rows, stops = grade; the base curves are grade 2). Grades in between
+/// interpolate the filtration.
+///
+/// The print curve itself does not use the two-emulsion model: three CDF terms per emulsion
+/// cannot be harder than R ~70-80, so grades 4 and 5 came out the same. grade_curve
+/// interpolates the grade rows directly (log H per density level, each row aligned at the
+/// gray card aim), which keeps every datasheet grade exact and makes half grades a blend of
+/// their neighbours. The fit stays as the filtration model (tests, diagnostics).
+namespace film
+
+/// Grades of a paper, at most.
+pub const MG_MAX: u64 = 12
+const MG_TERMS: u64 = 3
+/// Per emulsion: amplitude, center, log sigma of each CDF term.
+const MG_EP: u64 = 9
+/// Parameters of both emulsions; the offsets of the grades follow.
+const MG_PARAMS: u64 = 18
+
+/// One grade of a fitted paper.
+pub struct FittedGrade {
+    pub grade: f64 = 0.0
+    /// Log exposure of the high / low contrast emulsion (filtration).
+    pub off: [f64; 2] = [0.0; 2]
+    /// Fit error, silver amount (about visual D).
+    pub rms: f64 = 0.0
+    pub max: f64 = 0.0
+    /// The grade row (silver amount on the paper grid lo, step); the print curve interpolates the rows.
+    pub row: Vec<f64> = []
+}
+
+/// Multigrade paper as two emulsions, fitted to the grade curves.
+pub struct Multigrade {
+    /// Sorted by grade. Empty: not a multigrade paper.
+    pub grades: Vec<FittedGrade> = []
+    /// High and low contrast emulsion: amplitude, center, log sigma per term.
+    pub emulsions: [[f64; 9]; 2] = [[0.0; 9]; 2]
+    pub lo: f64 = 0.0
+    pub step: f64 = 0.0
+}
+
+@inline
+pub fn Multigrade.is_ok(m: Multigrade) -> bool { !m.grades.is_empty() }
+
+const SQRT_HALF: f64 = 0.7071067811865476
+
+@inline
+priv fn phi(x: f64) -> f64 { 0.5 * (1.0 + (x * SQRT_HALF).erf()) }
+
+/// Density of an emulsion at log exposure l. e: amplitude, center, sigma per term.
+priv fn emulsion(e: [f64; 9], l: f64) -> f64 {
+    let d: f64 = 0.0
+    for t in 0..MG_TERMS { d += e[3 * t] * phi((l - e[3 * t + 1]) / e[3 * t + 2]) }
+    d
+}
+
+/// The parameters of an emulsion with the sigmas in place of their logs.
+priv fn with_sigmas(e: [f64]) -> [f64; 9] {
+    let o: [f64; 9] = [0.0; 9]
+    for k in 0..MG_EP { o[k] = if k % 3 == 2 { e[k].exp() } else { e[k] } }
+    o
+}
+
+/// Silver amount of a grade filtration at print log exposure l.
+pub fn Multigrade.density(m: Multigrade, off: [f64; 2], l: f64) -> f64 {
+    emulsion(with_sigmas(m.emulsions[0]), l + off[0]) + emulsion(with_sigmas(m.emulsions[1]), l + off[1])
+}
+
+/// A grade curve of the stock, input of the fit.
+priv struct GradeRow { grade: f64, d: Vec<f64> }
+
+/// Residuals and Jacobian of the fit run on every FIT_STRIDE-th sample.
+const FIT_STRIDE: u64 = 4
+
+/// Where a curve first reaches half of its top density, and the top.
+priv fn half_point(d: [f64], lo: f64, step: f64) -> (f64, f64) {
+    let top: f64 = 0.0
+    for v in d { top = top.max(v) }
+    for k in 0..d.len() { if d[k] >= top / 2.0 { return (lo + k.to_f64() * step, top) } }
+    (lo, top)
+}
+
+/// Index of the offsets of row g in the parameters. The reference row has none.
+priv fn offset_index(g: u64, reference: u64) -> Option<u64> {
+    if g == reference { return .None }
+    .Some(MG_PARAMS + 2 * (if g < reference { g } else { g - 1 }))
+}
+
+priv fn offsets(x: [f64], g: u64, reference: u64) -> [f64; 2] { if offset_index(g, reference) is .Some(j) { [x[j], x[j + 1]] } else { [0.0; 2] } }
+
+priv fn mg_residuals(x: [f64], rows: [GradeRow], reference: u64, lo: f64, step: f64, mut out: [f64]) {
+    let high = with_sigmas(x[0..MG_EP])
+    let low = with_sigmas(x[MG_EP..MG_PARAMS])
+    let i: u64 = 0
+    for g in 0..rows.len() {
+        let o = offsets(x, g, reference)
+        let k: u64 = 0
+        while k < rows[g].d.len() {
+            let l = lo + k.to_f64() * step
+            out[i] = emulsion(high, l + o[0]) + emulsion(low, l + o[1]) - rows[g].d[k]
+            i += 1
+            k += FIT_STRIDE
+        }
+    }
+}
+
+/// Analytic Jacobian: d/dA = Phi(z), d/dc = -A phi(z) / s, d/dlog s = -A phi(z) z;
+/// d/da_g = H'(L + a_g), d/db_g = W'(L + b_g).
+priv fn mg_jacobian(x: [f64], rows: [GradeRow], reference: u64, lo: f64, step: f64, mut jac: [f64]) {
+    let np = x.len()
+    for i in 0..jac.len() { jac[i] = 0.0 }
+    let sigma: [f64; 6] = [0.0; 6]
+    for t in 0..6 { sigma[t] = x[3 * t + 2].exp() }
+    let i: u64 = 0
+    for g in 0..rows.len() {
+        let o = offsets(x, g, reference)
+        let oj = offset_index(g, reference)
+        let k: u64 = 0
+        while k < rows[g].d.len() {
+            let l = lo + k.to_f64() * step
+            let at = i * np
+            for e in 0..2 {
+                let slope: f64 = 0.0
+                for t in 0..MG_TERMS {
+                    let b = e * MG_EP + 3 * t
+                    let sg = sigma[e * MG_TERMS + t]
+                    let z = (l + o[e] - x[b + 1]) / sg
+                    let pdf = (-0.5 * z * z).exp() * (1.0 / (2.0 * std.f64.PI).sqrt())
+                    jac[at + b] = phi(z)
+                    jac[at + b + 1] = -x[b] * pdf / sg
+                    jac[at + b + 2] = -x[b] * pdf * z
+                    slope += x[b] * pdf / sg
+                }
+                if oj is .Some(j) { jac[at + j + e] = slope }
+            }
+            i += 1
+            k += FIT_STRIDE
+        }
+    }
+}
+
+/// a = J^T J and g = J^T r. Row by row, so the inner loop is vector code.
+priv fn normal_equations(jac: [f64], r: [f64], np: u64, mut a: [f64], mut g: [f64]) {
+    for i in 0..a.len() { a[i] = 0.0 }
+    for i in 0..np { g[i] = 0.0 }
+    for n in 0..r.len() {
+        let row = jac[n * np..(n + 1) * np]
+        for i in 0..np {
+            // Most rows see the offsets of one grade only.
+            if row[i] == 0.0 { continue }
+            g[i] += row[i] * r[n]
+            add_scaled(mut a[i * np + i..(i + 1) * np], row[i..np], row[i])
+        }
+    }
+    for i in 0..np { for j in 0..i { a[i * np + j] = a[j * np + i] } }
+}
+
+priv fn add_scaled(mut out: [f64], x: [f64], k: f64) { for i in 0..std.num.min(out.len(), x.len()) { out[i] += k * x[i] } }
+
+priv fn sum_squares(r: [f64]) -> f64 {
+    let c: f64 = 0.0
+    for v in r { c += v * v }
+    c
+}
+
+/// Fits the model to the grade rows of a B&W paper. Empty when the stock has fewer than
+/// three grades.
+pub fn Multigrade.fit(p: Prepared) -> Multigrade {
+    let none = Multigrade {}
+    let n = p.net[p.li].len()
+    if n < 8 { return none }
+    let rows: Vec<GradeRow> = []
+    let has2 = false
+    for r in p.stock.push_pull {
+        if r.samples[p.li].len() != n { continue }
+        rows.push(GradeRow { grade: r.stops.to_f64(), d: [v.to_f64().max(0.0) for v in r.samples[p.li]] })
+        if r.stops == 2.0 { has2 = true }
+    }
+    if !has2 { rows.push(GradeRow { grade: 2.0, d: p.net[p.li].clone() }) }
+    if rows.len() < 3 || rows.len() > MG_MAX { return none }
+    rows.sort_by_key({ r => r.grade })
+    let ng = rows.len()
+    let reference: u64 = 0
+    for i in 0..ng { if rows[i].grade == 2.0 { reference = i } }
+
+    // Start: H from the hardest grade, W from the softest, offsets from the half-density points.
+    let (lh, th) = half_point(rows[ng - 1].d, p.lo, p.step)
+    let (lw, tw) = half_point(rows[0].d, p.lo, p.step)
+    let (lr, _) = half_point(rows[reference].d, p.lo, p.step)
+    let np = MG_PARAMS + 2 * (ng - 1)
+    let x: Vec<f64> = [
+        0.25 * th, lh - 0.1, (0.06f64).ln(), 0.25 * th, lh + 0.05, (0.12f64).ln(), 0.1 * th, lh + 0.3, (0.3f64).ln(),
+        0.25 * tw, lw - 0.3, (0.2f64).ln(), 0.25 * tw, lw + 0.2, (0.35f64).ln(), 0.1 * tw, lw + 0.6, (0.6f64).ln(),
+    ]
+    for i in 0..ng {
+        if i == reference { continue }
+        let (l, _) = half_point(rows[i].d, p.lo, p.step)
+        x.push(lr - l)
+        x.push(lr - l)
+    }
+
+    let nr = ng * ((n + FIT_STRIDE - 1) / FIT_STRIDE)
+    let r0: Vec<f64> = Vec.filled(nr, 0.0)
+    let r1: Vec<f64> = Vec.filled(nr, 0.0)
+    let jac: Vec<f64> = Vec.filled(nr * np, 0.0)
+    let a: Vec<f64> = Vec.filled(np * np, 0.0)
+    let g: Vec<f64> = Vec.filled(np, 0.0)
+    let xn: Vec<f64> = Vec.filled(np, 0.0)
+    let m: Vec<f64> = Vec.filled(np * (np + 1), 0.0)
+    mg_residuals(x, rows, reference, p.lo, p.step, mut r0)
+    let c0 = sum_squares(r0)
+    let mu: f64 = 1.0e-2
+    for _ in 0..200 {
+        mg_jacobian(x, rows, reference, p.lo, p.step, mut jac)
+        normal_equations(jac, r0, np, mut a, mut g)
+        let improved = false
+        for _ in 0..8 {
+            // (A + mu diag A) dx = -g
+            for i in 0..np {
+                for j in 0..np { m[i * (np + 1) + j] = a[i * np + j] + (if i == j { mu * (a[i * np + i] + 1.0e-9) } else { 0.0 }) }
+                m[i * (np + 1) + np] = -g[i]
+            }
+            if !gauss_solve(mut m, np) { break }
+            for i in 0..np { xn[i] = x[i] + m[i * (np + 1) + np] }
+            mg_residuals(xn, rows, reference, p.lo, p.step, mut r1)
+            let c1 = sum_squares(r1)
+            if c1 < c0 {
+                std.mem.swap(mut x, mut xn)
+                std.mem.swap(mut r0, mut r1)
+                improved = c0 - c1 > 1.0e-6 * c0
+                c0 = c1
+                mu = (mu * 0.3).max(1.0e-9)
+                break
+            }
+            mu *= 6.0
+        }
+        if !improved { break }
+    }
+
+    let out = Multigrade { lo: p.lo, step: p.step }
+    for k in 0..MG_EP {
+        out.emulsions[0][k] = x[k]
+        out.emulsions[1][k] = x[MG_EP + k]
+    }
+    // Name the emulsions: the one that soft grades expose less is the high contrast one.
+    let soft = offsets(x, 0, reference)
+    let hard = offsets(x, ng - 1, reference)
+    let swapped = hard[0] - soft[0] < hard[1] - soft[1]
+    if swapped { out.emulsions = [out.emulsions[1], out.emulsions[0]] }
+    for i in 0..ng {
+        let o = offsets(x, i, reference)
+        if swapped { o = [o[1], o[0]] }
+        let ss: f64 = 0.0
+        let mx: f64 = 0.0
+        for k in 0..n {
+            let e = (out.density(o, p.lo + k.to_f64() * p.step) - rows[i].d[k]).abs()
+            ss += e * e
+            mx = mx.max(e)
+        }
+        out.grades.push(FittedGrade { grade: rows[i].grade, off: o, rms: (ss / n.to_f64()).sqrt(), max: mx, row: smooth_row(rows[i].d) })
+    }
+    out
+}
+
+/// A row for the print curve: digitized raster curves have small steps where the reading
+/// changes method (the sheet's touching curves), so they get a light Gaussian smoothing
+/// (sigma 0.05 log H, 2 samples) and stay monotone.
+priv fn smooth_row(d: [f64]) -> Vec<f64> {
+    let n = d.len().to_i64()
+    let out: Vec<f64> = Vec.with_capacity(d.len())
+    for k in 0..n {
+        let acc: f64 = 0.0
+        let ws: f64 = 0.0
+        for j in -5i64..=5 {
+            let w = (-0.5 * (j * j).to_f64() / 4.0).exp()
+            acc += w * d[std.num.clamp(k + j, 0, n - 1).to_u64()]
+            ws += w
+        }
+        let v = acc / ws
+        if k > 0 { v = v.max(out[(k - 1).to_u64()]) }
+        out.push(v)
+    }
+    out
+}
+
+/// In place Gauss-Jordan with partial pivoting on an n x (n + 1) system.
+priv fn gauss_solve(mut m: [f64], n: u64) -> bool {
+    let w = n + 1
+    for c in 0..n {
+        let piv = c
+        for r in c + 1..n { if m[r * w + c].abs() > m[piv * w + c].abs() { piv = r } }
+        if m[piv * w + c].abs() < 1.0e-300 { return false }
+        if piv != c {
+            for k in 0..w {
+                let t = m[c * w + k]
+                m[c * w + k] = m[piv * w + k]
+                m[piv * w + k] = t
+            }
+        }
+        let d = m[c * w + c]
+        for k in c..w { m[c * w + k] /= d }
+        for r in 0..n {
+            if r == c { continue }
+            let f = m[r * w + c]
+            if f == 0.0 { continue }
+            for k in c..w { m[r * w + k] -= f * m[c * w + k] }
+        }
+    }
+    true
+}
+
+/// Print log exposure (relative to the data zero) that puts a grade filtration at silver
+/// amount target.
+pub fn Multigrade.log_h_for(m: Multigrade, off: [f64; 2], target: f64) -> f64 {
+    let lo: f64 = -6.0
+    let hi: f64 = 6.0
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.0
+        if m.density(off, mid) < target { lo = mid } else { hi = mid }
+    }
+    (lo + hi) / 2.0
+}
+
+/// Log H where a monotone row first reaches level d (linear between samples). from: a
+/// sample index below that point, moved up to it: levels that rise need one pass.
+priv fn row_level(r: [f64], lo: f64, step: f64, d: f64, mut from: u64) -> f64 {
+    let n = r.len()
+    if d <= r[0] { return lo }
+    let k = std.num.max(from, 1)
+    while k < n && r[k] < d { k += 1 }
+    from = k
+    if k >= n { return lo + (n - 1).to_f64() * step }
+    let a = r[k - 1]
+    let b = r[k]
+    let f = if b > a { (d - a) / (b - a) } else { 0.0 }
+    lo + ((k - 1).to_f64() + f) * step
+}
+
+priv fn max_of(r: [f64]) -> f64 {
+    let m = r[0]
+    for v in r { m = m.max(v) }
+    m
+}
+
+const LEVELS: u64 = 1024
+
+/// Print curve of a grade (silver amount at print log H x = lo + i * step, out.len()
+/// samples), interpolated between the neighbouring grade rows: for each density level,
+/// log H is the blend of the rows' log H, both rows aligned so that they reach `aim` at
+/// log H 0. So the curve reaches `aim` at 0 (the gray card timing) for every grade.
+pub fn Multigrade.grade_curve(m: Multigrade, grade: f64, aim: f64, lo: f64, step: f64, mut out: [f64]) {
+    let n = m.grades.len()
+    if n == 0 || out.is_empty() { return }
+    let a: u64 = 0
+    let b: u64 = 0
+    let f: f64 = 0.0
+    if grade >= m.grades[n - 1].grade {
+        a = n - 1
+        b = n - 1
+    } else if grade > m.grades[0].grade {
+        for g in 1..n {
+            if grade <= m.grades[g].grade {
+                a = g - 1
+                b = g
+                f = (grade - m.grades[a].grade) / (m.grades[b].grade - m.grades[a].grade).max(1.0e-9)
+                break
+            }
+        }
+    }
+    let top = max_of(m.grades[a].row).min(max_of(m.grades[b].row))
+    let (ka, kb): (u64, u64) = (0, 0)
+    let sa = row_level(m.grades[a].row, m.lo, m.step, aim, mut ka)
+    let sb = row_level(m.grades[b].row, m.lo, m.step, aim, mut kb)
+    ka = 0
+    kb = 0
+    // Log H and density of each level.
+    let lh: [f64; 1024] = [0.0; 1024]
+    let lv: [f64; 1024] = [0.0; 1024]
+    for k in 0..LEVELS {
+        let d = top * (0.0005 + 0.999 * k.to_f64() / (LEVELS - 1).to_f64())
+        let la = row_level(m.grades[a].row, m.lo, m.step, d, mut ka) - sa
+        let lb = row_level(m.grades[b].row, m.lo, m.step, d, mut kb) - sb
+        lh[k] = la + (lb - la) * f
+        lv[k] = d
+        if k > 0 { lh[k] = lh[k].max(lh[k - 1]) }
+    }
+    let j: u64 = 0
+    for i in 0..out.len() {
+        let x = lo + i.to_f64() * step
+        while j < LEVELS - 1 && lh[j + 1] < x { j += 1 }
+        out[i] = if x <= lh[0] {
+            // Below the first level: fall to zero over the log H of the first step.
+            let w = lh[1] - lh[0]
+            lv[0] * (1.0 - (lh[0] - x) / w.max(1.0e-3)).clamp(0.0, 1.0)
+        } else if j >= LEVELS - 1 {
+            lv[LEVELS - 1]
+        } else {
+            let t = if lh[j + 1] > lh[j] { (x - lh[j]) / (lh[j + 1] - lh[j]) } else { 1.0 }
+            lv[j] + (lv[j + 1] - lv[j]) * t
+        }
+    }
+}

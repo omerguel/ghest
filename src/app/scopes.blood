@@ -1,0 +1,253 @@
+/// The Scopes panel: histogram, waveform, RGB parade and vectorscope of the photo in the view.
+namespace app
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ScopeKind { Histogram, Waveform, Parade, Vector }
+
+/// Pixels of the waveform and parade texture.
+priv const SCOPE_W: u64 = 384
+priv const SCOPE_H: u64 = 192
+/// Edge of the vectorscope texture.
+priv const VECTOR_SIZE: u64 = 256
+/// The photo renders into a box of this size for the scopes.
+priv const SCOPE_RENDER: u64 = 512
+/// Seconds between two renders: a drag gets about 12 updates a second.
+priv const SCOPE_PERIOD: f64 = 0.08
+/// The angle of skin on the vectorscope in radians: 123 degrees.
+priv const SKIN_ANGLE: f32 = 2.14675498
+
+pub struct ScopesState {
+    pub kind: ScopeKind = ScopeKind.Histogram
+    /// The render in flight.
+    priv job: develop.PendingExport = develop.PendingExport.none()
+    /// The pixels of the last render.
+    priv image: core.PixelBuffer = core.PixelBuffer {}
+    /// The params of job or image.
+    priv key: u64 = 0
+    /// key and kind of the last plot, 0 = none.
+    priv shown: u64 = 0
+    /// Input time of the last render.
+    priv at: f64 = 0.0
+    /// Waveform or parade.
+    priv wave: core.TextureId = core.NO_TEXTURE
+    priv vector: core.TextureId = core.NO_TEXTURE
+    priv rev: u64 = 0
+}
+
+fn App.scopes_panel(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let rest = r
+    a.scopes_head(ui.cut_top(mut rest, 24.0))
+    let area = core.rect(r.x + 6.0, rest.y, r.w - 12.0, (rest.h - 6.0).max(1.0))
+    if a.scopes.kind == .Histogram {
+        a.histogram_area(area)
+        return
+    }
+    a.scopes_update()
+    a.ui.draw_rect(area, th.inset, radius: th.radius)
+    let ready = a.scopes.shown != 0
+    let rev = a.scopes.rev
+    if a.scopes.kind == .Vector {
+        let disk = ui.center_square(area, area.w.min(area.h) - 8.0)
+        if ready && !a.scopes.vector.is_none() { a.ui.draw_image(disk, a.scopes.vector, version: rev) }
+        vector_marks(mut a.ui, disk)
+        return
+    }
+    let line = th.text_faint.fade(0.22)
+    let plot = ui.inset(area, 4.0, 5.0)
+    for k in 0..5u64 { a.ui.draw_hline(plot.x, plot.x + plot.w, plot.y + plot.h * k.to_f32() / 4.0, line) }
+    if ready && !a.scopes.wave.is_none() { a.ui.draw_image(plot, a.scopes.wave, version: rev) }
+    if a.scopes.kind == .Parade {
+        for k in [1.0f32, 2.0] { a.ui.draw_vline(plot.x + plot.w * k / 3.0, plot.y, plot.y + plot.h, line) }
+    }
+}
+
+/// The kinds, and the camera facts at the right.
+priv fn App.scopes_head(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let small = th.font_size_small
+    let x = r.x + th.pad - 4.0
+    for k in ScopeKind.values() {
+        let name = match k { .Histogram => "Histogram", .Waveform => "Waveform", .Parade => "Parade", .Vector => "Vector" }
+        let cell = core.rect(x, r.y + 3.0, a.ui.measure(name, font: .Medium, size: small).x + 12.0, 18.0)
+        x += cell.w
+        let id = a.ui.id(name)
+        let ia = a.ui.interact(id, cell)
+        if ia.pressed && a.scopes.kind != k {
+            a.scopes.kind = k
+            a.prefs_dirty = true
+        }
+        let on = a.scopes.kind == k
+        let h = a.ui.hover_fade(id, ia.hovered)
+        if on { a.ui.draw_rect(cell, th.raised, radius: th.radius_sm) }
+        a.ui.draw_text_rect(name, cell, if on { th.text_strong } else { th.text_dim.lerp(th.text, h) }, align: .Center, font: .Medium, size: small)
+    }
+    let info = core.rect(x + 8.0, r.y, r.x + r.w - th.pad - x - 8.0, r.h)
+    if info.w > 110.0 {
+        let text = a.photo_info_text()
+        a.ui.draw_text_rect(text, info, th.text_dim, align: .Right, size: small)
+    }
+}
+
+/// The grid of the vectorscope, the skin line, and a ring at each primary and secondary at 75
+/// percent.
+priv fn vector_marks(mut u: ui.Ui, disk: core.Rect) {
+    let th = u.theme
+    let px = u.px()
+    let line = th.text_faint.fade(0.22)
+    let c = disk.center()
+    let radius = disk.w / 2.0
+    u.draw_circle(c, radius, core.CLEAR, border: px, border_color: line)
+    u.draw_circle(c, radius * 0.5, core.CLEAR, border: px, border_color: line)
+    u.draw_hline(c.x - radius, c.x + radius, c.y, line)
+    u.draw_vline(c.x, c.y - radius, c.y + radius, line)
+    u.draw_line(c, c.add(core.v2(SKIN_ANGLE.cos(), -SKIN_ANGLE.sin()).scale(radius)), px, th.accent.fade(0.5))
+    for i in 1..7u64 {
+        let rgb: [f32; 3] = [0.0; 3]
+        for j in 0..3u64 { if i >> j & 1 != 0 { rgb[j] = 0.75 } }
+        let q = vector_point(rgb)
+        let color = core.rgba(0.35 + rgb[0] * 0.8, 0.35 + rgb[1] * 0.8, 0.35 + rgb[2] * 0.8, 0.9)
+        u.draw_circle(c.add(core.v2(q.x, -q.y).scale(radius * 2.0)), 4.0, core.CLEAR, border: px, border_color: color)
+    }
+}
+
+/// Cb, Cr of a gamma encoded Rec.709 color, -0.5 to 0.5.
+priv fn vector_point(c: [f32; 3]) -> core.Vec2 {
+    let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    core.v2((c[2] - y) / 1.8556, (c[0] - y) / 1.5748)
+}
+
+/// One small render of the params of the view at a time, read back without a wait.
+priv fn App.scopes_update(mut a: App) needs { AppSys } {
+    if !a.scopes.job.is_none() {
+        if !a.scopes.job.is_done() {
+            a.wake_in(0.012)
+            return
+        }
+        a.scopes.image = a.scopes.job.take()
+    }
+    let src = a.viewer.src
+    if src.is_none() || a.viewer.photo != a.current { return }
+    if a.scopes.image.width > 0 { a.scopes_plot() }
+    let key = core.HASH_SEED
+    core.hash_mix(mut key, a.viewer.params)
+    core.hash_mix(mut key, src)
+    core.hash_mix(mut key, a.dev.cube_generation())
+    if key == a.scopes.key || (a.viewer.params.film.enabled && !film.Films.is_ready()) { return }
+    let wait = a.scopes.at + SCOPE_PERIOD - a.ui.input.time
+    if wait > 0.0 && wait < 1.0 {
+        a.wake_in(wait)
+        return
+    }
+    if !a.dev.analysis_ready(src, a.viewer.params) {
+        a.wake_in(0.03)
+        return
+    }
+    a.scopes.at = a.ui.input.time
+    a.scopes.key = key
+    a.scopes.image = core.PixelBuffer {}
+    // On the queue of the frame, after the frame that made the analysis: another queue can read it
+    // too early.
+    let to = develop.ExportOptions { width: SCOPE_RENDER, height: SCOPE_RENDER, queue: .Some(a.gpu.frame_queue()), tables: .Scopes }
+    a.scopes.job = a.dev.export_async(src, a.viewer.params, a.cat.brush(a.viewer.photo), to)
+    a.wake_in(0.012)
+}
+
+/// Plots the image into the texture of the kind when it is not there yet.
+priv fn App.scopes_plot(mut a: App) needs { AppSys } {
+    let kind = a.scopes.kind
+    let shown = a.scopes.key
+    core.hash_mix(mut shown, kind)
+    if a.scopes.shown == shown { return }
+    a.scopes.shown = shown
+    a.scopes.rev += 1
+    if kind == .Vector {
+        plot_texture(mut a.gpu, mut a.scopes.vector, VECTOR_SIZE, VECTOR_SIZE, vector_pixels(a.scopes.image))
+    } else {
+        plot_texture(mut a.gpu, mut a.scopes.wave, SCOPE_W, SCOPE_H, wave_pixels(a.scopes.image, kind == .Parade))
+    }
+    a.redraw()
+}
+
+priv fn plot_texture(mut g: gpu.Renderer, mut id: core.TextureId, w: u64, h: u64, pixels: [u8]) needs { mtl.Gpu } {
+    if id.is_none() { id = g.create_texture(w, h, .RGBA8Srgb, pixels, w * 4) } else { g.update_texture(id, 0, 0, w, h, pixels, w * 4) }
+}
+
+/// Opacity of a place that n pixels hit.
+priv fn plot_alpha(n: u32, k: f32) -> f32 { 1.0 - (-n.to_f32() * k).exp() }
+
+/// plot_alpha of the counts that occur, by count: each one is computed once.
+priv fn plot_alphas(count: [u32], k: f32) -> Vec<f32> {
+    let top: u32 = 0
+    for c in count { if c > top { top = c } }
+    [plot_alpha(n.to_u32(), k) for n in 0..top.to_u64() + 1]
+}
+
+priv fn vector_pixels(img: core.PixelBuffer) -> Vec<u8> {
+    let edge = VECTOR_SIZE.to_f32()
+    let count: Vec<u32> = Vec.filled(VECTOR_SIZE * VECTOR_SIZE, 0)
+    let n = img.width * img.height
+    for i in 0..n {
+        let at = i * 4
+        let q = vector_point([img.pixels[at].to_f32() / 65535.0, img.pixels[at + 1].to_f32() / 65535.0, img.pixels[at + 2].to_f32() / 65535.0])
+        let x = ((q.x + 0.5) * edge).to_i64()
+        let y = ((0.5 - q.y) * edge).to_i64()
+        if x >= 0 && x < 256 && y >= 0 && y < 256 { count[y.to_u64() * VECTOR_SIZE + x.to_u64()] += 1 }
+    }
+    let alpha = plot_alphas(count, 26000.0 / n.to_f32())
+    let out: Vec<u8> = Vec.filled(VECTOR_SIZE * VECTOR_SIZE * 4, 0)
+    for y in 0..VECTOR_SIZE {
+        for x in 0..VECTOR_SIZE {
+            let c = count[y * VECTOR_SIZE + x]
+            if c == 0 { continue }
+            let cb = (x.to_f32() + 0.5) / edge - 0.5
+            let cr = 0.5 - (y.to_f32() + 0.5) / edge
+            let rgb = [0.62 + cr * 1.9, 0.62 - cb * 0.55 - cr * 0.9, 0.62 + cb * 2.1]
+            let o = (y * VECTOR_SIZE + x) * 4
+            for j in 0..3u64 { out[o + j] = (rgb[j].max(0.15).min(1.0) * 255.0).to_u8() }
+            out[o + 3] = (alpha[c.to_u64()] * 255.0).to_u8()
+        }
+    }
+    out
+}
+
+/// Waveform, or the three channels side by side.
+priv fn wave_pixels(img: core.PixelBuffer, parade: bool) -> Vec<u8> {
+    let part_w = if parade { SCOPE_W / 3 } else { SCOPE_W }
+    let count: Vec<u32> = Vec.filled(SCOPE_W * SCOPE_H * 3, 0)
+    // Each pixel covers its columns, so a narrow photo leaves no gaps.
+    let columns = [x * part_w / img.width for x in 0..img.width + 1]
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let at = (y * img.width + x) * 4
+            let first = columns[x]
+            let end = std.num.max(columns[x + 1], first + 1)
+            for c in 0..3u64 {
+                let row = SCOPE_H - 1 - img.pixels[at + c].to_u64() * (SCOPE_H - 1) / 65535
+                let left = row * SCOPE_W + (if parade { c * part_w } else { 0 })
+                for col in first..end { count[(left + col) * 3 + c] += 1 }
+            }
+        }
+    }
+    let k = 28.0 * part_w.to_f32() / (img.width * img.height).to_f32() * (img.width.to_f32() / part_w.to_f32()).max(1.0)
+    let alpha = plot_alphas(count, k)
+    // Parade colors are lighter than the pure channel.
+    let lift: f32 = if parade { 0.34 } else { 0.12 }
+    let out: Vec<u8> = Vec.filled(SCOPE_W * SCOPE_H * 4, 0)
+    for i in 0..SCOPE_W * SCOPE_H {
+        if count[i * 3] | count[i * 3 + 1] | count[i * 3 + 2] == 0 { continue }
+        let v = [alpha[count[i * 3].to_u64()], alpha[count[i * 3 + 1].to_u64()], alpha[count[i * 3 + 2].to_u64()]]
+        let top = v[0].max(v[1]).max(v[2])
+        if top <= 0.0 { continue }
+        for j in 0..3u64 { out[i * 4 + j] = ((v[j] / top * (1.0 - lift) + lift).min(1.0) * 255.0).to_u8() }
+        out[i * 4 + 3] = (top * 255.0).to_u8()
+    }
+    out
+}
+
+pub fn App.scopes_destroy(mut a: App) needs { AppSys } {
+    if !a.scopes.job.is_none() { a.scopes.job.drop() }
+    a.gpu.destroy_texture(a.scopes.wave)
+    a.gpu.destroy_texture(a.scopes.vector)
+    a.scopes = ScopesState {}
+}

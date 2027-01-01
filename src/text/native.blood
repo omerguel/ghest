@@ -1,0 +1,71 @@
+/// The C side: native.c with stb_truetype and kb_text_shape.
+namespace text
+
+/// See Metrics in native.c.
+@derive(Copy)
+@repr(C)
+priv struct Metrics {
+    upem: f32 = 0.0
+    // Font units, y up.
+    ascent: i32 = 0
+    descent: i32 = 0
+    line_gap: i32 = 0
+    cap_height: i32 = 0
+}
+
+/// stbtt_vertex: a point of an outline in font units, y up, with its control points.
+@derive(Copy)
+@repr(C)
+priv struct Vertex {
+    x: i16 = 0
+    y: i16 = 0
+    cx: i16 = 0
+    cy: i16 = 0
+    cx1: i16 = 0
+    cy1: i16 = 0
+    kind: u8 = 0
+    padding: u8 = 0
+}
+
+const VERTEX_MOVE: u8 = 1
+const VERTEX_LINE: u8 = 2
+const VERTEX_CURVE: u8 = 3
+const VERTEX_CUBIC: u8 = 4
+
+/// See Run in native.c.
+@derive(Copy)
+@repr(C)
+priv struct NativeRun { face: u64 = 0, rtl: i32 = 0, paragraph_rtl: i32 = 0 }
+
+/// See Glyph in native.c.
+@derive(Copy)
+@repr(C)
+priv struct NativeGlyph { advance: i32 = 0, dx: i32 = 0, dy: i32 = 0, cluster: i32 = 0, id: u32 = 0 }
+
+/// See Box in native.c.
+@derive(Copy)
+@repr(C)
+priv struct NativeBox { width: i32 = 0, height: i32 = 0, x: i32 = 0, y: i32 = 0 }
+
+/// stb_truetype and kb_text_shape. Faces, shapers and bitmaps are pointers, 0 is none.
+pub shareable extern service Native {
+    fn face_open(path: [u8], index: i32, mut out: Metrics) -> u64 = "ghtext_face_open"
+    fn face_close(face: u64) = "ghtext_face_close"
+    /// The number of vertices of a glyph.
+    fn outline(face: u64, glyph: i32) -> i32 = "ghtext_outline"
+    /// Copies the last outline. out has its length.
+    fn vertices(face: u64, mut out: [Vertex]) = "ghtext_vertices"
+    fn char_advance(face: u64, c: i32) -> i32 = "ghtext_char_advance"
+    /// The coverage of a character, for take_bitmap.
+    fn char_bitmap(face: u64, scale: f32, c: i32, mut out: NativeBox) -> u64 = "ghtext_char_bitmap"
+    /// Copies a bitmap and frees it. out has its size.
+    fn take_bitmap(bitmap: u64, mut out: [u8]) = "ghtext_take_bitmap"
+    fn shaper_new() -> u64 = "ghtext_shaper_new"
+    fn shaper_free(shaper: u64) = "ghtext_shaper_free"
+    /// The face that was pushed last is tried first.
+    fn shaper_push(shaper: u64, face: u64) = "ghtext_shaper_push"
+    /// Shapes a line. next_run and next_glyph read the result, 0 is the end.
+    fn shape(shaper: u64, text: [u8], tabular: i32) = "ghtext_shape"
+    fn next_run(shaper: u64, mut out: NativeRun) -> i32 = "ghtext_next_run"
+    fn next_glyph(shaper: u64, mut out: NativeGlyph) -> i32 = "ghtext_next_glyph"
+}

@@ -1,0 +1,67 @@
+/// The compute kernels of the develop shaders and what every pass needs to run one.
+namespace develop
+
+/// In the order of Kernels.pso. The name is the function in shaders/develop.
+@derive(Copy, Eq, std.Enum)
+pub enum Kernel {
+    Ingest
+    Resample
+    GuidePack
+    DarkPack
+    Downsample
+    Blur
+    GfCoeffs
+    Airlight
+    BoxDown
+    ChromaLow
+    Detail
+    FilmBase
+    FilmRestore
+    Sharpen
+    LensCoc
+    LensDown
+    LensGather
+    LensBlur
+    Develop
+    DevelopScene
+    DevelopAnchored
+    DevelopSceneAnchored
+    HistClear
+    Histogram
+    @std.Name(text: "encode_u16") EncodeU16
+    FilmMix
+    RetouchFit
+    Retouch
+    ProxyRead
+    RegionRead
+    PixelSnap
+    NodeMix
+}
+
+/// The pipelines by Kernel and the linear sampler of the passes.
+@derive(Copy)
+pub struct Kernels {
+    pub pso: [mtl.Pipeline; 32]
+    pub sampler: mtl.Sampler
+}
+
+/// Compiles all kernels of the develop library.
+pub fn Kernels.load(lib: mtl.Library) -> Kernels needs { mtl.Gpu } fails { mtl.GpuError } {
+    // Explicit levels (floor of lod, as bilinear_lod in develop.hlsl).
+    let k = Kernels { pso: [mtl.Pipeline.none(); 32], sampler: mtl.Gpu.new_sampler(mtl.SamplerDesc { mips: .Some(.Nearest) }) }
+    for kernel in Kernel.values() { k.pso[kernel.index()] = mtl.Gpu.new_pipeline(lib, kernel.name())? }
+    k
+}
+
+pub fn Kernels.release(k: Kernels) needs { mtl.Gpu } {
+    for p in k.pso { p.release() }
+    k.sampler.release()
+}
+
+/// Runs a kernel over w x h threads.
+pub fn Kernels.dispatch(k: Kernels, enc: mtl.ComputeEncoder, kernel: Kernel, w: u64, h: u64) needs { mtl.Gpu } {
+    let p = k.pso[kernel.index()]
+    enc.pipeline(p)
+    let tw = p.simd_width()
+    enc.threads([w, h, 1], [tw, std.num.min(p.max_group() / tw, 8), 1])
+}

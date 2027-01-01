@@ -1,0 +1,23 @@
+kb_text_shape: zlib license, in the source file of the library.
+Blood runtime and standard library: MIT license, files in licenses/Blood.
+Source: https://github.com/anomalyco/blood
+
+AI model files are downloaded on first use. Their licenses and hashes are in
+assets/ai_models.json: U-2-Net u2netp (Apache-2.0), MODNet (Apache-2.0),
+Depth Anything V2 Small (Apache-2.0), Real-ESRGAN general x4v3 (BSD-3-Clause,
+source https://github.com/xinntao/Real-ESRGAN), YuNet face detection (MIT,
+OpenCV Zoo), SFace face recognition (Apache-2.0, OpenCV Zoo) and LaMa big-lama
+ONNX (Apache-2.0), skyseg sky segmentation (MIT, JianyuanWang/skyseg on Hugging
+Face; code https://github.com/xiongzhu666/Sky-Segmentation-and-Post-processing) and
+MobileSAM encoder and decoder for the Objects masks (Apache-2.0,
+https://github.com/ChaoningZhang/MobileSAM).
+
+Lens database: lensfun data/db XML files, CC BY-SA 3.0. Source:
+https://github.com/lensfun/lensfun/tree/413bf8f261825f3e3062c17868e7766f2ebe8a21/data/db
+Files and license: assets/lensfun (LICENSE-CC-BY-SA-3.0.md, README.md).
+
+Film data notices and licenses are in assets/film.
+
+The shared libraries are separate DLLs beside Ghest.exe. You can replace them
+with ABI-compatible versions. The versioned source links above give the library
+source used for this build. Ghest does not modify the library source.

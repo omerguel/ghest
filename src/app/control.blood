@@ -1,0 +1,391 @@
+/// The control server: ghest-cli and the MCP server talk to the running app with it (docs/agent-control.md).
+///
+/// control_worker takes one JSON request per TCP connection, on loopback only and with a token that is new in each run. The
+/// main thread handles it between two frames, so the interface, the history and the sidecar stay the one state that the user
+/// sees and can change. It never waits for the work of a request (a decode, a model run): such a request stays pending, its
+/// handler runs again in the next frames and gets the result when the work is done.
+namespace app
+
+const CONTROL_VERSION: u64 = 2
+
+/// A longer request gets no answer.
+priv const REQUEST_LIMIT: u64 = 16 << 20
+
+/// Nanoseconds that the server waits for a client that sends or takes nothing.
+priv const CLIENT_WAIT: i64 = 10_000_000_000
+
+/// Nanoseconds that a request waits for the photo on screen. A cold RAW takes about a second.
+priv const LOAD_WAIT: i64 = 12_000_000_000
+
+/// A request with the right token.
+pub struct ControlRequest {
+    /// Hash of its text: names its work.
+    key: u64
+    root: std.json.Value
+}
+
+/// Edit part of an answer: the parameter "edit". A full edit has about 5000 characters, so a client that only writes asks
+/// for less.
+@derive(Copy, Eq)
+enum EditDetail {
+    /// "edit": every value.
+    Full
+    /// "changes": what the call changed, as a patch.
+    Changes
+    /// "edit": what differs from the defaults of the photo, as a patch.
+    Modified
+    None
+}
+
+pub struct ControlState {
+    /// The request that waits for its work or a photo.
+    priv pending: Option<ControlRequest> = .None
+    /// When the request in hand came, and its key.
+    priv taken: i64 = 0
+    priv key: u64 = 0
+    detail: EditDetail = EditDetail.Full
+    priv work: Option<RequestWork> = .None
+}
+
+/// Work of the request with the same key. done: its end, not taken yet.
+struct RequestWork { id: JobId, key: u64, done: Option<ControlDone> = .None }
+
+/// Requests of the clients, from the server thread to the main thread and back.
+pub shareable service Control {
+    /// Starts the server. path: the file that tells the clients its port and token.
+    fn open(path: str)
+    /// The next request. Its client waits for the answer.
+    fn take() -> Option<ControlRequest>
+    fn answer(move text: str)
+    /// Ends the server, also while a client is connected.
+    fn close()
+    /// For the server: the path of open. None: the app ends.
+    priv fn wait_open() -> Option<str>
+    /// For the server: its port. close connects to it to end the wait for the next client.
+    priv fn listens(port: u16)
+    priv fn closed() -> bool
+    priv fn give(move r: ControlRequest)
+    /// For the server: the answer to the request of give. None: the app ends.
+    priv fn wait_answer() -> Option<str>
+}
+
+priv struct ControlQueue {
+    path: Option<str> = .None
+    port: Option<u16> = .None
+    request: Option<ControlRequest> = .None
+    answer: Option<str> = .None
+    quit: bool = false
+}
+
+pub layer Control.Live: Control needs { std.sys.Net } {
+    let state: std.sync.Mutex<ControlQueue> = std.sync.Mutex.new(ControlQueue {})
+    /// Only the server sleeps here.
+    let gate: core.Gate = core.Gate.new()
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    defer core.drop_bell(move bell)
+
+    fn open(path: str) {
+        state.with { mut q =>
+            q.path = .Some(path.clone())
+            gate.wake(bell)
+        }
+    }
+    fn take() -> Option<ControlRequest> { state.with { mut q => std.mem.take(mut q.request) } }
+    fn answer(move text: str) {
+        state.with { mut q =>
+            q.answer = .Some(move text)
+            gate.wake(bell)
+        }
+    }
+    fn close() {
+        let port = state.with { mut q =>
+            q.quit = true
+            gate.wake(bell)
+            q.port
+        }
+        if port is .Some(p) && (try std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: p }, .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+    fn wait_open() -> Option<str> {
+        loop {
+            let (path, quit) = state.with { mut q =>
+                if q.path.is_none() && !q.quit { gate.enter() }
+                (std.mem.take(mut q.path), q.quit)
+            }
+            if quit { return .None }
+            if path.is_some() { return path }
+            gate.sleep(bell)
+        }
+    }
+    fn listens(port: u16) { state.with { mut q => { q.port = .Some(port) } } }
+    fn closed() -> bool { state.with { q => q.quit } }
+    fn give(move r: ControlRequest) { state.with { mut q => { q.request = .Some(move r) } } }
+    fn wait_answer() -> Option<str> {
+        loop {
+            let (text, quit) = state.with { mut q =>
+                if q.answer.is_none() && !q.quit { gate.enter() }
+                (std.mem.take(mut q.answer), q.quit)
+            }
+            if quit { return .None }
+            if text.is_some() { return text }
+            gate.sleep(bell)
+        }
+    }
+}
+
+// The server thread
+
+priv bundle ServerSys = { Control, core.WorkerSys, std.sys.Net, platform.Wake }
+
+/// The server thread. It ends at once when there is no server.
+pub fn control_worker() needs { ServerSys } {
+    let .Some(file) = Control.wait_open() else { return }
+    let loopback = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }
+    match move try std.sys.Net.listen(loopback, std.sys.ListenOptions { backlog: 16 }) {
+        .Ok(listener) => {
+            serve(listener, file)
+            std.sys.Net.close_quiet(move listener)
+        }
+        .Err(e) => std.sys.Stdio.eprintln("control: listen failed: $e")
+    }
+}
+
+priv fn serve(listener: std.os.Fd, file: str) needs { ServerSys } {
+    let .Ok(port) = try std.sys.Net.local_port(listener) else {
+        std.sys.Stdio.eprintln("control: bound_endpoint failed")
+        return
+    }
+    // The token is the only guard of the port: it comes from the entropy of the system.
+    let .Ok(secret) = try std.sys.Random.bytes(16) else {
+        std.sys.Stdio.eprintln("control: no random bytes")
+        return
+    }
+    let token = std.enc.hex_str(secret)
+    let info = "{\"version\": $CONTROL_VERSION, \"port\": $port, \"token\": \"$token\", \"pid\": ${std.sys.Process.pid()}}\n"
+    // Fs.write makes files that only the user can read.
+    if (try std.sys.Fs.write(file, std.bytes.of_str(info))).is_err() {
+        std.sys.Stdio.eprintln("control: cannot write $file")
+        return
+    }
+    Control.listens(port)
+    while !Control.closed() {
+        match move try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(client) => {
+                serve_client(client, token)
+                std.sys.Net.close_quiet(move client)
+            }
+            // Out of file handles.
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    let _ = try std.sys.Fs.remove(file)
+}
+
+priv fn serve_client(client: std.os.Fd, token: str) needs { ServerSys } {
+    let .Some(line) = read_line(client) else { return }
+    let answer: Option<str> = match move try read_request(line, token) {
+        .Ok(r) => {
+            Control.give(move r)
+            platform.Wake.request_redraw()
+            Control.wait_answer()
+        }
+        .Err(e) => .Some(refusal(e))
+    }
+    if move answer is .Some(text) { send_line(client, move text) }
+}
+
+/// A client that is not ready: waits a little longer each time.
+priv struct ClientWait { since: i64, pause: u64 = 200_000 }
+
+priv fn ClientWait.new() -> ClientWait { ClientWait { since: core.now() } }
+
+/// False: the client did nothing for CLIENT_WAIT, or the app ends.
+priv fn ClientWait.again(mut w: ClientWait) -> bool needs { Control, std.sys.Clock } {
+    if Control.closed() || core.now() - w.since > CLIENT_WAIT { return false }
+    std.sys.Clock.sleep(std.time.nanos(w.pause))
+    w.pause = std.num.min(w.pause * 2, 5_000_000)
+    true
+}
+
+/// The first line of the client, without its end. The text of a client that stops in a line counts too. None: nothing or too
+/// much came.
+priv fn read_line(client: std.os.Fd) -> Option<std.bytes.Bytes> needs { ServerSys } {
+    let line = std.bytes.Bytes.new()
+    let wait = ClientWait.new()
+    loop {
+        let from = line.len()
+        match try std.sys.Net.recv(client, mut line) {
+            .Ok(n) => {
+                if n == 0 { break }
+                wait = ClientWait.new()
+                let end = std.bytes.find_byte(line.view_of(), from, line.len(), '\n')
+                let done = end < line.len()
+                line.truncate(end)
+                if end > REQUEST_LIMIT { return .None }
+                if done { return .Some(move line) }
+            }
+            .Err(e) => if e.kind != .WouldBlock || !wait.again() { break }
+        }
+    }
+    if line.len() == 0 { .None } else { .Some(move line) }
+}
+
+priv fn send_line(client: std.os.Fd, move text: str) needs { ServerSys } {
+    text.push("\n")
+    let data = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    let wait = ClientWait.new()
+    let sent: u64 = 0
+    while sent < data.len() {
+        match try std.sys.Net.send_from(client, data, sent) {
+            .Ok(n) => {
+                sent += n
+                wait = ClientWait.new()
+            }
+            .Err(e) => if e.kind != .WouldBlock || !wait.again() { return }
+        }
+    }
+}
+
+priv fn read_request(line: std.bytes.Bytes, token: str) -> ControlRequest fails { Refused } {
+    let text = line.view_of()
+    let .Ok(root) = try std.json.Value.parse_bytes(text) else { fail Refused { text: "invalid request JSON" } }
+    if has_twin_keys(root) { fail Refused { text: "invalid request JSON" } }
+    if !root.is_object() { fail Refused { text: "request must be a JSON object" } }
+    if !(param_text(root, "token") is .Some(t) && t == token) { fail Refused { text: "invalid token" } }
+    ControlRequest { key: std.hash.fnv1a(text), root: move root }
+}
+
+priv fn refusal(e: Refused) -> str { "{\"ok\": false, \"error\": ${json_text(e.text)}}" }
+
+// The main thread
+
+pub fn App.control_init(mut a: App) needs { AppSys } { if !env_on("GHEST_NO_CONTROL") { Control.open(core.join_path(a.cat.dirs.support, "control.json")) } }
+
+pub fn App.control_shutdown(mut a: App) { a.control = ControlState {} }
+
+/// Once per frame before the interface is built.
+pub fn App.control_poll(mut a: App) needs { AppSys } {
+    let next = std.mem.take(mut a.control.pending)
+    if next.is_none() {
+        next = Control.take()
+        a.control.taken = core.now()
+    }
+    let .Some(r) = move next else { return }
+    a.control.key = r.key
+    match move try a.control_handle(r.root) {
+        .Ok(.Some(result)) => Control.answer("{\"ok\": true, \"result\": $result}")
+        .Ok(.None) => { a.control.pending = .Some(move r) }
+        .Err(e) => Control.answer(refusal(e))
+    }
+}
+
+/// The result of a request as JSON. None: it is not done, the next frame asks again.
+priv fn App.control_handle(mut a: App, root: std.json.Value) -> Option<str> needs { AppSys } fails { Refused } {
+    let .Some(method) = param_text(root, "method") else { fail Refused { text: "missing method" } }
+    let none = std.json.Value.Object { keys: std.buf.new(), values: std.buf.new() }
+    let p = root.get_view("params") ?? none
+    if !p.is_object() { fail Refused { text: "params must be an object" } }
+    a.control.detail = edit_detail(p)?
+    match method {
+        "ping" | "status" => .Some(a.control_status())
+        "photos" => .Some(a.control_photos(p)?)
+        "rate" => .Some(a.control_rate(p)?)
+        "models" => .Some(a.control_models(p)?)
+        "luts" => .Some(a.control_luts())
+        "schema" => .Some(a.control_schema(p)?)
+        "get" => .Some(a.control_get(p)?)
+        "history" => .Some(a.control_history(p)?)
+        "select" => .Some(a.control_select(p)?)
+        "open" => .Some(a.control_open(p)?)
+        "set" => .Some(a.control_set(p)?)
+        "validate" => .Some(a.control_validate(p)?)
+        "reset" => .Some(a.control_reset(p)?)
+        "undo" => .Some(a.control_step(p, false)?)
+        "redo" => .Some(a.control_step(p, true)?)
+        "render" => a.control_render(p)?
+        "reference" => .Some(a.control_reference(p)?)
+        "preview" => a.control_export(p)?
+        "mask" => a.control_mask(p)?
+        "region_mask" => a.control_region(p)?
+        _ => fail Refused { text: "unknown method: $method" }
+    }
+}
+
+priv fn edit_detail(p: std.json.Value) -> EditDetail fails { Refused } {
+    if p.get_view("edit").is_none() { return .Full }
+    match param_name(p, "edit") {
+        "full" => .Full
+        "changes" => .Changes
+        "modified" => .Modified
+        "none" => .None
+        _ => fail Refused { text: "edit must be full, changes, modified or none" }
+    }
+}
+
+/// For a handler that needs the photo source while there is none: the request waits. After LOAD_WAIT it gets the error, and
+/// the client can try again.
+fn App.control_loading(mut a: App, error: str = "photo is still loading; try again") -> Option<str> fails { Refused } {
+    if core.now() - a.control.taken >= LOAD_WAIT { fail Refused { text: error.clone() } }
+    a.redraw()
+    .None
+}
+
+// Work of a request
+
+/// Long work of a request on a worker thread.
+pub enum ControlWork { Export(ExportFile), Infer(MaskInfer), Region(RegionJob) }
+
+/// The end of a ControlWork.
+pub enum ControlDone {
+    Export(ExportFile)
+    /// The mask is in the AI cache.
+    Infer
+    Region(RegionTile)
+    Failed { text: str }
+}
+
+pub fn ControlWork.run(move w: ControlWork, id: JobId) -> ControlDone needs { Jobs, JobSys } {
+    let done: Result<ControlDone, Refused> = match move w {
+        .Export(j) => try { .Export(j.run()?) }
+        .Infer(j) => try { j.run()?; .Infer }
+        .Region(j) => try { .Region(j.run()?) }
+    }
+    match move done {
+        .Ok(d) => move d
+        .Err(Refused { text }) => .Failed { text }
+    }
+}
+
+pub fn App.control_on_work(mut a: App, id: JobId, move r: ControlDone) needs { AppSys } {
+    let .Some(w) = std.mem.take(mut a.control.work) else { return }
+    if w.id == id {
+        w.done = .Some(move r)
+        // The request asks in the next frame.
+        a.redraw()
+    }
+    a.control.work = .Some(move w)
+}
+
+/// The request in hand waits for its own work: its handler does not read the parameters again.
+fn App.control_working(a: App) -> bool { a.control.work is .Some(w) && w.key == a.control.key && w.done.is_none() }
+
+/// The work of the request in hand.
+enum WorkState { Idle, Running, Done(ControlDone) }
+
+/// The end of the work comes once. Work of another request is left over from one that ended early (an error after its start):
+/// the request in hand waits for its end.
+fn App.control_take_work(mut a: App) -> WorkState fails { Refused } {
+    let .Some(w) = std.mem.take(mut a.control.work) else { return .Idle }
+    let RequestWork { id, key, done } = move w
+    let .Some(d) = move done else {
+        a.control.work = .Some(RequestWork { id, key })
+        return .Running
+    }
+    if key != a.control.key { return .Idle }
+    match move d {
+        .Failed { text } => fail Refused { text }
+        other => .Done(move other)
+    }
+}
+
+/// Starts the work of the request in hand.
+fn App.control_start_work(mut a: App, move w: ControlWork) needs { Jobs } { a.control.work = .Some(RequestWork { id: Jobs.start(.Control(move w)), key: a.control.key }) }

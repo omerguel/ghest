@@ -1,0 +1,138 @@
+/// Texture slots: what a core.TextureId of a draw command stands for.
+namespace gpu
+
+priv fn pixel_format(f: TextureFormat) -> mtl.PixelFormat {
+    match f {
+        .RGBA8Srgb | .RGBA8SrgbP3 => .RGBA8Srgb
+        .RGBA16Unorm => .RGBA16Unorm
+        .RGBA16Float => .RGBA16Float
+        .R8Unorm => .R8Unorm
+        .R16Float => .R16Float
+    }
+}
+
+priv fn mode_for_pixel_format(f: mtl.PixelFormat) -> ImageMode {
+    match f {
+        .RGBA8Srgb | .BGRA8Srgb => .SrgbHw
+        .RGBA16Float | .RGBA32Float | .RG11B10Float => .LinearP3
+        .R8Unorm | .R16Unorm | .R16Float | .R32Float => .Gray
+        _ => .SrgbEncoded
+    }
+}
+
+/// The sampler decodes the sRGB curve, so P3 texels need no conversion.
+priv fn mode_for_format(f: TextureFormat) -> ImageMode {
+    if f == .RGBA8SrgbP3 { .LinearP3 } else { mode_for_pixel_format(pixel_format(f)) }
+}
+
+/// RGBA formats get mipmaps for downscaled drawing.
+priv fn mip_count(w: u64, h: u64, f: TextureFormat) -> u64 {
+    if f is .R8Unorm | .R16Float { 1 } else { mtl.full_levels(w, h) }
+}
+
+priv fn fits(w: u64, h: u64) -> bool { w > 0 && h > 0 && w <= MAX_TEXTURE_SIZE && h <= MAX_TEXTURE_SIZE }
+
+priv fn new_upload_texture(w: u64, h: u64, f: TextureFormat) -> mtl.Texture needs { mtl.Gpu } {
+    mtl.Gpu.new_texture(mtl.TextureDesc { format: pixel_format(f), width: w, height: h, levels: mip_count(w, h, f), storage: .Shared })
+}
+
+/// Creates a texture and uploads data, if it is not empty. bytes_per_row: 0 = no gap
+/// between rows. No texture when the size is 0 or over MAX_TEXTURE_SIZE.
+pub fn Renderer.create_texture(mut r: Renderer, w: u64, h: u64, format: TextureFormat, data: [u8], bytes_per_row: u64) -> core.TextureId needs { mtl.Gpu } {
+    if !fits(w, h) { return core.NO_TEXTURE }
+    let tex = new_upload_texture(w, h, format)
+    if tex.is_none() { return core.NO_TEXTURE }
+    let revision = next_revision(mut r.textures)
+    let id = add_slot(mut r.textures, TextureSlot { texture: tex, mode: mode_for_format(format), mipmapped: mip_count(w, h, format) > 1, revision })
+    if data.len() > 0 {
+        r.update_texture(id, 0, 0, w, h, data, if bytes_per_row > 0 { bytes_per_row } else { w * pixel_format(format).size() })
+    }
+    id
+}
+
+/// Like create_texture, but safe on any thread: makes the texture and uploads data
+/// without a slot. Renderer.add_texture makes it drawable on the main thread.
+pub fn make_texture(w: u64, h: u64, format: TextureFormat, data: [u8], bytes_per_row: u64) -> mtl.Texture needs { mtl.Gpu } {
+    if !fits(w, h) || data.len() == 0 { return mtl.Texture.none() }
+    let pool = mtl.Gpu.pool_push()
+    defer mtl.Gpu.pool_pop(pool)
+    let tex = new_upload_texture(w, h, format)
+    if !tex.is_none() { tex.write(mtl.Region { w, h }, 0, data, bytes_per_row) }
+    tex
+}
+
+/// Takes ownership of a texture from make_texture (made with format). Mipmaps
+/// generate on the next frame.
+pub fn Renderer.add_texture(mut r: Renderer, tex: mtl.Texture, format: TextureFormat) -> core.TextureId needs { mtl.Gpu } {
+    if tex.is_none() { return core.NO_TEXTURE }
+    let info = tex.info()
+    let mipmapped = info.levels > 1
+    let revision = next_revision(mut r.textures)
+    let id = add_slot(mut r.textures, TextureSlot { texture: tex, mode: mode_for_format(format), mipmapped, mips_dirty: mipmapped, revision })
+    if mipmapped { r.textures.pending_mips.push(id) }
+    count_upload(mut r.textures, info.width * info.height * 4)
+    id
+}
+
+/// Uploads a region of mip level 0. Mipmaps regenerate on the next frame.
+pub fn Renderer.update_texture(mut r: Renderer, id: core.TextureId, x: u64, y: u64, w: u64, h: u64, data: [u8], bytes_per_row: u64) needs { mtl.Gpu } {
+    let .Some(i) = slot_index(r.textures, id) else { return }
+    if data.len() == 0 { return }
+    r.textures.slots[i].texture.write(mtl.Region { x, y, w, h }, 0, data, bytes_per_row)
+    texture_uploaded(mut r.textures, i, h * bytes_per_row)
+}
+
+priv fn texture_uploaded(mut t: Textures, i: u64, bytes: u64) {
+    let revision = next_revision(mut t)
+    t.slots[i].revision = revision
+    count_upload(mut t, bytes)
+    if t.slots[i].mipmapped && !t.slots[i].mips_dirty {
+        t.slots[i].mips_dirty = true
+        t.pending_mips.push(core.TextureId { id: i.to_u32() + 1 })
+    }
+}
+
+priv fn count_upload(mut t: Textures, bytes: u64) {
+    t.uploads.count += 1
+    t.uploads.bytes += bytes
+}
+
+pub fn Renderer.destroy_texture(mut r: Renderer, id: core.TextureId) needs { mtl.Gpu } {
+    let .Some(i) = slot_index(r.textures, id) else { return }
+    // Command buffers retain the textures they use, so this is safe for frames in flight.
+    r.textures.slots[i].texture.release()
+    r.textures.slots[i] = TextureSlot {}
+    r.textures.free.push(id)
+}
+
+/// Makes an external texture (text atlas, develop output) drawable. The renderer
+/// retains it.
+pub fn Renderer.register_texture(mut r: Renderer, tex: mtl.Texture) -> core.TextureId needs { mtl.Gpu } {
+    if tex.is_none() { return core.NO_TEXTURE }
+    tex.retain()
+    let revision = next_revision(mut r.textures)
+    add_slot(mut r.textures, TextureSlot { texture: tex, mode: mode_for_pixel_format(tex.info().format), revision })
+}
+
+pub fn Renderer.unregister_texture(mut r: Renderer, id: core.TextureId) needs { mtl.Gpu } { r.destroy_texture(id) }
+
+pub fn Renderer.get_texture(r: Renderer, id: core.TextureId) -> mtl.Texture {
+    let .Some(i) = slot_index(r.textures, id) else { return mtl.Texture.none() }
+    r.textures.slots[i].texture
+}
+
+pub fn Renderer.upload_counts(r: Renderer) -> UploadCounts { r.textures.uploads }
+
+priv fn flush_pending_mips(mut t: Textures, c: mtl.CommandBuffer) needs { mtl.Gpu } {
+    if t.pending_mips.len() == 0 { return }
+    let blit = c.blit()
+    for id in t.pending_mips {
+        let .Some(i) = slot_index(t, id) else { continue }
+        if t.slots[i].mips_dirty {
+            blit.mipmaps(t.slots[i].texture)
+            t.slots[i].mips_dirty = false
+        }
+    }
+    blit.end()
+    t.pending_mips.clear()
+}

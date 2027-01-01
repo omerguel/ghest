@@ -1,0 +1,115 @@
+namespace ui
+
+/// All visual constants in one place. Sizes are logical points.
+@derive(Copy, Eq)
+pub struct Theme {
+    /// Window background.
+    pub bg: core.Color = rgb(0x0e0e0e, 1.0)
+    /// Around the photo when the user wants a neutral mid gray (18 %).
+    pub surround: core.Color = rgb(0x767676, 1.0)
+    /// Side panels.
+    pub panel: core.Color = rgb(0x171717, 1.0)
+    /// Wells inside panels: histogram, curve, inputs.
+    pub inset: core.Color = rgb(0x111111, 1.0)
+    /// Buttons, tab bars.
+    pub raised: core.Color = rgb(0x232323, 1.0)
+    pub raised_hover: core.Color = rgb(0x2c2c2c, 1.0)
+    pub raised_active: core.Color = rgb(0x282828, 1.0)
+    pub separator: core.Color = rgb(0x343434, 1.0)
+    pub border: core.Color = rgb(0x333333, 1.0)
+    /// Dim behind modal dialogs.
+    pub backdrop: core.Color = core.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }
+    pub shadow: core.Color = core.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.22 }
+    pub accent: core.Color = rgb(0xe8a16b, 1.0)
+    pub accent_hover: core.Color = rgb(0xf1b581, 1.0)
+    /// Selection and highlight fills.
+    pub accent_soft: core.Color = rgb(0xe8a16b, 0.12)
+    /// Band title, changed label and value.
+    pub text_strong: core.Color = rgb(0xf2f2f2, 1.0)
+    /// Modal body.
+    pub text: core.Color = rgb(0xdedede, 1.0)
+    /// Text in a dropdown box.
+    pub text_control: core.Color = rgb(0xc8c8c8, 1.0)
+    /// Row label at rest.
+    pub text_label: core.Color = rgb(0xb4b4b4, 1.0)
+    /// Value at default.
+    pub text_value_rest: core.Color = rgb(0x808080, 1.0)
+    /// Inactive tab, chip, info row.
+    pub text_dim: core.Color = rgb(0xa0a0a0, 1.0)
+    /// Chevron, icons at rest.
+    pub text_faint: core.Color = rgb(0x808080, 1.0)
+    /// Dim row, placeholder.
+    pub text_disabled: core.Color = rgb(0x5a5a5a, 1.0)
+    pub text_on_accent: core.Color = rgb(0x151515, 1.0)
+    pub track: core.Color = rgb(0x666666, 1.0)
+    /// Dim row track.
+    pub track_dim: core.Color = rgb(0x404040, 1.0)
+    /// Moved part.
+    pub track_fill: core.Color = rgb(0xf1b581, 1.0)
+    pub thumb: core.Color = rgb(0xf0f0f0, 1.0)
+    /// Band fill.
+    pub band: core.Color = rgb(0x202020, 1.0)
+    pub band_hover: core.Color = rgb(0x272727, 1.0)
+    /// Band of an open body.
+    pub band_open: core.Color = rgb(0x252525, 1.0)
+    /// Missing LUT dot only.
+    pub missing: core.Color = rgb(0xe5484d, 1.0)
+    /// Image pins and wires of the node graph.
+    pub pin_image: core.Color = rgb(0xb0b0b0, 1.0)
+    pub wire: core.Color = rgb(0x6c6c6c, 1.0)
+    /// Key (mask) pins and wires of the node graph.
+    pub pin_key: core.Color = rgb(0x6a9fe8, 1.0)
+    /// Added over hovered rows. The painter blends in linear light.
+    pub hover_tint: core.Color = core.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.012 }
+
+    pub font_size: f32 = 12.0
+    pub font_size_small: f32 = 11.0
+    /// Row value, tabular.
+    pub font_size_value: f32 = 12.0
+    /// Band title, Medium.
+    pub font_size_section: f32 = 13.0
+
+    /// Panel and section side padding.
+    pub pad: f32 = 12.0
+    /// Vertical gap between rows.
+    pub spacing: f32 = 3.0
+    /// Slider and label rows.
+    pub row_h: f32 = 24.0
+    pub button_h: f32 = 26.0
+    /// Section headers.
+    pub header_h: f32 = 30.0
+    pub radius: f32 = 4.0
+    pub radius_sm: f32 = 4.0
+
+    pub slider_label_w: f32 = 90.0
+    pub slider_value_w: f32 = 44.0
+    pub track_h: f32 = 3.0
+    pub track_fill_h: f32 = 4.0
+    pub thumb_r: f32 = 5.0
+    pub scrollbar_w: f32 = 4.0
+    pub icon_stroke: f32 = 1.25
+    /// Gutter of section rows for revert icons.
+    pub revert_w: f32 = 14.0
+    /// Group rule: above + 1 + below.
+    pub rule_above: f32 = 3.0
+    pub rule_below: f32 = 3.0
+    pub chip_h: f32 = 22.0
+    pub chip_pad: f32 = 8.0
+    pub chip_gap: f32 = 4.0
+
+    /// 1/s, exponential approach rate.
+    pub hover_speed: f32 = 28.0
+    pub expand_speed: f32 = 16.0
+    pub fade_speed: f32 = 14.0
+    /// Seconds.
+    pub tooltip_delay: f32 = 0.55
+}
+
+pub fn rgb(hex: u32, a: f32 = 1.0) -> core.Color {
+    core.Color {
+        r: ((hex >> 16) & 0xff).to_f32() / 255.0
+        g: ((hex >> 8) & 0xff).to_f32() / 255.0
+        b: (hex & 0xff).to_f32() / 255.0
+        a
+    }
+}

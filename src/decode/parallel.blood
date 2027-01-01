@@ -1,0 +1,37 @@
+/// Parallel loops give their chunks to the thread that is free, so slow cores do not hold up the
+/// rest. Their number of threads is a layer: `provide { Narrow(4) } { .. }`.
+namespace decode
+
+/// The parallel loops inside run on at most n threads.
+priv layer Narrow(n: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(std.num.clamp(n, 1, 16), std.tasks.Tasks.width()) }
+    ..
+}
+
+/// Chunks of `step` that cover count.
+priv fn chunks_of(count: u64, step: u64) -> u64 { (count + step - 1) / step }
+
+test "at most n threads" {
+    provide { std.tasks.PoolTasks } {
+        let now: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let most: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let out: Vec<u16> = Vec.filled(64, 0)
+        provide { Narrow(2) } {
+            std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, 64), 1) { _, mut band =>
+                let n = now.fetch_add(1, .SeqCst) + 1
+                let old = most.load(.SeqCst)
+                while n > old {
+                    let (seen, won) = most.compare_exchange(old, n, .SeqCst, .SeqCst)
+                    if won { break }
+                    old = seen
+                }
+                // Work that keeps the thread busy.
+                let x: u64 = 1
+                for i in 0..200000 { x = x.wrapping_mul(6364136223846793005).wrapping_add(i) }
+                band[0] = x.to_u16()
+                let _ = now.fetch_sub(1, .SeqCst)
+            }
+        }
+        assert most.load(.SeqCst) <= 2
+    }
+}

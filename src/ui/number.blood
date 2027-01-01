@@ -1,0 +1,162 @@
+namespace ui
+
+pub struct NumberOpts {
+    pub decimals: u64 = 0
+    /// Of the Up and Down keys. 0 = one unit of the last decimal.
+    pub step: f32 = 0.0
+    /// "+" on positive values.
+    pub signed: bool = false
+    pub suffix: str = ""
+    /// Value color and weight of a moved row.
+    pub changed: bool = false
+    /// Always decimals, no extra ones for fine values.
+    pub exact: bool = false
+    /// Value of a slider row: rest color at default.
+    pub row: bool = false
+    /// The row is hovered: the well shows.
+    pub hot: bool = false
+}
+
+/// The step of a key, without the text of the options.
+@derive(Copy)
+priv struct NumberKeys { decimals: u64, step: f32, exact: bool }
+
+priv fn shown_decimals(v: f32, decimals: u64, exact: bool) -> u64 {
+    if exact { decimals } else { number_decimals(v, decimals) }
+}
+
+/// Right-aligned value text. It never elides: a number that does not fit is
+/// still the whole number.
+priv fn draw_value_text(mut u: Ui, v: f32, r: core.Rect, o: NumberOpts, color: core.Color, font: core.FontId) needs { Font } {
+    let s = format_display(v, shown_decimals(v, o.decimals, o.exact), o.signed)
+    s.push(o.suffix)
+    let t = TextOpts { font, size: u.theme.font_size_value }
+    let tr = inset(r, 3.0, 0.0)
+    let m = u.measure(s, t)
+    u.draw_text(s, core.v2(tr.x + tr.w - m.x, tr.y + (tr.h - m.y) / 2.0), color, t)
+}
+
+/// Keeps fine changes visible without adding zeroes to whole-number controls.
+pub fn number_decimals(v: f32, minimum: u64) -> u64 {
+    let x = round_to(v, 3)
+    for d in std.num.min(minimum, 3)..3 {
+        if (x - round_to(x, d)).abs() < 0.00001 { return d }
+    }
+    3
+}
+
+/// The number in a text that a person typed.
+priv fn typed_number(s: str) -> Option<f32> {
+    let v = (try std.num.parse_f32(trim(s))).ok() ?? return .None
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+/// Commit before a parent changes which value a field edits (curve selection).
+pub fn Ui.number_commit(mut u: Ui, id: Id, mut value: f32, lo: f32, hi: f32) -> bool {
+    if u.edit.id != id { return false }
+    let changed = false
+    if typed_number(u.edit.scratch) is .Some(v) {
+        let nv = round_to(clamped(v, lo, hi), 3)
+        changed = value != nv
+        value = nv
+    }
+    number_close(mut u, id)
+    changed
+}
+
+priv fn number_close(mut u: Ui, id: Id) {
+    u.edit.id = NO_ID
+    if u.focus == id { u.focus = NO_ID }
+}
+
+/// Ends the edit. An exact field shows fewer digits than the value can hold, so
+/// text that says what the value already shows is no change.
+priv fn number_finish(mut u: Ui, id: Id, mut value: f32, lo: f32, hi: f32, k: NumberKeys) -> bool {
+    if k.exact && trim(u.edit.scratch) == format_value(value, k.decimals, false) {
+        number_close(mut u, id)
+        return false
+    }
+    u.number_commit(id, mut value, lo, hi)
+}
+
+/// Ends the edit of an exact field when the field is open.
+fn Ui.number_end(mut u: Ui, id: Id, mut value: f32, lo: f32, hi: f32) -> bool {
+    u.edit.id == id && number_finish(mut u, id, mut value, lo, hi, NumberKeys { decimals: 0, step: 1.0, exact: true })
+}
+
+/// Click to type; Up/Down step, Shift steps finely, Alt steps by ten.
+/// Exact entry accepts up to three decimal places, independent of display defaults.
+pub fn Ui.number_value(mut u: Ui, id: Id, r: core.Rect, mut value: f32, lo: f32, hi: f32, o: NumberOpts = NumberOpts {}) -> bool needs { Host } {
+    let k = NumberKeys { decimals: o.decimals, step: o.step, exact: o.exact }
+    let changed = false
+    if u.edit.id == id && u.focus != id { changed = number_finish(mut u, id, mut value, lo, hi, k) }
+    let ia = u.interact(id, r)
+    if ia.clicked && u.focus != id {
+        u.focus = id
+        u.edit.id = NO_ID
+    }
+    if u.focus == id && u.edit.id != id {
+        u.edit.scratch = format_value(value, shown_decimals(value, o.decimals, o.exact), false)
+    }
+    if u.focus == id {
+        if number_step(mut u, mut value, lo, hi, k) is .Some(c) { changed = c }
+        let size = if o.row { u.theme.font_size_value } else { u.theme.font_size_small }
+        // The editor needs u and the text at the same time.
+        let text = std.mem.take(mut u.edit.scratch)
+        let res = u.text_edit(id, mut text, r, align: .Right, size: size)
+        u.edit.scratch = text
+        if res.cancelled { u.edit.id = NO_ID }
+        if res.submitted {
+            let keep = u.focus_move != 0 && u.focus == id
+            if number_finish(mut u, id, mut value, lo, hi, k) { changed = true }
+            if keep { u.focus = id }
+        }
+    } else {
+        u.focus_order.push(id)
+        let h = u.hover_fade(id, ia.hovered || ia.active || o.hot)
+        if h > 0.0 { u.draw_rect(r, u.theme.inset.fade(h), radius: u.theme.radius_sm) }
+        if o.row || o.changed {
+            let color = if o.changed { u.theme.text_strong } else { u.theme.text_value_rest }
+            draw_value_text(mut u, value, r, o, color, if o.changed { .Medium } else { .Regular })
+        } else {
+            // A plain field (curve coordinates) has no default to rest at.
+            let s = format_display(value, shown_decimals(value, o.decimals, o.exact), o.signed)
+            s.push(o.suffix)
+            u.draw_text_rect(s, inset(r, 3.0, 0.0), u.theme.text, align: .Right, size: u.theme.font_size_small)
+        }
+    }
+    changed
+}
+
+/// Up and Down in the focused field. Some(changed) when one was pressed.
+priv fn number_step(mut u: Ui, mut value: f32, lo: f32, hi: f32, k: NumberKeys) -> Option<bool> {
+    let up = u.key_pressed(.Up)
+    if !up && !u.key_pressed(.Down) { return .None }
+    let v = typed_number(u.edit.scratch) ?? value
+    let step = if k.step > 0.0 { k.step } else { 1.0 / pow10(k.decimals) }
+    if u.input.modifiers.contains(.Shift) {
+        if !k.exact { step *= 0.1 } // an exact field has no digit to show a fine step
+    } else if u.input.modifiers.contains(.Alt) {
+        step *= 10.0
+    }
+    let nv = round_to(clamped(if up { v + step } else { v - step }, lo, hi), 3)
+    let changed = nv != value
+    value = nv
+    u.edit.scratch = format_value(nv, shown_decimals(nv, k.decimals, k.exact), false)
+    u.edit.cursor = u.edit.scratch.len()
+    u.edit.anchor = 0
+    u.input.keys_pressed.remove(.Up)
+    u.input.keys_pressed.remove(.Down)
+    .Some(changed)
+}
+
+/// Compact labelled numeric field, used for exact curve coordinates.
+pub fn Ui.number_field(mut u: Ui, label: str, mut value: f32, lo: f32, hi: f32, o: NumberOpts = NumberOpts {}) -> bool needs { Host } {
+    let r = u.next_rect(u.theme.row_h)
+    let text = display_text(label)
+    let t = TextOpts { size: u.theme.font_size_small }
+    let lw = (u.measure(text, t).x + 8.0).min(r.w * 0.5)
+    u.draw_text_rect(text, core.rect(r.x, r.y, lw, r.h), u.theme.text_dim, t)
+    let field = core.rect(r.x + lw, r.y + 2.0, (r.w - lw).max(1.0), r.h - 4.0)
+    u.number_value(u.id(label), field, mut value, lo, hi, o)
+}

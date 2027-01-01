@@ -1,0 +1,56 @@
+namespace app
+
+/// The text engine of the main thread: the widgets measure and lay out text with it
+/// (ui.Font), the frame loop rasterizes its new glyphs.
+pub service Texts {
+    /// Why there is no text, "" = all is good.
+    fn problem() -> str
+    fn measure(font: core.FontId, size: f32, s: str) -> core.Vec2 from {}
+    fn layout(font: core.FontId, size: f32, s: str, pos: core.Vec2, mut out: Vec<core.GlyphQuad>)
+    fn generation() -> u64
+    /// The id of the atlas in the renderer.
+    fn atlas() -> core.TextureId
+    fn set_atlas(id: core.TextureId)
+    fn atlas_texture() -> mtl.Texture
+    fn set_dpi_scale(scale: f32)
+    fn flush(cmd: mtl.CommandBuffer)
+    fn counts() -> text.Counts
+    fn release()
+}
+
+priv struct TextState { engine: Vec<text.Text> = [], problem: str = "", atlas: core.TextureId = core.NO_TEXTURE }
+
+priv fn text_state() -> std.sync.Mutex<TextState> needs { std.sys.Env, text.Native, mtl.Gpu } {
+    let s = TextState {}
+    try { s.engine.push(text.Text.new()?) } catch {
+        text.NoFont { font } => { s.problem = "there is no font for ${font.name()}" }
+        mtl.GpuError { what } => { s.problem = what }
+    }
+    std.sync.Mutex.new(move s)
+}
+
+pub layer Texts.Live: Texts needs { std.sys.Env, text.Native, mtl.Gpu } {
+    let state: std.sync.Mutex<TextState> = text_state()
+    fn problem() -> str { state.with { mut t => t.problem.clone() } }
+    fn measure(font: core.FontId, size: f32, s: str) -> core.Vec2 {
+        state.with { mut t => t.engine[0].measure(font, size, s) }
+    }
+    fn layout(font: core.FontId, size: f32, s: str, pos: core.Vec2, mut out: Vec<core.GlyphQuad>) {
+        state.with { mut t => t.engine[0].layout(font, size, s, pos, mut out) }
+    }
+    fn generation() -> u64 { state.with { mut t => t.engine[0].atlas_generation() } }
+    fn atlas() -> core.TextureId { state.with { mut t => t.atlas } }
+    fn set_atlas(id: core.TextureId) { state.with { mut t => { t.atlas = id } } }
+    fn atlas_texture() -> mtl.Texture { state.with { mut t => t.engine[0].atlas_texture() } }
+    fn set_dpi_scale(scale: f32) { state.with { mut t => t.engine[0].set_dpi_scale(scale) } }
+    fn flush(cmd: mtl.CommandBuffer) { state.with { mut t => t.engine[0].flush(cmd) } }
+    fn counts() -> text.Counts { state.with { mut t => t.engine[0].counts } }
+    fn release() { state.with { mut t => { for i in 0..t.engine.len() { t.engine[i].release() }; t.engine = [] } } }
+}
+
+pub layer FontTexts: ui.Font needs { Texts } {
+    fn measure(font: core.FontId, size: f32, text: str) -> core.Vec2 { Texts.measure(font, size, text) }
+    fn layout(font: core.FontId, size: f32, text: str, pos: core.Vec2, mut out: Vec<core.GlyphQuad>) { Texts.layout(font, size, text, pos, mut out) }
+    fn atlas() -> core.TextureId { Texts.atlas() }
+    fn generation() -> u64 { Texts.generation() }
+}

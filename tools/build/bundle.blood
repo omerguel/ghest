@@ -1,0 +1,401 @@
+namespace build
+
+const HOMEBREW: str = "/opt/homebrew"
+/// How a program in the bundle names a library in Contents/Frameworks.
+const FRAMEWORKS: str = "@executable_path/../Frameworks"
+const APP: str = "build/Ghest.app"
+const APP_ID: str = "dev.ghest.Ghest"
+const LSREGISTER: str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+/// The rewritten and signed libraries of the last bundle.
+const LIB_CACHE: str = "build/cache/frameworks"
+
+/// A file whose load commands must name the bundle.
+priv struct Lib {
+    /// The program, or the library of Homebrew it is a copy of.
+    real: str
+    /// File name in Contents/Frameworks, empty for the program.
+    name: str
+    refs: Vec<Ref>
+    rpaths: Vec<str>
+}
+
+/// A load command and the file it means.
+priv struct Ref { dep: str, real: str }
+
+priv struct Signing {
+    /// The fingerprint of the certificate, or `-`. codesign does not find a name with an umlaut.
+    identity: str
+    name: str
+    /// Apple accepts only signatures with the time of its server. Each one needs the network.
+    timestamp: bool = false
+}
+
+/// Makes build/Ghest.app from the release build, with all libraries, and signs it.
+priv fn bundle_mac(mut c: Console, v: Version, min_os: str, signing: Signing) needs { Host } fails { Stop, std.sys.IoError } {
+    let contents = "$APP/Contents"
+    let resources = "$contents/Resources"
+    std.sys.Fs.remove_tree(APP)?
+    std.sys.Fs.make_dir_all("$contents/MacOS")?
+    std.sys.Fs.make_dir_all("$resources/licenses/film-people")?
+    std.sys.Fs.make_dir_all("$resources/mcp")?
+    std.sys.Fs.copy_file("build/ghest", "$contents/MacOS/Ghest")?
+    std.sys.Fs.copy_file("build/ghest-cli", "$contents/MacOS/ghest-cli")?
+    sync("build/assets", "$resources/assets", [])?
+    copy_matching("tools/mcp", ["ghest-mcp", "ghest_*.py"], "$resources/mcp")?
+    copy_matching("data/film/people", ["README.md", "LICENSE.*"], "$resources/licenses/film-people")?
+    copy_matching(".", ["LICENSE", "NOTICE"], "$resources/licenses")?
+    copy_matching("LICENSES", ["*.txt"], "$resources/licenses")?
+    copy_blood_licenses("$resources/licenses/Blood")?
+    run(command("chmod", ["+x", "$resources/mcp/ghest-mcp", "$resources/mcp/ghest_mcp.py"]))?
+
+    c.step("icon", "Assets.car")
+    make_icon(min_os)?
+    for name in ["Assets.car", "AppIcon.icns"] { std.sys.Fs.copy_file("build/icon/$name", "$resources/$name")? }
+    c.done("")
+
+    c.step("plist", "Info.plist")
+    std.sys.Fs.write_atomic("$contents/Info.plist", std.bytes.of_str(info_plist(v, min_os)))?
+    std.sys.Fs.write_atomic("$contents/PkgInfo", b"APPL????")?
+    run(command("plutil", ["-lint", "-s", "$contents/Info.plist"]))?
+    c.done("")
+
+    c.step("libs", "Frameworks")
+    let note = bundle_libs(contents, signing)?
+    c.done(note)
+
+    c.step("sign", APP)
+    sign(signing, ["$contents/MacOS/ghest-cli"])?
+    sign(signing, [APP])?
+    run(command("codesign", ["--verify", "--deep", "--strict", APP]))?
+    c.done(signing.name)
+
+    c.step("check", "no $HOMEBREW")
+    check_bundle(contents)?
+    c.done("")
+    c.ok("$APP ${size_text(size_of_tree(APP)?)}")
+}
+
+/// Copies the files of a directory whose names match a pattern.
+priv fn copy_matching(from: str, patterns: [str], to: str) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    for p in patterns {
+        let found = false
+        for e in entries(from)? {
+            if e.kind is .Dir || !matches(p, e.name) { continue }
+            std.sys.Fs.copy_file("$from/${e.name}", "$to/${e.name}")?
+            found = true
+        }
+        if !found { fail Stop { why: "no $p in $from" } }
+    }
+}
+
+/// Compiles the document of Icon Composer to build/icon, again when it changes: Assets.car has
+/// the glass for macOS to draw, AppIcon.icns is a flat copy for programs that read only that.
+priv fn make_icon(min_os: str) needs { Host } fails { Stop, std.sys.IoError } {
+    let icon = "assets/AppIcon.icon"
+    let out = "build/icon"
+    let inputs: Vec<Option<i64>> = [mtime("$icon/icon.json")]
+    for e in entries("$icon/Assets")? { inputs.push(mtime("$icon/Assets/${e.name}")) }
+    if !is_stale(mtime("$out/Assets.car"), inputs) { return }
+    std.sys.Fs.remove_tree(out)?
+    std.sys.Fs.make_dir_all(out)?
+    // The service behind actool can have the folder of another project, so it needs full paths.
+    let root = std.sys.Fs.resolve(".")?
+    run(command("xcrun", [
+        "actool", "$root/$icon", "--compile", "$root/$out", "--app-icon", "AppIcon", "--platform", "macosx",
+        "--minimum-deployment-target", min_os.clone(), "--output-partial-info-plist", "$root/$out/icon.plist",
+    ]))?
+}
+
+/// Copies all libraries that are not part of macOS into the bundle and changes every load
+/// command to the copy. ONNX Runtime is opened at run time, so no load command names it: it is
+/// added by its path and has a fixed name in the bundle.
+priv fn bundle_libs(contents: str, signing: Signing) -> str needs { Host } fails { Stop, std.sys.IoError } {
+    let bin = "$contents/MacOS/Ghest"
+    let ort = onnxruntime()?
+    let own = load_commands([bin.clone()])?
+    if own.len() != 1 { fail Stop { why: "otool cannot read $bin" } }
+    let refs = refs_of(own[0])?
+    // This file has the rules for the copies.
+    let head = "${mtime("tools/build/bundle.blood") ?? 0}\n${stamp_head(signing, refs, ort)}"
+    let target = "$contents/Frameworks"
+
+    let names = cached_names(read_or_empty("$LIB_CACHE/stamp.txt"), head)
+    let cached = !names.is_empty()
+    if !cached {
+        let libs = walk(refs, ort)?
+        names = make_libs(libs, signing)?
+        write_changed("$LIB_CACHE/stamp.txt", stamp_text(head, libs)?)?
+    }
+    copy_keg_licenses(names, "$contents/Resources/licenses")?
+    // Clones: the copy needs no time and no space on the disk.
+    run(command("/bin/cp", ["-cR", "$LIB_CACHE/Frameworks", target.clone()]))?
+    let program = Lib { real: bin.clone(), name: "", refs, rpaths: own[0].rpaths.clone() }
+    if rewrite(program, bin, names) is .Some(cmd) { run(cmd)? }
+    let note = "${names.len()} dylibs, ${size_text(size_of_tree(target)?)}"
+    if cached { "$note (cached)" } else { note }
+}
+
+/// Copies the license files of each package of Homebrew that has a library in the bundle.
+priv fn copy_keg_licenses(names: Map<str, str>, to: str) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let done: Set<str> = Set.new()
+    for real in names.keys_view() {
+        // A library of GHEST_ORT_DYLIB can be in any directory.
+        let .Some((name, keg)) = keg_of(real) else { continue }
+        if !done.insert(name.clone()) { continue }
+        let found = false
+        for e in entries(keg)? {
+            if e.kind is .Dir || !is_license(e.name) { continue }
+            std.sys.Fs.make_dir_all("$to/$name")?
+            std.sys.Fs.copy_file("$keg/${e.name}", "$to/$name/${e.name}")?
+            found = true
+        }
+        if !found { fail Stop { why: "no license file in $keg" } }
+    }
+}
+
+/// The package of a library and its directory: `re2` and `/opt/homebrew/Cellar/re2/1.0`.
+priv fn keg_of(real: str) -> Option<(str, str)> {
+    let cellar = "$HOMEBREW/Cellar/"
+    if !real.starts_with(cellar) { return .None }
+    let rest = real[cellar.len()..].clone()
+    let parts = rest.split("/")
+    if parts.len() < 3 { return .None }
+    .Some((parts[0].clone(), "$cellar${parts[0]}/${parts[1]}"))
+}
+
+priv fn is_license(name: str) -> bool {
+    for p in ["LICENSE*", "COPYING*", "COPYRIGHT*", "NOTICE*"] { if matches(p, name) { return true } }
+    false
+}
+
+/// The real path of the ONNX Runtime of Homebrew.
+priv fn onnxruntime() -> str needs { std.sys.Env, std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let path = std.sys.Env.var_non_empty("GHEST_ORT_DYLIB") ?? "$HOMEBREW/lib/libonnxruntime.dylib"
+    if !exists(path) { fail Stop { why: "$path is not there; run: brew install onnxruntime" } }
+    std.sys.Fs.resolve(path)?
+}
+
+priv fn load_commands(files: Vec<str>) -> Vec<MachO> needs { std.sys.Process } fails { Stop } {
+    let args: Vec<str> = ["-l"]
+    for f in files { args.push(f.clone()) }
+    parse_load_commands(output(command("otool", move args))?)
+}
+
+/// The libraries of a file that are not part of macOS, each with its real path.
+priv fn refs_of(file: MachO) -> Vec<Ref> needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let out: Vec<Ref> = []
+    for dep in file.deps {
+        if is_system(dep) { continue }
+        let real = ""
+        for p in places(file, dep) { if real == "" && exists(p) { real = std.sys.Fs.resolve(p)? } }
+        if real == "" { fail Stop { why: "cannot find $dep, a library of ${file.path}" } }
+        out.push(Ref { dep: dep.clone(), real })
+    }
+    out
+}
+
+/// All libraries that the program and ONNX Runtime need, also those that a library needs.
+priv fn walk(refs: Vec<Ref>, ort: str) -> Vec<Lib> needs { Host } fails { Stop, std.sys.IoError } {
+    let libs: Vec<Lib> = []
+    let seen: Set<str> = Set.new()
+    let todo: Vec<str> = []
+    if seen.insert(ort.clone()) { todo.push(ort.clone()) }
+    for r in refs { if seen.insert(r.real.clone()) { todo.push(r.real.clone()) } }
+    while !todo.is_empty() {
+        let next: Vec<str> = []
+        for f in load_commands(todo)? {
+            let found = refs_of(f)?
+            for r in found { if seen.insert(r.real.clone()) { next.push(r.real.clone()) } }
+            let id = if f.id == "" { f.path.clone() } else { f.id.clone() }
+            let name = if f.path == ort { "libonnxruntime.dylib" } else { file_name(id) }
+            for l in libs { if l.name == name { fail Stop { why: "two libraries have the name $name: ${l.real} and ${f.path}" } } }
+            libs.push(Lib { real: f.path.clone(), name, refs: move found, rpaths: f.rpaths.clone() })
+        }
+        todo = move next
+    }
+    libs
+}
+
+/// Copies the libraries to the cache, changes their load commands and signs them. Returns the
+/// name in the bundle for each real path.
+priv fn make_libs(libs: Vec<Lib>, signing: Signing) -> Map<str, str> needs { Host } fails { Stop, std.sys.IoError } {
+    let dir = "$LIB_CACHE/Frameworks"
+    std.sys.Fs.remove_tree(LIB_CACHE)?
+    std.sys.Fs.make_dir_all(dir)?
+    let names: Map<str, str> = Map.new()
+    for l in libs { names.insert(l.real.clone(), l.name.clone()) }
+    let chmod: Vec<str> = ["u+w"]
+    let changes: Vec<std.sys.Command> = []
+    let files: Vec<str> = []
+    for l in libs {
+        let file = "$dir/${l.name}"
+        std.sys.Fs.copy_file(l.real, file)?
+        chmod.push(file.clone())
+        if rewrite(l, file, names) is .Some(cmd) { changes.push(cmd.clone()) }
+        files.push(file)
+    }
+    run(command("chmod", move chmod))?
+    let _ = run_all(changes)?
+    sign(signing, files)?
+    names
+}
+
+/// The command that changes the load commands of a file to the bundle.
+priv fn rewrite(lib: Lib, file: str, names: Map<str, str>) -> Option<std.sys.Command> {
+    let args: Vec<str> = []
+    for r in lib.refs {
+        let name = names.get_cloned(r.real) ?? file_name(r.real)
+        args.push("-change")
+        args.push(r.dep.clone())
+        args.push("$FRAMEWORKS/$name")
+    }
+    if lib.name != "" {
+        args.push("-id")
+        args.push("$FRAMEWORKS/${lib.name}")
+    }
+    for r in lib.rpaths {
+        if r.starts_with("@") { continue }
+        args.push("-delete_rpath")
+        args.push(r.clone())
+    }
+    if args.is_empty() { return .None }
+    args.push(file.clone())
+    .Some(command("install_name_tool", move args))
+}
+
+/// The first part of the stamp: what the program and the signature need.
+priv fn stamp_head(signing: Signing, refs: Vec<Ref>, ort: str) -> str {
+    let time = if signing.timestamp { " with a timestamp" } else { "" }
+    let out = "signed by ${signing.identity}$time\nonnxruntime $ort\n"
+    for r in refs { out.push("needs ${r.dep} ${r.real}\n") }
+    out
+}
+
+/// The stamp of the library cache: the head, then each library with its time, size and name.
+priv fn stamp_text(head: str, libs: Vec<Lib>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = head.clone()
+    for l in libs { out.push(stamp_line(l.real, l.name)?) }
+    out
+}
+
+priv fn stamp_line(real: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(real)?
+    "lib ${st.modified.ns} ${st.len} $name $real\n"
+}
+
+/// The name in the bundle for each library of the cache, or nothing if the cache is old: the
+/// program needs other libraries, or a library changed.
+priv fn cached_names(stamp: str, head: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    if !stamp.starts_with(head) { return out }
+    let lines = stamp[head.len()..]
+    for line in lines.lines() {
+        let parts = line.split(" ")
+        if parts.len() < 5 { return Map.new() }
+        let name = parts[3].clone()
+        let real = line[4 + parts[1].len() + 1 + parts[2].len() + 1 + name.len() + 1..].clone()
+        let now = try { stamp_line(real, name)? } catch { std.sys.IoError { .. } => "" }
+        if now.trim_end() != line { return Map.new() }
+        out.insert(move real, move name)
+    }
+    out
+}
+
+/// GHEST_SIGN_ID, else the first Apple Development certificate, else `-` (no identity).
+priv fn signing_identity() -> Signing needs { Host } {
+    if std.sys.Env.var_non_empty("GHEST_SIGN_ID") is .Some(id) { return Signing { identity: id.clone(), name: id.clone() } }
+    find_identity("Apple Development") ?? Signing { identity: "-", name: "no certificate" }
+}
+
+/// The first certificate of this kind in the keychain.
+priv fn find_identity(kind: str) -> Option<Signing> needs { Host } {
+    parse_identity(ask(command("security", ["find-identity", "-v", "-p", "codesigning"])) ?? "", kind)
+}
+
+/// The certificate in a line like `  1) 0A1B "Apple Development: Name (TEAM)"`.
+priv fn parse_identity(list: str, kind: str) -> Option<Signing> {
+    for line in list.lines() {
+        let parts = line.split("\"")
+        if parts.len() < 3 || !parts[1].starts_with(kind) { continue }
+        let words = parts[0].trim().split(" ")
+        return .Some(Signing { identity: words[words.len() - 1].clone(), name: parts[1].clone() })
+    }
+    .None
+}
+
+/// Signs files, some at the same time.
+priv fn sign(signing: Signing, files: Vec<str>) needs { std.sys.Process } fails { Stop } {
+    let cmds: Vec<std.sys.Command> = []
+    let i: u64 = 0
+    while i < files.len() {
+        let time = if signing.timestamp { "--timestamp" } else { "--timestamp=none" }
+        let args: Vec<str> = ["--force", time, "-s", signing.identity.clone()]
+        // Code without a team cannot load libraries under the hardened runtime.
+        if signing.identity != "-" { args.append_move(["--options", "runtime"]) }
+        for f in files.view_of()[i..std.num.min(i + 16, files.len())] { args.push(f.clone()) }
+        cmds.push(command("codesign", move args))
+        i += 16
+    }
+    let _ = run_all(cmds)?
+}
+
+/// Stops if a file of the bundle still needs Homebrew.
+priv fn check_bundle(contents: str) needs { Host } fails { Stop, std.sys.IoError } {
+    let files: Vec<str> = ["$contents/MacOS/Ghest", "$contents/MacOS/ghest-cli"]
+    for e in entries("$contents/Frameworks")? { files.push("$contents/Frameworks/${e.name}") }
+    let bad = outside(load_commands(files)?)
+    if bad != "" { fail Stop { why: "the bundle needs files of Homebrew", output: bad } }
+}
+
+/// A line for each load command and rpath that names Homebrew.
+priv fn outside(files: Vec<MachO>) -> str {
+    let out = ""
+    for f in files {
+        for d in f.deps { if d.contains(HOMEBREW) { out.push("${f.path} loads $d\n") } }
+        for r in f.rpaths { if r.contains(HOMEBREW) { out.push("${f.path} has the rpath $r\n") } }
+    }
+    out
+}
+
+/// Copies the bundle to a directory, /Applications if the user names no other. An old copy
+/// that runs is asked to quit first.
+priv fn install_mac(mut c: Console, dir: str) needs { Host } fails { Stop, std.sys.IoError } {
+    let dest = "$dir/Ghest.app"
+    if is_running(dest) {
+        c.step("quit", "running Ghest")
+        let quit = command("osascript", ["-e", "tell application id \"$APP_ID\" to quit"])
+        quit.timeout_ns = 10_000_000_000
+        let _ = ask(move quit)
+        for _ in 0..50 {
+            if !is_running(dest) { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        if is_running(dest) { fail Stop { why: "Ghest is still running; quit it and try again" } }
+        c.done("")
+    }
+    c.step("install", dest)
+    // The copy goes beside the old app first, so a failed copy leaves the old app in place.
+    std.sys.Fs.remove_tree("$dest.new")?
+    run(command("ditto", [APP, "$dest.new"]))?
+    std.sys.Fs.remove_tree(dest)?
+    std.sys.Fs.rename("$dest.new", dest)?
+    // A copy in another directory does not take the place of the installed app.
+    if dir == "/Applications" {
+        let _ = ask(command(LSREGISTER, ["-f", dest.clone()]))
+        link_tools(dest)
+    }
+    c.done("")
+    c.ok("installed $dest")
+}
+
+priv fn is_running(app: str) -> bool needs { std.sys.Process } {
+    ask(command("pgrep", ["-f", "^$app/Contents/MacOS/Ghest"])) is .Some(_)
+}
+
+/// Puts the control client and the MCP server on the PATH, if ~/.local/bin is there.
+priv fn link_tools(app: str) needs { std.sys.Env, std.sys.Process } {
+    let bin = "${std.sys.Env.var("HOME") ?? ""}/.local/bin"
+    for path in ["MacOS/ghest-cli", "Resources/mcp/ghest-mcp"] {
+        let _ = ask(command("ln", ["-sf", "$app/Contents/$path", "$bin/"]))
+    }
+}

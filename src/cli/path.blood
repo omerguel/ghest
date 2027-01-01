@@ -1,0 +1,110 @@
+/// The support folder of the app, where it writes `control.json`. The cleaned path is also shown to
+/// the user, so it is built with the rules of Odin's `core:os`.
+namespace cli
+
+/// `root/support`, or the Ghest folder in the data folder of the user if `root` is empty.
+priv fn support_dir(root: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    if root.len > 0 { return .Some(join_path(root, "support")) }
+    let .Some(data) = user_data_dir() else { return .None }
+    .Some(join_path(data, "Ghest"))
+}
+
+priv fn user_data_dir() -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    let windows = std.os.target() is .Windows
+    let .Some(dir) = std.sys.Env.var_bytes(if windows { "LOCALAPPDATA" } else { "HOME" }) else { return .None }
+    if dir.is_empty() { return .None }
+    if !windows { dir.push_str("/Library/Application Support") }
+    .Some(dir)
+}
+
+priv fn join_path(dir: [u8], name: str) -> std.bytes.Bytes {
+    let flavor = std.path.host_flavor()
+    let path = std.bytes.Bytes.with_capacity(dir.len + name.len() + 1)
+    path.push_bytes(dir)
+    path.push_byte(separator(flavor))
+    path.push_str(name)
+    clean_path(path, flavor)
+}
+
+priv fn separator(flavor: std.path.PathFlavor) -> u8 { if flavor is .Windows { '\\' } else { '/' } }
+
+/// Removes `.`, double separators, and each `..` that has a folder before it.
+priv fn clean_path(path: [u8], flavor: std.path.PathFlavor) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(path.len + 1)
+    let root = root_len(path, flavor)
+    for c in path[..root] {
+        out.push_byte(if std.path.is_sep_in(flavor, c) { separator(flavor) } else { c })
+    }
+    // Everything before `head` stays: the root, or the `..` at the start of a relative path.
+    let head = root
+    let from: u64 = root
+    for i in root..=path.len {
+        if i < path.len && !std.path.is_sep_in(flavor, path[i]) { continue }
+        let name = path[from..i]
+        from = i + 1
+        if name.len == 0 || name.eq(b".") { continue }
+        if !name.eq(b"..") {
+            out.push_bytes(name)
+            out.push_byte(separator(flavor))
+        } else if root > 0 || out.len() > head {
+            out.truncate(parent_len(out, head, flavor))
+        } else {
+            out.push_str("..")
+            out.push_byte(separator(flavor))
+            head = out.len()
+        }
+    }
+    if out.len() > root { out.truncate(out.len() - 1) }
+    if out.is_empty() { out.push_byte('.') }
+    out
+}
+
+/// The length of `path` without its last name. `path` ends with a separator.
+priv fn parent_len(path: [u8], head: u64, flavor: std.path.PathFlavor) -> u64 {
+    let n = path.len
+    while n > head + 1 {
+        n -= 1
+        if std.path.is_sep_in(flavor, path[n - 1]) { return n }
+    }
+    head
+}
+
+/// The length of the part at the start that `..` cannot remove. On Windows it is the volume and
+/// the separator after it, so a path that starts with one separator has no root.
+priv fn root_len(path: [u8], flavor: std.path.PathFlavor) -> u64 {
+    if path.len == 0 { return 0 }
+    if flavor is .Posix { return if path[0] == '/' { 1 } else { 0 } }
+    let volume = volume_len(path)
+    if volume > 0 && volume < path.len && std.path.is_sep_in(flavor, path[volume]) { volume + 1 } else { volume }
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_slash(c: u8) -> bool { c == '\\' || c == '/' }
+
+/// The length of a Windows volume: `C:`, `\\host\share`, `\\?\C:`, `\\?\\host\share`, or a whole
+/// `\\.\Device` path.
+priv fn volume_len(path: [u8]) -> u64 {
+    let n = path.len
+    if n < 2 { return 0 }
+    if path[1] == ':' && is_letter(path[0]) { return 2 }
+    if !is_slash(path[0]) || !is_slash(path[1]) { return 0 }
+    if n >= 5 && path[2] == '.' && is_slash(path[3]) { return n }
+    let prefix: u64 = 2
+    if n >= 5 && path[2] == '?' && is_slash(path[3]) {
+        if is_slash(path[4]) { prefix = 5 }
+        if n >= 6 && path[5] == ':' { return if is_letter(path[4]) { 6 } else { 0 } }
+    }
+    let separators: u64 = 0
+    let found_host = false
+    for i in prefix..n {
+        if is_slash(path[i]) {
+            separators += 1
+            if separators == 2 && found_host { return i }
+        } else {
+            found_host = true
+            if separators == 1 && i == n - 1 { return n }
+        }
+    }
+    0
+}

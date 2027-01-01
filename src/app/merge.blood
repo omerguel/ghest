@@ -1,0 +1,163 @@
+/// HDR merge and panorama of the selected photos: a dialog with the options, then a job. The result
+/// joins the catalog and is selected. Escape cancels the job.
+namespace app
+
+pub const MODAL_HDR: str = "hdr merge"
+pub const MODAL_PANO: str = "panorama merge"
+/// Width of the label column of the dialogs.
+priv const MERGE_LABEL_W: f32 = 84.0
+priv const HDR_DEGHOST_ITEMS: [str; 4] = ["None", "Low", "Medium", "High"]
+priv const PANO_PROJECTION_ITEMS: [str; 3] = ["Spherical", "Cylindrical", "Perspective"]
+
+@derive(Copy, Eq)
+pub enum MergeKind { Hdr, Panorama }
+
+pub struct MergeState {
+    /// The dialog that is open.
+    priv kind: MergeKind = MergeKind.Hdr
+    /// Index into HDR_DEGHOST_ITEMS.
+    priv deghost: u64 = 1
+    priv auto_align: bool = true
+    /// Index into PANO_PROJECTION_ITEMS.
+    priv projection: u64 = 0
+    priv auto_crop: bool = true
+    priv job: JobId = NO_JOB
+    priv stage: merge.Stage = merge.Stage.Load
+}
+
+pub struct MergeJob {
+    kind: MergeKind
+    paths: Vec<str>
+    hdr: merge.HdrOptions
+    pano: merge.PanoOptions
+}
+
+pub enum MergeDone {
+    /// The job is at a new stage.
+    Stage(merge.Stage)
+    /// The file, or why there is none.
+    End { path: str, error: Option<merge.Error> }
+}
+
+pub fn MergeJob.run(move j: MergeJob, id: JobId) -> MergeDone needs { Jobs, JobSys } {
+    let span = core.Trace.begin(.Work, .Photo, "Merge", "", 0)
+    defer core.Trace.end(span)
+    let path = file_beside(j.paths[0], if j.kind == .Hdr { "-HDR.tif" } else { "-Pano.tif" })
+    let r = match j.kind {
+        .Hdr => try merge.hdr(j.paths, path, j.hdr, { stage, done, total => merge_step(id, stage, done, total) })
+        .Panorama => try merge.pano(j.paths, path, j.pano, { stage, done, total => merge_step(id, stage, done, total) })
+    }
+    .End { path, error: r.err() }
+}
+
+/// Shows a step in the status bar. False when the merge is canceled.
+priv fn merge_step(id: JobId, stage: merge.Stage, done: u64, total: u64) -> bool needs { Jobs } {
+    if done == 0 { Jobs.post(id, .Merge(.Stage(stage))) }
+    Jobs.set_progress(id, done, total)
+    !Jobs.canceled(id)
+}
+
+/// A new file next to a photo: "DSC1-HDR.tif" for DSC1.ARW and "-HDR.tif". When it exists:
+/// "DSC1-HDR 2.tif".
+priv fn file_beside(photo: str, end: str) -> str needs { std.sys.Fs } {
+    let (stem, _) = split_name(core.file_name(photo))
+    free_path(core.parent_path(photo), "$stem$end")
+}
+
+/// The settings of a new start are the defaults of MergeState.
+pub fn App.merge_init(mut a: App) needs { AppSys } {}
+
+pub fn App.merge_running(a: App) -> bool needs { AppSys } { !a.merge.job.is_none() }
+
+pub fn App.merge_cancel(mut a: App) needs { AppSys } { if a.merge_running() { Jobs.cancel(a.merge.job) } }
+
+/// Text of the status bar and how much is done, 0 to 1.
+pub fn App.merge_status(a: App) -> (str, f32) needs { AppSys } {
+    let (done, all) = Jobs.progress(a.merge.job)
+    let total = std.num.max(all, 1)
+    ("${a.merge.stage.name()} $done / $total", done.to_f32() / total.to_f32())
+}
+
+/// The selected photos in the order of the grid.
+priv fn App.merge_selection(a: App) -> Vec<catalog.PhotoId> { [id for id in a.ids if a.is_selected(id)] }
+
+/// Opens the dialog for the selected photos.
+pub fn App.merge_open(mut a: App, kind: MergeKind) needs { AppSys } {
+    if a.merge_running() {
+        a.ui.toast("Merge running")
+        return
+    }
+    let n = a.merge_selection().len()
+    match kind {
+        .Hdr => {
+            if n < merge.HDR_MIN || n > merge.HDR_MAX {
+                a.ui.toast("Select 2 to 9 photos")
+                return
+            }
+            a.request_modal(MODAL_HDR)
+        }
+        .Panorama => {
+            if n < merge.PANO_MIN || n > merge.PANO_MAX {
+                a.ui.toast("Select 2 to 20 photos")
+                return
+            }
+            a.request_modal(MODAL_PANO)
+        }
+    }
+    a.merge.kind = kind
+}
+
+priv fn App.merge_start(mut a: App) needs { AppSys } {
+    let paths: Vec<str> = []
+    for id in a.merge_selection() { if a.cat.photo(id) is .Some(p) { paths.push(p.path.clone()) } }
+    if paths.is_empty() { return }
+    a.merge.stage = .Load
+    a.merge.job = Jobs.start(.Merge(MergeJob {
+        kind: a.merge.kind, paths: move paths
+        hdr: merge.HdrOptions { deghost: merge.Deghost.at(a.merge.deghost) ?? .Low, auto_align: a.merge.auto_align }
+        pano: merge.PanoOptions { projection: merge.Projection.at(a.merge.projection) ?? .Spherical, auto_crop: a.merge.auto_crop }
+    }))
+    a.redraw()
+}
+
+pub fn App.merge_on_done(mut a: App, id: JobId, move r: MergeDone) needs { AppSys } {
+    if id != a.merge.job { return }
+    match move r {
+        .Stage(s) => { a.merge.stage = s }
+        .End { path, error } => {
+            a.merge.job = NO_JOB
+            if error is .Some(e) {
+                if e != .Canceled { a.ui.toast(e.text()) }
+            } else {
+                a.open_path(path)
+                a.ui.toast(core.file_name(path))
+            }
+            a.redraw()
+        }
+    }
+}
+
+pub fn App.merge_modal(mut a: App) needs { AppSys } {
+    let hdr = a.merge.kind == .Hdr
+    if !a.ui.modal_begin(if hdr { MODAL_HDR } else { MODAL_PANO }, core.v2(300.0, 0.0)) { return }
+    let h = a.ui.theme.button_h
+    a.ui.label(if hdr { "HDR Merge" } else { "Panorama" }, font: .Medium, size: 13.0)
+    a.ui.space(4.0)
+    a.ui.row(h, [.Fixed(MERGE_LABEL_W), .Fill])
+    if hdr {
+        a.ui.label("Deghost", dim: true)
+        let _ = a.ui.dropdown("deghost", HDR_DEGHOST_ITEMS, mut a.merge.deghost)
+        let _ = a.ui.checkbox("Auto Align", mut a.merge.auto_align)
+    } else {
+        a.ui.label("Projection", dim: true)
+        let _ = a.ui.dropdown("projection", PANO_PROJECTION_ITEMS, mut a.merge.projection)
+        let _ = a.ui.checkbox("Auto Crop", mut a.merge.auto_crop)
+    }
+    let hit = a.dialog_buttons("Merge")
+    if hit == .Cancel || a.ui.key_pressed(.Escape) { a.ui.modal_close() }
+    if hit == .Ok || a.ui.key_pressed(.Enter) {
+        a.merge_start()
+        a.ui.modal_close()
+    }
+    a.ui.modal_end()
+}

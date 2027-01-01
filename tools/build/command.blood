@@ -1,0 +1,112 @@
+namespace build
+
+/// Commands that run at the same time.
+const JOBS: u64 = 8
+
+/// A command that keeps its output.
+priv fn command(program: str, move args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(program)
+    c.args = move args
+    c
+}
+
+/// Runs c. A failure stops the build and shows all output of c.
+priv fn run(c: std.sys.Command) needs { std.sys.Process } fails { Stop } { let _ = output(c)? }
+
+/// Runs c and returns its standard output.
+priv fn output(c: std.sys.Command) -> str needs { std.sys.Process } fails { Stop } {
+    let out = std.sys.Process.run_status(c) catch { std.sys.IoError { path, kind } => fail no_start(path, kind) }
+    checked(c, out)?
+    out.stdout
+}
+
+/// Runs all commands, some at the same time, and starts no more after one that failed. Returns
+/// what they wrote to the standard error, for example warnings of a compiler.
+priv fn run_all(cmds: Vec<std.sys.Command>) -> str needs { std.sys.Process } fails { Stop } {
+    let outs: Vec<std.sys.Output> = []
+    let progress = std.sys.batch_progress()
+    let error = std.sys.run_batch_each(cmds, JOBS, mut outs, mut progress, { _, o => o.status is .Code(0) })
+    if error is .Some(e) { fail no_start(e.path, e.kind) }
+    let said = ""
+    for i in progress.order {
+        checked(cmds[i], outs[i])?
+        said.push(outs[i].stderr)
+    }
+    said
+}
+
+/// The standard output of each command, `.None` for one that failed or is not installed.
+priv fn ask_all(cmds: Vec<std.sys.Command>) -> Vec<Option<str>> needs { std.sys.Process } {
+    let outs: Vec<std.sys.Output> = []
+    let progress = std.sys.batch_progress()
+    let _ = std.sys.run_batch_each(cmds, JOBS, mut outs, mut progress, { _, _ => true })
+    [if o.status is .Code(0) { Option.Some(o.stdout.trim()) } else { Option<str>.None } for o in outs]
+}
+
+/// The standard output of c, `.None` if it failed.
+priv fn ask(move c: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+    let outs = ask_all([move c])
+    if outs.len() == 1 { outs[0].clone() } else { .None }
+}
+
+priv fn checked(c: std.sys.Command, out: std.sys.Output) fails { Stop } {
+    if out.status is .Code(0) { return }
+    let name = std.path.file_name_view_in(std.path.host_flavor(), c.program) ?? c.program
+    let how = match out.status {
+        .Code(code) => "failed (exit code $code)",
+        .Signal(number) => "stopped (signal $number)",
+        .Unknown => "did not start",
+    }
+    fail Stop { why: "$name $how", output: "${out.stdout}${out.stderr}" }
+}
+
+priv fn no_start(path: str, kind: std.sys.IoKind) -> Stop {
+    if kind is .NotFound { Stop { why: "$path is not installed" } } else { Stop { why: "cannot start $path: ${kind.message()}" } }
+}
+
+/// The environment of this process with some changes, in the form a Command takes.
+priv fn env_with(changes: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    merge_env(std.sys.Env.vars(), changes, std.os.target() is .Windows)
+}
+
+/// `NAME=value` lines of base, with the changes in place of the old values. The names of
+/// Windows variables have no case (`Path` is `PATH`).
+priv fn merge_env(base: [(str, str)], changes: [(str, str)], no_case: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for old in base {
+        let kept = true
+        for new in changes {
+            if old.0 == new.0 || (no_case && std.text.eq_ignore_ascii_case(old.0, new.0)) { kept = false }
+        }
+        if kept { out.push("${old.0}=${old.1}") }
+    }
+    for new in changes { out.push("${new.0}=${new.1}") }
+    out
+}
+
+/// Runs a program on this terminal, with changes to the environment, and waits for it. `.None`
+/// if the user stopped it: Ctrl+C goes to the program, and this process waits for its end.
+priv fn foreground(program: str, args: [str], changes: [(str, str)]) -> Option<std.sys.Exit>
+    needs { std.sys.Env, std.sys.Process, std.sys.Signals } fails { Stop, std.sys.IoError }
+{
+    let env = std.sys.Env.snapshot()
+    for (name, value) in changes {
+        env = env.set(name, value) catch { std.Malformed { .. } => fail Stop { why: "bad value of $name" } }
+    }
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(program))]
+    for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    let c = std.sys.RawCommand.new(move argv)
+    c.env = .Some(env)
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    let exit = try spawn_here(c)
+    let signal = try std.sys.Signals.try_recv(watcher)
+    std.sys.Signals.close(move watcher)?
+    if signal is .Ok(.Some(_)) { return .None }
+    .Some(exit?)
+}
+
+priv fn spawn_here(c: std.sys.RawCommand) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.run_raw_inherit(c, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+}

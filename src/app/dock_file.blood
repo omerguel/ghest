@@ -1,0 +1,166 @@
+/// The file of the layouts, <support>/layouts.txt:
+///
+///   ghest_layouts 1
+///   current 0
+///   locked 0
+///   layout BUILTIN NAME        (BUILTIN: grade, nodes, edit, or - for the user's own)
+///   tree v b 340 h ... [ 0 Wheels Curve ]
+///
+/// A split is "h|v  r|a|b  value  child  child", a leaf "[ active panels... ]". A built-in without
+/// a tree line is as shipped.
+namespace app
+
+struct DockLayout {
+    name: str
+    /// None = made by the user.
+    builtin: Option<DockBuiltin> = .None
+    tree: DockTree = DockTree {}
+}
+
+fn builtin_layouts() -> Vec<DockLayout> {
+    [
+        DockLayout { name: "Grade", builtin: .Some(.Grade) }, DockLayout { name: "Nodes", builtin: .Some(.Nodes) },
+        DockLayout { name: "Edit", builtin: .Some(.Edit) },
+    ]
+}
+
+/// The name of a panel in the file.
+priv fn panel_key(p: Panel) -> str {
+    match p {
+        .Points => "Points"
+        .Lut => "Lut"
+        _ => panel_name(p)
+    }
+}
+
+/// Reads the text of a file over the layouts that are there.
+fn DockState.read(mut d: DockState, text: str) {
+    let at: Option<u64> = .None
+    let current: u64 = 0
+    for line in text.split("\n") {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 { continue }
+        match words[0] {
+            "current" => { current = parse_u64(words[1]) ?? 0 }
+            "locked" => { d.locked = words[1] == "1" }
+            "layout" => {
+                at = match DockBuiltin.from_name(words[1]) {
+                    .Some(k) => .Some(k.index())
+                    .None => .None
+                }
+                if words[1] == "-" && words.len() > 2 {
+                    at = .Some(d.layouts.len())
+                    d.layouts.push(DockLayout { name: std.text.join(words[2..].to_vec(), " ") })
+                }
+            }
+            "tree" => { if at is .Some(i) && read_tree(words) is .Some(t) { d.layouts[i].tree = move t } }
+            _ => {}
+        }
+    }
+    // The user's own layouts need a tree.
+    d.layouts.retain { l => l.builtin.is_some() || !l.tree.nodes.is_empty() }
+    d.current = std.num.min(current, d.layouts.len() - 1)
+    for i in 0..d.layouts.len() {
+        if d.layouts[i].tree.nodes.is_empty() { continue }
+        let root = d.layouts[i].tree.root
+        d.layouts[i].tree.normalize(root)
+    }
+}
+
+/// The tree of a "tree" line. None when it is broken or has no photo.
+priv fn read_tree(words: [str]) -> Option<DockTree> {
+    let t = DockTree {}
+    let at: u64 = 1
+    let root = t.read_node(words, mut at, 0)?
+    if t.find(.Photo).is_none() { return .None }
+    t.root = root
+    .Some(move t)
+}
+
+/// Reads the node at words[at] with all nodes below it.
+priv fn DockTree.read_node(mut t: DockTree, words: [str], mut at: u64, depth: u64) -> Option<u64> {
+    if at + 2 >= words.len() || depth > Panel.values().len() { return .None }
+    let kind = words[at].clone()
+    at += 1
+    if kind == "[" { return t.read_leaf(words, mut at) }
+    if kind != "h" && kind != "v" { return .None }
+    let v = std.num.parse_f32(words[at + 1]) ?? 0.0
+    if !(v > 0.0 && v < 10000.0) { return .None }
+    let size: DockSize = match words[at] {
+        "r" => .Ratio(v.max(0.02).min(0.98))
+        "a" => .A(v)
+        "b" => .B(v)
+        _ => return .None
+    }
+    at += 2
+    let a = t.read_node(words, mut at, depth + 1)?
+    let b = t.read_node(words, mut at, depth + 1)?
+    .Some(t.add_split(kind == "v", size, a, b))
+}
+
+/// Reads "active panels... ]". A panel that is already in the tree does not count.
+priv fn DockTree.read_leaf(mut t: DockTree, words: [str], mut at: u64) -> Option<u64> {
+    let active = parse_u64(words[at]) ?? 0
+    at += 1
+    let tabs: Vec<Panel> = []
+    loop {
+        if at >= words.len() { return .None }
+        let name = words[at].clone()
+        at += 1
+        if name == "]" { break }
+        for p in Panel.values() { if panel_key(p) == name && !tabs.contains(p) && t.find(p).is_none() { tabs.push(p) } }
+    }
+    // The photo is alone in its leaf.
+    let n = tabs.len()
+    if n == 0 || (n > 1 && tabs.contains(.Photo)) { return .None }
+    .Some(t.add_leaf(tabs, std.num.min(active, n - 1)))
+}
+
+/// The text of the file.
+fn DockState.text(d: DockState) -> str {
+    let s = "ghest_layouts 1\ncurrent ${d.current}\nlocked ${if d.locked { "1" } else { "0" }}\n"
+    for l in d.layouts {
+        let key = match l.builtin {
+            .Some(k) => k.name()
+            .None => "-"
+        }
+        s.push("layout $key ${l.name}\n")
+        if l.tree.nodes.is_empty() { continue }
+        s.push("tree")
+        l.tree.write_node(l.tree.root, mut s)
+        s.push("\n")
+    }
+    s
+}
+
+priv fn DockTree.write_node(t: DockTree, i: u64, mut s: str) {
+    let .Some((a, b)) = t.nodes[i].kids else {
+        s.push(" [ ${t.nodes[i].active}")
+        for p in t.nodes[i].tabs { s.push(" ${panel_key(p)}") }
+        s.push(" ]")
+        return
+    }
+    let (mode, v) = match t.nodes[i].size {
+        .Ratio(v) => ("r", v)
+        .A(v) => ("a", v)
+        .B(v) => ("b", v)
+    }
+    s.push(" ${if t.nodes[i].vertical { "v" } else { "h" }} $mode ${decimal(v, 4)}")
+    t.write_node(a, mut s)
+    t.write_node(b, mut s)
+}
+
+priv fn App.dock_path(a: App) -> str { core.join_path(a.cat.dirs.support, "layouts.txt") }
+
+/// The layouts of the user. The window size must be known: a built-in layout is made for it.
+pub fn App.dock_load(mut a: App) needs { AppSys } {
+    a.dock.layouts = builtin_layouts()
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(a.dock_path())
+    if data is .Some(d) { a.dock.read(std.text.from_utf8_lossy(d)) }
+    a.dock.build(a.ui.input.window_size)
+}
+
+pub fn App.dock_save(mut a: App) needs { AppSys } {
+    a.dock.dirty = false
+    let _ = try std.sys.Fs.write_atomic(a.dock_path(), std.bytes.of_str(a.dock.text()))
+}

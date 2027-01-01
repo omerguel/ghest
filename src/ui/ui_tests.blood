@@ -1,0 +1,1334 @@
+namespace ui
+
+// A window without a window system: tests fill Ui.input, run frames and read the state back.
+
+priv fn window(w: f32, h: f32) -> Ui {
+    let u = Ui.new()
+    u.input.window_size = core.v2(w, h)
+    u.input.dpi_scale = 2.0
+    u.input.dt = 1.0 / 60.0
+    u.input.mouse_pos = core.v2(-100.0, -100.0)
+    u
+}
+
+/// Ends the frame and clears the input that lasts one frame.
+priv fn finish(mut u: Ui) needs { Font } {
+    u.end()
+    u.input.mouse_pressed.clear()
+    u.input.mouse_released.clear()
+    u.input.mouse_delta = core.Vec2 {}
+    u.input.double_click = false
+    u.input.scroll = core.Vec2 {}
+    u.input.keys_pressed.clear()
+    u.input.text = ""
+    u.input.time += u.input.dt.to_f64()
+}
+
+priv fn move_to(mut u: Ui, x: f32, y: f32) {
+    let p = core.v2(x, y)
+    u.input.mouse_delta = u.input.mouse_delta.add(p.sub(u.input.mouse_pos))
+    u.input.mouse_pos = p
+}
+
+priv fn press(mut u: Ui) {
+    u.input.mouse_down.insert(.Left)
+    let _ = u.input.mouse_pressed.insert(.Left)
+}
+
+priv fn press_twice(mut u: Ui) {
+    press(mut u)
+    u.input.double_click = true
+}
+
+priv fn release(mut u: Ui) {
+    u.input.mouse_down.remove(.Left)
+    let _ = u.input.mouse_released.insert(.Left)
+}
+
+/// A key without modifiers.
+priv fn key(mut u: Ui, k: core.Key) {
+    u.input.keys_pressed.insert(k)
+    u.input.modifiers.clear()
+}
+
+priv fn key_with(mut u: Ui, m: core.Modifier, k: core.Key) {
+    key(mut u, k)
+    let _ = u.input.modifiers.insert(m)
+}
+
+priv fn hold(mut u: Ui, m: core.Modifier) {
+    u.input.modifiers.clear()
+    let _ = u.input.modifiers.insert(m)
+}
+
+priv fn near(a: f32, b: f32, eps: f32 = 0.011) -> bool { (a - b).abs() <= eps }
+
+@derive(Copy)
+priv struct ButtonRun { clicks: u64 = 0, hovered: bool = false }
+
+priv fn button_frame(mut u: Ui, mut s: ButtonRun) needs { Font } {
+    u.begin()
+    u.set_next_rect(core.rect(10.0, 10.0, 100.0, 24.0))
+    if u.button("Open") { s.clicks += 1 }
+    s.hovered = u.last_item.hovered
+    u.tooltip("Open")
+    finish(mut u)
+}
+
+test "a button clicks on a release over it, its tooltip waits" {
+    provide { Font.Fixed } {
+        let u = window(1280.0, 820.0)
+        let s = ButtonRun {}
+        button_frame(mut u, mut s)
+        assert !s.hovered
+        move_to(mut u, 50.0, 20.0)
+        button_frame(mut u, mut s)
+        assert s.hovered
+        press(mut u)
+        button_frame(mut u, mut s)
+        assert s.clicks == 0 && !u.active.is_none()
+        release(mut u)
+        button_frame(mut u, mut s)
+        assert s.clicks == 1 && u.active.is_none()
+
+        // Press, drag outside, release: no click.
+        press(mut u)
+        button_frame(mut u, mut s)
+        move_to(mut u, 300.0, 300.0)
+        button_frame(mut u, mut s)
+        release(mut u)
+        button_frame(mut u, mut s)
+        assert s.clicks == 1
+
+        move_to(mut u, 50.0, 20.0)
+        for _ in 0u64..10 { button_frame(mut u, mut s) }
+        assert u.tooltip_text == ""
+        assert (u.wake_in() ?? 0.0) > 0.0
+        for _ in 0u64..30 { button_frame(mut u, mut s) }
+        assert u.tooltip_text == "Open"
+        assert drawn_text(u.dl) == ["Open", "Open"]
+    }
+}
+
+/// A frame of one slider 300 pt wide.
+priv fn slider_frame(mut u: Ui, label: str, mut v: f32, lo: f32, hi: f32, o: SliderOpts) -> bool needs { Host } {
+    u.begin()
+    u.set_next_rect(core.rect(0.0, 0.0, 300.0, 22.0))
+    let changed = u.slider(label, mut v, lo, hi, o)
+    finish(mut u)
+    changed
+}
+
+/// x and width of the track of that slider.
+priv fn track_of(th: Theme) -> (f32, f32) {
+    let margin = th.thumb_r + 2.0
+    (th.slider_label_w + margin, 300.0 - th.slider_label_w - th.slider_value_w - 2.0 * margin)
+}
+
+priv fn contrast_frame(mut u: Ui, mut v: f32) -> bool needs { Host } {
+    slider_frame(mut u, "Contrast", mut v, -100.0, 100.0, .{ decimals: 2 })
+}
+
+test "a slider drags, resets, jumps and takes a typed number" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let v: f32 = 0.0
+        let (track_x, track_w) = track_of(u.theme)
+        let per_pt = 200.0 / track_w
+        move_to(mut u, 40.0, 11.0)
+        contrast_frame(mut u, mut v)
+        press(mut u)
+        contrast_frame(mut u, mut v)
+        assert v == 0.0 // a press on the label does not jump
+        move_to(mut u, 50.0, 11.0)
+        assert contrast_frame(mut u, mut v)
+        assert near(v, 10.0 * per_pt)
+        let before = v
+        hold(mut u, .Shift)
+        move_to(mut u, 60.0, 11.0)
+        contrast_frame(mut u, mut v)
+        assert near(v - before, per_pt, 0.02)
+        before = v
+        hold(mut u, .Alt)
+        move_to(mut u, 62.0, 11.0)
+        contrast_frame(mut u, mut v)
+        assert near(v - before, 2.0 * per_pt * 3.0, 0.02)
+        u.input.modifiers.clear()
+        release(mut u)
+        contrast_frame(mut u, mut v)
+
+        // The wheel does nothing.
+        before = v
+        u.input.scroll = core.v2(0.0, 40.0)
+        contrast_frame(mut u, mut v)
+        assert v == before
+
+        // A double click on the label resets, and the drag after it does nothing.
+        press(mut u)
+        contrast_frame(mut u, mut v)
+        release(mut u)
+        contrast_frame(mut u, mut v)
+        press_twice(mut u)
+        assert contrast_frame(mut u, mut v) && v == 0.0
+        move_to(mut u, 80.0, 11.0)
+        contrast_frame(mut u, mut v)
+        assert v == 0.0
+        release(mut u)
+        contrast_frame(mut u, mut v)
+
+        // A press on the track jumps.
+        move_to(mut u, track_x + track_w * 0.75, 11.0)
+        press(mut u)
+        contrast_frame(mut u, mut v)
+        assert near(v, 50.0, 0.01)
+        release(mut u)
+        contrast_frame(mut u, mut v)
+
+        // A click on the value starts an edit.
+        move_to(mut u, 280.0, 11.0)
+        press(mut u)
+        contrast_frame(mut u, mut v)
+        release(mut u)
+        contrast_frame(mut u, mut v)
+        assert !u.focus.is_none()
+        u.input.text = "-25.5"
+        contrast_frame(mut u, mut v)
+        key(mut u, .Enter)
+        contrast_frame(mut u, mut v)
+        assert v == -25.5 && u.focus.is_none()
+    }
+}
+
+priv fn hue_frame(mut u: Ui, mut v: f32) needs { Host } {
+    let _ = slider_frame(mut u, "Hue", mut v, -100.0, 100.0, SliderOpts {})
+}
+
+/// A click on the value of the slider.
+priv fn click_value(mut u: Ui, mut v: f32) needs { Host } {
+    press(mut u)
+    hue_frame(mut u, mut v)
+    release(mut u)
+    hue_frame(mut u, mut v)
+}
+
+test "a fine drag and typed numbers keep fractions" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let v: f32 = 0.0
+        hue_frame(mut u, mut v)
+        hold(mut u, .Shift)
+        move_to(mut u, 210.0, 11.0)
+        press(mut u)
+        hue_frame(mut u, mut v)
+        assert v == 0.0 // a fine press on the track does not jump
+        move_to(mut u, 211.0, 11.0)
+        hue_frame(mut u, mut v)
+        assert v > 0.0 && v < 1.0
+        release(mut u)
+        hue_frame(mut u, mut v)
+        u.input.modifiers.clear()
+        move_to(mut u, 280.0, 11.0)
+        press(mut u)
+        hue_frame(mut u, mut v)
+        move_to(mut u, 281.0, 11.0)
+        hue_frame(mut u, mut v)
+        let before = v
+        release(mut u)
+        hue_frame(mut u, mut v)
+        assert v == before && !u.focus.is_none() // a click with slight motion does not scrub
+        u.input.text = "0.125"
+        hue_frame(mut u, mut v)
+        key(mut u, .Enter)
+        hue_frame(mut u, mut v)
+        assert near(v, 0.125, 0.0001)
+        click_value(mut u, mut v)
+        key_with(mut u, .Shift, .Up)
+        hue_frame(mut u, mut v)
+        assert near(v, 0.225, 0.0001)
+        key(mut u, .Down)
+        hue_frame(mut u, mut v)
+        assert near(v, -0.775, 0.0001)
+        key(mut u, .Escape)
+        hue_frame(mut u, mut v)
+        click_value(mut u, mut v)
+        u.input.text = "nan"
+        hue_frame(mut u, mut v)
+        key(mut u, .Enter)
+        hue_frame(mut u, mut v)
+        assert near(v, -0.775, 0.0001)
+        // Cancel must not be committed by the field on the next frame.
+        click_value(mut u, mut v)
+        u.input.text = "42.25"
+        hue_frame(mut u, mut v)
+        key(mut u, .Escape)
+        hue_frame(mut u, mut v)
+        hue_frame(mut u, mut v)
+        assert near(v, -0.775, 0.0001)
+        click_value(mut u, mut v)
+        u.input.text = "50"
+        hue_frame(mut u, mut v)
+        u.begin() // a panel that does not draw this field
+        finish(mut u)
+        assert u.focus.is_none() && u.edit.id.is_none()
+        v = 7.0 // the same control now belongs to another photo
+        hue_frame(mut u, mut v)
+        assert v == 7.0
+    }
+}
+
+priv fn wheel_frame(mut u: Ui, mut w: core.GradeWheel) needs { Host } {
+    u.begin()
+    u.set_next_rect(core.rect(0.0, 0.0, 120.0, 154.0))
+    u.color_wheel("Shadows", mut w)
+    finish(mut u)
+}
+
+test "a fine wheel drag starts at the point and keeps fractions" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let w = core.GradeWheel { hue: 30.0, saturation: 10.0 }
+        wheel_frame(mut u, mut w)
+        hold(mut u, .Shift)
+        move_to(mut u, 40.0, 20.0)
+        press(mut u)
+        wheel_frame(mut u, mut w)
+        assert w.hue == 30.0 && w.saturation == 10.0
+        move_to(mut u, 41.0, 20.0)
+        wheel_frame(mut u, mut w)
+        assert w.saturation > 10.0 && w.saturation < 11.0
+        assert number_decimals(37.12024, 0) == 2
+    }
+}
+
+priv fn fields_frame(mut u: Ui, mut a: str, mut b: str) needs { Host } {
+    u.begin()
+    u.set_next_rect(core.rect(0.0, 0.0, 200.0, 24.0))
+    u.text_edit(u.id("Name"), mut a, core.rect(0.0, 0.0, 200.0, 24.0))
+    u.text_edit(u.id("Path"), mut b, core.rect(0.0, 30.0, 200.0, 24.0))
+    finish(mut u)
+}
+
+test "a text field edits by word, selection and clipboard" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let a = ""
+        let b = ""
+        move_to(mut u, 100.0, 12.0)
+        press(mut u)
+        fields_frame(mut u, mut a, mut b)
+        release(mut u)
+        fields_frame(mut u, mut a, mut b)
+        u.input.text = "hello world"
+        fields_frame(mut u, mut a, mut b)
+        assert a == "hello world"
+        key_with(mut u, .Alt, .Left)
+        fields_frame(mut u, mut a, mut b)
+        assert u.edit.cursor == 6
+        u.input.modifiers.clear()
+        u.input.text = "big "
+        fields_frame(mut u, mut a, mut b)
+        assert a == "hello big world"
+        key_with(mut u, .Alt, .Backspace)
+        fields_frame(mut u, mut a, mut b)
+        assert a == "hello world"
+        key_with(mut u, .Cmd, .A)
+        fields_frame(mut u, mut a, mut b)
+        key_with(mut u, .Cmd, .C)
+        fields_frame(mut u, mut a, mut b)
+        assert Clipboard.get() == .Some("hello world")
+        key_with(mut u, .Cmd, .X)
+        fields_frame(mut u, mut a, mut b)
+        assert a == ""
+        for _ in 0u64..2 {
+            key_with(mut u, .Cmd, .V)
+            fields_frame(mut u, mut a, mut b)
+        }
+        assert a == "hello worldhello world"
+        for _ in 0u64..2 {
+            key_with(mut u, .Shift, .Left)
+            fields_frame(mut u, mut a, mut b)
+        }
+        u.input.modifiers.clear()
+        u.input.text = "D"
+        fields_frame(mut u, mut a, mut b)
+        assert a == "hello worldhello worD"
+        key(mut u, .Tab)
+        fields_frame(mut u, mut a, mut b)
+        fields_frame(mut u, mut a, mut b)
+        u.input.text = "x"
+        fields_frame(mut u, mut a, mut b)
+        assert b == "x"
+        key(mut u, .Escape)
+        fields_frame(mut u, mut a, mut b)
+        assert u.focus.is_none()
+    }
+}
+
+test "cursor keys keep whole characters" {
+    provide { Font.Fixed, Clipboard.None } {
+        let u = window(1280.0, 820.0)
+        let a = "aé漢"
+        let b = ""
+        u.begin()
+        let id = u.id("Name")
+        u.focus = id
+        u.text_edit(id, mut a, core.rect(0.0, 0.0, 200.0, 24.0))
+        finish(mut u)
+        assert u.edit.cursor == 6 && u.edit.anchor == 0 // focus selects all
+        key(mut u, .Right)
+        fields_frame(mut u, mut a, mut b)
+        key(mut u, .Backspace)
+        fields_frame(mut u, mut a, mut b)
+        assert a == "aé" && u.edit.cursor == 3
+        key(mut u, .Left)
+        fields_frame(mut u, mut a, mut b)
+        assert u.edit.cursor == 1
+        u.input.text = "😀\n"
+        fields_frame(mut u, mut a, mut b)
+        assert a == "a😀é"
+        key_with(mut u, .Cmd, .A)
+        fields_frame(mut u, mut a, mut b)
+        key_with(mut u, .Cmd, .X)
+        fields_frame(mut u, mut a, mut b)
+        assert a == "a😀é" // no clipboard: a cut keeps the text
+    }
+}
+
+test "a text that the app changes keeps the cursor on a character" {
+    provide { Font.Fixed, Clipboard.None } {
+        let u = window(1280.0, 820.0)
+        let a = "abcd"
+        let b = ""
+        u.focus = u.id("Name")
+        fields_frame(mut u, mut a, mut b)
+        assert u.edit.cursor == 4 && u.edit.anchor == 0
+        a = "漢字" // byte 4 is inside the second character
+        fields_frame(mut u, mut a, mut b)
+        assert u.edit.cursor == 3 && u.edit.anchor == 0
+        u.input.text = "x"
+        fields_frame(mut u, mut a, mut b)
+        assert a == "x字" && u.edit.cursor == 1
+        a = ""
+        key(mut u, .Backspace)
+        fields_frame(mut u, mut a, mut b)
+        assert a == "" && u.edit.cursor == 0
+    }
+}
+
+priv fn section_frame(mut u: Ui, mut vals: [f32; 5]) -> f32 needs { Host } {
+    u.begin()
+    u.layout_push(core.rect(0.0, 0.0, 300.0, 800.0), spacing: 0.0)
+    if u.section_begin("Basic") {
+        for i in 0u64..5 { u.slider("s$i", mut vals[i], -100.0, 100.0) }
+        u.section_end()
+    }
+    let after = u.layout.y
+    let _ = u.layout_pop()
+    finish(mut u)
+    after
+}
+
+test "a section closes, opens and rests" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let vals: [f32; 5] = [0.0; 5]
+        let _ = section_frame(mut u, mut vals)
+        let open = section_frame(mut u, mut vals)
+        let header_h = u.theme.header_h
+        assert open > header_h + 5.0 * 22.0
+        move_to(mut u, 100.0, 17.0)
+        press(mut u)
+        let _ = section_frame(mut u, mut vals)
+        release(mut u)
+        let _ = section_frame(mut u, mut vals)
+        let after = section_frame(mut u, mut vals)
+        assert after < open && after > header_h && u.wants_redraw()
+        for _ in 0u64..90 { after = section_frame(mut u, mut vals) }
+        assert after == header_h && !u.section_is_open("Basic") && !u.wants_redraw()
+        press(mut u)
+        let _ = section_frame(mut u, mut vals)
+        release(mut u)
+        for _ in 0u64..91 { after = section_frame(mut u, mut vals) }
+        assert after == open
+    }
+}
+
+/// Gives the grid and the number of cells built.
+priv fn grid_frame(mut u: Ui) -> (Grid, u64) {
+    u.begin()
+    u.scroll_begin("grid", core.rect(0.0, 0.0, 800.0, 600.0))
+    let g = u.grid(5000, 150.0)
+    let built: u64 = 0
+    for i in g.first..g.last {
+        let _ = u.thumb_cell(i, g.cell(i), Thumb { rating: i % 6 })
+        built += 1
+    }
+    u.scroll_end()
+    provide { Font.None } { finish(mut u) }
+    (g, built)
+}
+
+test "a grid builds only the cells in view" {
+    let u = window(1280.0, 820.0)
+    move_to(mut u, 400.0, 300.0)
+    let (g, built) = grid_frame(mut u)
+    let stride = g.cell_size.y + g.spacing
+    assert g.cols == 5 && g.first == 0 && built <= 25
+    u.input.scroll = core.v2(0.0, -2000.0)
+    let (g, built) = grid_frame(mut u)
+    assert g.first == (2000.0 / stride).to_u64() * 5 && built <= 25
+    for _ in 0u64..100 {
+        u.input.scroll = core.v2(0.0, -3000.0)
+        let _ = grid_frame(mut u)
+    }
+    let (g, _) = grid_frame(mut u)
+    assert g.last == 5000
+    assert near(u.scroll_offset("grid"), g.rows.to_f32() * stride - g.spacing - 600.0, 0.01)
+}
+
+priv const IDENTITIES: [core.ToneCurve; 4] = [core.CURVE_IDENTITY, core.CURVE_IDENTITY, core.CURVE_IDENTITY, core.CURVE_IDENTITY]
+
+priv fn curve_frame(mut u: Ui, mut c: [core.ToneCurve; 4]) needs { Host } {
+    u.begin()
+    u.layout_push(core.rect(0.0, 0.0, 256.0, 400.0))
+    let rgb = c[0]
+    let r = c[1]
+    let g = c[2]
+    let b = c[3]
+    u.curve_editor("curve", mut rgb, mut r, mut g, mut b)
+    c = [rgb, r, g, b]
+    let _ = u.layout_pop()
+    finish(mut u)
+}
+
+priv fn curve_click(mut u: Ui, mut c: [core.ToneCurve; 4], x: f32, y: f32) needs { Host } {
+    move_to(mut u, x, y)
+    press(mut u)
+    curve_frame(mut u, mut c)
+    release(mut u)
+    curve_frame(mut u, mut c)
+}
+
+/// Press at a, move to b, release.
+priv fn curve_drag(mut u: Ui, mut c: [core.ToneCurve; 4], a: core.Vec2, b: core.Vec2) needs { Host } {
+    move_to(mut u, a.x, a.y)
+    press(mut u)
+    curve_frame(mut u, mut c)
+    move_to(mut u, b.x, b.y)
+    curve_frame(mut u, mut c)
+    release(mut u)
+    curve_frame(mut u, mut c)
+}
+
+test "curve points: add, drag, delete, channels" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let c = IDENTITIES
+        let ay: f32 = 23.0 // dots row 20 + spacing 3
+        curve_frame(mut u, mut c)
+        curve_click(mut u, mut c, 64.0, ay + 128.0)
+        assert c[0].count == 3 && near(c[0].points[1].x, 0.25) && near(c[0].points[1].y, 0.5)
+        curve_drag(mut u, mut c, core.v2(64.0, ay + 128.0), core.v2(70.0, ay + 64.0))
+        assert near(c[0].points[1].y, 0.75) && near(c[0].points[1].x, 70.0 / 256.0)
+        u.input.double_click = true
+        curve_click(mut u, mut c, 70.0, ay + 64.0)
+        assert c[0].count == 2
+        move_to(mut u, 128.0, ay + 128.0)
+        press(mut u)
+        curve_frame(mut u, mut c)
+        assert c[0].count == 3
+        move_to(mut u, 128.0, ay + 400.0)
+        curve_frame(mut u, mut c)
+        release(mut u)
+        curve_frame(mut u, mut c)
+        assert c[0].count == 2 // dragged out
+        curve_drag(mut u, mut c, core.v2(0.0, ay + 256.0), core.v2(-200.0, ay + 600.0))
+        assert c[0].count == 2 // an end point stays
+        curve_click(mut u, mut c, 28.0, 10.0)
+        curve_click(mut u, mut c, 192.0, ay + 128.0)
+        assert c[1].count == 3 && c[0].count == 2
+    }
+}
+
+test "curve points: Alt drag, arrow keys, typed coordinates" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let c = IDENTITIES
+        curve_frame(mut u, mut c)
+        move_to(mut u, 0.0, 279.0)
+        press(mut u)
+        curve_frame(mut u, mut c)
+        hold(mut u, .Alt)
+        move_to(mut u, 40.0, 272.0)
+        curve_frame(mut u, mut c)
+        release(mut u)
+        curve_frame(mut u, mut c)
+        assert near(c[0].points[0].x, 40.0 / 256.0) && c[0].points[0].y == 0.0
+        assert u.focus.is_none() // the keys go back to the photo
+        // A click selects a point for the arrow keys.
+        u.input.modifiers.clear()
+        curve_click(mut u, mut c, 40.0, 279.0)
+        let before = c[0].points[0].x
+        key_with(mut u, .Shift, .Right)
+        curve_frame(mut u, mut c)
+        assert near(c[0].points[0].x - before, 0.1 / 255.0, 0.00001)
+        // The input field below the graph.
+        u.input.modifiers.clear()
+        curve_click(mut u, mut c, 100.0, 292.0)
+        u.input.text = "25.5"
+        curve_frame(mut u, mut c)
+        key(mut u, .Enter)
+        curve_frame(mut u, mut c)
+        assert near(c[0].points[0].x, 0.1, 0.00001) && c[0].points[0].y == 0.0
+        // Tab commits Input and selects Output, without skipping back to Input.
+        curve_click(mut u, mut c, 100.0, 292.0)
+        u.input.text = "51"
+        curve_frame(mut u, mut c)
+        key(mut u, .Tab)
+        curve_frame(mut u, mut c)
+        u.input.text = "12.75"
+        curve_frame(mut u, mut c)
+        key(mut u, .Enter)
+        curve_frame(mut u, mut c)
+        assert near(c[0].points[0].x, 0.2, 0.00001) && near(c[0].points[0].y, 0.05, 0.00001)
+        key(mut u, .Delete)
+        curve_frame(mut u, mut c)
+        assert c[0].count == 2
+    }
+}
+
+@derive(Copy)
+priv struct PopupRun { sel: u64 = 0, below: u64 = 0 }
+
+priv fn popup_frame(mut u: Ui, mut s: PopupRun) needs { Font } {
+    u.begin()
+    u.set_next_rect(core.rect(0.0, 0.0, 200.0, 24.0))
+    u.dropdown("wb", ["As Shot", "Auto", "Daylight"], mut s.sel)
+    u.set_next_rect(core.rect(0.0, 50.0, 200.0, 24.0))
+    if u.button("Below") { s.below += 1 }
+    finish(mut u)
+}
+
+test "a dropdown covers the button below it" {
+    provide { Font.Fixed } {
+        let u = window(1280.0, 820.0)
+        let s = PopupRun {}
+        move_to(mut u, 100.0, 12.0)
+        press(mut u)
+        popup_frame(mut u, mut s)
+        release(mut u)
+        popup_frame(mut u, mut s)
+        assert u.popup_is_open(sub_id(u.id("wb"), 1))
+        popup_frame(mut u, mut s)
+        // Item 1 spans y 55..79.
+        move_to(mut u, 100.0, 62.0)
+        popup_frame(mut u, mut s)
+        press(mut u)
+        popup_frame(mut u, mut s)
+        release(mut u)
+        popup_frame(mut u, mut s)
+        assert s.sel == 1 && s.below == 0
+        assert !u.popup_is_open(sub_id(u.id("wb"), 1))
+
+        u.toast("Exported")
+        popup_frame(mut u, mut s)
+        assert u.wants_redraw()
+        // Frames only for its fades.
+        u.input.time += 1.0
+        popup_frame(mut u, mut s)
+        for _ in 0u64..30 { if u.wants_redraw() { popup_frame(mut u, mut s) } }
+        assert u.toasts.len() == 1 && !u.wants_redraw() && u.wake_in().is_some()
+    }
+}
+
+test "a curve is monotone and goes through its points" {
+    let c = core.CURVE_IDENTITY
+    assert near(curve_eval(c, 0.3), 0.3, 0.00001)
+    c.count = 4
+    c.points[1] = core.v2(0.3, 0.1)
+    c.points[2] = core.v2(0.6, 0.9)
+    c.points[3] = core.v2(1.0, 1.0)
+    let lut: [f32; 201] = [0.0; 201]
+    curve_sample(c, mut lut)
+    for i in 1u64..201 { assert lut[i] >= lut[i - 1] - 0.000001 }
+    assert near(curve_eval(c, 0.3), 0.1, 0.00001) && near(curve_eval(c, 0.6), 0.9, 0.00001)
+}
+
+priv const PARTS: [str; 3] = ["Point", "Curve", "Calibration"]
+
+/// Gives changed and the y below the box.
+priv fn parts_frame(mut u: Ui, mut open: u32, marks: u32, w: f32) -> (bool, f32) needs { Font } {
+    u.begin()
+    u.layout_push(core.rect(0.0, 0.0, w, 400.0))
+    let changed = u.parts("color parts", PARTS, mut open, marks)
+    let after = u.layout.y
+    let _ = u.layout_pop()
+    finish(mut u)
+    (changed, after)
+}
+
+priv fn parts_press(mut u: Ui, mut open: u32, x: f32, y: f32) -> bool needs { Font } {
+    move_to(mut u, x, y)
+    let _ = parts_frame(mut u, mut open, 0, 330.0)
+    press(mut u)
+    let (changed, _) = parts_frame(mut u, mut open, 0, 330.0)
+    release(mut u)
+    let _ = parts_frame(mut u, mut open, 0, 330.0)
+    changed
+}
+
+test "one part is open, a press on it closes it" {
+    provide { Font.Fixed } {
+        let u = window(1280.0, 820.0)
+        let open: u32 = 0
+        let line = u.theme.row_h
+        let (changed, after) = parts_frame(mut u, mut open, 0, 330.0)
+        assert !changed && open == 0 && after == line + 2.0 + u.theme.spacing
+        assert parts_press(mut u, mut open, 50.0, 12.0) && open == 0b001
+        assert parts_press(mut u, mut open, 165.0, 12.0) && open == 0b010
+        assert parts_press(mut u, mut open, 280.0, 12.0) && open == 0b100
+        assert parts_press(mut u, mut open, 280.0, 12.0) && open == 0
+        // A narrow box has more lines.
+        let (_, narrow) = parts_frame(mut u, mut open, 0, 100.0)
+        assert narrow == 3.0 * line + 2.0 + u.theme.spacing
+        let _ = parts_frame(mut u, mut open, 0, 330.0)
+        let n = u.dl.cmds.len()
+        let _ = parts_frame(mut u, mut open, 1, 330.0)
+        assert u.dl.cmds.len() == n + 1 // a mark is one dot
+
+        // Nothing in a filter.
+        u.row_mode = .Filter
+        u.begin()
+        let y = u.layout.y
+        u.parts("color parts", PARTS, mut open, 0)
+        u.group_rule()
+        assert u.layout.y == y
+        finish(mut u)
+    }
+    assert part_columns(9, 12) == 9 && part_columns(9, 8) == 3 && part_columns(9, 4) == 3 && part_columns(9, 2) == 2
+    assert part_columns(3, 2) == 2 && part_columns(3, 0) == 1
+}
+
+/// Rows of one or more groups with a group rule between them: the place of each row.
+priv fn columns_frame(mut u: Ui, w: f32, groups: [u64], most: [f32]) -> Vec<core.Vec2> needs { Font } {
+    let out: Vec<core.Vec2> = []
+    u.begin()
+    u.layout_push(core.rect(0.0, 0.0, w, 400.0))
+    u.columns_begin(most, min_w: 300.0, max_w: 480.0, gap: 32.0, gutter: 14.0)
+    for g in 0..groups.len() {
+        if g > 0 { u.group_rule() }
+        for _ in 0..groups[g] {
+            let r = u.next_rect(24.0)
+            assert r.x + r.w + 14.0 <= w
+            out.push(r.pos())
+        }
+    }
+    u.columns_end()
+    // The next row is below all columns.
+    for p in out { assert u.layout.y > p.y + 24.0 }
+    assert u.layout.rect.w == w && u.layout.gutter == 0.0
+    let _ = u.layout_pop()
+    u.end()
+    out
+}
+
+test "groups share the columns that fit and stay whole" {
+    provide { Font.Fixed } {
+        let u = window(1280.0, 820.0)
+        let one = columns_frame(mut u, 400.0, [2, 1], [2.0, 1.0])
+        assert one[0] == core.v2(0.0, 0.0) && one[2].x == 0.0 && one[2].y > 54.0
+        // Two columns of (832 - 32) / 2.
+        let two = columns_frame(mut u, 832.0, [2, 1], [2.0, 1.0])
+        assert two[1] == core.v2(0.0, 27.0) && two[2] == core.v2(432.0, 0.0)
+        // A row that left its group moves no other group.
+        assert columns_frame(mut u, 832.0, [1, 1], [2.0, 1.0])[1] == core.v2(432.0, 0.0)
+        // One column takes all of a panel that is too narrow for two.
+        u.begin()
+        u.layout_push(core.rect(0.0, 0.0, 600.0, 400.0))
+        u.columns_begin([2.0, 1.0], min_w: 300.0, max_w: 480.0, gap: 32.0, gutter: 14.0)
+        assert u.next_rect(24.0).w == 586.0
+        u.columns_end()
+        let _ = u.layout_pop()
+        u.end()
+        // Not more columns than groups, and none is wider than max_w.
+        assert columns_frame(mut u, 2000.0, [2, 1], [2.0, 1.0])[2] == core.v2(512.0, 0.0)
+        // A group can go back to a column: below a rule there.
+        let back = columns_frame(mut u, 832.0, [1, 3, 1], [1.0, 3.0, 1.0])
+        assert back[1] == core.v2(432.0, 0.0) && back[4] == core.v2(0.0, 34.0)
+        // The height is the one of the rows: 3 of 24 with 2 gaps of 3.
+        assert u.column_plan([1.0, 3.0, 1.0], 832.0).h == 78.0 && u.column_plan([1.0, 3.0, 1.0], 400.0).h == 146.0
+        assert u.column_plan([], 832.0).count == 1
+    }
+}
+
+priv fn places(rows: [f32], cols: u64) -> Vec<u64> { group_places(rows, cols)[0..rows.len()].to_vec() }
+
+test "the tallest column is as low as it can be" {
+    assert places([4.0, 7.0, 3.0, 4.0], 2) == [0, 1, 1, 0]
+    // As low in two ways: the one that reads in order.
+    assert places([4.0, 7.0, 3.0, 4.0], 3) == [0, 1, 2, 2]
+    // In order in two ways: the first column gets more.
+    assert places([5.0, 3.0, 5.0], 2) == [0, 0, 1] && places([5.0, 5.0, 5.0], 2) == [0, 0, 1]
+    assert places([5.0, 3.0, 5.0], 3) == [0, 1, 2] && places([6.0, 2.0, 6.0, 3.0, 7.0], 2) == [0, 1, 0, 1, 1]
+    assert places([5.0], 1) == [0] && places([], 1).is_empty()
+}
+
+/// A frame of a range slider: its track is from 97 to 235.
+priv fn range_frame(mut u: Ui, mut v: [f32; 2], dim: bool = false) -> bool needs { Host } {
+    u.begin()
+    u.layout_push(core.rect(0.0, 0.0, 300.0, 100.0))
+    u.keep_gutter(u.theme.revert_w)
+    let changed = u.range_slider("Range", mut v, 0.0, 100.0, default: [30.0, 70.0], dim: dim)
+    let _ = u.layout_pop()
+    finish(mut u)
+    changed
+}
+
+priv fn range_drag(mut u: Ui, mut v: [f32; 2], from: f32, to: f32) needs { Host } {
+    move_to(mut u, from, 12.0)
+    range_frame(mut u, mut v)
+    press(mut u)
+    range_frame(mut u, mut v)
+    move_to(mut u, to, 12.0)
+    range_frame(mut u, mut v)
+    release(mut u)
+    let _ = range_frame(mut u, mut v)
+}
+
+test "a range has two ends and moves between them" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let v = [30.0f32, 70.0]
+        range_frame(mut u, mut v)
+        let x = 97.0f32
+        let w = 300.0 - 14.0 - 44.0 - 90.0 - 14.0
+        // The low end, up to the high one.
+        range_drag(mut u, mut v, x + w * 0.3, x + w * 0.5)
+        assert v == [50.0, 70.0]
+        range_drag(mut u, mut v, x + w * 0.5, x + w * 0.95)
+        assert v == [70.0, 70.0]
+        v = [30.0, 70.0]
+        range_drag(mut u, mut v, x + w * 0.7, x + w * 0.9)
+        assert v == [30.0, 90.0]
+        // Between the ends both move, and they stop together.
+        v = [30.0, 70.0]
+        range_drag(mut u, mut v, x + w * 0.5, x + w * 0.6)
+        assert v == [40.0, 80.0]
+        range_drag(mut u, mut v, x + w * 0.6, x + w * 3.0)
+        assert v == [60.0, 100.0]
+        // A press outside brings the near end.
+        v = [30.0, 70.0]
+        range_drag(mut u, mut v, x + w * 0.1, x + w * 0.1)
+        assert v == [10.0, 70.0]
+        // An old edit can have the ends in the other order.
+        v = [70.0, 30.0]
+        range_drag(mut u, mut v, x + w * 0.3, x + w * 0.2)
+        assert v == [70.0, 20.0]
+        // The revert icon, and a dim row takes no drag.
+        move_to(mut u, 293.0, 12.0)
+        range_frame(mut u, mut v)
+        press(mut u)
+        range_frame(mut u, mut v)
+        release(mut u)
+        range_frame(mut u, mut v)
+        assert v == [30.0, 70.0] && u.reverted
+        move_to(mut u, x + w * 0.3, 12.0)
+        press(mut u)
+        range_frame(mut u, mut v, true)
+        move_to(mut u, x + w * 0.5, 12.0)
+        range_frame(mut u, mut v, true)
+        release(mut u)
+        range_frame(mut u, mut v, true)
+        assert v == [30.0, 70.0]
+    }
+}
+
+/// A frame of rows with a gutter for revert icons.
+priv fn dim_slider_frame(mut u: Ui, mut v: f32) -> bool needs { Host } {
+    u.begin()
+    u.layout_push(core.rect(0.0, 0.0, 300.0, 100.0))
+    u.keep_gutter(u.theme.revert_w)
+    let changed = u.slider("Grain", mut v, 0.0, 100.0, dim: true)
+    let _ = u.layout_pop()
+    finish(mut u)
+    changed
+}
+
+test "a dim slider keeps only its revert" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let v: f32 = 40.0
+        let th = u.theme
+        move_to(mut u, th.slider_label_w + 60.0, 12.0)
+        dim_slider_frame(mut u, mut v)
+        assert u.hot.is_none() && u.hot_next.is_none()
+        press(mut u)
+        dim_slider_frame(mut u, mut v)
+        assert u.active.is_none()
+        move_to(mut u, th.slider_label_w + 120.0, 12.0)
+        dim_slider_frame(mut u, mut v)
+        release(mut u)
+        dim_slider_frame(mut u, mut v)
+        assert v == 40.0
+        // The value is not a field.
+        move_to(mut u, 300.0 - th.revert_w - 20.0, 12.0)
+        press(mut u)
+        dim_slider_frame(mut u, mut v)
+        release(mut u)
+        dim_slider_frame(mut u, mut v)
+        assert u.focus.is_none()
+        // No hover: the pointer on the row changes no draw command.
+        move_to(mut u, -100.0, -100.0)
+        for _ in 0u64..30 { dim_slider_frame(mut u, mut v) }
+        let away = hash_range(u.dl, 0, core.Vec2 {}, 0)
+        move_to(mut u, th.slider_label_w + 60.0, 12.0)
+        for _ in 0u64..30 { dim_slider_frame(mut u, mut v) }
+        assert hash_range(u.dl, 0, core.Vec2 {}, 0) == away
+        // The revert stays.
+        move_to(mut u, 300.0 - th.revert_w / 2.0, 12.0)
+        for _ in 0u64..30 { dim_slider_frame(mut u, mut v) }
+        press(mut u)
+        dim_slider_frame(mut u, mut v)
+        release(mut u)
+        assert dim_slider_frame(mut u, mut v) && v == 0.0
+        for _ in 0u64..30 { dim_slider_frame(mut u, mut v) }
+        press(mut u)
+        dim_slider_frame(mut u, mut v)
+        assert u.active.is_none()
+        release(mut u)
+        dim_slider_frame(mut u, mut v)
+        assert !u.wants_redraw()
+    }
+}
+
+@derive(Copy)
+priv struct DimRun { lab: bool, mode: u64 }
+
+priv fn dim_rows_frame(mut u: Ui, mut s: DimRun) needs { Font } {
+    u.begin()
+    u.layout_push(core.rect(0.0, 0.0, 300.0, 100.0))
+    u.keep_gutter(u.theme.revert_w)
+    u.toggle("Lab", mut s.lab, default: .Some(false), dim: true)
+    u.dropdown_row("Mode", ["A", "B", "C"], mut s.mode, default: 0, dim: true)
+    let _ = u.layout_pop()
+    finish(mut u)
+}
+
+priv fn dim_rows_click(mut u: Ui, mut s: DimRun, x: f32, y: f32) needs { Font } {
+    move_to(mut u, x, y)
+    dim_rows_frame(mut u, mut s)
+    press(mut u)
+    dim_rows_frame(mut u, mut s)
+    release(mut u)
+    dim_rows_frame(mut u, mut s)
+}
+
+test "a dim toggle and a dim dropdown keep only their revert" {
+    provide { Font.Fixed } {
+        let u = window(1280.0, 820.0)
+        let s = DimRun { lab: true, mode: 2 }
+        let gutter = 300.0 - u.theme.revert_w / 2.0
+        for _ in 0u64..30 { dim_rows_frame(mut u, mut s) }
+        dim_rows_click(mut u, mut s, 280.0 - u.theme.revert_w, 12.0)
+        assert s.lab
+        dim_rows_click(mut u, mut s, gutter, 12.0)
+        assert !s.lab
+        dim_rows_click(mut u, mut s, 150.0, 40.0)
+        assert !u.popup_is_open(sub_id(u.id("Mode"), 1))
+        dim_rows_click(mut u, mut s, gutter, 40.0)
+        assert s.mode == 0
+    }
+}
+
+priv fn cyan_frame(mut u: Ui, mut v: f32) needs { Host } {
+    let _ = slider_frame(mut u, "Cyan", mut v, -100.0, 100.0, .{ display_lo: -15.0, display_hi: 15.0 })
+}
+
+/// Types a number into the value of the slider.
+priv fn type_cyan(mut u: Ui, mut v: f32, text: str) needs { Host } {
+    move_to(mut u, 280.0, 12.0)
+    press(mut u)
+    cyan_frame(mut u, mut v)
+    release(mut u)
+    cyan_frame(mut u, mut v)
+    u.input.text = text.clone()
+    cyan_frame(mut u, mut v)
+    key(mut u, .Enter)
+    cyan_frame(mut u, mut v)
+}
+
+test "a display range limits the track, not a typed number" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let v: f32 = 0.0
+        let (track_x, track_w) = track_of(u.theme)
+        move_to(mut u, track_x + track_w * 0.75, 12.0)
+        press(mut u)
+        cyan_frame(mut u, mut v)
+        assert near(v, 8.0, 0.51)
+        move_to(mut u, track_x + track_w * 5.0, 12.0)
+        cyan_frame(mut u, mut v)
+        assert v == 15.0
+        move_to(mut u, -500.0, 12.0)
+        cyan_frame(mut u, mut v)
+        assert v == -15.0
+        release(mut u)
+        cyan_frame(mut u, mut v)
+        type_cyan(mut u, mut v, "60")
+        assert v == 60.0
+        // The thumb pins at the end of the track: a press there does not jump.
+        move_to(mut u, track_x + track_w, 12.0)
+        press(mut u)
+        cyan_frame(mut u, mut v)
+        assert v == 60.0
+        move_to(mut u, track_x + track_w - 1.0, 12.0)
+        cyan_frame(mut u, mut v)
+        assert v <= 15.0
+        release(mut u)
+        cyan_frame(mut u, mut v)
+        type_cyan(mut u, mut v, "500")
+        assert v == 100.0
+    }
+}
+
+/// The value text of a slider.
+priv fn value_text(v: f32, lo: f32, hi: f32, o: SliderOpts) -> str needs { Host } {
+    let u = window(1280.0, 820.0)
+    let x = v
+    slider_frame(mut u, "Value", mut x, lo, hi, o)
+    let t = drawn_text(u.dl)
+    assert t.len() == 2 && t[0] == "Value"
+    t[1].clone()
+}
+
+test "value text is exact, with a real minus and no ellipsis" {
+    provide { Font.Fixed, Clipboard.None } {
+        assert value_text(5432.7, 2000.0, 12000.0, .{ default: 5000.0, exact: true }) == "5433"
+        assert value_text(5432.7, 2000.0, 12000.0, .{ default: 5000.0 }) == "5432.7"
+        assert value_text(-37.0, -100.0, 100.0, SliderOpts {}) == "−37"
+        assert value_text(12000.0, 2000.0, 12000.0, .{ default: 5000.0, exact: true }) == "12000"
+        // Text to type keeps the ASCII minus.
+        assert format_value(-37.0, 0, false) == "-37"
+        assert format_value(-0.2, 0, true) == "0" && format_value(0.25, 1, true) == "+0.3"
+    }
+}
+
+@derive(Copy)
+priv struct GateRun { v: f32 = 2.0, w: f32 = 0.0, lab: bool = true, format: u64 = 1, balance: u64 = 0 }
+
+priv fn gate_rows(mut u: Ui, mut s: GateRun) needs { Host } {
+    u.slider("Exposure", mut s.v, -5.0, 5.0, decimals: 2, long: "Exposure Long")
+    u.slider("Contrast", mut s.w, -100.0, 100.0)
+    u.slider("bare", mut s.w, -100.0, 100.0, bare: true)
+    u.toggle("Lab", mut s.lab, default: .Some(false))
+    u.dropdown_row("Format", ["135", "120"], mut s.format, default: 0)
+    let _ = u.tabs_row("Balance", ["Shot", "Film"], mut s.balance, default: 0)
+}
+
+test "a collect pass lists rows, a filter draws some of them" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let s = GateRun {}
+        u.row_mode = .Collect
+        u.row_band = 3
+        u.row_part = 1
+        u.begin()
+        u.layout_push(core.rect(0.0, 0.0, 300.0, 400.0))
+        let y = u.layout.y
+        u.set_next_rect(core.rect(0.0, 0.0, 300.0, 14.0))
+        gate_rows(mut u, mut s)
+        assert u.dl.cmds.len() <= 14 && u.layout.y == y // only the bare track
+        assert u.hot_next.is_none() && u.active.is_none()
+        let _ = u.layout_pop()
+        finish(mut u)
+        let rows = std.mem.take(mut u.rows)
+        assert rows.len() == 5
+        assert rows[0].label == "Exposure Long" && rows[0].changed && rows[0].has_value
+        assert rows[0].value == 2.0 && rows[0].decimals == 2 && rows[0].band == 3 && rows[0].part == 1
+        assert rows[1].label == "Contrast" && !rows[1].changed
+        assert rows[2].label == "Lab" && rows[2].changed
+        assert rows[3].label == "Format" && rows[3].changed
+        assert rows[4].label == "Balance" && !rows[4].changed
+
+        u.row_mode = .Filter
+        let pass: Set<u64> = Set.new()
+        pass.insert(row_key("Contrast", 3, 1))
+        u.row_pass = .Some(move pass)
+        u.begin()
+        u.layout_push(core.rect(0.0, 0.0, 300.0, 400.0))
+        gate_rows(mut u, mut s)
+        assert u.layout.y == u.theme.row_h + u.theme.spacing + 14.0 + u.theme.spacing
+        let _ = u.layout_pop()
+        finish(mut u)
+
+        // Draw: a stride of 27 for all rows, a rule of 7.
+        u.row_mode = .Draw
+        u.row_pass = .None
+        u.begin()
+        u.layout_push(core.rect(0.0, 0.0, 300.0, 400.0))
+        u.slider("Exposure", mut s.v, -5.0, 5.0)
+        assert u.layout.y == 27.0
+        u.group_rule()
+        assert u.layout.y == 34.0
+        u.dropdown_row("Format", ["135", "120"], mut s.format, default: 0)
+        assert u.layout.y == 61.0
+        u.tabs_row("Balance", ["Shot", "Film"], mut s.balance, default: 0)
+        assert u.layout.y == 88.0
+        u.toggle("Lab", mut s.lab, default: .Some(false))
+        assert u.layout.y == 115.0
+        let _ = u.layout_pop()
+        finish(mut u)
+    }
+}
+
+priv fn modal_frame(mut u: Ui, mut clicked: u64) needs { Font } {
+    u.begin()
+    if u.modal_begin("settings", core.v2(300.0, 0.0)) {
+        for i in 0u64..20 {
+            u.push_id(i)
+            if u.button("Row") { clicked = i + 1 }
+            u.pop_id()
+        }
+        u.modal_end()
+    }
+    finish(mut u)
+}
+
+priv fn modal_click(mut u: Ui, mut clicked: u64, y: f32) needs { Font } {
+    move_to(mut u, 480.0, y)
+    modal_frame(mut u, mut clicked)
+    press(mut u)
+    modal_frame(mut u, mut clicked)
+    release(mut u)
+    modal_frame(mut u, mut clicked)
+}
+
+test "a modal taller than the window scrolls" {
+    provide { Font.Fixed } {
+        let u = window(960.0, 300.0)
+        let clicked: u64 = 0
+        u.begin()
+        u.modal_open("settings")
+        finish(mut u)
+        for _ in 0u64..30 { modal_frame(mut u, mut clicked) }
+        let id = u.id("settings")
+        let st = u.popup_state(id)
+        assert st.size.y == 260.0 && st.pos.y == 20.0 && st.content_h > 300.0
+        move_to(mut u, 480.0, 150.0)
+        modal_frame(mut u, mut clicked)
+        u.input.scroll = core.v2(0.0, -60.0)
+        modal_frame(mut u, mut clicked)
+        assert u.popup_state(id).scroll == 60.0
+        u.input.scroll = core.v2(0.0, -9000.0)
+        modal_frame(mut u, mut clicked)
+        st = u.popup_state(id)
+        assert near(st.scroll, st.content_h - st.size.y)
+        // A row reached by scrolling takes a click at its new place.
+        modal_click(mut u, mut clicked, 253.0)
+        assert clicked == 20
+        // A press under the visible body hits nothing.
+        u.input.scroll = core.v2(0.0, 9000.0)
+        modal_frame(mut u, mut clicked)
+        clicked = 0
+        modal_click(mut u, mut clicked, 295.0)
+        assert clicked == 0
+        // A modal that fits does not scroll.
+        u.input.window_size = core.v2(960.0, 900.0)
+        for _ in 0u64..3 { modal_frame(mut u, mut clicked) }
+        st = u.popup_state(id)
+        assert st.scroll == 0.0 && st.size.y == st.content_h
+    }
+}
+
+priv fn three_frame(mut u: Ui, mut vals: [f32; 3], dim_mid: bool) needs { Host } {
+    u.begin()
+    u.layout_push(core.rect(0.0, 0.0, 300.0, 200.0))
+    u.slider("A", mut vals[0], -100.0, 100.0)
+    u.slider("B", mut vals[1], -100.0, 100.0, dim: dim_mid)
+    u.slider("C", mut vals[2], -100.0, 100.0)
+    let _ = u.layout_pop()
+    finish(mut u)
+}
+
+/// A click on the value of the slider at y.
+priv fn click_three(mut u: Ui, mut vals: [f32; 3], y: f32, dim_mid: bool) needs { Host } {
+    move_to(mut u, 280.0, y)
+    three_frame(mut u, mut vals, dim_mid)
+    press(mut u)
+    three_frame(mut u, mut vals, dim_mid)
+    release(mut u)
+    three_frame(mut u, mut vals, dim_mid)
+}
+
+test "arrow keys, Tab and Escape in the value fields of rows" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let vals: [f32; 3] = [10.0, 20.0, 30.0]
+        click_three(mut u, mut vals, 12.0, false)
+        assert !u.focus.is_none()
+        key(mut u, .Up)
+        three_frame(mut u, mut vals, false)
+        assert vals[0] == 11.0
+        key_with(mut u, .Alt, .Down)
+        three_frame(mut u, mut vals, false)
+        assert vals[0] == 1.0
+        key_with(mut u, .Shift, .Up)
+        three_frame(mut u, mut vals, false)
+        assert near(vals[0], 1.1, 0.001)
+        key(mut u, .Tab)
+        three_frame(mut u, mut vals, false)
+        three_frame(mut u, mut vals, false)
+        let first = u.focus
+        assert !first.is_none()
+        u.input.text = "-7"
+        three_frame(mut u, mut vals, false)
+        key(mut u, .Tab)
+        three_frame(mut u, mut vals, false)
+        three_frame(mut u, mut vals, false)
+        assert vals[1] == -7.0 && u.focus != first && !u.focus.is_none()
+        u.input.text = "1"
+        three_frame(mut u, mut vals, false)
+        key(mut u, .Escape)
+        three_frame(mut u, mut vals, false)
+        assert vals[2] == 30.0 && u.focus.is_none()
+
+        // A dim row is not in the Tab order.
+        vals = [10.0, 20.0, 30.0]
+        click_three(mut u, mut vals, 12.0, true)
+        key(mut u, .Tab)
+        three_frame(mut u, mut vals, true)
+        three_frame(mut u, mut vals, true)
+        u.input.text = "55"
+        three_frame(mut u, mut vals, true)
+        key(mut u, .Enter)
+        three_frame(mut u, mut vals, true)
+        assert vals[1] == 20.0 && vals[2] == 55.0
+
+        // A row that turns dim drops its field.
+        click_three(mut u, mut vals, 39.0, false)
+        assert !u.focus.is_none()
+        u.input.text = "99"
+        three_frame(mut u, mut vals, false)
+        three_frame(mut u, mut vals, true)
+        assert u.focus.is_none() && vals[1] == 20.0
+    }
+}
+
+@derive(Copy)
+priv struct TempRun { temp: f32 = 5432.7, other: f32 = 0.0, changed: bool = false }
+
+priv fn temp_frame(mut u: Ui, mut s: TempRun) needs { Host } {
+    u.begin()
+    u.layout_push(core.rect(0.0, 0.0, 300.0, 200.0))
+    if u.slider("Temp", mut s.temp, 2000.0, 12000.0, default: 5000.0, exact: true, fine: 0.05) { s.changed = true }
+    u.slider("Other", mut s.other, -100.0, 100.0)
+    let _ = u.layout_pop()
+    finish(mut u)
+}
+
+priv fn open_temp(mut u: Ui, mut s: TempRun, y: f32) needs { Host } {
+    move_to(mut u, 280.0, y)
+    temp_frame(mut u, mut s)
+    press(mut u)
+    temp_frame(mut u, mut s)
+    release(mut u)
+    temp_frame(mut u, mut s)
+}
+
+test "passing through an exact field keeps the value" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let s = TempRun {}
+        open_temp(mut u, mut s, 12.0)
+        key(mut u, .Enter)
+        temp_frame(mut u, mut s)
+        assert s.temp == 5432.7 && !s.changed
+        open_temp(mut u, mut s, 12.0)
+        key(mut u, .Tab)
+        temp_frame(mut u, mut s)
+        temp_frame(mut u, mut s)
+        assert s.temp == 5432.7
+        key(mut u, .Escape)
+        temp_frame(mut u, mut s)
+        // A click elsewhere ends the edit.
+        open_temp(mut u, mut s, 12.0)
+        open_temp(mut u, mut s, 39.0)
+        assert s.temp == 5432.7
+        key(mut u, .Escape)
+        temp_frame(mut u, mut s)
+        open_temp(mut u, mut s, 12.0)
+        u.input.text = "6000"
+        temp_frame(mut u, mut s)
+        key(mut u, .Enter)
+        temp_frame(mut u, mut s)
+        assert s.temp == 6000.0
+        // Shift Up moves a whole unit: there is no digit to show a fine step.
+        open_temp(mut u, mut s, 12.0)
+        for _ in 0u64..3 {
+            key_with(mut u, .Shift, .Up)
+            temp_frame(mut u, mut s)
+        }
+        assert s.temp == 6003.0
+        key(mut u, .Escape)
+        temp_frame(mut u, mut s)
+        // A fine drag keeps whole units.
+        move_to(mut u, 40.0, 12.0)
+        temp_frame(mut u, mut s)
+        press(mut u)
+        temp_frame(mut u, mut s)
+        hold(mut u, .Shift)
+        move_to(mut u, 47.0, 12.0)
+        temp_frame(mut u, mut s)
+        move_to(mut u, 52.0, 12.0)
+        temp_frame(mut u, mut s)
+        assert s.temp == s.temp.trunc() && s.temp != 6003.0
+    }
+}
+
+priv fn mode_frame(mut u: Ui, mut sel: u64, dim: bool) needs { Font } {
+    u.begin()
+    u.layout_push(core.rect(0.0, 0.0, 300.0, 100.0))
+    u.dropdown_row("Mode", ["A", "B", "C"], mut sel, default: 0, dim: dim)
+    let _ = u.layout_pop()
+    finish(mut u)
+}
+
+test "a dropdown that turns dim closes its list" {
+    provide { Font.Fixed } {
+        let u = window(1280.0, 820.0)
+        let sel: u64 = 0
+        let pid = Id {}
+        move_to(mut u, 150.0, 12.0)
+        mode_frame(mut u, mut sel, false)
+        pid = sub_id(u.id("Mode"), 1)
+        press(mut u)
+        mode_frame(mut u, mut sel, false)
+        release(mut u)
+        for _ in 0u64..10 { mode_frame(mut u, mut sel, false) }
+        assert u.popup_is_open(pid)
+        mode_frame(mut u, mut sel, true)
+        mode_frame(mut u, mut sel, true)
+        assert !u.popup_is_open(pid)
+        mode_frame(mut u, mut sel, false)
+        mode_frame(mut u, mut sel, false)
+        assert !u.popup_is_open(pid)
+    }
+}
+
+test "a rect with the width of its text shows all of it" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = Ui.new()
+        u.begin()
+        let text = ""
+        for _ in 0..60 {
+            text.push("x")
+            for size in [10.0f32, 11.0, 11.5, 12.0, 13.0] {
+                let o = TextOpts { size }
+                // The way of a tooltip: a box around the text, and the inside of the box.
+                let box = core.rect(103.3, 0.0, u.measure(text, o).x + 16.0, 20.0)
+                assert u.fit_text(text, inset(box, 8.0, 0.0).w, o) == text
+            }
+        }
+        u.end()
+    }
+}

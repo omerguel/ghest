@@ -1,0 +1,60 @@
+/// Photo switch timing: from the request to the first pixels, the first sharp render at fit and
+/// the Full source. Offscreen runs and GHEST_TIMING=1 print it.
+namespace app
+
+@derive(Copy, Eq, std.Enum)
+pub enum SwitchMark { @std.Name(text: "First") First, @std.Name(text: "Sharp") Sharp, @std.Name(text: "Full") Full }
+
+pub struct SwitchTiming {
+    priv on: bool = false
+    priv photo: catalog.PhotoId = catalog.NO_PHOTO
+    priv start: i64 = 0
+    /// < 0 = not reached.
+    priv ms: [f64; 3] = [-1.0; 3]
+    priv what: [str; 3] = ["", "", ""]
+    priv notes: str = ""
+}
+
+pub fn App.timing_init(mut a: App) needs { std.sys.Env } { a.sw.on = a.headless || env_on("GHEST_TIMING") }
+
+pub fn App.timing_prints(a: App) -> bool { a.sw.on }
+
+pub fn App.timing_enabled(a: App) -> bool needs { core.Trace } { a.sw.on || core.Trace.active() }
+
+pub fn App.timing_start(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    if !a.timing_enabled() { return }
+    a.timing_print()
+    a.sw = SwitchTiming { on: a.sw.on, photo: id, start: core.now() }
+    if a.cat.photo(id) is .Some(p) { core.Trace.mark("Open", p.path) }
+}
+
+pub fn App.timing_mark(mut a: App, id: catalog.PhotoId, m: SwitchMark, what: str) needs { AppSys } {
+    if !a.timing_enabled() || id != a.sw.photo || a.sw.ms[m.index()] >= 0.0 { return }
+    let ms = ms_since(a.sw.start)
+    // A later stage also counts as the earlier ones.
+    for k in 0..m.index() + 1 {
+        if a.sw.ms[k] < 0.0 {
+            a.sw.ms[k] = ms
+            a.sw.what[k] = what.clone()
+        }
+    }
+    core.Trace.mark(m.name(), "")
+    if m == .Full { a.timing_print() }
+}
+
+pub fn App.timing_note(mut a: App, id: catalog.PhotoId, text: str) {
+    if !a.sw.on || id != a.sw.photo { return }
+    a.sw.notes.push("  [${std.text.fmt_f64_fixed(ms_since(a.sw.start), 0)} $text]")
+}
+
+pub fn App.timing_print(mut a: App) needs { AppSys } {
+    let id = a.sw.photo
+    a.sw.photo = catalog.NO_PHOTO
+    if id.is_none() || !a.sw.on { return }
+    let b = "switch ${if a.cat.photo(id) is .Some(p) { p.name().to_owned() } else { "" }}:"
+    for m in SwitchMark.values() {
+        let ms = a.sw.ms[m.index()]
+        if ms < 0.0 { b.push("  ${m.name()} -") } else { b.push("  ${m.name()} ${one_digit(ms)} ms (${a.sw.what[m.index()]})") }
+    }
+    say("$b ${a.sw.notes}")
+}

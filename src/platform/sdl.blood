@@ -1,0 +1,264 @@
+/// The part of SDL3 that the platform uses. Pointers of SDL are u64 here, 0 is NULL.
+/// Offsets and numbers are those of SDL 3.4, checked with a C program.
+namespace platform
+
+@derive(Copy)
+@repr(C)
+priv struct SdlRect { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct SdlPoint { x: i32 = 0, y: i32 = 0 }
+
+/// The start of SDL_DisplayMode.
+@derive(Copy)
+@repr(C)
+priv struct SdlMode { display: u32 = 0, format: u32 = 0, w: i32 = 0, h: i32 = 0, density: f32 = 0.0, refresh_rate: f32 = 0.0 }
+
+/// SDL_DialogFileFilter: two C strings.
+@derive(Copy)
+@repr(C)
+priv struct SdlFilter { name: u64 = 0, pattern: u64 = 0 }
+
+/// SDL_Event, a union of 128 bytes. The functions below take the byte offsets of the C structs.
+@derive(Copy)
+@repr(C)
+priv struct RawEvent {
+    kind: u32 = 0
+    reserved: u32 = 0
+    timestamp: u64 = 0
+    body: [u32; 28] = [0; 28]
+}
+
+priv fn word(e: RawEvent, at: u64) -> u32 { e.body[(at - 16) / 4] }
+priv fn float(e: RawEvent, at: u64) -> f32 { std.f32.from_bits(word(e, at)) }
+priv fn byte(e: RawEvent, at: u64) -> u8 { ((word(e, at) >> ((at % 4) * 8).to_u32()) & 255).to_u8() }
+priv fn address(e: RawEvent, at: u64) -> u64 { word(e, at).to_u64() | (word(e, at + 4).to_u64() << 32) }
+
+/// An SDL_UserEvent of ours: code, data1 and data2.
+priv fn user_event(kind: u32, code: u32, data1: u64, data2: u64) -> RawEvent {
+    let e = RawEvent { kind }
+    e.body[1] = code
+    e.body[2] = (data1 & 0xffff_ffff).to_u32()
+    e.body[3] = (data1 >> 32).to_u32()
+    e.body[4] = (data2 & 0xffff_ffff).to_u32()
+    e.body[5] = (data2 >> 32).to_u32()
+    e
+}
+
+// Our events. SDL leaves the numbers from SDL_EVENT_USER on to the app, and nothing else in
+// the process uses SDL.
+priv const WAKE_EVENT: u32 = 0x8000
+/// code: a DIALOG_* value; data1: the paths, each with a NUL (SDL_free); data2: their length.
+priv const DIALOG_EVENT: u32 = 0x8001
+/// data1: the tag of the clicked menu item.
+priv const MENU_EVENT: u32 = 0x8002
+priv const LAST_EVENT: u32 = 0xffff
+
+// SDL_EventAction
+priv const ADD_EVENTS: i32 = 0
+priv const GET_EVENTS: i32 = 2
+
+priv const QUIT_EVENT: u32 = 0x100
+priv const BUTTON_DOWN_EVENT: u32 = 0x401
+priv const WHEEL_EVENT: u32 = 0x403
+
+priv const INIT_VIDEO: u32 = 0x20
+priv const INIT_EVENTS: u32 = 0x4000
+
+priv const FULLSCREEN: u64 = 0x1
+priv const OCCLUDED: u64 = 0x4
+priv const HIDDEN: u64 = 0x8
+priv const BORDERLESS: u64 = 0x10
+priv const RESIZABLE: u64 = 0x20
+priv const MINIMIZED: u64 = 0x40
+priv const MAXIMIZED: u64 = 0x80
+priv const HIGH_PIXEL_DENSITY: u64 = 0x2000
+priv const METAL: u64 = 0x2000_0000
+
+priv const BUTTON_LEFT: u8 = 1
+priv const BUTTON_MIDDLE: u8 = 2
+priv const BUTTON_RIGHT: u8 = 3
+
+priv const CENTERED: i32 = 0x2fff_0000
+
+priv shareable extern service Sdl {
+    fn init(flags: u32) -> bool = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    fn error() -> std.ffi.CStr = "SDL_GetError"
+    /// A message with one button, also before init. window 0: no owner.
+    fn message_box(flags: u32, title: std.ffi.CStr, text: std.ffi.CStr, window: u64) -> bool = "SDL_ShowSimpleMessageBox"
+    fn set_hint(name: std.ffi.CStr, value: std.ffi.CStr) = "SDL_SetHint"
+    fn global_properties() -> u32 = "SDL_GetGlobalProperties"
+    fn lock_properties(props: u32) = "SDL_LockProperties"
+    fn unlock_properties(props: u32) = "SDL_UnlockProperties"
+    fn number_property(props: u32, name: std.ffi.CStr, default: i64) -> i64 = "SDL_GetNumberProperty"
+    fn set_number_property(props: u32, name: std.ffi.CStr, v: i64) = "SDL_SetNumberProperty"
+    fn pointer_property(props: u32, name: std.ffi.CStr, default: u64) -> u64 = "SDL_GetPointerProperty"
+    fn float_property(props: u32, name: std.ffi.CStr, default: f32) -> f32 = "SDL_GetFloatProperty"
+
+    // Memory of C: strings, and the state that callbacks see.
+    fn calloc(n: u64, size: u64) -> u64 = "SDL_calloc"
+    fn free(p: u64) = "SDL_free"
+    fn strdup(s: std.ffi.CStr) -> u64 = "SDL_strdup"
+    fn strlen(p: u64) -> u64 = "SDL_strlen"
+    fn copy(dst: u64, src: u64, n: u64) = "SDL_memcpy"
+    fn load_bytes(@ptr mut dst: [u8], src: u64, n: u64) = "SDL_memcpy"
+    fn load_u32(mut dst: u32, src: u64, n: u64) = "SDL_memcpy"
+    fn load_u64(mut dst: u64, src: u64, n: u64) = "SDL_memcpy"
+    fn load_event(mut dst: RawEvent, src: u64, n: u64) = "SDL_memcpy"
+    fn load_point(mut dst: SdlPoint, src: u64, n: u64) = "SDL_memcpy"
+    fn load_mode(mut dst: SdlMode, src: u64, n: u64) = "SDL_memcpy"
+    fn load_shared(mut dst: Shared, src: u64, n: u64) = "SDL_memcpy"
+    fn store_u32(dst: u64, mut src: u32, n: u64) = "SDL_memcpy"
+    fn store_u64(dst: u64, mut src: u64, n: u64) = "SDL_memcpy"
+    fn store_filter(dst: u64, src: SdlFilter, n: u64) = "SDL_memcpy"
+    fn store_shared(dst: u64, src: Shared, n: u64) = "SDL_memcpy"
+
+    fn create_window(title: std.ffi.CStr, w: i32, h: i32, flags: u64) -> u64 = "SDL_CreateWindow"
+    fn destroy_window(w: u64) = "SDL_DestroyWindow"
+    fn window_id(w: u64) -> u32 = "SDL_GetWindowID"
+    fn show_window(w: u64) = "SDL_ShowWindow"
+    fn raise_window(w: u64) = "SDL_RaiseWindow"
+    fn minimize_window(w: u64) = "SDL_MinimizeWindow"
+    fn maximize_window(w: u64) = "SDL_MaximizeWindow"
+    fn restore_window(w: u64) = "SDL_RestoreWindow"
+    fn set_fullscreen(w: u64, on: bool) = "SDL_SetWindowFullscreen"
+    fn set_title(w: u64, title: std.ffi.CStr) = "SDL_SetWindowTitle"
+    fn set_size(w: u64, x: i32, y: i32) = "SDL_SetWindowSize"
+    fn set_min_size(w: u64, x: i32, y: i32) = "SDL_SetWindowMinimumSize"
+    fn set_position(w: u64, x: i32, y: i32) = "SDL_SetWindowPosition"
+    fn size(w: u64, mut x: i32, mut y: i32) = "SDL_GetWindowSize"
+    fn pixel_size(w: u64, mut x: i32, mut y: i32) = "SDL_GetWindowSizeInPixels"
+    fn flags(w: u64) -> u64 = "SDL_GetWindowFlags"
+    fn pixel_density(w: u64) -> f32 = "SDL_GetWindowPixelDensity"
+    fn display_scale(w: u64) -> f32 = "SDL_GetWindowDisplayScale"
+    fn properties(w: u64) -> u32 = "SDL_GetWindowProperties"
+    fn display_of(w: u64) -> u32 = "SDL_GetDisplayForWindow"
+    fn usable_bounds(display: u32, mut r: SdlRect) -> bool = "SDL_GetDisplayUsableBounds"
+    fn current_mode(display: u32) -> u64 = "SDL_GetCurrentDisplayMode"
+    fn metal_view(w: u64) -> u64 = "SDL_Metal_CreateView"
+    fn metal_layer(v: u64) -> u64 = "SDL_Metal_GetLayer"
+    fn destroy_metal_view(v: u64) = "SDL_Metal_DestroyView"
+
+    fn create_cursor(id: i32) -> u64 = "SDL_CreateSystemCursor"
+    fn set_cursor(c: u64) = "SDL_SetCursor"
+    fn destroy_cursor(c: u64) = "SDL_DestroyCursor"
+
+    fn start_text_input(w: u64) = "SDL_StartTextInput"
+    fn add_event_watch(f: std.ffi.CFn<fn(u64, u64) -> bool>, user: u64) = "SDL_AddEventWatch"
+    fn set_hit_test(w: u64, f: std.ffi.CFn<fn(u64, u64, u64) -> i32>, user: u64) = "SDL_SetWindowHitTest"
+    fn poll(mut e: RawEvent) -> bool = "SDL_PollEvent"
+    fn wait(none: u64, timeout_ms: i32) -> bool = "SDL_WaitEventTimeout"
+    fn push(mut e: RawEvent) = "SDL_PushEvent"
+    fn pump() = "SDL_PumpEvents"
+    fn peep(@ptr mut events: [RawEvent], n: i32, action: i32, first: u32, last: u32) -> i32 = "SDL_PeepEvents"
+    fn mod_state() -> u16 = "SDL_GetModState"
+
+    fn clipboard() -> u64 = "SDL_GetClipboardText"
+    fn set_clipboard(text: std.ffi.CStr) = "SDL_SetClipboardText"
+
+    @c_symbol("ghest_dialog_done") fn dialog_done_fn() -> std.ffi.CFn<fn(u64, u64, i32)>
+    fn show_open_folder(done: std.ffi.CFn<fn(u64, u64, i32)>, user: u64, w: u64, at: Option<std.ffi.CStr>, many: bool) = "SDL_ShowOpenFolderDialog"
+    fn show_open_file(done: std.ffi.CFn<fn(u64, u64, i32)>, user: u64, w: u64, filters: u64, n: i32, at: Option<std.ffi.CStr>, many: bool) = "SDL_ShowOpenFileDialog"
+    fn show_save_file(done: std.ffi.CFn<fn(u64, u64, i32)>, user: u64, w: u64, filters: u64, n: i32, at: Option<std.ffi.CStr>) = "SDL_ShowSaveFileDialog"
+}
+
+/// s as a C string of the current arena, up to its first NUL.
+priv fn c_str(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    std.ffi.CStr.from_str(s[0..std.text.find_byte_in(s, 0, s.len(), 0)]) ?? c""
+}
+
+/// The text of a C string at an address, "" for NULL.
+priv fn text_at(p: u64) -> str needs { Sdl } {
+    if p == 0 { return "" }
+    let n = Sdl.strlen(p)
+    let bytes: Vec<u8> = Vec.filled(n, 0)
+    Sdl.load_bytes(mut bytes, p, n)
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn read_address(at: u64) -> u64 needs { Sdl } {
+    let v: u64 = 0
+    Sdl.load_u64(mut v, at, 8)
+    v
+}
+
+priv fn write_address(at: u64, v: u64) needs { Sdl } {
+    let word = v
+    Sdl.store_u64(at, mut word, 8)
+}
+
+/// An event as the platform uses it. x and y are window coordinates.
+priv enum Event {
+    Quit
+    CloseRequested
+    FullscreenChanged
+    ScaleChanged
+    FocusGained
+    FocusLost
+    MouseLeft
+    Motion { x: f32, y: f32, dx: f32, dy: f32 }
+    Button { button: u8, down: bool, clicks: u8, x: f32, y: f32 }
+    /// precise: the deltas come from a trackpad, x and y are then parts of a notch.
+    Wheel { x: f32, y: f32, precise: bool, momentum: bool }
+    Pinch(f32)
+    Key { key: u32, mods: u16, down: bool }
+    Text(str)
+    Drop(str)
+    Menu(MenuTag)
+    Dialog { status: u32, paths: Vec<str> }
+    Other
+}
+
+/// The event watch of macOS writes this and two flags into the reserved field of a wheel event.
+priv const WHEEL_MARK: u32 = 0x4757_0000
+priv const WHEEL_PRECISE: u32 = 1
+priv const WHEEL_MOMENTUM: u32 = 2
+
+priv fn decode(e: RawEvent) -> Event needs { Sdl } {
+    match e.kind {
+        QUIT_EVENT => .Quit
+        // SDL_EVENT_WINDOW_*: CLOSE_REQUESTED, ENTER_FULLSCREEN, LEAVE_FULLSCREEN,
+        // DISPLAY_SCALE_CHANGED, FOCUS_GAINED, FOCUS_LOST, MOUSE_LEAVE
+        0x210 => .CloseRequested
+        0x217 | 0x218 => .FullscreenChanged
+        0x214 => .ScaleChanged
+        0x20e => .FocusGained
+        0x20f => .FocusLost
+        0x20d => .MouseLeft
+        // KEY_DOWN, KEY_UP, TEXT_INPUT
+        0x300 | 0x301 => .Key { key: word(e, 28), mods: (word(e, 32) & 0xffff).to_u16(), down: byte(e, 36) != 0 }
+        0x303 => .Text(text_at(address(e, 24)))
+        // MOUSE_MOTION, MOUSE_BUTTON_DOWN, MOUSE_BUTTON_UP, MOUSE_WHEEL
+        0x400 => .Motion { x: float(e, 28), y: float(e, 32), dx: float(e, 36), dy: float(e, 40) }
+        0x401 | 0x402 => .Button { button: byte(e, 24), down: byte(e, 25) != 0, clicks: byte(e, 26), x: float(e, 28), y: float(e, 32) }
+        WHEEL_EVENT => {
+            let x = float(e, 24)
+            let y = float(e, 28)
+            if !(std.os.target() is .Windows) && e.reserved & 0xffff_0000 == WHEEL_MARK {
+                .Wheel { x, y, precise: e.reserved & WHEEL_PRECISE != 0, momentum: e.reserved & WHEEL_MOMENTUM != 0 }
+            } else {
+                // Whole numbers mean a notched wheel.
+                .Wheel { x, y, precise: x != x.trunc() || y != y.trunc(), momentum: false }
+            }
+        }
+        // PINCH_UPDATE, DROP_FILE
+        0x711 => .Pinch(float(e, 16))
+        0x1000 => .Drop(text_at(address(e, 40)))
+        MENU_EVENT => .Menu(unpack_tag(address(e, 24)))
+        DIALOG_EVENT => .Dialog { status: word(e, 20), paths: take_paths(address(e, 24), address(e, 32)) }
+        _ => .Other
+    }
+}
+
+/// The window of a window, mouse, key, text or pinch event, 0 for all others.
+priv fn window_of(e: RawEvent) -> u32 {
+    match e.kind {
+        k if k >= 0x202 && k <= 0x21a => word(e, 16)
+        k if k >= 0x400 && k <= 0x403 => word(e, 16)
+        0x300 | 0x301 | 0x303 => word(e, 16)
+        k if k >= 0x710 && k <= 0x712 => word(e, 20)
+        _ => 0
+    }
+}

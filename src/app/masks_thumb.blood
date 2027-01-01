@@ -1,0 +1,112 @@
+/// Mask thumbnails of the mask list: the weights of a mask on a small grid of cells. The grid is mapped from the photo
+/// through its image corners, so a crop or a turn shows too. Kinds without geometry (AI, luminance, color) show their icon.
+namespace app
+
+const MASK_THUMB_W: f32 = 28.0
+const MASK_THUMB_H: f32 = 18.0
+priv const MASK_THUMB_COLS: u64 = 14
+priv const MASK_THUMB_ROWS: u64 = 9
+
+/// Stored point -> cells: n = o + u * ex + v * ey for the photo's (u, v) in 0..1.
+@derive(Copy)
+struct MaskThumbGrid {
+    priv o: core.Vec2
+    priv ex: core.Vec2
+    priv ey: core.Vec2
+    priv det: f32
+    /// Stored size of the photo, px.
+    priv size: core.Vec2
+}
+
+/// The grid of the photo on screen. Once per frame.
+fn App.mask_thumb_grid(a: App) -> Option<MaskThumbGrid> needs { AppSys } {
+    let img = a.viewer.image_rect
+    if img.w <= 0.0 || img.h <= 0.0 { return .None }
+    let s = a.mask_space()?
+    let o = s.to_stored(img.pos())
+    let ex = s.to_stored(core.v2(img.right(), img.y)).sub(o)
+    let ey = s.to_stored(core.v2(img.x, img.bottom())).sub(o)
+    let det = ex.x * ey.y - ey.x * ex.y
+    if det.abs() > 1.0e-12 { .Some(MaskThumbGrid { o, ex, ey, det, size: s.placed.mask.w }) } else { .None }
+}
+
+/// The cell of a stored point.
+priv fn MaskThumbGrid.cell(t: MaskThumbGrid, n: core.Vec2) -> Option<u64> {
+    let d = n.sub(t.o)
+    let x = ((t.ey.y * d.x - t.ey.x * d.y) / t.det * MASK_THUMB_COLS.to_f32()).to_i64()
+    let y = ((t.ex.x * d.y - t.ex.y * d.x) / t.det * MASK_THUMB_ROWS.to_f32()).to_i64()
+    if x < 0 || y < 0 || x >= MASK_THUMB_COLS.to_i64() || y >= MASK_THUMB_ROWS.to_i64() { return .None }
+    .Some(y.to_u64() * MASK_THUMB_COLS + x.to_u64())
+}
+
+/// The kinds that have a place on the photo.
+priv fn has_shape(k: core.MaskKind) -> bool { k is .LinearGradient | .RadialGradient | .Brush }
+
+/// Weight of a linear or radial component at the stored point q (as develop mask, in stored px).
+priv fn shape_weight(m: core.Mask, q: core.Vec2, size: core.Vec2) -> f32 {
+    let d = q.sub(core.v2(m.a[0], m.a[1]))
+    if m.kind == .LinearGradient {
+        let line = core.v2(m.b[0] - m.a[0], m.b[1] - m.a[1])
+        return 1.0 - ui.smoothstep(d.dot(line) / line.dot(line).max(1.0e-6))
+    }
+    let (c, s) = develop.cos_sin(m.angle * develop.DEG)
+    let px = d.mul(size)
+    let r = core.v2(px.dot(core.v2(c, s)) / (m.b[0] * size.x).max(1.0e-6), px.dot(core.v2(-s, c)) / (m.b[1] * size.x).max(1.0e-6)).length()
+    if m.feather <= 0.1 { return if r < 1.0 { 1.0 } else { 0.0 } }
+    let inner = 1.0 - m.feather / 100.0
+    1.0 - ui.smoothstep((r - inner) / (1.0 - inner))
+}
+
+/// The weight of mask g in each of the 14 x 9 cells, combined like the develop pass.
+fn MaskThumbGrid.weights(t: MaskThumbGrid, g: core.MaskGroup, strokes: Option<view core.BrushStore>) -> [f32; 126] {
+    let out: [f32; 126] = [0.0; 126]
+    let first = true
+    for m in g.masks[0..g.count] {
+        if !has_shape(m.kind) { continue }
+        let part: [f32; 126] = [0.0; 126]
+        if m.kind != .Brush {
+            for i in 0..part.len() {
+                let u = ((i % MASK_THUMB_COLS).to_f32() + 0.5) / MASK_THUMB_COLS.to_f32()
+                let v = ((i / MASK_THUMB_COLS).to_f32() + 0.5) / MASK_THUMB_ROWS.to_f32()
+                part[i] = shape_weight(m, t.o.add(t.ex.scale(u)).add(t.ey.scale(v)), t.size)
+            }
+        } else if strokes is .Some(s) {
+            for st in s.strokes {
+                if st.comp != m.uid || st.erase { continue }
+                for p in s.points[st.first.to_u64()..(st.first + st.count).to_u64()] { if t.cell(core.v2(p[0], p[1])) is .Some(i) { part[i] = 1.0 } }
+            }
+        }
+        for i in 0..out.len() {
+            let v = part[i] * m.amount / 100.0
+            if m.invert { v = 1.0 - v }
+            out[i] = if first { v } else { match m.op {
+                .Add => out[i] + v - out[i] * v
+                .Subtract => out[i] * (1.0 - v)
+                .Intersect => out[i] * v
+            } }
+        }
+        first = false
+    }
+    for w in mut out { w *= g.amount / 100.0 }
+    out
+}
+
+/// The thumbnail of mask g in r: its cell weights, or the icon of its first component.
+fn App.mask_thumb_draw(mut a: App, grid: Option<MaskThumbGrid>, g: core.MaskGroup, r: core.Rect) {
+    let th = a.ui.theme
+    a.ui.draw_rect(r, if g.whole && g.count == 0 { th.text_dim } else { th.backdrop }, radius: 2.0)
+    if g.count == 0 { return }
+    let shape: Option<MaskThumbGrid> = if has_shape(g.masks[0].kind) { grid } else { .None }
+    let .Some(t) = shape else {
+        draw_mask_icon(mut a.ui, g.masks[0].kind, ui.center_square(r, 14.0), th.text_dim)
+        return
+    }
+    let weights = t.weights(g, a.cat.brush(a.edit.photo))
+    let w = r.w / MASK_THUMB_COLS.to_f32()
+    let h = r.h / MASK_THUMB_ROWS.to_f32()
+    for i in 0..weights.len() {
+        if weights[i] < 0.03 { continue }
+        let cell = core.rect(r.x + (i % MASK_THUMB_COLS).to_f32() * w, r.y + (i / MASK_THUMB_COLS).to_f32() * h, w, h)
+        a.ui.draw_rect(cell, th.text.fade(weights[i].min(1.0)))
+    }
+}

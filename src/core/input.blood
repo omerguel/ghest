@@ -1,0 +1,82 @@
+namespace core
+
+@derive(Copy, Eq, std.Enum, std.BitFlags)
+pub enum MouseButton { Left, Right, Middle }
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Key {
+    None
+    A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z
+    Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9
+    Escape, Enter, Tab, Backspace, Delete, Space
+    Left, Right, Up, Down, Home, End, PageUp, PageDown
+    Minus, Equals, LeftBracket, RightBracket, Backslash, Comma, Period, Slash, Apostrophe
+}
+
+/// A set of keys (there are more than 64).
+@derive(Copy, Eq, Default)
+pub struct KeySet { priv lo: u64 = 0, priv hi: u64 = 0 }
+
+pub const NO_KEYS: KeySet = KeySet {}
+
+@inline
+pub fn KeySet.contains(s: KeySet, k: Key) -> bool {
+    let i = k.index()
+    if i < 64 { (s.lo >> i) & 1 == 1 } else { (s.hi >> (i - 64)) & 1 == 1 }
+}
+
+pub fn KeySet.insert(mut s: KeySet, k: Key) {
+    let i = k.index()
+    if i < 64 { s.lo |= 1u64 << i } else { s.hi |= 1u64 << (i - 64) }
+}
+
+pub fn KeySet.remove(mut s: KeySet, k: Key) {
+    let i = k.index()
+    if i < 64 { s.lo &= ~(1u64 << i) } else { s.hi &= ~(1u64 << (i - 64)) }
+}
+
+pub fn KeySet.clear(mut s: KeySet) { s = KeySet {} }
+
+@inline
+pub fn KeySet.is_empty(s: KeySet) -> bool { s.lo == 0 && s.hi == 0 }
+
+@derive(Copy, Eq, std.Enum, std.BitFlags)
+pub enum Modifier { Shift, Ctrl, Alt, Cmd }
+
+/// Filled by the platform layer once per frame. Positions are logical points.
+pub struct Input {
+    pub mouse_pos: Vec2 = Vec2 {}
+    pub mouse_delta: Vec2 = Vec2 {}
+    pub mouse_down: std.Flags<MouseButton> = std.Flags.empty()
+    pub mouse_pressed: std.Flags<MouseButton> = std.Flags.empty()
+    pub mouse_released: std.Flags<MouseButton> = std.Flags.empty()
+    pub double_click: bool = false
+    /// Logical points, precise trackpad deltas.
+    pub scroll: Vec2 = Vec2 {}
+    /// Magnify gesture delta, 0 if none.
+    pub pinch: f32 = 0.0
+    /// The scroll came from a trackpad or Magic Mouse, not a notched wheel.
+    pub scroll_precise: bool = false
+    /// The scroll includes trackpad momentum after the fingers lifted.
+    pub scroll_momentum: bool = false
+    /// Notched wheel: one per event, sign like scroll, acceleration removed.
+    pub wheel_ticks: Vec2 = Vec2 {}
+    pub keys_down: KeySet = KeySet {}
+    /// Includes key repeat.
+    pub keys_pressed: KeySet = KeySet {}
+    pub modifiers: std.Flags<Modifier> = std.Flags.empty()
+    /// UTF-8 text typed this frame.
+    pub text: str = ""
+    /// Files or folders dropped on the window this frame.
+    pub dropped_paths: Vec<str> = []
+    /// Logical points.
+    pub window_size: Vec2 = Vec2 {}
+    pub dpi_scale: f32 = 1.0
+    /// Seconds.
+    pub dt: f32 = 0.0
+    pub time: f64 = 0.0
+    pub quit_requested: bool = false
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum FontId { Regular, Medium, Mono }

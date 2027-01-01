@@ -1,0 +1,249 @@
+/// Uniform blocks that the math files fill. The layouts match the structs of
+/// shaders/develop.metal and shaders/develop.hlsl.
+namespace develop
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct ResampleUniforms {
+    /// Canvas px + anchor -> oriented px (projective).
+    pub proj: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    /// Oriented px -> source texels.
+    pub src_rows: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    /// Lens: center xy, k1, k2.
+    pub lens_c: [f32; 4] = [0.0; 4]
+    /// Lens: 1 / half diagonal, red and blue chromatic aberration, w = 1 when the lens model is on.
+    pub lens_ca: [f32; 4] = [0.0; 4]
+    pub src_size: [f32; 2] = [0.0; 2]
+    pub lod: f32 = 0.0
+    pub footprint: f32 = 0.0
+    pub dst_size: [u32; 2] = [0; 2]
+    pub anchor: [i32; 2] = [0; 2]
+    /// Lens profile distortion: s^1..s^4 terms.
+    pub lens_pd: [f32; 4] = [0.0; 4]
+    /// Lens profile TCA, red then blue: factor - 1, s, s^2.
+    pub lens_pt: [[f32; 4]; 2] = [[0.0; 4]; 2]
+}
+
+/// Bits of DevelopUniforms.flags, in the order of the shader.
+@derive(Copy, Eq, Hash, std.Enum, std.BitFlags)
+pub enum DevelopFlag {
+    Dehaze
+    Texture
+    Clarity
+    ToneLocal
+    Curves
+    Color
+    Grade
+    Vignette
+    Grain
+    Export
+    Film
+    Expand
+    Anchored
+    /// Windows: clipping overlay in the develop pass (develop.hlsl F_CLIP).
+    Clip
+    /// Radial distortion of the source (lens_c).
+    LensDistort
+    /// Optical vignette correction (lens_opt), before tone.
+    LensVignette
+    /// Purple and green chroma reduction (def_p, def_g).
+    Defringe
+    /// Local adjustments: mask_head, mask_adj and the mask records (mask.blood).
+    Masks
+    /// Local sharpness: the canvas local_sharp texture.
+    LocalSharp
+    /// Local noise: the canvas nr_full texture.
+    LocalNoise
+    /// Calibration shadows tint, after the base tone (look_misc[0]).
+    ShadowTint
+    /// Point color samples (pc_rec, point_info), after the base tone.
+    PointColor
+    /// Soft proof table, before the output.
+    Proof
+    /// Camera profile tables (dcp_hsm, dcp_lt, dcp_info), camera.blood.
+    CameraProfile
+    /// Retouch spots view: high-pass edges of the canvas instead of the photo.
+    SpotView
+    /// Creative LUT after the local colors (buffer 6).
+    Cube
+    /// Camera LUT in the place of the base tone (buffer 6).
+    CubeScene
+    /// A creative LUT is set (any Amount): the camera profile runs before it.
+    CubeOrder
+    /// Node pass of the graph: color from the input texture (slot 6), key and mix in the kernel.
+    Node
+    /// Density, roll-off and color curves (grade_tools in the shader).
+    GradeTools
+    /// Windows: false color in the develop pass (develop.hlsl F_FALSE_COLOR).
+    FalseColor
+}
+
+/// float4 per component record.
+pub const MASK_SLOT: u64 = 11
+/// 16 groups x 6 components x MASK_SLOT.
+pub const MASK_CURVE_BASE: u64 = 1056
+/// float4 per group: 256 samples.
+pub const MASK_CURVE_LEN: u64 = 64
+/// MASK_CURVE_BASE + 16 groups x MASK_CURVE_LEN.
+pub const MASK_EXT_LEN: u64 = 2080
+
+/// Buffer 0 of the develop kernels, 3312 bytes. The component records of the masks
+/// (mask_ext in Odin) are not here: they go to a buffer (MaskRecords).
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct DevelopUniforms {
+    pub wb: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub out_m: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub out_luma: [f32; 4] = [0.0; 4]
+    pub lms_from_rgb: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub rgb_from_lms: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub c2p: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    /// Canvas px -> oriented px before the lens model (projective).
+    pub c2o: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub c2v: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    /// Lens: center xy, k1, k2 (oriented px).
+    pub lens_c: [f32; 4] = [0.0; 4]
+    /// Optical vignette: amount, midpoint (0..1), 1 / half diagonal.
+    pub lens_opt: [f32; 4] = [0.0; 4]
+    /// Purple fringe: hue lo, hi (radians), amount, 0.
+    pub def_p: [f32; 4] = [0.0; 4]
+    /// Green fringe: same.
+    pub def_g: [f32; 4] = [0.0; 4]
+    pub hsl_center: [f32; 8] = [0.0; 8]
+    pub hsl_hue: [f32; 8] = [0.0; 8]
+    pub hsl_sat: [f32; 8] = [0.0; 8]
+    pub hsl_lum: [f32; 8] = [0.0; 8]
+    pub grade: [[f32; 4]; 4] = [[0.0; 4]; 4]
+    pub tex_uv: [f32; 4] = [0.0; 4]
+    pub image_origin: [i32; 2] = [0; 2]
+    pub image_size: [i32; 2] = [0; 2]
+    pub canvas_origin: [i32; 2] = [0; 2]
+    pub canvas_size: [i32; 2] = [0; 2]
+    pub log_gain: f32 = 0.0
+    pub texture: f32 = 0.0
+    pub clarity: f32 = 0.0
+    pub dehaze: f32 = 0.0
+    pub shadows: f32 = 0.0
+    pub highlights: f32 = 0.0
+    pub tone: Tone = Tone {}
+    pub contrast_gamma: f32 = 0.0
+    pub contrast_pivot: f32 = 0.0
+    pub blacks: f32 = 0.0
+    pub vibrance: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub grade_width: f32 = 0.0
+    pub grade_balance: f32 = 0.0
+    pub vig_amount: f32 = 0.0
+    pub vig_start: f32 = 0.0
+    pub vig_width: f32 = 0.0
+    pub grain_amount: f32 = 0.0
+    pub grain_cell: f32 = 0.0
+    pub grain_gain: f32 = 0.0
+    /// std.Flags<DevelopFlag>.bits
+    pub flags: u32 = 0
+    pub scene_whites: f32 = 0.0
+    /// Anchored: frame px of canvas (0, 0).
+    pub anchor: [i32; 2] = [0; 2]
+    /// Film mode: frame 1 %, median, 99 % points in stops vs 0.18; [3] = 1 when known.
+    pub scene_pts: [f32; 4] = [0.0; 4]
+    /// Anchored develop pass: dst texel of thread (0, 0).
+    pub dst_offset: [i32; 2] = [0; 2]
+    priv pad: [i32; 2] = [0; 2]
+    /// Film mode, printer's dodge (film_dodge): strength, knee (stops under the median), max lift (stops), bright edge margin (stops).
+    pub dodge: [f32; 4] = [0.0; 4]
+    /// Film mode, printer's burn: strength, knee (stops over the median), max (stops), dark edge margin (stops).
+    pub burn: [f32; 4] = [0.0; 4]
+    /// Film mode: share of the dodge's slope a pixel's deviation from the local base gets, soft limit of that deviation (stops).
+    pub print_mask: [f32; 4] = [0.0; 4]
+    /// Local adjustments: component count per group (mask.blood).
+    pub mask_head: [[f32; 4]; 16] = [[0.0; 4]; 16]
+    /// Local adjustment values: five float4 per group, in the order of core.Local.
+    pub mask_adj: [[f32; 4]; 80] = [[0.0; 4]; 80]
+    /// Mask overlay: rgb, group index + 1 (0 = off), see Overlay.uniform.
+    pub overlay: [f32; 4] = [0.0; 4]
+    /// Shadow tint (-1..1), vignette roundness (-1..1), vignette highlights (0..1), grain roughness (0..1).
+    pub look_misc: [f32; 4] = [0.0; 4]
+    /// Film scene pass, JPEG / HEIC: highlight reopening, toe reopening (1 - log slope), saturation.
+    pub expand: [f32; 4] = [0.0; 4]
+    /// Vignette roundness: oriented image size / larger side (xy).
+    pub vig_aspect: [f32; 4] = [0.0; 4]
+    /// Point color: sample count, visualized sample + 1 (0 = off).
+    pub point_info: [f32; 4] = [0.0; 4]
+    /// Per point sample: OkLab color; shift (hue, sat, lum); range (hue, sat, lum), variance.
+    pub pc_rec: [[f32; 4]; 24] = [[0.0; 4]; 24]
+    /// Camera profile hue, sat, value divisions of the HueSatMap (0 = none).
+    pub dcp_hsm: [f32; 4] = [0.0; 4]
+    /// Same for the LookTable.
+    pub dcp_lt: [f32; 4] = [0.0; 4]
+    /// Camera profile: amount (0..2), HueSatMap and LookTable offsets (floats).
+    pub dcp_info: [f32; 4] = [0.0; 4]
+    /// Lens profile distortion: s^1..s^4 terms.
+    pub lens_pd: [f32; 4] = [0.0; 4]
+    /// Lens profile vignette: gain s^2, s^4, s^6 terms, amount.
+    pub lens_vig: [f32; 4] = [0.0; 4]
+    /// [3]: 4 or more shows the depth map (Source.fill_lens_depth).
+    pub lens_blur: [f32; 4] = [0.0; 4]
+    /// Oriented px -> depth map uv (affine rows).
+    pub lens_depth_q: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    /// Rec.2020 -> linear input of the LUT.
+    pub cube_in: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    /// Linear output of the LUT -> Rec.2020.
+    pub cube_out: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    /// Outside the domain: linear input -> linear output (cubelut fit_residual).
+    pub cube_res: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    /// 1D: domain low, [3] = entries (0 = none).
+    pub cube_d1: [f32; 4] = [0.0; 4]
+    /// 1D: (entries - 1) / (high - low).
+    pub cube_k1: [f32; 4] = [0.0; 4]
+    /// 3D: domain low, [3] = nodes per side (0 = none).
+    pub cube_d3: [f32; 4] = [0.0; 4]
+    /// 3D: (nodes - 1) / (high - low).
+    pub cube_k3: [f32; 4] = [0.0; 4]
+    /// First table: domain low, [3] = amount 0..1 (1 in the scene stage).
+    pub cube_lo: [f32; 4] = [0.0; 4]
+    /// First table: domain high, [3] = input curve + 16 * output curve.
+    pub cube_hi: [f32; 4] = [0.0; 4]
+    /// Scene stage: contrast gamma, blacks, whites, amount 0..1.
+    pub cube_scene: [f32; 4] = [0.0; 4]
+    /// Node pass: bit mask of the mask groups of each key chain entry, outer to inner.
+    pub node_key_mask: [u32; 12] = [0; 12]
+    /// Node pass: invert flag of each key chain entry.
+    pub node_key_inv: [u32; 12] = [0; 12]
+    /// Node pass: entries of the key chain (0 = no key: 1).
+    pub node_keys: u32 = 0
+    /// Node pass: grade amount 0..100.
+    pub node_amount: f32 = 0.0
+    /// Node pass: 0 off, 1 mix with the input image, 2 graded color and key in alpha.
+    pub node_mode: u32 = 0
+    /// Node pass: 0 = color from the canvas, 1 = color from the input texture.
+    pub node_src: u32 = 0
+    /// Node pass: 1 = last pass (output transform and tail), 0 = intermediate image.
+    pub node_last: u32 = 0
+    /// Pads the struct to a multiple of 16 bytes (cbuffer rules).
+    pub node_pad: [u32; 3] = [0; 3]
+    /// User contrast pivot in stops around middle gray (-3..3).
+    pub pivot_stops: f32 = 0.0
+    /// Density slider / 100.
+    pub density: f32 = 0.0
+    /// Highlight roll-off, 0..1.
+    pub rolloff_highlights: f32 = 0.0
+    /// Shadow roll-off, 0..1.
+    pub rolloff_shadows: f32 = 0.0
+    /// Rec.2020 -> linear sRGB, for Density.
+    pub srgb_from_rgb: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    /// Linear sRGB -> Rec.2020, for Density.
+    pub rgb_from_srgb: [[f32; 4]; 3] = [[0.0; 4]; 3]
+}
+
+@inline
+pub fn DevelopUniforms.has(u: DevelopUniforms, f: DevelopFlag) -> bool { (u.flags >> f.index().to_u32()) & 1 != 0 }
+
+@inline
+pub fn DevelopUniforms.set(mut u: DevelopUniforms, f: DevelopFlag, on: bool) {
+    let bit: u32 = 1u32 << f.index().to_u32()
+    u.flags = if on { u.flags | bit } else { u.flags & ~bit }
+}
+
+/// The component records of the masks: MASK_EXT_LEN float4 for buffer 3 of the
+/// develop kernels (layout in mask.blood).
+pub struct MaskRecords { pub v: Vec<[f32; 4]> = [] }

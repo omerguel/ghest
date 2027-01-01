@@ -1,0 +1,316 @@
+{
+  "stock_id": "ilford_multigrade_rc",
+  "name": "Ilford MULTIGRADE RC Deluxe (new, 2020) - neutral RC variable contrast paper",
+  "maker": "Ilford (HARMAN technology)",
+  "documents": [
+    {
+      "title": "HARMAN technology Technical Information MULTIGRADE RC PAPERS (6 pages)",
+      "url": "https://www.ilfordphoto.com/wp/wp-content/uploads/2021/01/MULTIGRADE-RC-Papers-J20.pdf",
+      "revision": "Oct 2020",
+      "pages": [
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    {
+      "title": "ILFORD Technical Information 'Contrast control for ILFORD MULTIGRADE variable contrast papers'",
+      "url": "https://www.ilfordphoto.com/wp/wp-content/uploads/2017/03/Contrast-control-for-Ilford-Multigrade.pdf",
+      "revision": "2010-04",
+      "pages": [
+        3
+      ]
+    },
+    {
+      "title": "ILFORD Technical Information MULTIGRADE IV RC DELUXE AND PORTFOLIO (US, catalog #15717, 10/96; third-party copy)",
+      "url": "https://estudiocasanueva.com.ar/archivo/Imgivrc.pdf",
+      "revision": "1996-10",
+      "pages": [
+        3,
+        4,
+        5
+      ]
+    }
+  ],
+  "method": "curves_grade*.csv: raster (page 3 bottom row, images 646x417 and 443x287 px, grey grid every 0.5): rows with five separate runs give each grade (left to right 3, 2, 1, 0, 00 above the crossing); shoulder columns use the known order; base and plateau columns with one run are shared; below about D 0.9 (crossing and toe) the five curves touch and every grade gets the centre of the bundle. Grades 4/5: two runs per row, left = 4 (label). curves_mg4_grade*.csv: vector paths, one per grade, from the 1996 MULTIGRADE IV RC sheet. sensitivity.csv: raster outline from page 1.",
+  "log_h_axis": "RELATIVE log exposure (printed 'Relative Log Exposure'); 0.0 = left frame line; the 00-3 and 4-5 panels are separate plots, a shared origin is not stated",
+  "log_h_ref": null,
+  "densitometry": "reflection density (type not stated)",
+  "facts": {
+    "grades": {
+      "00": {
+        "iso_r": 160,
+        "iso_p": 240,
+        "iso_r_read_from_curve": 153.7,
+        "dmax_read": 2.09
+      },
+      "0": {
+        "iso_r": 130,
+        "iso_p": 240,
+        "iso_r_read_from_curve": 131.5,
+        "dmax_read": 2.09
+      },
+      "1": {
+        "iso_r": 110,
+        "iso_p": 240,
+        "iso_r_read_from_curve": 121.2,
+        "dmax_read": 2.09
+      },
+      "2": {
+        "iso_r": 90,
+        "iso_p": 240,
+        "iso_r_read_from_curve": 105.5,
+        "dmax_read": 2.09
+      },
+      "3": {
+        "iso_r": 70,
+        "iso_p": 240,
+        "iso_r_read_from_curve": 92.3,
+        "dmax_read": 2.09
+      },
+      "4": {
+        "iso_r": 60,
+        "iso_p": 220,
+        "iso_r_read_from_curve": 58.1,
+        "dmax_read": 2.09
+      },
+      "5": {
+        "iso_r": 50,
+        "iso_p": 220,
+        "iso_r_read_from_curve": 52.9,
+        "dmax_read": 2.09
+      }
+    },
+    "unfiltered": {
+      "iso_r": 90,
+      "iso_p": 500
+    },
+    "grades_mg4_rc_deluxe": {
+      "00": {
+        "iso_r": 180,
+        "iso_p": 200,
+        "iso_r_read_from_curve": 151.3,
+        "dmax_read": 2.54
+      },
+      "0": {
+        "iso_r": 160,
+        "iso_p": 200,
+        "iso_r_read_from_curve": 119.9,
+        "dmax_read": 2.546
+      },
+      "1": {
+        "iso_r": 130,
+        "iso_p": 200,
+        "iso_r_read_from_curve": 100.0,
+        "dmax_read": 2.534
+      },
+      "2": {
+        "iso_r": 110,
+        "iso_p": 200,
+        "iso_r_read_from_curve": 86.0,
+        "dmax_read": 2.537
+      },
+      "3": {
+        "iso_r": 90,
+        "iso_p": 200,
+        "iso_r_read_from_curve": 75.5,
+        "dmax_read": 2.547
+      },
+      "4": {
+        "iso_r": 60,
+        "iso_p": 100,
+        "iso_r_read_from_curve": 59.6,
+        "dmax_read": 2.035
+      },
+      "5": {
+        "iso_r": 40,
+        "iso_p": 100,
+        "iso_r_read_from_curve": 35.6,
+        "dmax_read": 2.047
+      }
+    },
+    "unfiltered_mg4_rc_deluxe": {
+      "iso_r": 110,
+      "iso_p": 500,
+      "iso_r_1996_sheet": 100
+    },
+    "filters": {
+      "source": "ILFORD Technical Information 'Contrast control' (Apr 2010) p3; same values in MULTIGRADE IV RC sheet (1996) p4",
+      "single_filter": {
+        "columns": [
+          "Durst (max 170M)",
+          "Durst (max 130M)",
+          "Kodak",
+          "Meopta"
+        ],
+        "00": [
+          "150Y",
+          "120Y",
+          "199Y",
+          "150Y"
+        ],
+        "0": [
+          "90Y",
+          "70Y",
+          "90Y",
+          "90Y"
+        ],
+        "0.5": [
+          "70Y",
+          "50Y",
+          "70Y",
+          "70Y"
+        ],
+        "1": [
+          "55Y",
+          "40Y",
+          "50Y",
+          "55Y"
+        ],
+        "1.5": [
+          "30Y",
+          "25Y",
+          "30Y",
+          "30Y"
+        ],
+        "2": [
+          "0",
+          "0",
+          "0",
+          "0"
+        ],
+        "2.5": [
+          "20M",
+          "10M",
+          "5M",
+          "20M"
+        ],
+        "3": [
+          "45M",
+          "30M",
+          "25M",
+          "40M"
+        ],
+        "3.5": [
+          "65M",
+          "50M",
+          "50M",
+          "65M"
+        ],
+        "4": [
+          "100M",
+          "75M",
+          "80M",
+          "85M"
+        ],
+        "4.5": [
+          "140M",
+          "120M",
+          "140M",
+          "200M"
+        ],
+        "5": [
+          "170M",
+          "130M",
+          "199M",
+          null
+        ],
+        "note": "single filter settings need new exposure times when contrast is changed; Durst 170M at grade 5 is marked * on the sheet"
+      },
+      "dual_filter": {
+        "columns": [
+          "Durst (max 170M)",
+          "Durst (max 130M)",
+          "Kodak",
+          "Leitz Focomat V35"
+        ],
+        "00": [
+          "115Y/0M",
+          "120Y/0M",
+          "162Y/0M",
+          "135Y/6M"
+        ],
+        "0": [
+          "100Y/5M",
+          "88Y/6M",
+          "90Y/0M",
+          "105Y/12M"
+        ],
+        "0.5": [
+          "88Y/7M",
+          "78Y/8M",
+          "78Y/5M",
+          "77Y/11M"
+        ],
+        "1": [
+          "75Y/10M",
+          "64Y/12M",
+          "68Y/10M",
+          "67Y/17M"
+        ],
+        "1.5": [
+          "65Y/15M",
+          "53Y/17M",
+          "49Y/23M",
+          "52Y/28M"
+        ],
+        "2": [
+          "52Y/20M",
+          "45Y/24M",
+          "41Y/32M",
+          "39Y/43M"
+        ],
+        "2.5": [
+          "42Y/28M",
+          "35Y/31M",
+          "32Y/42M",
+          "32Y/51M"
+        ],
+        "3": [
+          "34Y/45M",
+          "24Y/42M",
+          "23Y/56M",
+          "23Y/62M"
+        ],
+        "3.5": [
+          "27Y/60M",
+          "17Y/53M",
+          "15Y/75M",
+          "14Y/79M"
+        ],
+        "4": [
+          "17Y/76M",
+          "10Y/69M",
+          "6Y/102M",
+          "10Y/95M"
+        ],
+        "4.5": [
+          "10Y/105M",
+          "6Y/89M",
+          "0Y/150M",
+          "15Y/154M"
+        ],
+        "5": [
+          "0Y/170M",
+          "0Y/130M",
+          null,
+          "0Y/200M"
+        ],
+        "note": "dual filtration keeps exposure more constant; Kodak column has no grade 5 equivalent"
+      },
+      "hand_filters": "MULTIGRADE filters 00-5 in half steps; exposure for filters 00-3.5 the same, 4-5 double (FB Warmtone sheet; RC sheet: 4-5 'increased exposure')"
+    },
+    "dmax": 2.09,
+    "dmin_read": 0.051,
+    "base": "resin coated, 190 g/m2 (M, mid weight) for DELUXE, 250 g/m2 (K) for PORTFOLIO (weights exclude the polythene and emulsion, add about 70 g/m2)",
+    "base_tone": "neutral (MG RC DELUXE new); MG IV RC DELUXE: cool/neutral",
+    "image_tone": "neutral/warm (MG RC DELUXE new); MG IV RC DELUXE: cool/neutral",
+    "surfaces": "glossy (1), pearl (44), satin (25)",
+    "development": "curves: MULTIGRADE developer 1+9, 1 min, 20 C (page 3)",
+    "equivalent_film_iso": "3-6 (page 2)",
+    "spectral_sensitivity_peak_nm": 523.3,
+    "other": "Seven full grades in half grade steps with MULTIGRADE speed-matched filters. Exposure time for filters 00-3.5 typically the same, 4-5 need increased exposure. ISO R/P table also lists MG RC WARMTONE (R 190/160/130/110/90/70/50, unfiltered 110; P 100 x5, 50, 50, unfiltered 200) and MG RC COOLTONE (R 180/160/120/100/80/60/50, unfiltered 100; P 200 x5, 100, 100, unfiltered 500)."
+  },
+  "notes": "Official ilfordphoto.com amfile URLs (e.g. file 1956 / product 750) return a Cloudflare challenge to scripts; the Oct 2020 sheet was downloaded from the ilfordphoto.com wp-content path given above. Page 3 shows curves for four emulsions; the NEW MULTIGRADE RC DELUXE & PORTFOLIO row (bottom) is used; only '3' and '00' are labelled in the left panel, the middle curves are assigned by order (softest = right-most above the crossing). In the left panel the five curves touch from about D 0.9 down through the crossing (about log H 2.1, D 0.65) and the toe; there the grades share one value (the bundle centre), so grade-specific toe shapes are lost: ISO ranges read from these curves (154/132/121/106/92/58/53 for 00..5) differ from the printed 160/130/110/90/70/60/50 mainly because of that. curves_mg4_grade*.csv (MULTIGRADE IV RC DELUXE, discontinued, 1996 sheet) keep separate toes, but that sheet's 00-3 panel plateau reads D 2.54 against its own '2.0' label while its 4-5 panel and the 2020 sheet's MG IV panel read 2.05: the 1996 00-3 panel density labels look one grid step low; values are as printed. sensitivity.csv: page 1 'ILFORD MULTIGRADE papers all have similar spectral sensitivity'; a single outline with no y scale; S = height above the x axis normalised to 1.0 at the peak (not a calibrated log sensitivity); no separate emulsion curves are shown (the 2010 'Contrast control' sheet describes three emulsions with different green sensitisation but gives no numbers). Dmin read 0.05 (the curves sit on a base line above D 0)."
+}

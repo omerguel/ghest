@@ -1,0 +1,294 @@
+/// Local adjustment masks. A component keeps its photo content: its geometry is
+/// stored in normalized coordinates of the decoded image (core.Mask), and the
+/// develop pass evaluates it at content coordinates (oriented px after the lens
+/// model, the space the proxy samples). Crop, straighten, transform, lens and
+/// zoom therefore do not move a mask, and quarter turns and flips carry it along.
+///
+/// Uniforms (DevelopUniforms.mask_head / mask_adj, shaders develop.metal and
+/// develop.hlsl) and the mask buffer (MaskRecords, bound as buffer 3 / t3):
+///   mask_head[g]    = (component count, group amount 0..1, local curve on (1) or off (0), 0)
+///   mask_adj[g * 5 + j] = the 18 local values of group g (core.Local, in
+///                     order) in float4 j: values 4 j .. 4 j + 3
+///   records[slot * MASK_SLOT + i], slot = g * MAX_MASK_COMPONENTS + k:
+///     0 geom    = (p0, p1)
+///     1 shape   = (code, feather, ratio, amount)
+///     2 range   = luminance: (lo, hi, feather, 0) in 0..1; color: (tol, count, 0, 0)
+///     3..5      brush: affine rows from oriented px to the atlas uv, tile rect
+///     6..10     color range samples: Oklab (L, a, b, 0), first 'count' of them
+///   records[MASK_CURVE_BASE + g * MASK_CURVE_LEN + j]: the local curve of
+///     group g, 4 * MASK_CURVE_LEN samples over 0..1 (sRGB encoded), 4 per float4
+///       code = kind + 8 * op + 32 * invert; kind 0 linear, 1 radial, 2 luminance,
+///       3 color, 4 tile; op 0 add, 1 subtract, 2 intersect.
+/// Linear: p0 = start (full effect), p1 = end (no effect).
+/// Radial: p0 = center, p1 = x radius vector (oriented px), ratio = y / x
+/// radius; the y radius vector is ratio * perp(p1), which holds because the
+/// stored -> oriented map is a rotation or flip (equal sizes).
+namespace develop
+
+/// The mask overlay of the masking tool: group index, on or off, and its colour.
+@derive(Copy, Eq, Hash)
+pub struct Overlay {
+    pub on: bool = false
+    /// Mask group index.
+    pub group: u64 = 0
+    /// Component index, .None = all components of the group.
+    pub comp: Option<u64> = Option.None
+    /// Linear display P3.
+    pub color: [f32; 3] = [0.0; 3]
+}
+
+/// DevelopUniforms.overlay: rgb, group index + 1 + 16 * (component + 1) (0 component = all).
+pub fn Overlay.uniform(ov: Overlay) -> [f32; 4] {
+    if !ov.on { return [0.0; 4] }
+    let comp: u64 = if ov.comp is .Some(c) { c + 1 } else { 0 }
+    [ov.color[0], ov.color[1], ov.color[2], ov.group.to_f32() + 1.0 + 16.0 * comp.to_f32()]
+}
+
+/// Maps between the stored and the oriented image.
+@derive(Copy, Eq)
+pub struct MaskFrame {
+    /// Oriented size, px.
+    pub o: core.Vec2 = core.Vec2 {}
+    /// Stored size, px (the photo's full resolution).
+    pub w: core.Vec2 = core.Vec2 {}
+    /// Oriented normalized -> stored normalized.
+    pub fwd: Affine = Affine {}
+    /// Stored normalized -> oriented normalized.
+    pub back: Affine = Affine {}
+}
+
+pub fn Source.mask_frame(s: Source, p: core.EditParams) -> MaskFrame {
+    let fwd = stored_from_oriented(s.orientation, p)
+    MaskFrame { o: s.oriented_size(p), w: s.stored_size(), fwd, back: fwd.inverse() }
+}
+
+/// Stored size of the photo in px (full resolution): radii and angles of a mask use these units.
+pub fn Source.stored_size(s: Source) -> core.Vec2 { core.v2(s.full_w.to_f32(), s.full_h.to_f32()) }
+
+/// Stored normalized point -> oriented px.
+pub fn MaskFrame.point_to_oriented(f: MaskFrame, n: core.Vec2) -> core.Vec2 { f.back.apply(n).mul(f.o) }
+
+/// Oriented px point -> stored normalized.
+pub fn MaskFrame.point_to_stored(f: MaskFrame, q: core.Vec2) -> core.Vec2 { f.fwd.apply(q.div(f.o)) }
+
+/// Stored px vector -> oriented px (lengths and angles are kept).
+pub fn MaskFrame.vector_to_oriented(f: MaskFrame, v: core.Vec2) -> core.Vec2 { f.o.mul(f.back.apply_vector(v.div(f.w))) }
+
+/// A radial component in oriented px.
+@derive(Copy, Eq)
+pub struct RadialShape {
+    pub center: core.Vec2
+    /// The x radius vector.
+    pub u: core.Vec2
+    /// y / x radius.
+    pub ratio: f32
+}
+
+/// Stored radii are fractions of the photo width: b = (rx, ry), angle in degrees.
+pub fn MaskFrame.radial(f: MaskFrame, m: core.Mask) -> RadialShape {
+    let (c, s) = cos_sin(m.angle * DEG)
+    let k = m.b[0] * f.w.x
+    RadialShape {
+        center: f.point_to_oriented(core.v2(m.a[0], m.a[1]))
+        u: f.vector_to_oriented(core.v2(c * k, s * k))
+        ratio: m.b[1] / m.b[0].max(1.0e-4)
+    }
+}
+
+/// Whether a node 0 group that acts (visible, with components) has a value for a local adjustment.
+pub fn local_any(p: core.EditParams, l: core.Local) -> bool {
+    for i in 0..p.mask_count { if p.mask_groups[i].node == 0 && p.mask_groups[i].acts() && p.mask_groups[i].adjust.get(l) != 0.0 { return true } }
+    false
+}
+
+/// The texture base is needed for a global or a local texture.
+pub fn texture_on(p: core.EditParams) -> bool { p.texture != 0.0 || local_any(p, .Texture) }
+
+/// True when any node of the graph uses the analysis tables (or film does).
+pub fn graph_uses_analysis(p: core.EditParams) -> bool {
+    if p.film.enabled { return true }
+    for k in p.graph.list() {
+        let g = p.node_grade(k)
+        if g.texture != 0.0 || g.clarity != 0.0 || g.dehaze != 0.0 || g.shadows != 0.0 || g.highlights != 0.0 { return true }
+    }
+    for l in [core.Local.Clarity, core.Local.Dehaze, core.Local.Texture, core.Local.Shadows, core.Local.Highlights] { if local_any(p, l) { return true } }
+    false
+}
+
+/// True when any node of the graph uses the texture base.
+pub fn graph_texture_on(p: core.EditParams) -> bool {
+    for k in p.graph.list() { if p.node_grade(k).texture != 0.0 { return true } }
+    local_any(p, .Texture)
+}
+
+/// Local adjustments of the mask groups into the develop uniforms and the mask
+/// records (layout above). Sets the flag Masks when an adjustment of node 0 acts
+/// and local is true. Records of the groups of every node are filled: the mask
+/// overlay and the node keys need them; only node 0 groups have adjustments.
+pub fn fill_masks(mut u: DevelopUniforms, mut ext: MaskRecords, s: Source, p: core.EditParams, local: bool) {
+    if p.mask_count == 0 { return }
+    let f = s.mask_frame(p)
+    let acts = false
+    for gi in 0..p.mask_count {
+        if !p.mask_groups[gi].visible { continue }
+        let count = p.mask_groups[gi].count
+        let n: u64 = 0
+        for k in 0..count {
+            let m = p.mask_groups[gi].masks[k]
+            if !m.visible || n >= core.MAX_MASK_COMPONENTS { continue }
+            if fill_component(mut ext, (gi * core.MAX_MASK_COMPONENTS + n) * MASK_SLOT, s, f, m) { n += 1 }
+        }
+        if p.mask_groups[gi].whole && count == 0 {
+            // The whole image: a luminance range that holds every value.
+            let slot = gi * core.MAX_MASK_COMPONENTS * MASK_SLOT
+            ext.v[slot + 2] = [-1.0, 2.0, 0.0, 0.0]
+            ext.v[slot + 1] = [2.0, 0.0, 0.0, 1.0]
+            n = 1
+        }
+        if n == 0 { continue }
+        // The weights are needed without adjustments too (the masking tool's overlay).
+        let node0 = p.mask_groups[gi].node == 0
+        let curve_on = node0 && !curve_is_identity(p.mask_groups[gi].curve)
+        u.mask_head[gi] = [n.to_f32(), (p.mask_groups[gi].amount / 100.0).clamp(0.0, 1.0), if curve_on { 1.0 } else { 0.0 }, 0.0]
+        if curve_on { acts = true }
+        if node0 {
+            let vals = p.mask_groups[gi].adjust.v
+            for j in 0..core.LOCAL_COUNT {
+                u.mask_adj[gi * 5 + j / 4][j % 4] = vals[j]
+                if vals[j] != 0.0 { acts = true }
+            }
+            if curve_on {
+                let samples: Vec<f32> = Vec.filled(MASK_CURVE_LEN * 4, 0.0)
+                bake_curve(p.mask_groups[gi].curve, mut samples)
+                for j in 0..MASK_CURVE_LEN { ext.v[MASK_CURVE_BASE + gi * MASK_CURVE_LEN + j] = [samples[j * 4], samples[j * 4 + 1], samples[j * 4 + 2], samples[j * 4 + 3]] }
+            }
+        }
+    }
+    if local && acts { u.set(.Masks, true) }
+}
+
+/// The records of one component from slot on. False when it has no effect.
+priv fn fill_component(mut ext: MaskRecords, slot: u64, s: Source, f: MaskFrame, m: core.Mask) -> bool {
+    let code = m.op.index().to_f32() * 8.0 + (if m.invert { 32.0 } else { 0.0 })
+    let amount = m.amount / 100.0
+    match m.kind {
+        .LinearGradient => {
+            let a = f.point_to_oriented(core.v2(m.a[0], m.a[1]))
+            let b = f.point_to_oriented(core.v2(m.b[0], m.b[1]))
+            ext.v[slot] = [a.x, a.y, b.x, b.y]
+            ext.v[slot + 1] = [code, 1.0, 0.0, amount]
+        }
+        .RadialGradient => {
+            let r = f.radial(m)
+            ext.v[slot] = [r.center.x, r.center.y, r.u.x, r.u.y]
+            ext.v[slot + 1] = [code + 1.0, m.feather / 100.0, r.ratio, amount]
+        }
+        .LuminanceRange => {
+            ext.v[slot + 2] = [m.range[0].min(m.range[1]) / 100.0, m.range[0].max(m.range[1]) / 100.0, m.feather / 100.0, 0.0]
+            ext.v[slot + 1] = [code + 2.0, 0.0, 0.0, amount]
+        }
+        .ColorRange => {
+            let n = std.num.min(m.ncolors.to_u64(), core.MAX_RANGE_COLORS)
+            if n == 0 { return false }
+            ext.v[slot + 2] = [m.range[0] / 100.0, n.to_f32(), 0.0, 0.0]
+            for c in 0..n {
+                let lab = color_range_oklab(m.colors[c])
+                ext.v[slot + 6 + c] = [lab[0], lab[1], lab[2], 0.0]
+            }
+            ext.v[slot + 1] = [code + 3.0, 0.0, 0.0, amount]
+        }
+        .Brush | .Subject | .Background | .People | .Sky | .Objects => {
+            // AI components wait for their mask: until it is loaded they have no effect.
+            if m.kind != .Brush && !s.brush.ai.contains(m.uid) { return false }
+            // Tile of the component; the affine map from oriented px to the atlas uv.
+            let .Some(ti) = s.brush.tile_of(m.uid) else { return false }
+            let (cw, ch) = s.brush_content_size()
+            let aw = (BRUSH_COLS * BRUSH_TILE).to_f32()
+            let ah = (s.brush.rows * BRUSH_TILE).to_f32()
+            let ext_x = cw.to_f32() / aw
+            let ext_y = ch.to_f32() / ah
+            let org_x = ((ti % BRUSH_COLS) * BRUSH_TILE).to_f32() / aw
+            let org_y = ((ti / BRUSH_COLS) * BRUSH_TILE).to_f32() / ah
+            let a = f.fwd.apply(core.Vec2 {})
+            let bx = f.fwd.apply(core.v2(1.0 / f.o.x, 0.0)).sub(a)
+            let by = f.fwd.apply(core.v2(0.0, 1.0 / f.o.y)).sub(a)
+            ext.v[slot + 3] = [ext_x * bx.x, ext_x * by.x, org_x + ext_x * a.x, 1.0 / aw]
+            ext.v[slot + 4] = [ext_y * bx.y, ext_y * by.y, org_y + ext_y * a.y, 1.0 / ah]
+            ext.v[slot + 5] = [org_x, org_y, ext_x, ext_y]
+            ext.v[slot + 1] = [code + 4.0, 0.0, 0.0, amount]
+        }
+    }
+    true
+}
+
+/// Oklab of a color range sample (sRGB encoded, Rec.2020 is not needed: the
+/// scene's colour is compared in Oklab after the same conversion in the shader).
+pub fn color_range_oklab(c: [u8; 3]) -> [f32; 3] {
+    let lab = oklab_from_srgb_linear([srgb_decode(c[0].to_f64() / 255.0), srgb_decode(c[1].to_f64() / 255.0), srgb_decode(c[2].to_f64() / 255.0)])
+    [lab[0].to_f32(), lab[1].to_f32(), lab[2].to_f32()]
+}
+
+/// sRGB encoded bytes of a linear Rec.2020 colour (clipped to the sRGB gamut
+/// range 0..1), the form Mask.colors keeps.
+pub fn color_range_bytes(rec2020: [f32; 3]) -> [u8; 3] {
+    let lin = from_rec2020(.SRGB).apply([rec2020[0].to_f64(), rec2020[1].to_f64(), rec2020[2].to_f64()])
+    let out: [u8; 3] = [0; 3]
+    for i in 0..3 {
+        let v = lin[i].clamp(0.0, 1.0)
+        let e = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
+        out[i] = (e * 255.0 + 0.5).clamp(0.0, 255.0).to_u8()
+    }
+    out
+}
+
+/// Stored normalized point of a mask -> view px (the view as image_to_view).
+pub fn Placed.mask_to_view(v: Placed, n: core.Vec2) -> core.Vec2 { v.oriented_to_view(v.g.lens.undistort(v.mask.point_to_oriented(n))) }
+
+/// View px -> stored normalized point of a mask (the content under it).
+pub fn Placed.mask_from_view(v: Placed, at: core.Vec2) -> core.Vec2 { v.mask.point_to_stored(v.g.lens.distort(v.oriented_from_view(at), 0.0)) }
+
+/// Stored normalized point of an oriented normalized point (0..1 of the oriented image).
+pub fn MaskFrame.from_unit(f: MaskFrame, unit: core.Vec2) -> core.Vec2 { f.point_to_stored(unit.mul(f.o)) }
+
+/// Handles of a radial component in stored normalized coordinates.
+@derive(Copy, Eq)
+pub struct RadialHandles {
+    pub center: core.Vec2
+    /// End of the x radius.
+    pub x: core.Vec2
+    /// End of the y radius.
+    pub y: core.Vec2
+}
+
+pub fn Source.radial_handles(s: Source, m: core.Mask) -> RadialHandles {
+    let w = s.stored_size()
+    let (c, sn) = cos_sin(m.angle * DEG)
+    RadialHandles {
+        center: core.v2(m.a[0], m.a[1])
+        x: core.v2(m.a[0] + c * m.b[0] * w.x / w.x, m.a[1] + sn * m.b[0] * w.x / w.y)
+        y: core.v2(m.a[0] + -sn * m.b[1] * w.x / w.x, m.a[1] + c * m.b[1] * w.x / w.y)
+    }
+}
+
+/// Handles of a radial component.
+@derive(Copy, Eq, std.Enum)
+pub enum RadialHandle { Center, X, Y }
+
+/// Moves a radial handle to the stored normalized point h.
+pub fn Source.set_radial(s: Source, mut m: core.Mask, handle: RadialHandle, h: core.Vec2) {
+    let w = s.stored_size()
+    // Stored px from the center.
+    let ex = (h.x - m.a[0]) * w.x
+    let ey = (h.y - m.a[1]) * w.y
+    match handle {
+        .Center => m.a = [h.x, h.y]
+        .X => {
+            m.b[0] = ((ex * ex + ey * ey).sqrt() / w.x).max(0.002)
+            m.angle = ey.to_f64().atan2(ex.to_f64()).to_f32() * 57.29577951308232
+        }
+        .Y => {
+            let (c, sn) = cos_sin(m.angle * DEG)
+            m.b[1] = ((ex * -sn + ey * c).abs() / w.x).max(0.002)
+        }
+    }
+}

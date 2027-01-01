@@ -1,0 +1,465 @@
+/// The CPU side of the tables of a render: what they are made from, the keys that say when
+/// one must be built again, and the memory layouts that the shaders read.
+///
+/// The GPU side (engine) keeps a Tables beside its textures and buffers, and builds what
+/// Tables.prepare reports.
+namespace film
+
+/// Side of the coefficient and exposure tables (chromaticity).
+pub const COEF_N: u64 = 128
+/// Side of the 3D tables.
+pub const LUT_N: u64 = 65
+
+// Layouts of film.metal. Spectra have SPECTRAL_N values.
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct GpuStock {
+    pub sens: [[f32; 81]; 3] = [[0.0; 81]; 3]
+    pub dye: [[f32; 81]; 3] = [[0.0; 81]; 3]
+    pub dmin: [f32; 81] = [0.0; 81]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct GpuSpectra {
+    pub cmf: [[f32; 81]; 3] = [[0.0; 81]; 3]
+    pub d65: [f32; 81] = [0.0; 81]
+    pub scene: [f32; 81] = [0.0; 81]
+    pub lamp: [f32; 81] = [0.0; 81]
+    pub view_light: [f32; 81] = [0.0; 81]
+    pub scanner: [[f32; 81]; 3] = [[0.0; 81]; 3]
+    pub neg: GpuStock = GpuStock {}
+    pub prt: GpuStock = GpuStock {}
+}
+
+/// Weights of the reference kernels in one band (film.metal Ref_Tables): dye densities
+/// pre-scaled for exp2, Dmin and the normalization folded into the weights.
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct RefBand {
+    pub e: [f32; 4] = [0.0; 4]
+    pub w: [f32; 4] = [0.0; 4]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct RefTables {
+    /// First and end band where the weights matter, of: print, view, scan, expose.
+    pub range: [[u32; 4]; 4] = [[0; 4]; 4]
+    pub print: [RefBand; 81] = [RefBand {}; 81]
+    pub viewed: [RefBand; 81] = [RefBand {}; 81]
+    pub scan: [RefBand; 81] = [RefBand {}; 81]
+    /// Scene light x layer sensitivity x k.
+    pub expo: [[f32; 4]; 81] = [[0.0; 4]; 81]
+}
+
+/// Input of the table builds. 192 bytes.
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct BuildUniforms {
+    pub rgb_from_xyz: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub k: [f32; 4] = [0.0; 4]
+    pub lo: [f32; 4] = [0.0; 4]
+    pub scale: [f32; 4] = [0.0; 4]
+    pub dir_m: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub qmax: [f32; 4] = [0.0; 4]
+    pub curve_dom: [f32; 2] = [0.0; 2]
+    pub which: u32 = 0
+    pub mono: u32 = 0
+    pub reversal: u32 = 0
+    pad: [u32; 3] = [0; 3]
+}
+
+/// The reflectance prior (upsample.blood Prior). 12816 bytes.
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct GpuPrior {
+    pub sel: [[f32; 4]; 8] = [[0.0; 4]; 8]
+    pub xyz_rgb: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub mrgb: [[f32; 4]; 8] = [[0.0; 4]; 8]
+    pub minv: [[[f32; 4]; 3]; 8] = [[[0.0; 4]; 3]; 8]
+    pub mean: [[f32; 81]; 8] = [[0.0; 81]; 8]
+    pub basis: [[[f32; 81]; 3]; 8] = [[[0.0; 81]; 3]; 8]
+    pub dev: [f32; 81] = [0.0; 81]
+    pub n_sel: u32 = 0
+    pub n: u32 = 0
+    pad: [u32; 5] = [0; 5]
+    // The skin cluster, after the Otsu part so its offsets stay.
+    pub skin_mrgb: [f32; 4] = [0.0; 4]
+    pub skin_minv: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub skin_mean: [f32; 81] = [0.0; 81]
+    pub skin_basis: [[f32; 81]; 3] = [[0.0; 81]; 3]
+    /// xy mean, inner, outer (outer 0: no skin cluster).
+    pub skin_mu: [f32; 4] = [0.0; 4]
+    /// a, b, c of the inverse xy covariance.
+    pub skin_icov: [f32; 4] = [0.0; 4]
+    /// Distance from white: skin weight 0, full.
+    pub skin_gate: [f32; 4] = [0.0; 4]
+}
+
+@inline
+priv fn vec4(v: [f64; 3]) -> [f32; 4] { [v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), 0.0] }
+
+/// The rows of a matrix as float4.
+pub fn Mat3d.rows4(m: Mat3d) -> [[f32; 4]; 3] { [vec4(m.m[0]), vec4(m.m[1]), vec4(m.m[2])] }
+
+priv fn spectra3(s: [Spectrum; 3]) -> [[f32; 81]; 3] { [s[0].to_f32(), s[1].to_f32(), s[2].to_f32()] }
+
+pub fn Prior.to_gpu(p: Prior) -> GpuPrior {
+    let g = GpuPrior { xyz_rgb: p.xyz_rgb.rows4(), dev: p.dev.to_f32(), n_sel: p.selector.len().to_u32(), n: p.mean.len().to_u32() }
+    for i in 0..p.selector.len() { for j in 0..4 { g.sel[i][j] = p.selector[i][j].to_f32() } }
+    for k in 0..p.mean.len() {
+        g.mrgb[k] = vec4(p.mrgb[k])
+        g.minv[k] = p.minv[k].rows4()
+        g.mean[k] = p.mean[k].to_f32()
+        g.basis[k] = spectra3(p.basis[k])
+    }
+    if p.skin {
+        g.skin_mrgb = vec4(p.skin_mrgb)
+        g.skin_minv = p.skin_minv.rows4()
+        g.skin_mean = p.skin_mean.to_f32()
+        g.skin_basis = spectra3(p.skin_basis)
+        g.skin_mu = [p.skin_mu[0].to_f32(), p.skin_mu[1].to_f32(), p.skin_range[0].to_f32(), p.skin_range[1].to_f32()]
+        g.skin_icov = vec4(p.skin_icov)
+        g.skin_gate = [p.skin_gate[0].to_f32(), p.skin_gate[1].to_f32(), 0.0, 0.0]
+    }
+    g
+}
+
+/// White-normalized Rec.2020 of each band under D65, 4 values per band (coef_fit).
+pub fn Upsampling.band_weights(u: Upsampling) -> [[f32; 4]; 81] {
+    let w: [[f32; 4]; 81] = [[0.0; 4]; 81]
+    for i in 0..81 { w[i] = vec4(u.band_rgb[i]) }
+    w
+}
+
+priv fn gpu_stock(p: Prepared, dye: [Spectrum; 3]) -> GpuStock { GpuStock { sens: spectra3(p.sens), dye: spectra3(dye), dmin: p.dmin.to_f32() } }
+
+/// First and step of the log H domain of a stock's curve table.
+pub fn Prepared.curve_dom(p: Prepared) -> [f32; 2] { [p.dom[0].to_f32(), ((p.dom[1] - p.dom[0]) / (CURVE_N - 1).to_f64()).to_f32()] }
+
+/// DIR matrix by receiver: corr_i = sum_k M_ki Q_k. amount: 1 = stock.
+pub fn Prepared.dir_matrix(p: Prepared, amount: f32) -> [[f32; 4]; 3] {
+    let g = amount * p.dir_gain.to_f32()
+    let m: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    for i in 0..3 { for k in 0..3 { m[i][k] = g * p.stock.dir.coupling[k][i] } }
+    m
+}
+
+/// What prepare can build, in the order of the dependencies. The key of Prepare is the pair
+/// of stocks; Calibrate and Scene are the spectra and the reference tables.
+@derive(Copy, Eq, Hash, std.Enum, std.BitFlags)
+pub enum LutKind { Prepare, Calibrate, Scene, Exposure, Curves, PrintCurves, Print, Viewed, Scan, ScanCurves }
+
+pub struct Tables {
+    pub pair: Pair = Pair {}
+    pub neg: Prepared = Prepared {}
+    /// The print stock; only on the print path, see Tables.print.
+    pub prt: Prepared = Prepared {}
+    pub setup: SpectralSetup = SpectralSetup {}
+    pub cal: Calibration = Calibration {}
+    pub spectra: GpuSpectra = GpuSpectra {}
+    pub reference: RefTables = RefTables {}
+    /// Dye amount domain of the 3D tables of the negative and of the viewed stock.
+    pub neg_lo: [f32; 3] = [0.0; 3]
+    pub neg_hi: [f32; 3] = [0.0; 3]
+    pub prt_lo: [f32; 3] = [0.0; 3]
+    pub prt_hi: [f32; 3] = [0.0; 3]
+    /// Visual density of the darkest viewed patch above white.
+    pub dmax_view: f64 = 0.0
+    /// Two-emulsion model of a multigrade paper.
+    pub mg: Multigrade = Multigrade {}
+    /// Gray scale of the print system (print_gray_scale), first-pick meter.
+    pub print_sys: [f64; 13] = [0.0; 13]
+    /// Curve targets, 4 values per sample: the negative, its sublayer shares (3 x 4 values)
+    /// and the print.
+    pub neg_curves: Vec<f32> = []
+    pub neg_shares: Vec<f32> = []
+    pub print_curves: Vec<f32> = []
+    /// Half float tables with hardware filtering (interactive). Export and the reference use
+    /// float tables with exact interpolation.
+    pub half: bool = false
+    pub keys: [u64; 10] = [0; 10]
+    /// Rebuild counters (tests).
+    pub builds: [u32; 10] = [0; 10]
+    /// Neutral print curve targets, of neutral_key.
+    neutral: Vec<f32> = []
+    neutral_key: u64 = 0
+}
+
+/// Why there is no film. ref none: the parameters have no stock.
+pub struct NoFilm { pub ref: core.StockRef, pub why: str }
+
+@inline
+pub fn Tables.path(t: Tables) -> Path { t.pair.path }
+
+/// The print stock, on the print path.
+@inline
+pub fn Tables.print(t: Tables) -> Option<view Prepared> { if t.pair.path == .Print { .Some(t.prt) } else { .None } }
+
+@inline
+pub fn Tables.key(t: Tables, kind: LutKind) -> u64 { t.keys[kind.index()] }
+
+/// Log offsets of the print layers at nominal lights: the filtration of a grade works from
+/// the data zero.
+pub fn Tables.print_offsets(t: Tables) -> [f64; 3] { if t.mg.is_ok() { t.cal.print_zero } else { t.cal.print_off } }
+
+/// Forgets the keys, so the next prepare builds everything.
+pub fn Tables.reset(mut t: Tables) { t.keys = [0; 10] }
+
+/// Key of the tables of a pair of stocks: LutKind.Prepare.
+pub fn System.pair_key(sys: System, pair: Pair) -> u64 {
+    let h = core.HASH_SEED
+    core.hash_mix(mut h, pair.neg)
+    core.hash_mix(mut h, pair.prt)
+    core.hash_mix(mut h, sys.version)
+    // Calibration and print tables (tools change it).
+    core.hash_mix(mut h, sys.neg_rating_ev)
+    h
+}
+
+/// Rating of the negative in log10 exposure (0 for slides).
+pub fn Tables.neg_rating(t: Tables, sys: System) -> f64 { if t.neg.reversal { 0.0 } else { STOP * sys.neg_rating_ev.to_f64() } }
+
+/// True when the key of a table changed.
+priv fn Tables.stale(mut t: Tables, kind: LutKind, key: u64, mut dirty: std.Flags<LutKind>) -> bool {
+    let i = kind.index()
+    if t.keys[i] == key { return false }
+    t.keys[i] = key
+    t.builds[i] += 1
+    let _ = dirty.insert(kind)
+    true
+}
+
+/// Brings the CPU side up to date with the parameters and gives the tables that the GPU
+/// must build again. Calibrate or Scene: `spectra` and `reference` changed.
+pub fn Tables.prepare(mut t: Tables, sys: System, p: core.FilmParams, f: Frame) -> std.Flags<LutKind> fails { NoFilm } {
+    let .Some(pair) = sys.resolve(p) else { fail NoFilm { ref: p.stock, why: "unknown or unusable camera stock" } }
+    let half = !f.exporting && !f.reference
+    if half != t.half {
+        t.reset()
+        t.half = half
+    }
+    let dirty: std.Flags<LutKind> = std.Flags.empty()
+    let key = sys.pair_key(pair)
+    if t.key(.Prepare) != key {
+        t.reset()
+        t.load_pair(sys, pair)?
+        let _ = t.stale(.Prepare, key, mut dirty)
+    }
+    t.pair = pair
+    let path = pair.path
+    let bw_paper = path == .Print && t.prt.stock.kind == .BWPaper
+
+    // Calibration depends on the viewing light; the scene light only feeds the exposure table.
+    let ckey = key
+    core.hash_mix(mut ckey, p.viewing_light)
+    if path == .Slide {
+        core.hash_mix(mut ckey, p.balance)
+        core.hash_mix(mut ckey, p.interlayer)
+    }
+    if t.neg.mono { core.hash_mix(mut ckey, p.bw_filter) }
+    if bw_paper { core.hash_mix(mut ckey, p.toning) }
+    let skey = key
+    core.hash_mix(mut skey, p.balance)
+    if t.neg.mono { core.hash_mix(mut skey, p.bw_filter) }
+    if p.balance == .Film { core.hash_mix(mut skey, f.scene_kelvin) }
+    let new_calibration = t.key(.Calibrate) != ckey
+    if new_calibration || t.key(.Scene) != skey {
+        let _ = t.stale(.Calibrate, ckey, mut dirty)
+        let _ = t.stale(.Scene, skey, mut dirty)
+        let setup = sys.tables.setup_lights(t.neg, t.print(), p, f.scene_kelvin.to_f64())
+        if new_calibration {
+            t.setup = setup
+            if path == .Slide { t.neg.neutral_slide(sys.tables, t.setup.view_light) }
+            let dir: [[f64; 3]; 3] = [[0.0; 3]; 3]
+            for i in 0..3 { for k in 0..3 { dir[i][k] = p.interlayer.to_f64() * t.neg.dir_gain * t.neg.stock.dir.coupling[k][i].to_f64() } }
+            let cal = sys.calibrate(t.neg, t.print(), t.setup, CalibrationOptions { neutral_slide: p.balance == .AsShot, dir, rating: t.neg_rating(sys) })
+            t.cal = move cal
+        } else {
+            t.setup.scene_light = setup.scene_light
+        }
+        t.fill_spectra(sys, if bw_paper { p.toning } else { .None })
+    }
+    let _ = t.stale(.Exposure, skey, mut dirty)
+
+    let nkey = key
+    core.hash_mix(mut nkey, p.push)
+    core.hash_mix(mut nkey, p.contrast)
+    core.hash_mix(mut nkey, p.interlayer)
+    // Neutral balance under the viewing light.
+    if path == .Slide { core.hash_mix(mut nkey, ckey) }
+    if t.stale(.Curves, nkey, mut dirty) { t.neg.neg_targets(p.push.to_f64(), p.contrast.to_f64(), mut t.neg_curves, mut t.neg_shares) }
+
+    if path == .Print {
+        let (amount, mode) = p.neutralize_in_effect()
+        // Print style neutral weight (style.blood).
+        let na = (amount + t.print_style_weights(p).neutral).clamp(0.0, 1.0)
+        let pkey = ckey
+        core.hash_mix(mut pkey, p.print_contrast)
+        core.hash_mix(mut pkey, p.bw_grade)
+        core.hash_mix(mut pkey, na)
+        core.hash_mix(mut pkey, mode)
+        if t.stale(.PrintCurves, pkey, mut dirty) {
+            t.fill_print_curves(sys, p, na, mode, ckey)
+            let scale = sys.tables.print_gray_scale(t.neg, t.prt, t.setup, t.cal, t.print_curves, t.print_offsets(), t.mg.is_ok())
+            t.print_sys = scale
+        }
+        let _ = t.stale(.Print, key, mut dirty)
+    }
+    if path != .Scan { let _ = t.stale(.Viewed, ckey, mut dirty) }
+    // Scanner tables: the scan path, and the frame analysis of the auto balance on both
+    // negative paths.
+    if path != .Slide {
+        let _ = t.stale(.Scan, key, mut dirty)
+        let _ = t.stale(.ScanCurves, ckey, mut dirty)
+    }
+    dirty
+}
+
+/// Prepares the stocks of a pair.
+priv fn Tables.load_pair(mut t: Tables, sys: System, pair: Pair) fails { NoFilm } {
+    let .Some(neg) = sys.find_stock(pair.neg) else { fail NoFilm { ref: pair.neg, why: "unknown or unusable camera stock" } }
+    let .Some(n) = Prepared.new(sys.tables, neg) else { fail NoFilm { ref: pair.neg, why: "camera stock lacks spectral data or curves" } }
+    t.neg = move n
+    t.mg = Multigrade {}
+    for i in 0..3 {
+        t.neg_lo[i] = -0.1
+        t.neg_hi[i] = (1.6 * t.neg.dye_max[i].max(0.5) + 0.2).to_f32()
+    }
+    // The scan path has no viewed stock.
+    t.prt_lo = if pair.path == .Slide { t.neg_lo } else { [0.0; 3] }
+    t.prt_hi = if pair.path == .Slide { t.neg_hi } else { [0.0; 3] }
+    if pair.path != .Print { return }
+    let .Some(prt) = sys.find_stock(pair.prt) else { fail NoFilm { ref: pair.prt, why: "unknown print stock" } }
+    let .Some(r) = Prepared.new(sys.tables, prt) else { fail NoFilm { ref: pair.prt, why: "print stock lacks spectral data or curves" } }
+    t.prt = move r
+    if sys.multigrades.get_view(pair.prt) is .Some(m) { t.mg = m.to_owned() }
+    for i in 0..3 {
+        t.prt_lo[i] = -0.05
+        t.prt_hi[i] = (1.15 * t.prt.dye_max[i].max(0.5) + 0.15).to_f32()
+    }
+}
+
+/// Spectra and reference tables of the shaders, and the darkest viewed patch.
+priv fn Tables.fill_spectra(mut t: Tables, sys: System, toning: core.Toning) {
+    let printed = t.path() == .Print
+    let s = GpuSpectra {
+        cmf: spectra3(sys.tables.cmf)
+        d65: sys.tables.normalize_light(sys.tables.d65).to_f32()
+        scene: t.setup.scene_light.to_f32()
+        lamp: t.setup.lamp.to_f32()
+        view_light: t.setup.view_light.to_f32()
+        scanner: spectra3(t.setup.scanner)
+        neg: gpu_stock(t.neg, t.neg.dye)
+    }
+    // Toned paper: the view LUT and the reference see silver in two slots and the toned
+    // silver in the third (calibration keeps the plain silver).
+    let print_dye = if toning == .None { t.prt.dye } else { sys.tables.toned_dyes(t.prt, toning) }
+    if printed { s.prt = gpu_stock(t.prt, print_dye) }
+    t.spectra = s
+    let r = t.reference_tables(sys, print_dye)
+    t.reference = r
+    // Darkest viewed patch, for the paper black control.
+    if t.path() != .Scan {
+        let (w, b) = if printed {
+            (sys.tables.view_xyz(t.prt, t.setup.view_light, [0.0; 3]), sys.tables.view_xyz(t.prt, t.setup.view_light, t.prt.dye_max))
+        } else {
+            (sys.tables.view_xyz(t.neg, t.setup.view_light, [0.0; 3]), sys.tables.view_xyz(t.neg, t.setup.view_light, t.neg.dye_max))
+        }
+        t.dmax_view = -(b[1] / w[1]).max(1.0e-6).log10()
+    }
+}
+
+const LOG2_10: f64 = 3.321928094887362
+
+/// Dye densities of a band scaled for exp2.
+priv fn scaled_dyes(dye: [Spectrum; 3], k: u64) -> [f32; 4] { vec4([dye[0].v[k] * LOG2_10, dye[1].v[k] * LOG2_10, dye[2].v[k] * LOG2_10]) }
+
+/// First and end band where the weights are over 1e-6 of their peak.
+priv fn band_range(w: [[f32; 4]; 81]) -> [u32; 4] {
+    let top: [f32; 81] = [0.0; 81]
+    let peak: f32 = 0.0
+    for k in 0..81 {
+        top[k] = w[k][0].abs().max(w[k][1].abs()).max(w[k][2].abs())
+        peak = peak.max(top[k])
+    }
+    let lo: u64 = 81
+    let hi: u64 = 0
+    for k in 0..81 {
+        if top[k] > 1.0e-6 * peak {
+            lo = std.num.min(lo, k)
+            hi = k + 1
+        }
+    }
+    [std.num.min(lo, hi).to_u32(), hi.to_u32(), 0, 0]
+}
+
+priv fn Tables.reference_tables(t: Tables, sys: System, print_dye: [Spectrum; 3]) -> RefTables {
+    let r = RefTables {}
+    let w: [[f32; 4]; 81] = [[0.0; 4]; 81]
+    let printed = t.path() == .Print
+    if printed {
+        let den: [f64; 3] = [t.setup.lamp.dot(t.prt.sens[0]), t.setup.lamp.dot(t.prt.sens[1]), t.setup.lamp.dot(t.prt.sens[2])]
+        for k in 0..81 {
+            r.print[k].e = scaled_dyes(t.neg.dye, k)
+            let b = exp10(-t.neg.dmin.v[k])
+            for j in 0..3 { r.print[k].w[j] = (t.setup.lamp.v[k] * t.prt.sens[j].v[k] * b / den[j].max(1.0e-30)).to_f32() }
+            w[k] = r.print[k].w
+        }
+        r.range[0] = band_range(w)
+    }
+    for k in 0..81 {
+        r.viewed[k].e = if printed { scaled_dyes(print_dye, k) } else { scaled_dyes(t.neg.dye, k) }
+        let b = t.setup.view_light.v[k] * exp10(-(if printed { t.prt.dmin.v[k] } else { t.neg.dmin.v[k] }))
+        for j in 0..3 { r.viewed[k].w[j] = (b * sys.tables.cmf[j].v[k]).to_f32() }
+        w[k] = r.viewed[k].w
+    }
+    r.range[1] = band_range(w)
+    let den: [f64; 3] = [0.0; 3]
+    for k in 0..81 { for j in 0..3 { den[j] += t.setup.scanner[j].v[k] * exp10(-t.neg.dmin.v[k]) } }
+    for k in 0..81 {
+        r.scan[k].e = scaled_dyes(t.neg.dye, k)
+        for j in 0..3 { r.scan[k].w[j] = (t.setup.scanner[j].v[k] * exp10(-t.neg.dmin.v[k]) / den[j].max(1.0e-30)).to_f32() }
+        w[k] = r.scan[k].w
+    }
+    r.range[2] = band_range(w)
+    for k in 0..81 { for j in 0..3 { r.expo[k][j] = (t.setup.scene_light.v[k] * t.neg.sens[j].v[k] * t.cal.k[j]).to_f32() } }
+    r.range[3] = band_range(r.expo)
+    r
+}
+
+/// Print curve targets: the grade of a multigrade paper, the neutral curves, or the stock's.
+priv fn Tables.fill_print_curves(mut t: Tables, sys: System, p: core.FilmParams, neutralize: f32, mode: core.NeutralizeMode, ckey: u64) {
+    let contrast = p.print_contrast.to_f64()
+    if t.mg.is_ok() {
+        // The grade rows interpolated, timed so the gray card keeps its aim.
+        let c: Vec<f64> = Vec.filled(CURVE_N, 0.0)
+        let step = (t.prt.dom[1] - t.prt.dom[0]) / (CURVE_N - 1).to_f64()
+        t.mg.grade_curve(p.bw_grade.to_f64(), t.cal.print_gray[1], t.prt.dom[0], step, mut c)
+        t.print_curves.clear()
+        for v in c { push_sample(mut t.print_curves, [v, 0.0, 0.0]) }
+        return
+    }
+    if neutralize > 0.0 && !t.prt.mono {
+        // The neutral curve does not depend on the strength: a Neutralize drag only blends.
+        let nkey = ckey
+        core.hash_mix(mut nkey, p.print_contrast)
+        if t.neutral.is_empty() || t.neutral_key != nkey {
+            sys.tables.neutral_targets(t.neg, t.prt, t.setup, t.cal, contrast, mut t.neutral)
+            t.neutral_key = nkey
+        }
+        if neutralize < 1.0 || mode == .Highlights {
+            let stock: Vec<f32> = []
+            t.prt.print_targets(t.cal.print_aim, contrast, mut stock)
+            t.print_curves = t.neutral.clone()
+            t.cal.neutralize_blend(neutralize.to_f64(), mode, stock, mut t.print_curves)
+        } else {
+            t.print_curves = t.neutral.clone()
+        }
+        return
+    }
+    if t.prt.stock.kind == .BWPaper { contrast *= multigrade_contrast(p.bw_grade.to_f64()) }
+    t.prt.print_targets(t.cal.print_aim, contrast, mut t.print_curves)
+}

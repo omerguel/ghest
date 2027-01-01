@@ -1,0 +1,95 @@
+/// The menu bar of macOS. An item with a shortcut sends that key press to handle_shortcuts and
+/// the text fields, so the menu adds no behavior of its own.
+namespace app
+
+@derive(Copy, Eq, std.Enum)
+priv enum MenuCommand {
+    None, AddFolder, CompareCopyToBefore, CompareCopyToAfter, CompareSwap, FindDuplicates, AutoStack, FindMissing, EditCaptureTime, EditLocation,
+    AutoImport, ImportLuts, ImportPresets
+}
+
+priv const NO_MODS: std.Flags<core.Modifier> = std.Flags.empty()
+priv const CMD: std.Flags<core.Modifier> = std.Flags.of(core.Modifier.Cmd)
+priv const CMD_SHIFT: std.Flags<core.Modifier> = CMD.with(core.Modifier.Shift)
+priv const CMD_ALT: std.Flags<core.Modifier> = CMD.with(core.Modifier.Alt)
+priv const CMD_CTRL: std.Flags<core.Modifier> = CMD.with(core.Modifier.Ctrl)
+
+/// A line between items.
+priv fn menu_line() -> platform.MenuItem { platform.MenuItem {} }
+
+/// An item that sends a key press.
+priv fn menu_key(title: str, key: core.Key, mods: std.Flags<core.Modifier> = NO_MODS) -> platform.MenuItem { platform.MenuItem { title: title.clone(), key, mods } }
+
+priv fn menu_command(title: str, c: MenuCommand) -> platform.MenuItem { platform.MenuItem { title: title.clone(), command: c.index().to_u32() } }
+
+/// An action of the system.
+priv fn menu_action(title: str, selector: str, key: core.Key = core.Key.None, mods: std.Flags<core.Modifier> = NO_MODS) -> platform.MenuItem {
+    platform.MenuItem { title: title.clone(), key, mods, selector: selector.clone() }
+}
+
+pub fn App.menu_init(mut a: App) needs { AppSys } {
+    let app: Vec<platform.MenuItem> = [
+        menu_action("About Ghest", "orderFrontStandardAboutPanel:"), menu_line(),
+        menu_key("Settings…", .Comma, CMD), menu_line(),
+        platform.MenuItem { title: "Services", services: true }, menu_line(),
+        menu_action("Hide Ghest", "hide:", .H, CMD), menu_action("Hide Others", "hideOtherApplications:", .H, CMD_ALT),
+        menu_action("Show All", "unhideAllApplications:"), menu_line(),
+        menu_action("Quit Ghest", "terminate:", .Q, CMD),
+    ]
+    let file: Vec<platform.MenuItem> = [
+        menu_command("Add Folder…", .AddFolder), menu_command("Enable Auto Import", .AutoImport), menu_command("Import LUTs…", .ImportLuts),
+        menu_command("Import Presets…", .ImportPresets), menu_command("Find Duplicates", .FindDuplicates), menu_key("Export JPEG", .E, CMD), menu_key("Export…", .E, CMD_SHIFT),
+        menu_line(), menu_action("Close Window", "performClose:", .W, CMD),
+    ]
+    let edit: Vec<platform.MenuItem> = [
+        menu_key("Undo", .Z, CMD), menu_key("Redo", .Z, CMD_SHIFT), menu_line(), menu_key("Cut", .X, CMD), menu_key("Copy", .C, CMD), menu_key("Paste", .V, CMD), menu_key("Select All", .A, CMD),
+    ]
+    let photo: Vec<platform.MenuItem> = [
+        menu_key("Create Virtual Copy", .Apostrophe, CMD), menu_key("Edit In External Editor", .E, CMD_ALT), menu_line(),
+        menu_key("Group into Stack", .G, CMD), menu_key("Ungroup", .G, CMD_SHIFT), menu_key("Collapse or Expand Stack", .S), menu_command("Auto-Stack by Time…", .AutoStack), menu_line(),
+        menu_command("Find Missing Photo…", .FindMissing), menu_line(),
+        menu_key("HDR Merge…", .H, CMD_SHIFT), menu_key("Panorama Merge…", .M, CMD_SHIFT), menu_key("Enhance…", .I, CMD_ALT),
+    ]
+    let metadata: Vec<platform.MenuItem> = [
+        menu_command("Edit Capture Time…", .EditCaptureTime), menu_command("Edit Location…", .EditLocation), menu_line(), menu_key("Save Metadata to File", .S, CMD),
+    ]
+    let view_items: Vec<platform.MenuItem> = [
+        menu_key("Library", .G), menu_key("Develop", .D), menu_line(), menu_key("Slideshow", .Enter, CMD), menu_line(),
+        menu_command("Copy After to Before", .CompareCopyToBefore), menu_command("Copy Before to After", .CompareCopyToAfter), menu_command("Swap Before and After", .CompareSwap), menu_line(),
+        menu_action("Full Screen", "toggleFullScreen:", .F, CMD_CTRL),
+    ]
+    let window: Vec<platform.MenuItem> = [
+        menu_action("Minimize", "performMiniaturize:", .M, CMD), menu_action("Zoom", "performZoom:"), menu_line(), menu_key("Performance", .P, CMD_ALT), menu_key("Cold Load", .B, CMD_SHIFT), menu_line(),
+        menu_action("Bring All to Front", "arrangeInFront:"),
+    ]
+    a.win.set_menu_bar([
+        platform.Menu { title: "Ghest", items: move app },
+        platform.Menu { title: "File", items: move file },
+        platform.Menu { title: "Edit", items: move edit },
+        platform.Menu { title: "Photo", items: move photo },
+        platform.Menu { title: "Metadata", items: move metadata },
+        platform.Menu { title: "View", items: move view_items },
+        platform.Menu { title: "Window", role: .Window, items: move window },
+        platform.Menu { title: "Help", role: .Help, items: [platform.MenuItem { title: "Ghest Help" }] },
+    ])
+}
+
+pub fn App.menu_update(mut a: App) needs { AppSys } {
+    while a.win.poll_menu_command() is .Some(n) {
+        match MenuCommand.at(n.to_u64()) ?? .None {
+            .None => {}
+            .AddFolder => a.open_folder_dialog()
+            .CompareCopyToBefore => a.compare_copy_to_before()
+            .CompareCopyToAfter => a.compare_copy_to_after()
+            .CompareSwap => a.compare_swap()
+            .FindDuplicates => a.find_duplicates_command()
+            .AutoStack => a.auto_stack_open()
+            .FindMissing => a.find_missing_command()
+            .EditCaptureTime => a.capture_edit_open()
+            .EditLocation => a.location_edit_open()
+            .AutoImport => a.auto_import_toggle()
+            .ImportLuts => a.lut_import_dialog()
+            .ImportPresets => a.preset_import_dialog()
+        }
+    }
+}

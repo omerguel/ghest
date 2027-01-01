@@ -1,0 +1,60 @@
+/// Expansion and softening of an AI mask. The input is always the original selection,
+/// so changes to a trial or history step never accumulate. The two separable passes
+/// work on rows then columns.
+namespace develop
+
+/// The mask src (w x h) grown by edge[0] texels (negative: shrunk) and softened by
+/// edge[1] (0..100).
+pub fn mask_edges(src: [u8], w: u64, h: u64, edge: [f32; 2]) -> Vec<u8> {
+    let grow = std.num.min(edge[0].abs().round().to_u64(), 64)
+    let soft = std.num.min((edge[1] * 0.24).round().to_u64(), 24)
+    let out = src.to_vec()
+    if (grow == 0 && soft == 0) || w == 0 || h == 0 { return out }
+    let tmp: Vec<u8> = Vec.zeroed_u8(w * h)
+    if grow > 0 {
+        // Erosion is the dilation of the inverse.
+        let flip: u8 = if edge[0] > 0.0 { 0 } else { 255 }
+        let queue: Vec<u64> = Vec.filled(std.num.max(w, h), 0)
+        for y in 0..h { extrema(out, mut tmp, y * w, w, 1, grow, flip, mut queue) }
+        for x in 0..w { extrema(tmp, mut out, x, h, w, grow, flip, mut queue) }
+    }
+    if soft > 0 {
+        for y in 0..h { mean(out, mut tmp, y * w, w, 1, soft) }
+        for x in 0..w { mean(tmp, mut out, x, h, w, soft) }
+    }
+    out
+}
+
+/// One line of n texels from index at: the maximum within r of each texel (of the values
+/// xor flip). It is at the head of a monotone queue; each position enters and leaves the
+/// queue once. An item of the queue is position << 8 | value.
+priv fn extrema(src: [u8], mut dst: [u8], at: u64, n: u64, stride: u64, r: u64, flip: u8, mut q: [u64]) {
+    let first: u64 = 0
+    let end: u64 = 0
+    let next: u64 = 0
+    for i in 0..n {
+        while first < end && (q[first] >> 8) + r < i { first += 1 }
+        let last = std.num.min(i + r, n - 1)
+        while next <= last {
+            let v = (src[at + next * stride] ^ flip).to_u64()
+            while end > first && q[end - 1] & 255 <= v { end -= 1 }
+            q[end] = next << 8 | v
+            end += 1
+            next += 1
+        }
+        dst[at + i * stride] = (q[first] & 255).to_u8() ^ flip
+    }
+}
+
+/// One line of n texels from index at: the mean of the 2 r + 1 texels around each one.
+priv fn mean(src: [u8], mut dst: [u8], at: u64, n: u64, stride: u64, r: u64) {
+    let sum = src[at].to_u64() * r
+    for i in 0..r + 1 { sum += src[at + std.num.min(i, n - 1) * stride].to_u64() }
+    // (x * k) >> 24 is x / (2 r + 1): exact for x < 2^14, r <= 24.
+    let k = (1 << 24) / (2 * r + 1) + 1
+    for i in 0..n {
+        dst[at + i * stride] = (((sum + r) * k) >> 24).to_u8()
+        sum -= src[at + (if i > r { i - r } else { 0 }) * stride].to_u64()
+        sum += src[at + std.num.min(i + r + 1, n - 1) * stride].to_u64()
+    }
+}

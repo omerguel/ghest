@@ -1,0 +1,983 @@
+/// Zoomed view (docs/perf/viewport.md). A zoomed render keeps its develop output in a cache texture larger than the
+/// view (the box), in frame px of one content key (source, params, zoom). The box is a grid of CELL px cells, each
+/// rendered or not. A pan step renders the missing cells it uncovers; each frame renders cells ahead of the view within
+/// a cost budget, ahead of the pan first. Anchored regions make every cell equal, bit for bit, to the same pixels of
+/// any other render.
+namespace develop
+
+/// Cache px beyond each side of the view.
+priv const PAN_AHEAD: i64 = 384
+/// Px of a cache cell: REGION_ALIGN.
+priv const CELL: i64 = 64
+/// Px of a job ahead (a square of cells on a frame grid).
+priv const CHUNK: i64 = 512
+/// Texture px around the box (frame edge slivers, see cells_px).
+pub const EDGE: i64 = 32
+/// Px of room ahead of the view beyond the lead before the box steps.
+priv const PAN_SHIFT: i64 = 128
+/// Frames of pan speed the room ahead (and a cell rect now) covers.
+priv const LEAD_FRAMES: f32 = 12.0
+/// Cost budget of the jobs ahead in a frame, in px of their regions (margins included).
+priv const BUDGET_IDLE: i64 = 1_000_000
+/// Plus BUDGET_RATE px per px of the view a frame of the pan uncovers.
+priv const BUDGET_PAN: i64 = 300_000
+priv const BUDGET_RATE: f32 = 2.0
+priv const BUDGET_MAX: i64 = 700_000
+/// Fixed cost of one job (encoders, film passes).
+priv const JOB_COST: i64 = 40_000
+priv const MAX_JOBS: u64 = 4
+/// A priority after all others.
+priv const NEVER: f32 = 3.4028235e38
+
+/// Corners lo and hi (outside), in px or cells.
+@derive(Copy, Eq)
+priv struct Box {
+    lo: [i64; 2]
+    hi: [i64; 2]
+}
+
+priv fn Box.is_empty(b: Box) -> bool { b.hi[0] <= b.lo[0] || b.hi[1] <= b.lo[1] }
+priv fn Box.size(b: Box) -> [i64; 2] { [b.hi[0] - b.lo[0], b.hi[1] - b.lo[1]] }
+priv fn Box.holds(b: Box, a: Box) -> bool { a.lo[0] >= b.lo[0] && a.lo[1] >= b.lo[1] && a.hi[0] <= b.hi[0] && a.hi[1] <= b.hi[1] }
+
+pub struct PanCache {
+    pub key: u64 = 0
+    /// The cache, and the target of a recenter copy.
+    pub tex: [mtl.Texture; 2] = [mtl.Texture.none(); 2]
+    pub cur: u64 = 0
+    /// Px of the box, a CHUNK multiple.
+    pub size: [i64; 2] = [0; 2]
+    /// Frame px of the box at texel (EDGE, EDGE), on the cell grid.
+    pub origin: [i64; 2] = [0; 2]
+    /// Frame px of the cell grid: phase + k * CELL.
+    pub phase: i64 = 0
+    /// Frame px of the box grid: chunk + k * CHUNK.
+    pub chunk: [i64; 2] = [0; 2]
+    /// Cells of the box per axis.
+    pub n: [i64; 2] = [0; 2]
+    /// Frame px size of the content.
+    pub frame: [i64; 2] = [0; 2]
+    /// Rendered (or outside the frame), row major.
+    pub cells: Vec<bool> = []
+    /// Visible frame px of the last call.
+    pub vis: [[i64; 2]; 2] = [[0; 2]; 2]
+    /// Direction of the last pan step per axis (-1, 0, 1).
+    pub motion: [i64; 2] = [0; 2]
+    /// Px per frame per axis (peak, decays).
+    pub speed: [f32; 2] = [0.0; 2]
+    /// Histogram scale of the content.
+    pub white: f32 = 0.0
+    pub hist_vis: [[i64; 2]; 2] = [[0; 2]; 2]
+    /// Jobs keep the view canvas (and its stage caches) intact.
+    pub strip: Canvas = Canvas {}
+    /// The spots of the render in the cells.
+    pub spots: [core.RetouchSpot; 32] = [core.RetouchSpot {}; 32]
+    pub spot_count: u64 = 0
+    pub spots_set: bool = false
+}
+
+pub fn PanCache.release(mut pc: PanCache) needs { mtl.Gpu } {
+    release_texture(mut pc.tex[0])
+    release_texture(mut pc.tex[1])
+    pc.strip.release()
+    pc = PanCache {}
+}
+
+@derive(Copy)
+pub struct ViewResult {
+    pub tex: mtl.Texture = mtl.Texture.none()
+    /// Texel of view px p: p + offset.
+    pub offset: [i64; 2] = [0; 2]
+    /// False: a split render goes on, nothing to show yet.
+    pub done: bool = false
+    /// Cells ahead are left: render again next frame.
+    pub more: bool = false
+}
+
+/// Inputs of the jobs of one call, besides the edit and its strokes.
+@derive(Copy)
+priv struct PanView {
+    /// Index in Develop.sources.
+    at: u64
+    g: Geometry
+    l: Layout
+    view: View
+    use_film: bool
+    /// Margin of a region.
+    m: i64
+    /// EditParams.node before whole().
+    active: u64
+}
+
+/// The view render of the app: render_step at fit (offset 0), the cache when zoomed. split as in
+/// render_step. Fields of Develop for tests: pan_log prints the jobs, pan_off renders without cache.
+pub fn Develop.render_view(mut d: Develop, mut cmd: mtl.CommandBuffer, id: SourceId, p_in: core.EditParams, strokes: Option<view core.BrushStore>, view: View, split: bool) -> ViewResult needs { Host } {
+    let p = p_in
+    if !p.bypass.is_empty() {
+        let q = p
+        q.resolve_bypass()
+        return d.render_view(mut cmd, id, q, strokes, view, split)
+    }
+    let active = p.node
+    let p0 = p.whole()
+    if !p0.bypass.is_empty() {
+        let q = p0
+        q.resolve_bypass()
+        p0 = q
+    }
+    let r = if p0.has_graph() {
+        d.render_pan_graph(mut cmd, id, p0, strokes, view, split, active)
+    } else {
+        if d.target.pool.slots.len() > 0 || d.target.node_cache.entries.len() > 0 {
+            d.target.pool.release()
+            d.target.node_cache.release()
+        }
+        d.render_pan(mut cmd, id, p0, strokes, view, split)
+    }
+    // A bypass does not change the geometry.
+    if r.done && !r.tex.is_none() { d.pixel_view(mut cmd, id, p0, view, r) } else { r }
+}
+
+priv fn Develop.render_pan_graph(mut d: Develop, mut cmd: mtl.CommandBuffer, id: SourceId, p: core.EditParams, strokes: Option<view core.BrushStore>, view: View, split: bool, active: u64) -> ViewResult needs { Host } {
+    let .Some(at) = d.sources.index_of_opt(id) else { return ViewResult { done: true } }
+    let view = view
+    view.size = [std.num.max(view.size[0], 1), std.num.max(view.size[1], 1)]
+    let g = d.sources.values_view()[at].geometry(p, view.show_full_for_crop)
+    let l = compute_layout(g, view)
+    d.target.source = id
+    let vis = Box { lo: l.visible[0], hi: l.visible[1] }
+    if vis.size() == l.size || view.tinted() || view.spot_view || d.pan_off {
+        if !d.target.pan.tex[0].is_none() || !d.target.pan.tex[1].is_none() { d.target.pan.release() }
+        let r = d.render_step_graph(mut cmd, id, p, strokes, view, split, active)
+        return ViewResult { tex: r.tex, done: r.done }
+    }
+    d.collect_staging()
+    if !(view.proof.mode is .Off) { d.prepare_proof(view.proof) }
+    let use_film = d.film_active(p, false)
+    let m = d.passes.anchored_margin(p, g, l.scale, use_film)
+    let x = PanView { at, g, l, view, use_film, m, active }
+    let key = d.pan_key(x, p)
+    let phase = m % CELL
+    let want: [i64; 2] = [0; 2]
+    let center: [i64; 2] = [0; 2]
+    let first: [i64; 2] = [0; 2]
+    for i in 0..2 {
+        want[i] = (view.size[i].to_i64() + 2 * PAN_AHEAD + CHUNK - 1) / CHUNK * CHUNK
+        center[i] = (vis.lo[i] + vis.hi[i]) / 2
+        first[i] = floor_mod(phase + floor_div(center[i] - want[i] / 2 - phase, CELL) * CELL, CHUNK)
+    }
+    let fresh = d.target.pan.key != key || d.target.pan.tex[d.target.pan.cur].is_none() || d.target.pan.phase != phase
+    let grid = box_grid(if fresh { first } else { d.target.pan.chunk }, l.size, want)
+    if !fresh && grid.size != d.target.pan.size {
+        fresh = true
+        grid = box_grid(first, l.size, want)
+    }
+    if fresh { d.pan_fresh(mut cmd, x, p, strokes, split, key, phase, grid, center) } else { d.pan_step(mut cmd, x, p, strokes, grid, center) }
+}
+
+priv fn Develop.render_pan(mut d: Develop, mut cmd: mtl.CommandBuffer, id: SourceId, p: core.EditParams, strokes: Option<view core.BrushStore>, view: View, split: bool) -> ViewResult needs { Host } {
+    let .Some(at) = d.sources.index_of_opt(id) else { return ViewResult { done: true } }
+    let view = view
+    view.size = [std.num.max(view.size[0], 1), std.num.max(view.size[1], 1)]
+    let g = d.sources.values_view()[at].geometry(p, view.show_full_for_crop)
+    let l = compute_layout(g, view)
+    d.target.source = id
+    let vis = Box { lo: l.visible[0], hi: l.visible[1] }
+    // The clipping overlay is written into the output; it takes the plain path.
+    if vis.size() == l.size || view.tinted() || view.spot_view || d.pan_off {
+        if !d.target.pan.tex[0].is_none() || !d.target.pan.tex[1].is_none() { d.target.pan.release() }
+        let fit = vis.size() == l.size && !view.tinted() && !view.spot_view && !d.pan_off
+        if fit && patch_allowed(view) {
+            let use_film = d.film_active(p, false)
+            let base = d.fit_base_key(at, p, g, l, view, use_film)
+            if d.target.output_spots_key != 0 && d.target.output_key == d.target.output_spots_key && d.target.output_base == base && !d.target.output.is_none() {
+                if spots_same(d.target.output_spots, d.target.output_spot_count, p) {
+                    return ViewResult { tex: d.target.output, done: true }
+                }
+                d.collect_staging()
+                let m = d.passes.anchored_margin(p, g, l.scale, use_film)
+                let x = PanView { at, g, l, view, use_film, m, active: 0 }
+                let old_spots = d.target.output_spots
+                let old_n = d.target.output_spot_count
+                if d.try_spot_patch(mut cmd, x, p, strokes, false, old_spots, old_n) {
+                    return ViewResult { tex: d.target.output, done: true }
+                }
+            }
+        }
+        let r = d.render_step(mut cmd, id, p, strokes, view, split)
+        if fit && r.done && !r.tex.is_none() {
+            let use_film = d.film_active(p, false)
+            d.target.output_base = d.fit_base_key(at, p, g, l, view, use_film)
+            d.target.output_spots = p.spots
+            d.target.output_spot_count = p.spot_count
+            d.target.output_spots_key = d.target.output_key
+        }
+        return ViewResult { tex: r.tex, done: r.done }
+    }
+    d.collect_staging()
+    if !(view.proof.mode is .Off) { d.prepare_proof(view.proof) }
+    let use_film = d.film_active(p, false)
+    let m = d.passes.anchored_margin(p, g, l.scale, use_film)
+    let x = PanView { at, g, l, view, use_film, m, active: 0 }
+    let key = d.pan_key(x, p)
+    // Cells start at frame px phase (mod CELL): a cell rect minus the margin starts on the region grid, so a job's
+    // region adds the least margin. The box moves in whole CHUNK squares (on a grid set by the first render of the
+    // content), so the jobs ahead stay whole squares.
+    let phase = m % CELL
+    let want: [i64; 2] = [0; 2]
+    let center: [i64; 2] = [0; 2]
+    let first: [i64; 2] = [0; 2]
+    for i in 0..2 {
+        want[i] = (view.size[i].to_i64() + 2 * PAN_AHEAD + CHUNK - 1) / CHUNK * CHUNK
+        center[i] = (vis.lo[i] + vis.hi[i]) / 2
+        first[i] = floor_mod(phase + floor_div(center[i] - want[i] / 2 - phase, CELL) * CELL, CHUNK)
+    }
+    let fresh = d.target.pan.key != key || d.target.pan.tex[d.target.pan.cur].is_none() || d.target.pan.phase != phase
+    let grid = box_grid(if fresh { first } else { d.target.pan.chunk }, l.size, want)
+    if !fresh && grid.size != d.target.pan.size {
+        fresh = true
+        d.target.pan.key = 0
+    }
+    if !fresh && d.target.pan.spots_set && !spots_same(d.target.pan.spots, d.target.pan.spot_count, p) {
+        if patch_allowed(view) {
+            let old_spots = d.target.pan.spots
+            let old_n = d.target.pan.spot_count
+            if d.try_spot_patch(mut cmd, x, p, strokes, true, old_spots, old_n) { return d.target.pan.result(x.l) }
+        }
+        fresh = true
+        d.target.pan.key = 0
+    }
+    if fresh {
+        let g2 = if d.target.pan.key == 0 { box_grid(first, l.size, want) } else { grid }
+        d.pan_fresh(mut cmd, x, p, strokes, split, key, phase, g2, center)
+    } else {
+        d.pan_step(mut cmd, x, p, strokes, grid, center)
+    }
+}
+
+/// True when the view has nothing that writes the output besides the develop pass (no overlays, proof,
+/// clipping or curves reference).
+priv fn patch_allowed(view: View) -> bool {
+    !view.overlay.on && view.proof.mode == .Off && !view.lens_depth && !view.tinted() && !view.spot_view
+}
+
+/// Key of the copy of an edit in the fit view, without the spots: the same edit gives the same key.
+priv fn Develop.fit_base_key(d: Develop, at: u64, p: core.EditParams, g: Geometry, l: Layout, view: View, use_film: bool) -> u64 {
+    let s = d.sources.values_view()[at]
+    let k = core.HASH_SEED
+    core.hash_mix(mut k, s.id)
+    core.hash_mix(mut k, d.view_gen)
+    core.hash_mix(mut k, s.view_gen)
+    core.hash_mix(mut k, d.passes.cubes.gen)
+    core.hash_mix(mut k, d.luts.key())
+    core.hash_mix(mut k, use_film)
+    mix_edit_no_spots(mut k, p)
+    core.hash_mix(mut k, g.oriented)
+    core.hash_mix(mut k, g.frame)
+    core.hash_mix(mut k, g.image)
+    core.hash_mix(mut k, g.border_lo)
+    g.lens.mix_into(mut k)
+    core.hash_mix(mut k, l)
+    core.hash_mix(mut k, view)
+    core.hash_mix(mut k, s.analysis.key)
+    core.hash_mix(mut k, s.analysis.valid)
+    k
+}
+
+/// Updates the view image in the box of the changed spots only, through an anchored region (the whole
+/// pipeline from the source in that box, equal to a full render). True when it did the work.
+priv fn Develop.try_spot_patch(mut d: Develop, mut cmd: mtl.CommandBuffer, x: PanView, p: core.EditParams, strokes: Option<view core.BrushStore>, zoomed: bool, old_spots: [core.RetouchSpot], old_n: u64) -> bool needs { Host } {
+    if !zoomed && x.view.curve_histogram && d.target.curve_ref.is_none() { return false }
+    let s = d.sources.values_view()[x.at]
+    let (box, any) = spots_dirty_box(s, x.g, x.l.scale, old_spots, old_n, p)
+    if !any {
+        if zoomed {
+            d.target.pan.spots = p.spots
+            d.target.pan.spot_count = p.spot_count
+            d.target.pan.spots_set = true
+        } else {
+            d.target.output_spots = p.spots
+            d.target.output_spot_count = p.spot_count
+        }
+        return true
+    }
+    let frame_lo = if zoomed { [std.num.max(d.target.pan.origin[0], 0i64), std.num.max(d.target.pan.origin[1], 0i64)] } else { [0i64, 0i64] }
+    let frame_hi = if zoomed { [std.num.min(d.target.pan.origin[0] + d.target.pan.size[0], x.l.size[0]), std.num.min(d.target.pan.origin[1] + d.target.pan.size[1], x.l.size[1])] } else { x.l.size }
+    // Every output pixel the change reaches: the spot box plus the margin of the canvas and film stages.
+    let reach_lo = [std.num.max(box[0] - x.m, 0i64), std.num.max(box[1] - x.m, 0i64)]
+    let reach_hi = [std.num.min(box[2] + x.m, x.l.size[0]), std.num.min(box[3] + x.m, x.l.size[1])]
+    let lo = [std.num.max(reach_lo[0], frame_lo[0]), std.num.max(reach_lo[1], frame_lo[1])]
+    let hi = [std.num.min(reach_hi[0], frame_hi[0]), std.num.min(reach_hi[1], frame_hi[1])]
+    let clamped = false
+    if zoomed && (reach_lo[0] < frame_lo[0] || reach_lo[1] < frame_lo[1] || reach_hi[0] > frame_hi[0] || reach_hi[1] > frame_hi[1]) {
+        // A spot larger than the cache: update the cells of the view; cells the change reaches outside them
+        // are rendered again later.
+        clamped = true
+        let c = seen_cells(Box { lo: x.l.visible[0], hi: x.l.visible[1] }, d.target.pan.origin, d.target.pan.n)
+        let px = cells_px(d.target.pan.origin, d.target.pan.size, x.l.size, c)
+        lo = [std.num.max(px.lo[0], frame_lo[0]), std.num.max(px.lo[1], frame_lo[1])]
+        hi = [std.num.min(px.hi[0], frame_hi[0]), std.num.min(px.hi[1], frame_hi[1])]
+    }
+    if hi[0] <= lo[0] || hi[1] <= lo[1] {
+        if zoomed { return false }
+        d.target.output_spots = p.spots
+        d.target.output_spot_count = p.spot_count
+        return true
+    }
+    let w = hi[0] - lo[0]
+    let h = hi[1] - lo[1]
+    let r0 = anchored_region(x.l.scale, [lo[0] - x.m, lo[1] - x.m], [hi[0] + x.m, hi[1] + x.m])
+    let r = r0
+    if !zoomed {
+        // At fit the canvas is the whole image: its edge clamping is part of the look.
+        let ox = std.num.max(r0.origin[0], 0)
+        let oy = std.num.max(r0.origin[1], 0)
+        let ex = std.num.min(r0.origin[0] + r0.size[0], x.l.size[0])
+        let ey = std.num.min(r0.origin[1] + r0.size[1], x.l.size[1])
+        r = Region { scale: r0.scale, origin: [ox, oy], size: [ex - ox, ey - oy], anchored: true }
+    }
+    let opts = RegionOptions { use_film: x.use_film, headroom: x.view.hdr_headroom, split: false, full: x.view.show_full_for_crop }
+    let list = d.sources.values_view_mut()
+    if zoomed {
+        let origin = d.target.pan.origin
+        let tex = d.target.pan.tex[d.target.pan.cur]
+        let out = d.passes.encode_region(d.cams, mut cmd, mut list[x.at], p, strokes, x.g, mut d.target.pan.strip, r, mut d.luts, opts)
+        if out.pending { return false }
+        let enc = cmd.compute()
+        let pass = x.pass(origin, Box { lo, hi })
+        let _ = d.passes.encode_develop_pass(d.cams, enc, list[x.at], p, x.g, mut d.target.pan.strip, r, d.luts, out.film, tex, pass)
+        // Cells the change reaches outside the patched window are stale.
+        if clamped {
+            for cy in 0..d.target.pan.n[1] {
+                for cx in 0..d.target.pan.n[0] {
+                    let idx = (cy * d.target.pan.n[0] + cx).to_u64()
+                    if !d.target.pan.cells[idx] { continue }
+                    let b = cells_px(origin, d.target.pan.size, x.l.size, Box { lo: [cx, cy], hi: [cx + 1, cy + 1] })
+                    let hits = b.lo[0] < reach_hi[0] && b.hi[0] > reach_lo[0] && b.lo[1] < reach_hi[1] && b.hi[1] > reach_lo[1]
+                    let covered = b.lo[0] >= lo[0] && b.hi[0] <= hi[0] && b.lo[1] >= lo[1] && b.hi[1] <= hi[1]
+                    if hits && !covered { d.target.pan.cells[idx] = false }
+                }
+            }
+        }
+        d.target.pan.hist_vis = [[-1, -1], [-1, -1]]
+        enc.end()
+        cmd = StageHook.stage_end(cmd, .Develop)
+        d.target.pan.spots = p.spots
+        d.target.pan.spot_count = p.spot_count
+        d.target.pan.spots_set = true
+        true
+    } else {
+        let tex = d.target.output
+        let out = d.passes.encode_region(d.cams, mut cmd, mut list[x.at], p, strokes, x.g, mut d.target.canvas, r, mut d.luts, opts)
+        if out.pending { return false }
+        let enc = cmd.compute()
+        let pass = DevelopPass {
+            image_origin: x.l.origin
+            image_size: x.l.size
+            win_lo: [x.l.origin[0] + lo[0], x.l.origin[1] + lo[1]]
+            win_size: [w, h]
+            headroom: x.view.hdr_headroom
+            overlay: x.view.overlay
+            point_view: x.view.point_view
+            proof: x.view.proof
+        }
+        let white = d.passes.encode_develop_pass(d.cams, enc, list[x.at], p, x.g, mut d.target.canvas, r, d.luts, out.film, tex, pass)
+        let origin = [x.l.origin[0] + x.l.visible[0][0], x.l.origin[1] + x.l.visible[0][1]]
+        let shown = [x.l.visible[1][0] - x.l.visible[0][0], x.l.visible[1][1] - x.l.visible[0][1]]
+        d.hist.encode(d.passes.kernels, enc, cmd, tex, origin, shown, white, View {})
+        if x.view.curve_histogram && !d.target.curve_ref.is_none() {
+            let dst = d.target.curve_ref
+            let pass2 = DevelopPass { omit_curves: true, ..pass }
+            let w2 = d.passes.encode_develop_pass(d.cams, enc, list[x.at], p, x.g, mut d.target.canvas, r, d.luts, out.film, dst, pass2)
+            d.curve_hist.encode(d.passes.kernels, enc, cmd, dst, origin, shown, w2, View {})
+        }
+        enc.end()
+        cmd = StageHook.stage_end(cmd, .Develop)
+        d.target.curve_key = 0
+        d.target.output_spots = p.spots
+        d.target.output_spot_count = p.spot_count
+        let k = d.target.output_base
+        hash_spots(mut k, p)
+        d.target.output_key = k
+        d.target.output_spots_key = k
+        true
+    }
+}
+
+/// The content of the cache: all that changes a pixel of it.
+priv fn Develop.pan_key(d: Develop, x: PanView, p: core.EditParams) -> u64 {
+    let s = d.sources.values_view()[x.at]
+    let k = core.HASH_SEED
+    core.hash_mix(mut k, s.id)
+    core.hash_mix(mut k, (d.view_gen, s.view_gen, d.passes.cubes.gen, d.luts.key()))
+    mix_edit_no_spots(mut k, p)
+    // Only the way without nodes patches changed spots.
+    if p.has_graph() { hash_spots(mut k, p) }
+    core.hash_mix(mut k, (x.l.scale, x.l.size[0], x.l.size[1], x.view.hdr_headroom))
+    core.hash_mix(mut k, (x.view.show_full_for_crop, x.view.spot_view, x.view.lens_depth, x.use_film))
+    core.hash_mix(mut k, (x.view.overlay, x.view.proof, x.view.point_view))
+    k
+}
+
+/// New content: the cells of the visible part on the view canvas (its stage caches serve the next step of an edit drag).
+priv fn Develop.pan_fresh(mut d: Develop, mut cmd: mtl.CommandBuffer, x: PanView, p: core.EditParams, strokes: Option<view core.BrushStore>, split: bool, key: u64, phase: i64, grid: BoxGrid, center: [i64; 2]) -> ViewResult needs { Host } {
+    let size = grid.size
+    let origin = grid.nearest([center[0] - size[0] / 2, center[1] - size[1] / 2])
+    let n: [i64; 2] = [size[0] / CELL, size[1] / CELL]
+    let c = seen_cells(x.seen(), origin, n)
+    let px = cells_px(origin, size, x.l.size, c)
+    let r = x.area(px)
+    if d.pan_log { std.sys.Stdio.eprintln("pan fresh ${pair(px.size())} (region ${pair(r.size)}, margin ${x.m})") }
+    let list = d.sources.values_view_mut()
+    if p.has_graph() {
+        list[x.at].brush_prepare(p, strokes)
+        if graph_uses_analysis(p) { list[x.at].ensure_analysis(d.passes.kernels, cmd, p) }
+        cmd = StageHook.stage_end(cmd, .Analysis)
+        let keys = [d.target.canvas.resample_key, d.target.canvas.detail_key, d.target.canvas.texture_key]
+        d.target.canvas.encode(d.passes.kernels, cmd, list[x.at], p, x.g, r, x.view.show_full_for_crop)
+        cmd = StageHook.stage_end(cmd, .Canvas)
+        let heavy = keys != [d.target.canvas.resample_key, d.target.canvas.detail_key, d.target.canvas.texture_key]
+        let cur = d.target.pan.cur
+        if d.target.pan.size != size {
+            release_texture(mut d.target.pan.tex[0])
+            release_texture(mut d.target.pan.tex[1])
+        }
+        ensure_texture(mut d.target.pan.tex[cur], (size[0] + 2 * EDGE).to_u64(), (size[1] + 2 * EDGE).to_u64(), .RGBA16Float)
+        d.target.pan.size = size
+        d.target.pan.origin = origin
+        d.target.pan.phase = phase
+        d.target.pan.chunk = grid.chunk
+        d.target.pan.key = key
+        d.target.pan.frame = x.l.size
+        d.target.pan.n = n
+        let cells: Vec<bool> = Vec.with_capacity((n[0] * n[1]).to_u64())
+        for cy in 0..n[1] { for cx in 0..n[0] { cells.push(!cell_needed(origin, x.l.size, [cx, cy])) } }
+        d.target.pan.cells = move cells
+        d.target.pan.fill(c)
+        d.target.pan.vis = x.l.visible
+        d.target.pan.motion = [0; 2]
+        d.target.pan.speed = [0.0; 2]
+        let tex = d.target.pan.tex[cur]
+        let opts = GraphOptions { pass: x.pass(origin, px), dst: tex, space: .DisplayP3, exporting: false, film_reference: false, view_film: true, split, heavy, use_film: x.use_film, allow_cache: true, active: x.active, view_gen: d.view_gen, omit_node: .None }
+        let coarse = std.mem.replace(mut list[x.at].film, FilmCoarse {})
+        let res = d.passes.render_graph(d.cams, mut cmd, list[x.at], p, x.g, mut d.target.canvas, r, mut d.luts, mut coarse, opts, mut d.target.pool, mut d.target.node_cache)
+        list[x.at].film = move coarse
+        if res.pending { d.target.pan.key = 0; return ViewResult {} }
+        d.target.pan.white = res.white
+        let enc = cmd.compute()
+        d.pan_histogram(enc, cmd)
+        enc.end()
+        cmd = StageHook.stage_end(cmd, .Develop)
+        return d.target.pan.result(x.l)
+    }
+    let out = d.passes.encode_region(d.cams, mut cmd, mut list[x.at], p, strokes, x.g, mut d.target.canvas, r, mut d.luts, RegionOptions { use_film: x.use_film, headroom: x.view.hdr_headroom, split, full: x.view.show_full_for_crop })
+    if out.pending { return ViewResult {} }
+    let cur = d.target.pan.cur
+    if d.target.pan.size != size {
+        release_texture(mut d.target.pan.tex[0])
+        release_texture(mut d.target.pan.tex[1])
+    }
+    ensure_texture(mut d.target.pan.tex[cur], (size[0] + 2 * EDGE).to_u64(), (size[1] + 2 * EDGE).to_u64(), .RGBA16Float)
+    d.target.pan.size = size
+    d.target.pan.origin = origin
+    d.target.pan.phase = phase
+    d.target.pan.chunk = grid.chunk
+    d.target.pan.key = key
+    d.target.pan.frame = x.l.size
+    d.target.pan.n = n
+    let cells: Vec<bool> = Vec.with_capacity((n[0] * n[1]).to_u64())
+    for cy in 0..n[1] { for cx in 0..n[0] { cells.push(!cell_needed(origin, x.l.size, [cx, cy])) } }
+    d.target.pan.cells = move cells
+    d.target.pan.fill(c)
+    d.target.pan.vis = x.l.visible
+    d.target.pan.motion = [0; 2]
+    d.target.pan.speed = [0.0; 2]
+    d.target.pan.spots = p.spots
+    d.target.pan.spot_count = p.spot_count
+    d.target.pan.spots_set = true
+    let enc = cmd.compute()
+    let tex = d.target.pan.tex[cur]
+    d.target.pan.white = d.passes.encode_develop_pass(d.cams, enc, list[x.at], p, x.g, mut d.target.canvas, r, d.luts, out.film, tex, x.pass(origin, px))
+    d.pan_histogram(enc, cmd)
+    enc.end()
+    cmd = StageHook.stage_end(cmd, .Develop)
+    d.target.pan.result(x.l)
+}
+
+/// A frame of the same content: the box follows the view, then the missing cells of the view, then cells ahead.
+priv fn Develop.pan_step(mut d: Develop, mut cmd: mtl.CommandBuffer, x: PanView, p: core.EditParams, strokes: Option<view core.BrushStore>, grid: BoxGrid, center: [i64; 2]) -> ViewResult needs { Host } {
+    let vis = Box { lo: x.l.visible[0], hi: x.l.visible[1] }
+    let moved = x.l.visible != d.target.pan.vis
+    let lead: [i64; 2] = [0; 2]
+    for i in 0..2 {
+        let step = vis.lo[i] - d.target.pan.vis[0][i]
+        if step != 0 { d.target.pan.motion[i] = if step < 0 { -1 } else { 1 } }
+        let speed = step.abs().to_f32().max(d.target.pan.speed[i] * 0.85)
+        if speed < 0.5 { speed = 0.0 }
+        d.target.pan.speed[i] = speed
+        lead[i] = (LEAD_FRAMES * speed).min((2 * PAN_AHEAD).to_f32()).to_i64()
+    }
+    d.target.pan.vis = x.l.visible
+    // The copy (3-4 ms for a 5K view) takes the frame: no cells ahead.
+    let to = d.target.pan.next_origin(vis, lead, grid, center)
+    let copied = to != d.target.pan.origin && d.pan_recenter(cmd, to)
+    let spent = d.pan_now(mut cmd, x, p, strokes, lead)
+    if !copied { d.pan_ahead(mut cmd, x, p, strokes, center, spent) }
+    // The histogram waits until the pan rests (a frame without a move): it covers the whole visible part, so each pan
+    // step would cost a full pass.
+    if d.target.pan.vis != d.target.pan.hist_vis && !moved {
+        let enc = cmd.compute()
+        d.pan_histogram(enc, cmd)
+        enc.end()
+    }
+    d.target.pan.result(x.l)
+}
+
+/// The box follows the view in CHUNK steps. On an axis it steps the way of the last pan once the room ahead of the view
+/// is under the lead of the pan plus PAN_SHIFT and a step leaves the view inside: a fast pan gets all the room ahead, a
+/// still view keeps its box. Both axes step in one copy when the second is near too. The view out of the box: centered
+/// at once. Rendered cells that still fit stay.
+priv fn PanCache.next_origin(pc: PanCache, vis: Box, lead: [i64; 2], grid: BoxGrid, center: [i64; 2]) -> [i64; 2] {
+    let size = grid.size
+    let end: [i64; 2] = [pc.origin[0] + pc.size[0], pc.origin[1] + pc.size[1]]
+    if !(Box { lo: pc.origin, hi: end }).holds(vis) {
+        return grid.nearest([center[0] - size[0] / 2 + pc.motion[0] * PAN_SHIFT, center[1] - size[1] / 2 + pc.motion[1] * PAN_SHIFT])
+    }
+    // A step at a frame edge that gains little frame waits until the room ahead is under PAN_SHIFT.
+    let ahead: [i64; 2] = [0; 2]
+    let behind: [i64; 2] = [0; 2]
+    let need: [i64; 2] = [0; 2]
+    let gain: [i64; 2] = [0; 2]
+    let step = false
+    for i in 0..2 {
+        let lo = vis.lo[i] - pc.origin[i]
+        let hi = end[i] - vis.hi[i]
+        let back = pc.motion[i] < 0
+        ahead[i] = if back { lo } else { hi }
+        behind[i] = if back { hi } else { lo }
+        gain[i] = std.num.min(CHUNK, if back { pc.origin[i] } else { pc.frame[i] - end[i] })
+        need[i] = lead[i] + PAN_SHIFT
+        if gain[i] < CHUNK / 2 { need[i] = std.num.min(need[i], PAN_SHIFT) }
+        if pc.motion[i] != 0 && ahead[i] < need[i] && behind[i] >= CHUNK && gain[i] > 0 { step = true }
+    }
+    let o = pc.origin
+    if !step { return o }
+    for i in 0..2 {
+        if pc.motion[i] == 0 || ahead[i] >= need[i] + CHUNK / 2 || behind[i] < CHUNK || gain[i] <= 0 { continue }
+        o[i] = std.num.clamp(o[i] + pc.motion[i] * CHUNK, grid.lo[i], grid.hi[i] - size[i])
+    }
+    o
+}
+
+/// Missing cells of the view, now: maximal rects (rows first). A thin rect on the leading edge of a pan reaches ahead,
+/// so the next frames need none. Returns the cost.
+priv fn Develop.pan_now(mut d: Develop, mut cmd: mtl.CommandBuffer, x: PanView, p: core.EditParams, strokes: Option<view core.BrushStore>, lead: [i64; 2]) -> i64 needs { Host } {
+    let spent: i64 = 0
+    let n = d.target.pan.n
+    let v = seen_cells(x.seen(), d.target.pan.origin, n)
+    for cy in v.lo[1]..v.hi[1] {
+        for cx in v.lo[0]..v.hi[0] {
+            if d.target.pan.has([cx, cy]) { continue }
+            let c = Box { lo: [cx, cy], hi: [cx + 1, cy + 1] }
+            while c.hi[0] < v.hi[0] && !d.target.pan.has([c.hi[0], cy]) { c.hi[0] += 1 }
+            while c.hi[1] < v.hi[1] && d.target.pan.missing(1, c.hi[1], c.lo[0], c.hi[0]) { c.hi[1] += 1 }
+            for i in 0..2 {
+                let way = d.target.pan.motion[i]
+                if way == 0 || (c.hi[i] - c.lo[i]) * CELL > 256 { continue }
+                let more = (std.num.max(lead[i], 128) + CELL - 1) / CELL
+                let j = 1 - i
+                if way > 0 && c.hi[i] == v.hi[i] {
+                    while more > 0 && c.hi[i] < n[i] && d.target.pan.missing(i, c.hi[i], c.lo[j], c.hi[j]) {
+                        c.hi[i] += 1
+                        more -= 1
+                    }
+                } else if way < 0 && c.lo[i] == v.lo[i] {
+                    while more > 0 && c.lo[i] > 0 && d.target.pan.missing(i, c.lo[i] - 1, c.lo[j], c.hi[j]) {
+                        c.lo[i] -= 1
+                        more -= 1
+                    }
+                }
+            }
+            spent += d.pan_job(mut cmd, x, p, strokes, c, "now")
+        }
+    }
+    spent
+}
+
+/// Cells ahead within the budget: per job the missing cells of one CHUNK square, first the square the pan shows first
+/// (see PanCache.priority).
+priv fn Develop.pan_ahead(mut d: Develop, mut cmd: mtl.CommandBuffer, x: PanView, p: core.EditParams, strokes: Option<view core.BrushStore>, center: [i64; 2], spent: i64) needs { Host } {
+    let speed = d.target.pan.speed
+    let seen = Box { lo: x.l.visible[0], hi: x.l.visible[1] }.size()
+    let rate = speed[0] * seen[1].to_f32() + speed[1] * seen[0].to_f32()
+    let budget = if rate > 0.0 { std.num.min(BUDGET_PAN + (BUDGET_RATE * rate).to_i64(), BUDGET_MAX) } else { BUDGET_IDLE }
+    let spent = spent
+    for _ in 0..MAX_JOBS {
+        let .Some(found) = d.target.pan.next_square() else { return }
+        let best = d.target.pan.widen(found, center)
+        // Halve the job (keeping the half nearer the view) until it fits, down to half a CHUNK across; the first work of
+        // a frame always runs.
+        while spent + d.target.pan.cost(x, best) > budget {
+            let size = best.size()
+            let a: u64 = if size[0] >= size[1] { 0 } else { 1 }
+            if size[a] * CELL <= CHUNK / 2 {
+                if spent > 0 { return }
+                break
+            }
+            let lo = best
+            let hi = best
+            lo.hi[a] = (best.lo[a] + best.hi[a]) / 2
+            hi.lo[a] = lo.hi[a]
+            best = if d.target.pan.priority(lo) <= d.target.pan.priority(hi) { lo } else { hi }
+        }
+        if best.hi[0] <= best.lo[0] { return }
+        spent += d.pan_job(mut cmd, x, p, strokes, best, "ahead")
+    }
+}
+
+/// The missing cells of the CHUNK square with the best priority.
+priv fn PanCache.next_square(pc: PanCache) -> Option<Box> {
+    let k = CHUNK / CELL
+    let best: Option<Box> = .None
+    let best_p = NEVER
+    for qy in 0..(pc.n[1] + k - 1) / k {
+        for qx in 0..(pc.n[0] + k - 1) / k {
+            let b = pc.missing_in(Box { lo: [qx * k, qy * k], hi: [std.num.min(qx * k + k, pc.n[0]), std.num.min(qy * k + k, pc.n[1])] })
+            if b.hi[0] <= b.lo[0] { continue }
+            let rank = pc.priority(b)
+            if rank < best_p {
+                best = .Some(b)
+                best_p = rank
+            }
+        }
+    }
+    best
+}
+
+/// A thin rect (the edge of the first render or of a recenter) takes the next square outward: one job of a CHUNK across.
+priv fn PanCache.widen(pc: PanCache, b: Box, center: [i64; 2]) -> Box {
+    let k = CHUNK / CELL
+    let best = b
+    for a in 0..2 {
+        if (best.hi[a] - best.lo[a]) * CELL > CHUNK / 4 { continue }
+        let r = best
+        if pc.origin[a] + (best.lo[a] + best.hi[a]) * CELL / 2 >= center[a] {
+            r.hi[a] = std.num.min(best.lo[a] + k, pc.n[a])
+        } else {
+            r.lo[a] = std.num.max(best.hi[a] - k, 0)
+        }
+        best = pc.missing_in(r)
+    }
+    best
+}
+
+/// The bounds of the missing cells in b; hi < lo when there is none.
+priv fn PanCache.missing_in(pc: PanCache, b: Box) -> Box {
+    let r = Box { lo: b.hi, hi: b.lo }
+    for cy in b.lo[1]..b.hi[1] {
+        for cx in b.lo[0]..b.hi[0] {
+            if pc.has([cx, cy]) { continue }
+            r.lo = [std.num.min(r.lo[0], cx), std.num.min(r.lo[1], cy)]
+            r.hi = [std.num.max(r.hi[0], cx + 1), std.num.max(r.hi[1], cy + 1)]
+        }
+    }
+    r
+}
+
+/// Tests: the frame px of texel (0, 0) of the cache texture, and the frame px rects [lo, hi) of its rendered cells.
+pub fn PanCache.rendered(pc: PanCache) -> ([i64; 2], Vec<[[i64; 2]; 2]>) {
+    let rects: Vec<[[i64; 2]; 2]> = []
+    for cy in 0..pc.n[1] {
+        for cx in 0..pc.n[0] {
+            if !pc.has([cx, cy]) || !cell_needed(pc.origin, pc.frame, [cx, cy]) { continue }
+            let b = cells_px(pc.origin, pc.size, pc.frame, Box { lo: [cx, cy], hi: [cx + 1, cy + 1] })
+            if !b.is_empty() { rects.push([b.lo, b.hi]) }
+        }
+    }
+    ([pc.origin[0] - EDGE, pc.origin[1] - EDGE], move rects)
+}
+
+/// Renders the cells c of the box in one region; returns its cost.
+priv fn Develop.pan_job(mut d: Develop, mut cmd: mtl.CommandBuffer, x: PanView, p: core.EditParams, strokes: Option<view core.BrushStore>, c: Box, why: str) -> i64 needs { Host } {
+    let origin = d.target.pan.origin
+    let px = cells_px(origin, d.target.pan.size, x.l.size, c)
+    let r = x.area(px)
+    if d.pan_log { std.sys.Stdio.eprintln("pan $why ${pair(px.size())} x ${pair(px.lo)} (region ${pair(r.size)})") }
+    let list = d.sources.values_view_mut()
+    if p.has_graph() {
+        list[x.at].brush_prepare(p, strokes)
+        if graph_uses_analysis(p) { list[x.at].ensure_analysis(d.passes.kernels, cmd, p) }
+        cmd = StageHook.stage_end(cmd, .Analysis)
+        d.target.pan.strip.encode(d.passes.kernels, cmd, list[x.at], p, x.g, r, x.view.show_full_for_crop)
+        cmd = StageHook.stage_end(cmd, .Canvas)
+        let tex = d.target.pan.tex[d.target.pan.cur]
+        let opts = GraphOptions { pass: x.pass(origin, px), dst: tex, space: .DisplayP3, exporting: false, film_reference: false, view_film: true, split: false, heavy: false, use_film: x.use_film, allow_cache: false, active: x.active, view_gen: d.view_gen, omit_node: .None }
+        let coarse = std.mem.replace(mut list[x.at].film, FilmCoarse {})
+        let _ = d.passes.render_graph(d.cams, mut cmd, list[x.at], p, x.g, mut d.target.pan.strip, r, mut d.luts, mut coarse, opts, mut d.target.pool, mut d.target.node_cache)
+        list[x.at].film = move coarse
+        cmd = StageHook.stage_end(cmd, .Develop)
+        d.target.pan.fill(c)
+        return d.target.pan.cost(x, c)
+    }
+    let out = d.passes.encode_region(d.cams, mut cmd, mut list[x.at], p, strokes, x.g, mut d.target.pan.strip, r, mut d.luts, RegionOptions { use_film: x.use_film, headroom: x.view.hdr_headroom, full: x.view.show_full_for_crop })
+    let enc = cmd.compute()
+    let tex = d.target.pan.tex[d.target.pan.cur]
+    let _ = d.passes.encode_develop_pass(d.cams, enc, list[x.at], p, x.g, mut d.target.pan.strip, r, d.luts, out.film, tex, x.pass(origin, px))
+    enc.end()
+    cmd = StageHook.stage_end(cmd, .Develop)
+    d.target.pan.fill(c)
+    d.target.pan.cost(x, c)
+}
+
+/// Histogram of the visible part of the cache.
+priv fn Develop.pan_histogram(mut d: Develop, enc: mtl.ComputeEncoder, cmd: mtl.CommandBuffer) needs { mtl.Gpu } {
+    let vis = d.target.pan.vis
+    let o = d.target.pan.origin
+    d.hist.encode(d.passes.kernels, enc, cmd, d.target.pan.tex[d.target.pan.cur], [vis[0][0] - o[0] + EDGE, vis[0][1] - o[1] + EDGE], [vis[1][0] - vis[0][0], vis[1][1] - vis[0][1]], d.target.pan.white, View {})
+    d.target.pan.hist_vis = vis
+}
+
+/// Nearest-neighbor filter of the shown view (View.nearest_zoom), display only: each view px blends to the develop output
+/// at the center of its source texel, so texels become squares. Sharpening, noise reduction and film run on the smooth
+/// canvas as at any zoom; exports never come here. r: a render_view or render result of the same inputs.
+pub fn Develop.pixel_view(mut d: Develop, mut cmd: mtl.CommandBuffer, id: SourceId, p: core.EditParams, view: View, r: ViewResult) -> ViewResult needs { Host } {
+    let .Some(at) = d.sources.index_of_opt(id) else { return r }
+    if view.nearest_zoom[0] <= 0.0 { return r }
+    let s = d.sources.values_view()[at]
+    let g = s.geometry(p, view.show_full_for_crop)
+    let l = compute_layout(g, view)
+    let amount = nearest_mix(view, l.scale)
+    if amount <= 0.0 { return r }
+    // Rendered texels of r.tex, in its coordinates.
+    let lo: [i32; 2] = [0; 2]
+    let hi: [i32; 2] = [0; 2]
+    let cached = r.tex == d.target.pan.tex[d.target.pan.cur]
+    let seen = view_seen(view, l)
+    for i in 0..2 {
+        if cached {
+            // The cells of the seen px are rendered (render_pan).
+            let o = d.target.pan.origin[i]
+            lo[i] = (std.num.max(seen.lo[i], o) - o + EDGE).to_i32()
+            hi[i] = (std.num.min(seen.hi[i], o + d.target.pan.size[i]) - o + EDGE).to_i32()
+        } else {
+            lo[i] = (l.origin[i] + l.visible[0][i]).to_i32()
+            hi[i] = (l.origin[i] + l.visible[1][i]).to_i32()
+        }
+    }
+    if hi[0] <= lo[0] || hi[1] <= lo[1] { return r }
+    let k = 1.0 / l.scale
+    let src = g.src_from_oriented.to_proj().mul(g.oriented_from_frame).mul(affine_scale(core.v2(k, k), core.Vec2 {}).to_proj())
+    let u = PixelSnapUniforms {
+        src_from_layout: src.rows()
+        layout_from_src: src.inverse().rows()
+        layout_from_view: [(-l.origin[0]).to_i32(), (-l.origin[1]).to_i32()]
+        tex_from_layout: [(r.offset[0] + l.origin[0]).to_i32(), (r.offset[1] + l.origin[1]).to_i32()]
+        lo
+        hi
+        src_size: [s.tex_w.to_f32(), s.tex_h.to_f32()]
+        amount
+    }
+    let w = std.num.max(view.size[0], 1)
+    let h = std.num.max(view.size[1], 1)
+    ensure_texture(mut d.target.pixel, w, h, .RGBA16Float)
+    let enc = cmd.compute()
+    enc.texture(r.tex, 0)
+    enc.texture(d.target.pixel, 1)
+    enc.value(u, 0)
+    d.passes.kernels.dispatch(enc, .PixelSnap, w, h)
+    enc.end()
+    ViewResult { tex: d.target.pixel, done: r.done, more: r.more }
+}
+
+/// The visible frame px and, with the nearest-neighbor filter, the rest of the texels they show (pixel_view reads their
+/// centers): half a texel square at any rotation, rounded up.
+priv fn view_seen(view: View, l: Layout) -> Box {
+    let e = if nearest_mix(view, l.scale) > 0.0 { l.scale.ceil().to_i64() + 1 } else { 0 }
+    Box {
+        lo: [std.num.max(l.visible[0][0] - e, 0), std.num.max(l.visible[0][1] - e, 0)]
+        hi: [std.num.min(l.visible[1][0] + e, l.size[0]), std.num.min(l.visible[1][1] + e, l.size[1])]
+    }
+}
+
+priv fn PanView.seen(x: PanView) -> Box { view_seen(x.view, x.l) }
+
+/// The region that renders the frame px b.
+priv fn PanView.area(x: PanView, b: Box) -> Region { anchored_region(x.l.scale, [b.lo[0] - x.m, b.lo[1] - x.m], [b.hi[0] + x.m, b.hi[1] + x.m]) }
+
+/// The develop pass of the frame px b into a cache with its box at origin.
+priv fn PanView.pass(x: PanView, origin: [i64; 2], b: Box) -> DevelopPass {
+    DevelopPass {
+        image_origin: [EDGE - origin[0], EDGE - origin[1]]
+        image_size: x.l.size
+        win_lo: [b.lo[0] - origin[0] + EDGE, b.lo[1] - origin[1] + EDGE]
+        win_size: b.size()
+        headroom: x.view.hdr_headroom
+        overlay: x.view.overlay
+        point_view: x.view.point_view
+        proof: x.view.proof
+        spot_view: x.view.spot_view
+        lens_depth: x.view.lens_depth
+    }
+}
+
+/// Cells of a box at origin o with n cells that hold the frame px r.
+priv fn seen_cells(r: Box, o: [i64; 2], n: [i64; 2]) -> Box {
+    let c = Box { lo: [0; 2], hi: [0; 2] }
+    for i in 0..2 {
+        c.lo[i] = std.num.clamp(floor_div(r.lo[i] - o[i], CELL), 0, n[i])
+        c.hi[i] = std.num.clamp(ceil_div(r.hi[i] - o[i], CELL), 0, n[i])
+    }
+    c
+}
+
+/// The cost of the cells c as one job, in px.
+priv fn PanCache.cost(pc: PanCache, x: PanView, c: Box) -> i64 {
+    let r = x.area(cells_px(pc.origin, pc.size, x.l.size, c))
+    r.size[0] * r.size[1] + JOB_COST
+}
+
+/// Order of a job for the cells c: the frames until the pan at its speed shows it, or (not on the way of the pan, or a
+/// still view) after those, its distance from the view.
+priv fn PanCache.priority(pc: PanCache, c: Box) -> f32 {
+    let r = cells_px(pc.origin, pc.size, pc.frame, c)
+    let enter: f32 = 0.0
+    let exit: f32 = NEVER
+    let dist: f32 = 0.0
+    for i in 0..2 {
+        let gap: i64 = 0
+        let side: i64 = 0
+        if r.lo[i] >= pc.vis[1][i] {
+            gap = r.lo[i] - pc.vis[1][i]
+            side = 1
+        } else if r.hi[i] <= pc.vis[0][i] {
+            gap = pc.vis[0][i] - r.hi[i]
+            side = -1
+        }
+        dist = dist.max(gap.to_f32())
+        let speed = pc.speed[i]
+        if side == 0 {
+            if speed > 0.0 { exit = exit.min((if pc.motion[i] > 0 { r.hi[i] - pc.vis[0][i] } else { pc.vis[1][i] - r.lo[i] }).to_f32() / speed) }
+        } else if speed > 0.0 && side == pc.motion[i] {
+            enter = enter.max(gap.to_f32() / speed)
+        } else {
+            enter = NEVER
+        }
+    }
+    if enter < exit { enter } else { 1000000.0 + dist }
+}
+
+/// Moves the box to origin o: a GPU copy of the rendered cells that still fit. False: none was copied.
+priv fn Develop.pan_recenter(mut d: Develop, cmd: mtl.CommandBuffer, o: [i64; 2]) -> bool needs { mtl.Gpu, std.sys.Stdio } {
+    let old = d.target.pan.origin
+    let size = d.target.pan.size
+    let frame = d.target.pan.frame
+    let n = d.target.pan.n
+    let by: [i64; 2] = [(o[0] - old[0]) / CELL, (o[1] - old[1]) / CELL]
+    let cells: Vec<bool> = Vec.with_capacity(d.target.pan.cells.len())
+    let keep = Box { lo: n, hi: [0; 2] }
+    for cy in 0..n[1] {
+        for cx in 0..n[0] {
+            // A kept cell keeps its px (see cells_px).
+            let ox = cx + by[0]
+            let oy = cy + by[1]
+            let kept = ox >= 0 && oy >= 0 && ox < n[0] && oy < n[1] && d.target.pan.has([ox, oy]) && cells_px(old, size, frame, Box { lo: [ox, oy], hi: [ox + 1, oy + 1] }) == cells_px(o, size, frame, Box { lo: [cx, cy], hi: [cx + 1, cy + 1] })
+            let needed = cell_needed(o, frame, [cx, cy])
+            cells.push(kept || !needed)
+            if kept && needed {
+                keep.lo = [std.num.min(keep.lo[0], cx), std.num.min(keep.lo[1], cy)]
+                keep.hi = [std.num.max(keep.hi[0], cx + 1), std.num.max(keep.hi[1], cy + 1)]
+            }
+        }
+    }
+    let from = d.target.pan.tex[d.target.pan.cur]
+    let other = 1 - d.target.pan.cur
+    ensure_texture(mut d.target.pan.tex[other], (size[0] + 2 * EDGE).to_u64(), (size[1] + 2 * EDGE).to_u64(), .RGBA16Float)
+    let any = keep.hi[0] > keep.lo[0]
+    if any {
+        let b = cells_px(o, size, frame, keep)
+        let s = b.size()
+        let at = mtl.Region { x: (b.lo[0] - old[0] + EDGE).to_u64(), y: (b.lo[1] - old[1] + EDGE).to_u64(), w: s[0].to_u64(), h: s[1].to_u64() }
+        let blit = cmd.blit()
+        blit.copy_region(from, at, d.target.pan.tex[other], (b.lo[0] - o[0] + EDGE).to_u64(), (b.lo[1] - o[1] + EDGE).to_u64())
+        blit.end()
+        if d.pan_log { std.sys.Stdio.eprintln("pan recenter keep ${pair(s)} box [${pair(o)}, ${pair([o[0] + size[0], o[1] + size[1]])}]") }
+    }
+    d.target.pan.cells = move cells
+    d.target.pan.cur = other
+    d.target.pan.origin = o
+    any
+}
+
+priv fn PanCache.result(pc: PanCache, l: Layout) -> ViewResult {
+    let more = pc.hist_vis != pc.vis
+    for c in pc.cells { if !c { more = true } }
+    ViewResult { tex: pc.tex[pc.cur], offset: [EDGE - l.origin[0] - pc.origin[0], EDGE - l.origin[1] - pc.origin[1]], done: true, more }
+}
+
+/// The grid of the box: chunk + k * CHUNK, its span [lo, hi) over the frame, and the size of the box.
+@derive(Copy)
+priv struct BoxGrid {
+    chunk: [i64; 2]
+    lo: [i64; 2]
+    hi: [i64; 2]
+    size: [i64; 2]
+}
+
+/// want: the size of the box where the frame has room for it.
+priv fn box_grid(chunk: [i64; 2], frame: [i64; 2], want: [i64; 2]) -> BoxGrid {
+    let g = BoxGrid { chunk, lo: [0; 2], hi: [0; 2], size: [0; 2] }
+    for i in 0..2 {
+        g.lo[i] = chunk[i] + floor_div(-chunk[i], CHUNK) * CHUNK
+        g.hi[i] = chunk[i] + ceil_div(frame[i] - chunk[i], CHUNK) * CHUNK
+        g.size[i] = std.num.min(want[i], g.hi[i] - g.lo[i])
+    }
+    g
+}
+
+/// Box origin nearest o on the grid, inside its span.
+priv fn BoxGrid.nearest(g: BoxGrid, o: [i64; 2]) -> [i64; 2] {
+    let r: [i64; 2] = [0; 2]
+    for i in 0..2 { r[i] = std.num.clamp(g.chunk[i] + floor_div(o[i] - g.chunk[i] + CHUNK / 2, CHUNK) * CHUNK, g.lo[i], g.hi[i] - g.size[i]) }
+    r
+}
+
+/// For the log of the tests.
+priv fn pair(v: [i64; 2]) -> str { "[${v[0]}, ${v[1]}]" }
+
+priv fn ceil_div(x: i64, d: i64) -> i64 { -floor_div(-x, d) }
+
+priv fn floor_mod(x: i64, d: i64) -> i64 { x - floor_div(x, d) * d }
+
+/// Frame px of the cells c of a box at origin o, inside the frame. A sliver of a cell under EDGE px at a frame edge
+/// belongs to the cell next to it (no job of a few px rows); the texture holds EDGE px around the box for it, so the px
+/// of a cell do not change when the box moves.
+priv fn cells_px(o: [i64; 2], size: [i64; 2], frame: [i64; 2], c: Box) -> Box {
+    let b = c
+    for i in 0..2 {
+        b.lo[i] = std.num.clamp(o[i] + c.lo[i] * CELL, 0, frame[i])
+        b.hi[i] = std.num.clamp(o[i] + c.hi[i] * CELL, 0, frame[i])
+        if b.lo[i] > 0 && b.lo[i] < EDGE && o[i] - EDGE <= 0 { b.lo[i] = 0 }
+        if b.hi[i] < frame[i] && frame[i] - b.hi[i] < EDGE && frame[i] <= o[i] + size[i] + EDGE { b.hi[i] = frame[i] }
+    }
+    b
+}
+
+@inline
+priv fn PanCache.has(pc: PanCache, c: [i64; 2]) -> bool { pc.cells[(c[1] * pc.n[0] + c[0]).to_u64()] }
+
+priv fn PanCache.fill(mut pc: PanCache, c: Box) { for cy in c.lo[1]..c.hi[1] { for cx in c.lo[0]..c.hi[0] { pc.cells[(cy * pc.n[0] + cx).to_u64()] = true } } }
+
+/// The cell holds frame px of its own (a sliver at a frame edge does not).
+priv fn cell_needed(o: [i64; 2], frame: [i64; 2], c: [i64; 2]) -> bool {
+    for i in 0..2 {
+        let n = std.num.clamp(o[i] + (c[i] + 1) * CELL, 0, frame[i]) - std.num.clamp(o[i] + c[i] * CELL, 0, frame[i])
+        if n < std.num.min(EDGE, frame[i]) || n <= 0 { return false }
+    }
+    true
+}
+
+/// The cells at index at of axis i, over [a, b) of the other axis, are all missing.
+priv fn PanCache.missing(pc: PanCache, i: u64, at: i64, a: i64, b: i64) -> bool {
+    for k in a..b { if pc.has(if i == 0 { [at, k] } else { [k, at] }) { return false } }
+    true
+}

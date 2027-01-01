@@ -1,0 +1,273 @@
+/// Small ISOBMFF reader for the HEIF 'meta' box: primary item size, rotation, mirror, color
+/// profile and the Exif item.
+namespace decode
+
+priv struct HeifInfo {
+    primary_item: u32 = 0
+    width: u64 = 0
+    height: u64 = 0
+    /// Counter-clockwise quarter turns, -1 if none.
+    irot: i64 = -1
+    /// 0 = vertical axis, 1 = horizontal axis, -1 if none.
+    imir: i64 = -1
+    icc: Option<Vec<u8>> = Option.None
+    nclx_primaries: i32 = 0
+    nclx_transfer: i32 = 0
+    has_nclx: bool = false
+    exif_offset: u64 = 0
+    exif_length: u64 = 0
+}
+
+@derive(Copy)
+priv struct HeifBox { kind: [u8], payload: [u8] }
+
+priv fn HeifBox.is(b: HeifBox, kind: str) -> bool { std.bytes.eq(b.kind, kind) }
+
+/// The box at `at` of data; `at` goes behind it. None at the end and at bad data.
+priv fn next_box(data: [u8], mut at: u64) -> Option<HeifBox> from { data } {
+    let d = data[at..]
+    if d.len() < 8 { return .None }
+    let size = std.bytes.load_u32_be(d, 0).to_u64()
+    let header: u64 = 8
+    if size == 1 {
+        if d.len() < 16 { return .None }
+        size = std.bytes.load_u64_be(d, 8)
+        header = 16
+    } else if size == 0 {
+        size = d.len()
+    }
+    if size < header || size > d.len() { return .None }
+    at += size
+    .Some(HeifBox { kind: d[4..8], payload: d[header..size] })
+}
+
+/// n bytes (at most 15) as one number.
+priv fn be_n(d: [u8], n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | d[i].to_u64() }
+    v
+}
+
+/// Finds the meta box of the file and parses it.
+priv fn heif_read_meta(f: std.os.Fd) -> Option<HeifInfo> needs { std.sys.Fs } {
+    let pos: u64 = 0
+    let head = std.bytes.Bytes.with_capacity(16)
+    for _ in 0..16 {
+        head.clear()
+        let n = std.sys.Fs.read_at(f, pos, 16, mut head) ?? 0
+        if n < 8 { return .None }
+        let size = std.bytes.load_u32_be(head, 0).to_u64()
+        let header: u64 = 8
+        if size == 1 {
+            if n < 16 { return .None }
+            size = std.bytes.load_u64_be(head, 8)
+            header = 16
+        }
+        if size < header || size > std.i64.MAX.to_u64() { return .None }
+        if std.bytes.eq(head.view_of()[4..8], b"meta") {
+            if size > 64 << 20 { return .None }
+            let .Some(meta) = read_part(f, pos + header, size - header) else { return .None }
+            return heif_parse_meta(meta)
+        }
+        pos += size
+    }
+    .None
+}
+
+/// len bytes of a file from at on. None: the file is shorter or cannot be read.
+priv fn read_part(f: std.os.Fd, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    while b.len() < len {
+        let n = std.sys.Fs.read_at(f, at + b.len(), len - b.len(), mut b) ?? 0
+        if n == 0 { return .None }
+    }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn apply_prop(mut info: HeifInfo, p: HeifBox) {
+    let d = p.payload
+    if p.is("ispe") {
+        if d.len() >= 12 && info.width == 0 {
+            info.width = std.bytes.load_u32_be(d, 4).to_u64()
+            info.height = std.bytes.load_u32_be(d, 8).to_u64()
+        }
+    } else if p.is("irot") {
+        if d.len() >= 1 { info.irot = (d[0] & 3).to_i64() }
+    } else if p.is("imir") {
+        if d.len() >= 1 { info.imir = (d[0] & 1).to_i64() }
+    } else if p.is("colr") && d.len() >= 4 {
+        let kind = d[0..4]
+        if (std.bytes.eq(kind, b"prof") || std.bytes.eq(kind, b"rICC")) && info.icc.is_none() {
+            info.icc = .Some(d[4..].to_vec())
+        } else if std.bytes.eq(kind, b"nclx") && d.len() >= 10 && !info.has_nclx {
+            info.has_nclx = true
+            info.nclx_primaries = std.bytes.load_u16_be(d, 4).to_i32()
+            info.nclx_transfer = std.bytes.load_u16_be(d, 6).to_i32()
+        }
+    }
+}
+
+/// The item that holds the Exif data, 0 when there is none.
+priv fn heif_exif_item(iinf: [u8]) -> u32 {
+    let from: u64 = if iinf[0] == 0 { 6 } else { 8 }
+    if iinf.len() < from { return 0 }
+    let item: u32 = 0
+    while next_box(iinf, mut from) is .Some(e) {
+        let d = e.payload
+        if !e.is("infe") || d.len() < 12 { continue }
+        let v = d[0]
+        if v != 2 && v != 3 { continue }
+        let id = if v == 2 { std.bytes.load_u16_be(d, 4).to_u32() } else { std.bytes.load_u32_be(d, 4) }
+        let kind_at: u64 = if v == 2 { 8 } else { 10 }
+        if kind_at + 4 > d.len() { continue }
+        if std.bytes.eq(d[kind_at..kind_at + 4], b"Exif") { item = id }
+    }
+    item
+}
+
+priv fn heif_parse_meta(meta: [u8]) -> Option<HeifInfo> {
+    if meta.len() < 4 { return .None }
+    let info = HeifInfo {}
+    let primary: u32 = 0
+    let exif_item: u32 = 0
+    let empty = meta[0..0]
+    let ipco = empty
+    let ipma = empty
+    let iloc = empty
+    let ipma_wide = false
+    let ipma_version: u8 = 0
+    // A FullBox: the version and the flags are first.
+    let at: u64 = 4
+    while next_box(meta, mut at) is .Some(b) {
+        let d = b.payload
+        if b.is("pitm") {
+            if d.len() < 6 || (d[0] != 0 && d.len() < 8) { continue }
+            primary = if d[0] == 0 { std.bytes.load_u16_be(d, 4).to_u32() } else { std.bytes.load_u32_be(d, 4) }
+        } else if b.is("iinf") {
+            if d.len() < 6 { continue }
+            let item = heif_exif_item(d)
+            if item != 0 { exif_item = item }
+        } else if b.is("iloc") {
+            iloc = d
+        } else if b.is("iprp") {
+            let part: u64 = 0
+            while next_box(d, mut part) is .Some(c) {
+                if c.is("ipco") {
+                    ipco = c.payload
+                } else if c.is("ipma") {
+                    if c.payload.len() < 4 { continue }
+                    ipma_version = c.payload[0]
+                    ipma_wide = c.payload[3] & 1 != 0
+                    ipma = c.payload[4..]
+                }
+            }
+        }
+    }
+
+    // Property list (1-based indexes in ipma).
+    let props: Vec<HeifBox> = []
+    let prop: u64 = 0
+    while next_box(ipco, mut prop) is .Some(p) { props.push(p) }
+
+    let m = std.bytes.Reader.new(ipma)
+    for _ in 0..(m.u32_be() ?? 0) {
+        let .Some(id) = (if ipma_version < 1 { widen(m.u16_be()) } else { m.u32_be() }) else { break }
+        let .Some(n) = m.u8() else { break }
+        for _ in 0..n {
+            let .Some(raw) = (if ipma_wide { m.u16_be() } else { widen8(m.u8()) }) else { break }
+            let index = (raw & (if ipma_wide { 0x7FFF } else { 0x7F })).to_u64()
+            if id == primary && index >= 1 && index <= props.len() { apply_prop(mut info, props[index - 1]) }
+        }
+    }
+    // Grids often carry the color profile on the tiles only.
+    if info.icc.is_none() && !info.has_nclx {
+        for p in props { if p.is("colr") { apply_prop(mut info, p) } }
+    }
+
+    info.primary_item = primary
+    if exif_item != 0 && iloc.len() >= 8 { heif_find_extent(iloc, exif_item, mut info) }
+    if info.width > 0 { .Some(move info) } else { .None }
+}
+
+priv fn widen(v: Option<u16>) -> Option<u32> { .Some(v?.to_u32()) }
+priv fn widen8(v: Option<u8>) -> Option<u16> { .Some(v?.to_u16()) }
+
+priv fn heif_find_extent(iloc: [u8], item: u32, mut info: HeifInfo) {
+    let v = iloc[0]
+    let d = std.bytes.Reader.new(iloc[4..])
+    let .Some(sizes) = d.u16_be() else { return }
+    let offset_size = (sizes >> 12).to_u64()
+    let length_size = (sizes >> 8 & 15).to_u64()
+    let base_size = (sizes >> 4 & 15).to_u64()
+    let index_size: u64 = if v >= 1 { (sizes & 15).to_u64() } else { 0 }
+    let .Some(count) = (if v < 2 { widen(d.u16_be()) } else { d.u32_be() }) else { return }
+    for _ in 0..count {
+        let .Some(id) = (if v < 2 { widen(d.u16_be()) } else { d.u32_be() }) else { return }
+        let method: u16 = 0
+        if v >= 1 {
+            let .Some(m) = d.u16_be() else { return }
+            method = m & 15
+        }
+        // data_reference_index
+        if d.u16_be().is_none() { return }
+        let .Some(base) = d.take(base_size) else { return }
+        let base_offset = be_n(base, base_size)
+        let .Some(extents) = d.u16_be() else { return }
+        for e in 0..extents {
+            if d.take(index_size).is_none() { return }
+            let .Some(off) = d.take(offset_size) else { return }
+            let at = be_n(off, offset_size)
+            let .Some(len) = d.take(length_size) else { return }
+            if id == item && e == 0 && method == 0 {
+                info.exif_offset = base_offset.wrapping_add(at)
+                info.exif_length = be_n(len, length_size)
+            }
+        }
+    }
+}
+
+/// HEIF rotation (counter-clockwise), then mirror, mapped to the EXIF orientation that displays
+/// the stored pixels the same way.
+priv fn heif_orientation(irot: i64, imir: i64) -> core.Orientation {
+    let rot = std.num.max(irot, 0)
+    // The EXIF orientation of a pure rotation of rot quarter turns.
+    if imir < 0 { return match rot { 0 => .Normal, 1 => .Rotate90CCW, 2 => .Rotate180, _ => .Rotate90CW } }
+    // Rotation, then a mirror: axis 0 flips left-right, axis 1 top-bottom.
+    if imir == 0 { return match rot { 0 => .FlipH, 1 => .Transverse, 2 => .FlipV, _ => .Transpose } }
+    match rot { 0 => .FlipV, 1 => .Transpose, 2 => .FlipH, _ => .Transverse }
+}
+
+/// TIFF data of the HEIF Exif item (after its header offset).
+priv fn heif_exif_blob(f: std.os.Fd, h: HeifInfo) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if h.exif_length <= 8 || h.exif_length > 4 << 20 { return .None }
+    let .Some(blob) = read_part(f, h.exif_offset, h.exif_length) else { return .None }
+    let skip = 4 + std.bytes.load_u32_be(blob, 0).to_u64()
+    if skip >= blob.len() { return .None }
+    .Some(blob.view_of()[skip..].to_vec())
+}
+
+/// Reads the Exif item of an open HEIF file into info. False if there is none.
+priv fn heif_read_exif(f: std.os.Fd, h: HeifInfo, mut info: ExifInfo) -> bool needs { std.sys.Fs } {
+    let .Some(blob) = heif_exif_blob(f, h) else { return false }
+    parse_exif_tiff(blob, mut info)
+}
+
+/// Metadata and color come from our own box parser, the pixels from the decoder of the system.
+priv fn decode_heif(t: Job, mut r: Decoded) needs { Load } fails { DecodeError } {
+    let .Ok(f) = try std.sys.Fs.open(t.path, .Read) else { fail .NotFound }
+    let info = heif_read_meta(f)
+    if info is .Some(h) { heif_metadata(f, h, mut r.metadata) }
+    std.sys.Fs.close_quiet(move f)
+    // None: another kind of image with this name.
+    let .Some(h) = info else { return decode_picture(t, mut r)? }
+
+    if std.os.target() is .Windows { ffmpeg_heif(t, h, mut r.image)? } else { imageio_heif(t, mut r.image)? }
+    r.image.primaries = .SRGB
+    r.image.transfer = .SRGB
+    if h.icc is .Some(icc) {
+        r.image.primaries = icc_primaries(icc)
+    } else if h.has_nclx {
+        r.image.primaries = primaries_from_code(h.nclx_primaries) ?? .SRGB
+        r.image.transfer = transfer_from_code(h.nclx_transfer)
+    }
+}

@@ -1,0 +1,527 @@
+/// CPU calibration (f64). Solves the small problems between a negative, a print and the
+/// lights: gray card exposure, neutral dye amounts, printer light offsets, paper white.
+/// scan.blood has the part of the lab scanner.
+namespace film
+
+@derive(Copy)
+pub struct SpectralSetup {
+    /// Relights the scene reflectances (normalized).
+    pub scene_light: Spectrum = Spectrum {}
+    /// Balance light of the stock (normalized).
+    pub film_light: Spectrum = Spectrum {}
+    /// Printer / enlarger lamp.
+    pub lamp: Spectrum = Spectrum {}
+    /// Viewing illuminant (normalized).
+    pub view_light: Spectrum = Spectrum {}
+    /// Scanner channel responses.
+    pub scanner: [Spectrum; 3] = [Spectrum {}; 3]
+}
+
+pub struct Calibration {
+    /// Exposure table scale: gray card -> relative exposure 1.
+    pub k: [f64; 3] = [0.0; 3]
+    /// Dye amounts of the gray card on the negative (exposed at the rating).
+    pub neg_gray: [f64; 3] = [0.0; 3]
+    /// Log exposure the negative gets over box speed (System.neg_rating_ev); the lab
+    /// calibrates on that gray card.
+    pub rating: f64 = 0.0
+    /// Log offsets that print the gray card neutral at nominal lights.
+    pub print_off: [f64; 3] = [0.0; 3]
+    /// Log offsets of the data convention: gray card at print log H 0.
+    pub print_zero: [f64; 3] = [0.0; 3]
+    /// Print log H of the neutral aim per print layer, and its dye amounts.
+    pub print_aim: [f64; 3] = [0.0; 3]
+    pub print_gray: [f64; 3] = [0.0; 3]
+    /// Viewed paper / base white (illuminant Y = 1).
+    pub white_xyz: [f64; 3] = [0.0; 3]
+    /// Viewing illuminant white.
+    pub light_xyz: [f64; 3] = [0.0; 3]
+    /// Luminance of the gray card relative to the viewed white.
+    pub mid_y: f64 = 0.0
+    /// Scanner densities of the gray card.
+    pub scan_gray: [f64; 3] = [0.0; 3]
+    /// Density domain of scan_tab row 0.
+    pub scan_lo: f64 = 0.0
+    pub scan_step: f64 = 0.0
+    /// Log exposure domain of rows 1 and 2.
+    pub scan_llo: f64 = 0.0
+    pub scan_lstep: f64 = 0.0
+    /// 3 rows of CURVE_N samples of 4 values (B, G, R, 0). Row 0: density -> log exposure per
+    /// channel; row 1: film tone; row 2: reliability. Empty for a reversal.
+    pub scan_tab: Vec<f32> = []
+    /// Scanner densities -> dye amounts (crosstalk unmixing at the gray card).
+    pub scan_u: Mat3d = Mat3d {}
+    /// Layer log exposures (R, G, B) -> scene log10 Rec.2020 / 0.18, rows sum to 1.
+    pub scan_m: Mat3d = Mat3d {}
+    /// Illuminant (amber - blue) direction in (R - G, B - G) log exposure.
+    pub scan_axis: [f64; 2] = [0.0; 2]
+    /// Colour negative: the shared lab scanner profile (scan_fixed_log_h), not the stock's own inversion.
+    pub scan_fixed: bool = false
+    /// Shared profile: scanner density per log H (B, G, R).
+    pub scan_gamma: [f64; 3] = [0.0; 3]
+    /// Scanner density per log H around the gray card (B, G, R).
+    pub scan_slope: [f64; 3] = [0.0; 3]
+    /// Print log H per camera log H at the gray card (auto timing).
+    pub print_gamma: [f64; 3] = [0.0; 3]
+}
+
+/// Print aim, visual density above the paper / base white: 18 % reflectance.
+pub const PAPER_AIM: f64 = 0.745
+/// LAD: 1.0 visual density on Vision print film, base ~0.05.
+pub const FILM_AIM: f64 = 0.95
+
+/// common.json filter id of a B&W lens filter, "" for none.
+pub fn bw_filter_id(f: core.BWFilter) -> str {
+    match f {
+        .None => ""
+        .Yellow8 => "wratten_8"
+        .DeepYellow15 => "wratten_15"
+        .Orange21 => "wratten_21"
+        .Red25 => "wratten_25"
+        .YellowGreen11 => "wratten_11"
+        .Green58 => "wratten_58"
+        .Blue47 => "wratten_47"
+    }
+}
+
+/// The lights of a render: the scene (relit in the Film balance mode), the stock's own
+/// balance light, the printer lamp and the viewing light.
+pub fn SpectralTables.setup_lights(t: SpectralTables, neg: Prepared, prt: Option<view Prepared>, p: core.FilmParams, scene_kelvin: f64) -> SpectralSetup {
+    let balance = neg.stock.balance_illuminant.clone()
+    let lamp = ""
+    let view_id = neg.stock.viewing_illuminant.clone()
+    let print_film = false
+    if prt is .Some(pr) {
+        lamp = pr.stock.balance_illuminant.clone()
+        view_id = pr.stock.viewing_illuminant.clone()
+        print_film = pr.stock.kind == .PrintFilm
+    }
+    match p.viewing_light {
+        .Stock => {}
+        .D50 | .LightTable => view_id = "D50"
+        .D65 => view_id = "D65"
+        .Projector => view_id = "xenon"
+    }
+    if view_id == "" { view_id = if print_film { "xenon" } else { "D50" } }
+
+    let s = SpectralSetup { film_light: t.normalize_light(t.illuminant(if balance == "" { "D55" } else { balance })) }
+    s.scene_light = s.film_light
+    if p.balance == .Film && scene_kelvin > 0.0 { s.scene_light = t.normalize_light(t.light_kelvin(scene_kelvin)) }
+    // B&W lens filter: on the light that reaches the film. It is in the balance light too, so
+    // the gray card calibration opens up by the filter factor, as a photographer does.
+    if neg.mono && p.bw_filter != .None {
+        if t.filters.get_view(bw_filter_id(p.bw_filter)) is .Some(f) {
+            s.film_light = s.film_light.mul(f)
+            s.scene_light = s.scene_light.mul(f)
+        }
+    }
+    // Printing light: the print stock's own (enlarger / printer lamp).
+    s.lamp = t.illuminant(if lamp == "" { "enlarger" } else { lamp })
+    s.view_light = t.normalize_light(t.illuminant(view_id))
+    s.scanner = scanner_channels()
+    s
+}
+
+/// log10 print exposure of each print layer through negative dye amounts c, relative to
+/// clear film.
+pub fn print_log_exposure(neg: Prepared, prt: Prepared, lamp: Spectrum, c: [f64; 3]) -> [f64; 3] {
+    let num: [f64; 3] = [0.0; 3]
+    let den: [f64; 3] = [0.0; 3]
+    let t = transmittance(neg.dye, neg.dmin, c)
+    for k in 0..81 {
+        for j in 0..3 {
+            let w = lamp.v[k] * prt.sens[j].v[k]
+            num[j] += w * t.v[k]
+            den[j] += w
+        }
+    }
+    let l: [f64; 3] = [0.0; 3]
+    for j in 0..3 { l[j] = (num[j] / den[j]).max(1.0e-30).log10() }
+    l
+}
+
+/// XYZ (illuminant Y = 1) of dye amounts c of a viewed stock.
+pub fn SpectralTables.view_xyz(t: SpectralTables, p: Prepared, light: Spectrum, c: [f64; 3]) -> [f64; 3] {
+    let xyz: [f64; 3] = [0.0; 3]
+    let tr = transmittance(p.dye, p.dmin, c)
+    for k in 0..81 {
+        let e = light.v[k] * tr.v[k]
+        for m in 0..3 { xyz[m] += e * t.cmf[m].v[k] }
+    }
+    xyz
+}
+
+/// Log cone responses of dye amounts c relative to a neutral of log10 luminance lt. wl: the
+/// cone responses of the white.
+priv fn SpectralTables.neutral_error(t: SpectralTables, p: Prepared, light: Spectrum, wl: [f64; 3], lt: f64, c: [f64; 3]) -> [f64; 3] {
+    let l = BRADFORD.apply(t.view_xyz(p, light, c))
+    [(l[0] / wl[0]).max(1.0e-12).log10() - lt, (l[1] / wl[1]).max(1.0e-12).log10() - lt, (l[2] / wl[2]).max(1.0e-12).log10() - lt]
+}
+
+/// Print dye amounts that view as a neutral of visual density d above white. guess: where
+/// the search starts.
+pub fn SpectralTables.neutral_print(t: SpectralTables, p: Prepared, light: Spectrum, white: [f64; 3], d: f64, guess: Option<[f64; 3]>) -> [f64; 3] {
+    let target = (10.0f64).pow(-d).log10()
+    let wl = BRADFORD.apply(white)
+    let start = d * (if p.mono { 1.0 } else { 0.9 })
+    let c = guess ?? [start, start, start]
+    let h: f64 = 1.0e-5
+    for _ in 0..40 {
+        let r = t.neutral_error(p, light, wl, target, c)
+        if p.mono {
+            let g = (t.neutral_error(p, light, wl, target, [c[0] + h, c[1] + h, c[2] + h])[1] - r[1]) / h
+            let dx = r[1] / g.min(-1.0e-6)
+            c = [c[0] - dx, c[1] - dx, c[2] - dx]
+            if dx.abs() < 1.0e-10 { break }
+            continue
+        }
+        let j = Mat3d {}
+        for m in 0..3 {
+            let e = c
+            e[m] += h
+            let col = t.neutral_error(p, light, wl, target, e)
+            for q in 0..3 { j.m[q][m] = (col[q] - r[q]) / h }
+        }
+        let .Some(dx) = solve3(j, r) else { break }
+        c = sub3(c, dx)
+        if dx[0].abs() + dx[1].abs() + dx[2].abs() < 1.0e-10 { break }
+    }
+    c
+}
+
+/// Slides: the gray scale of the data curves made a visual neutral on the light table at
+/// every density (each layer gets the dye amount that views as a neutral of the scale's own
+/// visual density), like the neutral grey scale the slide films are designed for. The data
+/// (Status A curves of the sheet, our dye solve) leaves crossovers in the toe: Provia +2
+/// stops C* 5.3 cyan-blue. The gray card calibration then only sets the exposure. Solved
+/// every 4th sample and interpolated.
+pub fn Prepared.neutral_slide(mut p: Prepared, t: SpectralTables, light: Spectrum) {
+    let n = p.net[0].len()
+    if !p.reversal || p.mono || n < 8 || p.net[1].len() != n || p.net[2].len() != n { return }
+    if p.net_src[0].is_empty() { p.net_src = p.net.clone() }
+    let white = t.view_xyz(p, light, [0.0; 3])
+    let stride: u64 = 4
+    let m = (n - 1) / stride + 1
+    let corr: Vec<[f64; 3]> = Vec.filled(m, [0.0; 3])
+    let guess: Option<[f64; 3]> = .None
+    for j in 0..m {
+        let k = std.num.min(j * stride, n - 1)
+        let c: [f64; 3] = [p.net_src[0][k], p.net_src[1][k], p.net_src[2][k]]
+        let x = t.view_xyz(p, light, c)
+        let d = -(x[1] / white[1]).max(1.0e-9).log10()
+        let nc = t.neutral_print(p, light, white, d, .Some(guess ?? c))
+        let ok = true
+        for q in 0..3 { if !(nc[q] > -0.05 && nc[q] < 3.0 * p.dye_max[q].max(0.5)) { ok = false } }
+        if ok {
+            corr[j] = sub3(nc, c)
+            guess = .Some(nc)
+        }
+    }
+    for i in 0..3 {
+        for k in 0..n {
+            let x = k.to_f64() / stride.to_f64()
+            let j = std.num.min(k / stride, m - 2)
+            let f = x - j.to_f64()
+            let v = p.net_src[i][k] + corr[j][i] + (corr[j + 1][i] - corr[j][i]) * f
+            // Reversal curves fall with exposure.
+            if k > 0 { v = v.min(p.net[i][k - 1]) }
+            p.net[i][k] = v.max(0.0)
+        }
+    }
+}
+
+const DEV_N: u64 = 512
+
+/// CPU model of the development with DIR couplers on the nominal curves, for calibration:
+/// dye amounts for per-layer log H (non-neutral exposures).
+pub struct DevModel {
+    pub lo: f64
+    pub step: f64
+    /// Dye amounts along the neutral scale.
+    pub c: Vec<[f64; 3]>
+    /// Pre-coupler exposure x_i(L), monotone.
+    pub x: Vec<[f64; 3]>
+    /// m[i][k]: from layer k onto layer i.
+    pub m: [[f64; 3]; 3]
+    reversal: bool
+    dye_max: [f64; 3]
+}
+
+pub fn DevModel.new(p: Prepared, m: [[f64; 3]; 3]) -> DevModel {
+    let d = DevModel { lo: p.dom[0], step: (p.dom[1] - p.dom[0]) / (DEV_N - 1).to_f64(), c: [], x: [], m, reversal: p.reversal, dye_max: p.dye_max }
+    for k in 0..DEV_N { d.c.push(p.net3(d.lo + k.to_f64() * d.step)) }
+    for k in 0..DEV_N {
+        let l = d.lo + k.to_f64() * d.step
+        let q = d.inhibitor(d.c[k])
+        let x: [f64; 3] = [0.0; 3]
+        for i in 0..3 {
+            x[i] = l - (m[i][0] * q[0] + m[i][1] * q[1] + m[i][2] * q[2])
+            if k > 0 { x[i] = x[i].max(d.x[k - 1][i]) }
+        }
+        d.x.push(x)
+    }
+    d
+}
+
+/// Inhibitor source of dye amounts c.
+priv fn DevModel.inhibitor(d: DevModel, c: [f64; 3]) -> [f64; 3] {
+    if !d.reversal { return c }
+    [(d.dye_max[0] - c[0]).max(0.0), (d.dye_max[1] - c[1]).max(0.0), (d.dye_max[2] - c[2]).max(0.0)]
+}
+
+/// Dye amount of layer i at position pos of the neutral scale.
+priv fn DevModel.scale_at(d: DevModel, i: u64, pos: f64) -> f64 {
+    let x = pos.clamp(0.0, (DEV_N - 1).to_f64())
+    let k = std.num.min(x.to_u64(), DEV_N - 2)
+    let f = x - k.to_f64()
+    d.c[k][i] + (d.c[k + 1][i] - d.c[k][i]) * f
+}
+
+/// Dye amounts of a uniform area with log H l per layer.
+pub fn DevModel.dye(d: DevModel, l: [f64; 3]) -> [f64; 3] {
+    let c: [f64; 3] = [0.0; 3]
+    for i in 0..3 { c[i] = d.scale_at(i, (l[i] - d.lo) / d.step) }
+    let q = d.inhibitor(c)
+    let last = DEV_N - 1
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0..3 {
+        let x = l[i] - (d.m[i][0] * q[0] + d.m[i][1] * q[1] + d.m[i][2] * q[2])
+        let pos: f64 = 0.0
+        if x <= d.x[0][i] {
+            pos = 0.0
+        } else if x >= d.x[last][i] {
+            pos = last.to_f64()
+        } else {
+            let a: u64 = 0
+            let b = last
+            while b - a > 1 {
+                let mid = (a + b) / 2
+                if d.x[mid][i] < x { a = mid } else { b = mid }
+            }
+            pos = a.to_f64() + (if d.x[b][i] > d.x[a][i] { (x - d.x[a][i]) / (d.x[b][i] - d.x[a][i]) } else { 1.0 })
+        }
+        out[i] = d.scale_at(i, pos)
+    }
+    out
+}
+
+/// Per-layer log H whose developed dye amounts are `target` (start at l0).
+pub fn DevModel.solve(d: DevModel, target: [f64; 3], l0: f64) -> [f64; 3] {
+    let l: [f64; 3] = [l0, l0, l0]
+    let h: f64 = 0.01
+    for _ in 0..40 {
+        let c = d.dye(l)
+        let done = true
+        for i in 0..3 {
+            let e = l
+            e[i] += h
+            let slope = (d.dye(e)[i] - c[i]) / h
+            if slope.abs() < 1.0e-4 { continue }
+            let dl = ((target[i] - c[i]) / slope).clamp(-0.5, 0.5)
+            l[i] += dl
+            if dl.abs() > 1.0e-6 { done = false }
+        }
+        if done { break }
+    }
+    l
+}
+
+/// What calibrate needs beside the stocks and the lights.
+pub struct CalibrationOptions {
+    /// Slides: camera filtration that makes the gray card a visual neutral on the light table.
+    pub neutral_slide: bool = true
+    /// The stock's DIR matrix as used: dir[i][k] from layer k onto layer i.
+    pub dir: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    /// Log exposure over box speed.
+    pub rating: f64 = 0.0
+}
+
+/// Calibrates a negative with its print (None: scan, or a slide).
+pub fn System.calibrate(sys: System, neg: Prepared, prt: Option<view Prepared>, setup: SpectralSetup, opts: CalibrationOptions = CalibrationOptions {}) -> Calibration {
+    let t: view SpectralTables = sys.tables
+    let cal = Calibration { rating: opts.rating }
+    // Stage 3: flat reflectance 1/3 (rgb sum 1) under the balance light.
+    for i in 0..3 {
+        let e = setup.film_light.dot(neg.sens[i]) / 3.0
+        cal.k[i] = 1.0 / (0.54 * e.max(1.0e-30))
+    }
+    // The printer and the scanner are set up on the gray card as the negatives come in:
+    // exposed at the rating.
+    let g = neg.log_h_ref + opts.rating
+    cal.neg_gray = neg.net3(g)
+    cal.light_xyz = t.xyz_of(setup.view_light)
+
+    if prt is .Some(pr) {
+        cal.white_xyz = t.view_xyz(pr, setup.view_light, [0.0; 3])
+        // Printer lights: the gray card prints as a visual neutral at the print aim.
+        let aim = if pr.stock.kind == .PrintFilm { FILM_AIM } else { PAPER_AIM }
+        cal.print_gray = t.neutral_print(pr, setup.view_light, cal.white_xyz, aim, .None)
+        cal.mid_y = (10.0f64).pow(-aim)
+        let l = print_log_exposure(neg, pr, setup.lamp, cal.neg_gray)
+        for j in 0..3 {
+            cal.print_zero[j] = -l[j]
+            cal.print_aim[j] = pr.log_h_for(j, cal.print_gray[j])
+            cal.print_off[j] = cal.print_aim[j] - l[j]
+        }
+    } else if neg.reversal {
+        cal.white_xyz = t.view_xyz(neg, setup.view_light, [0.0; 3])
+        let x = t.view_xyz(neg, setup.view_light, cal.neg_gray)
+        cal.mid_y = x[1] / cal.white_xyz[1]
+        if opts.neutral_slide && !neg.mono {
+            // Camera filtration: per-layer exposure offsets that make the gray card a visual
+            // neutral on the light table, at its own visual density.
+            let d = -(x[1] / cal.white_xyz[1]).max(1.0e-9).log10()
+            let target = t.neutral_print(neg, setup.view_light, cal.white_xyz, d, .None)
+            let l = DevModel.new(neg, opts.dir).solve(target, g)
+            for i in 0..3 { cal.k[i] *= (10.0f64).pow(l[i] - g) }
+            cal.neg_gray = target
+        }
+    } else {
+        cal.white_xyz = cal.light_xyz
+    }
+    // Frame analysis of negatives (lab scanner and printer auto balance).
+    if !neg.reversal { calibrate_scan(sys, mut cal, neg, prt, setup, opts) }
+    cal
+}
+
+/// Gray scale of the print system at nominal lights: samples of log10 display Y (paper
+/// white 1) at camera log H PRINT_SYS_LO + k * PRINT_SYS_STEP.
+pub const PRINT_SYS_N: u64 = 13
+pub const PRINT_SYS_LO: f64 = -1.5
+pub const PRINT_SYS_STEP: f64 = 0.25
+
+/// Gray scale of the print system at nominal lights, for the first-pick meter: log10
+/// display Y (paper white 1, before flare and display adaptation) of a gray, through the
+/// print curves as built (curves: CURVE_N samples per layer on prt.dom; mg: the multigrade
+/// silver in the first value, for all three dye slots).
+pub fn SpectralTables.print_gray_scale(t: SpectralTables, neg: Prepared, prt: Prepared, setup: SpectralSetup, cal: Calibration, curves: [f32], off: [f64; 3], mg: bool) -> [f64; 13] {
+    let out: [f64; 13] = [0.0; 13]
+    let step = (prt.dom[1] - prt.dom[0]) / (CURVE_N - 1).to_f64()
+    for k in 0..PRINT_SYS_N {
+        // Camera log H of the scene; the negative gets the rating on top.
+        let l = neg.log_h_ref + cal.rating + PRINT_SYS_LO + k.to_f64() * PRINT_SYS_STEP
+        let pl = print_log_exposure(neg, prt, setup.lamp, neg.net3(l))
+        let c: [f64; 3] = [0.0; 3]
+        for j in 0..3 {
+            let x = ((pl[j] + off[j] - prt.dom[0]) / step).clamp(0.0, CURVE_N.to_f64() - 1.001)
+            let n = x.to_u64()
+            let f = x - n.to_f64()
+            let ch = if mg { 0 } else { j }
+            c[j] = curves[4 * n + ch].to_f64() * (1.0 - f) + curves[4 * n + 4 + ch].to_f64() * f
+        }
+        out[k] = (t.view_xyz(prt, setup.view_light, c)[1] / cal.white_xyz[1].max(1.0e-12)).max(1.0e-9).log10()
+    }
+    out
+}
+
+const NEUTRAL_RAMP: u64 = 192
+
+/// Print curves with the crossover removed: along a gray scale on the negative (its
+/// uniform-field curves at the gray-card printer offsets) each print layer gets the dye
+/// amount that views as a neutral of the uncorrected visual density. Per layer 1D, so
+/// printer lights still act per channel; exact for gray at nominal lights.
+pub fn SpectralTables.neutral_targets(t: SpectralTables, neg: Prepared, prt: Prepared, setup: SpectralSetup, cal: Calibration, contrast: f64, mut out: Vec<f32>) {
+    let c = contrast.max(0.05)
+    // Print log H per layer, and the neutral print dye.
+    let pl: [[f64; 3]; 192] = [[0.0; 3]; 192]
+    let cn: [[f64; 3]; 192] = [[0.0; 3]; 192]
+    let guess = cal.print_gray
+    for r in 0..NEUTRAL_RAMP {
+        // From thin to dense negative: print log H falls along the ramp.
+        let l = neg.dom[0] + r.to_f64() * (neg.dom[1] - neg.dom[0]) / (NEUTRAL_RAMP - 1).to_f64()
+        let e = print_log_exposure(neg, prt, setup.lamp, neg.net3(l))
+        let a: [f64; 3] = [0.0; 3]
+        for j in 0..3 {
+            pl[r][j] = e[j] + cal.print_off[j]
+            a[j] = prt.net_density(j, cal.print_aim[j] + (pl[r][j] - cal.print_aim[j]) * c)
+        }
+        let x = t.view_xyz(prt, setup.view_light, a)
+        let dv = -(x[1] / cal.white_xyz[1]).max(1.0e-9).log10()
+        let n = t.neutral_print(prt, setup.view_light, cal.white_xyz, dv, .Some(guess))
+        for j in 0..3 { n[j] = n[j].clamp(0.0, 1.2 * prt.dye_max[j] + 0.1) }
+        cn[r] = n
+        guess = n
+    }
+    let last = NEUTRAL_RAMP - 1
+    out.clear()
+    out.reserve(4 * CURVE_N)
+    for n in 0..CURVE_N {
+        let l = curve_log_h(prt, n)
+        let v: [f64; 3] = [0.0; 3]
+        for j in 0..3 {
+            let aim = cal.print_aim[j]
+            // pl[.][j] falls with r: find the bracket. Outside it the stock curve goes on.
+            let d = if l >= pl[0][j] {
+                cn[0][j] + (prt.net_density(j, aim + (l - aim) * c) - prt.net_density(j, aim + (pl[0][j] - aim) * c))
+            } else if l <= pl[last][j] {
+                cn[last][j] + (prt.net_density(j, aim + (l - aim) * c) - prt.net_density(j, aim + (pl[last][j] - aim) * c))
+            } else {
+                let a: u64 = 0
+                let b = last
+                while b - a > 1 {
+                    let m = (a + b) / 2
+                    if pl[m][j] > l { a = m } else { b = m }
+                }
+                let f = (pl[a][j] - l) / (pl[a][j] - pl[b][j]).max(1.0e-12)
+                cn[a][j] + (cn[b][j] - cn[a][j]) * f
+            }
+            v[j] = d.max(0.0)
+        }
+        push_sample(mut out, v)
+    }
+}
+
+/// Partial Neutralize: per print layer, the stock curve moved toward the neutral one by
+/// amount; Highlights weights it from 0 at the gray card's dye amount to 1 at paper white
+/// (smoothstep of 1 - neutral / gray amount), so the shadows keep the stock's crossover.
+/// curves: the neutral curves in, the blend out.
+pub fn Calibration.neutralize_blend(cal: Calibration, amount: f64, mode: core.NeutralizeMode, stock: [f32], mut curves: [f32]) {
+    for n in 0..curves.len() / 4 {
+        for j in 0..3 {
+            let i = 4 * n + j
+            let w = amount
+            if mode == .Highlights {
+                let t = (1.0 - curves[i].to_f64() / cal.print_gray[j].max(1.0e-6)).clamp(0.0, 1.0)
+                w *= t * t * (3.0 - 2.0 * t)
+            }
+            curves[i] = (stock[i].to_f64() + w * (curves[i] - stock[i]).to_f64()).to_f32()
+        }
+    }
+}
+
+/// Print dye slots of a toned B&W paper: silver / 2 in slots 0 and 1, the toned silver in
+/// slot 2 (film.metal tone() splits the silver between them). Toned spectral densities are
+/// estimated tilts of the paper's silver shape, at the same visual density per unit: silver
+/// sulfide (sepia) absorbs blue much more than red (brown); silver selenide absorbs
+/// green-yellow and a little blue (purple-brown); gold absorbs red more than blue
+/// (blue-black) [I].
+pub fn SpectralTables.toned_dyes(t: SpectralTables, p: Prepared, toning: core.Toning) -> [Spectrum; 3] {
+    let eps = Spectrum {}
+    let toned = Spectrum {}
+    // Same visual density per unit as the silver.
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    for i in 0..81 {
+        eps.v[i] = 3.0 * p.dye[0].v[i]
+        let l = wavelength(i) / 560.0
+        let f = match toning {
+            .None => 1.0
+            .Sepia => l.pow(-1.4)
+            .Selenium => {
+                let d = (wavelength(i) - 565.0) / 45.0
+                l.pow(-0.7) * (1.0 + 0.25 * (-(d * d)).exp())
+            }
+            .Gold => l.pow(0.9)
+        }
+        toned.v[i] = eps.v[i] * f
+        a += t.visual[1].v[i] * eps.v[i]
+        b += t.visual[1].v[i] * toned.v[i]
+    }
+    let d: [Spectrum; 3] = [Spectrum {}; 3]
+    for i in 0..81 {
+        d[0].v[i] = eps.v[i] / 2.0
+        d[1].v[i] = eps.v[i] / 2.0
+        d[2].v[i] = toned.v[i] * a / b.max(1.0e-12)
+    }
+    d
+}

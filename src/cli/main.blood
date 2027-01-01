@@ -1,0 +1,73 @@
+/// ghest-cli: talks to the control server of the running Ghest app. One JSON request per call.
+/// The app does all the work, so the window, the history and the sidecar stay one state.
+namespace cli
+
+/// The app answers `select` before the photo is open. The client asks again until it is.
+priv const SELECT_ATTEMPTS: u64 = 60
+
+pub fn main() -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+{
+    run(std.os.args_bytes())
+}
+
+/// Returns the exit status.
+priv fn run(args: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+{
+    execute(args) catch {
+        Refused { message, status } => {
+            print_error(move message)
+            status
+        }
+    }
+}
+
+priv fn execute(args: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+    fails { Refused }
+{
+    let o = parse_options(args, std.sys.Env.var_bytes("GHEST_ROOT") ?? std.bytes.Bytes.new())?
+    if o.help || o.words.is_empty() {
+        print(bytes_of(USAGE))
+        return if o.help { 0 } else { 2 }
+    }
+    let .Some(support) = support_dir(o.root) else {
+        fail refused("ghest-cli: cannot find the Ghest support folder")
+    }
+    let r = build_request(o.words, o.photo)?
+    let attempts = if o.words[0].view_of().eq(b"select") { SELECT_ATTEMPTS } else { 1 }
+    loop (attempt: u64 = 1) {
+        let answer = send_request(support, r, o.timeout) catch { e => fail Refused { message: no_answer(e, support, o.timeout) } }
+        if answer.text.is_empty() { fail Refused { message: no_answer(.NotRunning, support, o.timeout) } }
+        if attempt < attempts && is_pending(answer.text) {
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue(attempt + 1)
+        }
+        print(move answer.text)
+        return if answer.ok { 0 } else { 1 }
+    }
+}
+
+priv fn no_answer(why: SendFail, support: [u8], timeout: i64) -> std.bytes.Bytes {
+    match why {
+        .Timeout => bytes_of("ghest-cli: no answer from Ghest in $timeout seconds. The app is busy; the request can still complete (--timeout sets a longer wait)"),
+        .Lost => bytes_of("ghest-cli: Ghest closed the connection before it answered"),
+        .NotRunning => {
+            let message = bytes_of("ghest-cli: Ghest is not running (no control server in ")
+            message.push_bytes(support)
+            message.push_str(")")
+            message
+        }
+    }
+}
+
+priv fn print(move text: std.bytes.Bytes) needs { std.sys.Stdio } {
+    text.push_byte('\n')
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn print_error(move text: std.bytes.Bytes) needs { std.sys.Stdio } {
+    text.push_byte('\n')
+    std.sys.Stdio.write_err_bytes(text) ?? ()
+}

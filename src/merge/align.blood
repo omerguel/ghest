@@ -1,0 +1,147 @@
+/// Translation alignment with median threshold bitmaps (Ward, 2003). Exposure changes move the
+/// gray levels, not their ranks, so the bitmaps match across brackets.
+namespace merge
+
+/// Codes this close to the median are not compared.
+const MTB_EXCLUDE: i64 = 4
+/// The coarsest level keeps at least this many pixels on its short side.
+const MTB_MIN_SIDE: u64 = 16
+/// Offsets tried per axis at each level. Center first: on a tie the smallest offset wins.
+const MTB_SEARCH: [i64; 5] = [0, -1, 1, -2, 2]
+
+priv struct MtbLevel {
+    w: u64
+    h: u64
+    /// 1 where the gray code is above the median.
+    bits: Vec<u8>
+    /// 1 where the code is far enough from the median to compare.
+    mask: Vec<u8>
+}
+
+/// Level 0 is the input size; each next level halves both sides.
+priv fn mtb_pyramid(gray: [u8], w: u64, h: u64) -> Vec<MtbLevel> {
+    let out: Vec<MtbLevel> = [mtb_level(gray, w, h)]
+    let cur: Vec<u8> = []
+    let cw = w
+    let ch = h
+    while std.num.min(w, h) >> out.len() >= MTB_MIN_SIDE {
+        cur = if out.len() == 1 { half_size(gray, cw, ch) } else { half_size(cur, cw, ch) }
+        cw /= 2
+        ch /= 2
+        out.push(mtb_level(cur, cw, ch))
+    }
+    out
+}
+
+/// Means of 2 x 2 pixels.
+@overflow(wrap)
+priv fn half_size(src: [u8], w: u64, h: u64) -> Vec<u8> {
+    let nw = w / 2
+    let out: Vec<u8> = Vec.filled(nw * (h / 2), 0)
+    for y in 0..h / 2 {
+        let a = src[2 * y * w..2 * y * w + 2 * nw]
+        let b = src[(2 * y + 1) * w..(2 * y + 1) * w + 2 * nw]
+        let row = out.items.slice_mut(y * nw, (y + 1) * nw)
+        for x in 0..nw {
+            let s = a[2 * x].to_u32() + a[2 * x + 1].to_u32() + b[2 * x].to_u32() + b[2 * x + 1].to_u32()
+            row[x] = ((s + 2) / 4).to_u8()
+        }
+    }
+    out
+}
+
+priv fn mtb_level(gray: [u8], w: u64, h: u64) -> MtbLevel {
+    let median = mtb_median(gray[0..w * h])
+    let bit: [u8; 256] = [0; 256]
+    let use: [u8; 256] = [0; 256]
+    for v in 0i64..256 {
+        if v > median { bit[v.to_u64()] = 1 }
+        if (v - median).abs() > MTB_EXCLUDE { use[v.to_u64()] = 1 }
+    }
+    let bits: Vec<u8> = Vec.with_capacity(w * h)
+    let mask: Vec<u8> = Vec.with_capacity(w * h)
+    for v in gray[0..w * h] {
+        bits.push(bit[v])
+        mask.push(use[v])
+    }
+    MtbLevel { w, h, bits: move bits, mask: move mask }
+}
+
+priv fn mtb_median(gray: [u8]) -> i64 {
+    let hist: [u64; 256] = [0; 256]
+    for v in gray { hist[v] += 1 }
+    let acc: u64 = 0
+    for v in 0u64..256 {
+        acc += hist[v]
+        if acc > gray.len() / 2 { return v.to_i64() }
+    }
+    255
+}
+
+/// mtb_shift of an image that has no pyramid yet.
+priv fn mtb_align(base: [MtbLevel], gray: [u8], w: u64, h: u64) -> (i64, i64) { mtb_shift(base, mtb_pyramid(gray, w, h)) }
+
+/// Offset (dx, dy) that best matches img to base: base(x, y) ~ img(x + dx, y + dy). Coarse to
+/// fine; each level searches around twice the coarser result.
+priv fn mtb_shift(base: [MtbLevel], img: [MtbLevel]) -> (i64, i64) {
+    let dx: i64 = 0
+    let dy: i64 = 0
+    let l = base.len()
+    while l > 0 {
+        l -= 1
+        dx *= 2
+        dy *= 2
+        let best = std.f32.MAX
+        let at = (dx, dy)
+        for oy in MTB_SEARCH {
+            for ox in MTB_SEARCH {
+                let e = mtb_error(base[l], img[l], dx + ox, dy + oy)
+                if e < best {
+                    best = e
+                    at = (dx + ox, dy + oy)
+                }
+            }
+        }
+        dx = at.0
+        dy = at.1
+    }
+    (dx, dy)
+}
+
+/// Mismatches per compared pixel. Pixels outside the overlap are not compared, so a large shift
+/// cannot win by leaving little to compare.
+priv fn mtb_error(a: MtbLevel, b: MtbLevel, dx: i64, dy: i64) -> f32 {
+    let x0 = std.num.max(0, -dx)
+    let x1 = std.num.min(a.w.to_i64(), b.w.to_i64() - dx)
+    let y0 = std.num.max(0, -dy)
+    let y1 = std.num.min(a.h.to_i64(), b.h.to_i64() - dy)
+    let n: u64 = 0
+    let compared: u64 = 0
+    if x1 > x0 {
+        let len = (x1 - x0).to_u64()
+        for y in y0..y1 {
+            let ia = (y * a.w.to_i64() + x0).to_u64()
+            let ib = ((y + dy) * b.w.to_i64() + x0 + dx).to_u64()
+            let (m, c) = mismatches(a.bits.view_of()[ia..ia + len], a.mask.view_of()[ia..ia + len], b.bits.view_of()[ib..ib + len], b.mask.view_of()[ib..ib + len])
+            n += m
+            compared += c
+        }
+    }
+    if compared * 4 < a.w * a.h { return std.f32.MAX }
+    n.to_f32() / std.num.max(compared, 1).to_f32()
+}
+
+/// Pixels of a row that both masks have: those that differ, and all.
+@overflow(wrap)
+priv fn mismatches(a: [u8], a_mask: [u8], b: [u8], b_mask: [u8]) -> (u64, u64) {
+    let n = a.len()
+    assert a_mask.len() == n && b.len() == n && b_mask.len() == n
+    let differ: u32 = 0
+    let all: u32 = 0
+    for i in 0..n {
+        let m = a_mask[i] & b_mask[i]
+        all += m.to_u32()
+        differ += (m & (a[i] ^ b[i])).to_u32()
+    }
+    (differ.to_u64(), all.to_u64())
+}

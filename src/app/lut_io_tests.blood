@@ -1,0 +1,104 @@
+/// The LUT files on a worker, then their results on the main thread, as the frame loop does.
+namespace app
+
+priv const TEST_CUBE: str = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n0.5 0.5 0.5\n"
+
+/// Gives the results of the worker to the app until no task is left.
+priv fn App.settle_lut_tasks(mut a: App) needs { AppSys } {
+    while Io.pending() > 0 {
+        for r in move Io.poll() {
+            match move r {
+                .LutImport { path, lut } => a.lut_on_import(path, move lut)
+                .LutRefs { ids, luts, stale } => a.lut_on_photos(ids, luts, stale)
+                .LutLoad { lut, table } => a.lut_on_load(lut, table)
+                _ => {}
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// A photo with an edit that names a LUT.
+priv fn App.add_lut_photo(mut a: App, id: u64, lut: u64) needs { AppSys, std.test.Asserts } fails { std.sys.IoError } {
+    let photo = catalog.PhotoId { raw: id }
+    a.cat.photos.push(catalog.Photo { id: photo, has_edits: true })
+    let p = core.EditParams { lut: core.LutRef { id: lut }, ..core.EditParams.defaults(false) }
+    std.sys.write_text(a.cat.edit_sidecar_path(photo), a.cat.edit_to_json(p, false, catalog.all_groups(), .None))?
+}
+
+priv fn App.last_toast(a: App) -> str { if a.ui.toasts.is_empty() { "" } else { a.ui.toasts[a.ui.toasts.len() - 1].text.clone() } }
+
+priv fn App.check_lut_files(mut a: App, root: str) needs { AppSys, std.test.Asserts } fails { std.sys.IoError } {
+    let good = core.join_path(root, "One.cube")
+    let bad = core.join_path(root, "Bad.cube")
+    std.sys.write_text(good, TEST_CUBE)?
+    std.sys.write_text(bad, "nothing\n")?
+
+    // Import. The same table comes in only once, a bad file not at all.
+    a.open_dropped([good.clone()])
+    a.settle_lut_tasks()
+    assert a.cat.luts.len() == 1 && a.cat.luts[0].name == "One" && a.last_toast() == "One"
+    let id = a.cat.luts[0].id
+    a.open_dropped([good.clone(), good.clone()])
+    a.settle_lut_tasks()
+    assert a.cat.luts.len() == 1 && a.last_toast() == "Already added"
+    a.open_dropped([bad])
+    a.settle_lut_tasks()
+    assert a.cat.luts.len() == 1 && a.last_toast().starts_with("Bad.cube: ")
+
+    // The table goes to the GPU cache. A LUT that nobody knows has none.
+    assert !a.dev.cube_loaded(id) && !a.lut_table_ready(id)
+    a.settle_lut_tasks()
+    assert a.dev.cube_loaded(id) && a.lut_table_ready(id)
+    Io.submit(.LutLoad { lut: 0xbeef, dirs: a.cat.dirs.clone() })
+    a.settle_lut_tasks()
+    assert !a.dev.cube_loaded(0xbeef) && a.dev.cube_is_missing(0xbeef)
+
+    // A delete asks first when a photo uses the LUT.
+    a.add_lut_photo(1, id)?
+    a.add_lut_photo(2, 0xdead)?
+    a.add_lut_photo(3, 0)?
+    let ids = a.cat.lut_edit_ids()
+    assert catalog.luts_using_any(a.cat.dirs, ids, [id]) == [catalog.PhotoId { raw: 1 }]
+    a.lut_delete_start(id)
+    a.settle_lut_tasks()
+    assert a.lut_modal_is_open() && a.cat.luts.len() == 1
+
+    // A delete between the two steps of an import: the delete wins, the import fails.
+    let prepared = try catalog.lut_import_prepare(a.cat.dirs, good)
+    assert prepared.is_ok() && a.cat.lut_delete(id)
+    if move prepared is .Ok(e) { assert (try a.cat.lut_import_finish(move e)).is_err() }
+    assert a.cat.lut_find(id).is_none()
+}
+
+test "LUT files import, load and delete" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        provide { std.Unsafe, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), core.Trace.Live, platform.Native, text.Native, ai.Ort, catalog.Native, ThumbLog.Live(false) } {
+            provide { mtl.MetalSys, mtl.Gpu.Metal } {
+                provide { AppBase, decode.Demosaic.Off, ai.Models.Live(ai.ModelOptions {}) } {
+                    provide { decode.Hooks.Off, develop.People.Live } {
+                        provide { AppClipboard(true), AppLive, ai.Downloads.Live } {
+                            let a = App {
+                                win: platform.Platform.headless(1440.0, 900.0)?, gpu: gpu.Renderer.new(0, gpu.Options {})?, dev: develop.Develop.new()?
+                                cat: catalog.Catalog.open(root)?, colors: ColorTables.new(), aux_queue: mtl.Gpu.new_queue(), headless: true, opts: Options {}
+                            }
+                            // As in the first frame: an import looks for the LUT panel in the layout.
+                            a.ui.input.window_size = core.v2(1440.0, 900.0)
+                            a.dock_load()
+                            scope {
+                                let worker = fork { io_worker() }
+                                let result = try a.check_lut_files(root)
+                                Io.close()
+                                std.tasks.Task.join_ok(move worker)
+                                result?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

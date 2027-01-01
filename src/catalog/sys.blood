@@ -1,0 +1,403 @@
+/// What differs between the systems: renames, file identity, folders of the user, local time and
+/// path separators.
+namespace catalog
+
+/// GUID
+@derive(Copy)
+@repr(C)
+priv struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+
+priv const FOLDER_LOCAL_APP_DATA: Guid = Guid { a: 0xF1B3_2785, b: 0x6FBA, c: 0x4FCF, d: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91] }
+priv const FOLDER_PICTURES: Guid = Guid { a: 0x33E2_8130, b: 0x4E1E, c: 0x4676, d: [0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB] }
+
+/// File calls that std does not have. The app provides it.
+pub shareable extern service Native {
+    @target(os: "macos") fn rename_flags(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np"
+    /// 0 when the path has no file.
+    @target(os: "macos") fn real_path(path: std.ffi.CStr, @ptr mut out: [u8]) -> u64 = "realpath"
+    /// The metadata of a name (with its NUL) in an open folder. 0 = done.
+    @target(os: "macos") fn stat_at(folder: i32, @ptr name: [u8], mut st: std.sys.CStat, flags: i32) -> i32 = "fstatat"
+
+    @target(os: "macos") fn set_attribute(path: std.ffi.CStr, name: std.ffi.CStr, @ptr value: [u8], n: u64, at: u32, options: i32) -> i32 = "setxattr"
+
+    @target(os: "windows") fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    @target(os: "windows") fn last_error() -> u32 = "GetLastError"
+    /// The length without the NUL, or the size that the buffer needs.
+    @target(os: "windows") fn full_path(@ptr path: [u16], n: u32, @ptr mut out: [u16], file: u64) -> u32 = "GetFullPathNameW"
+    @target(os: "windows") fn known_folder(id: Guid, flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath"
+    @target(os: "windows") fn copy_wide(@ptr mut out: [u16], from: u64, n: i32) = "lstrcpynW"
+    @target(os: "windows") fn free_task_memory(p: u64) = "CoTaskMemFree"
+    @target(os: "windows") fn windows_folder(@ptr mut out: [u16], n: u32) -> u32 = "GetWindowsDirectoryW"
+    @target(os: "windows") fn find_first(@ptr pattern: [u16], level: i32, mut data: std.sys.WinFindDataW, search: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    @target(os: "windows") fn find_next(find: u64, mut data: std.sys.WinFindDataW) -> i32 = "FindNextFileW"
+    @target(os: "windows") fn find_close(find: u64) -> i32 = "FindClose"
+}
+
+/// The folder of Windows, "C:/Windows" when the system does not say it. Worker threads may not
+/// read the environment.
+priv fn system_folder() -> str needs { Native } {
+    let out: Vec<u16> = Vec.filled(1024, 0)
+    let n = Native.windows_folder(mut out, 1024).to_u64()
+    if n == 0 || n >= 1024 { return "C:/Windows" }
+    from_wide(out)
+}
+
+/// A file or folder in a folder.
+pub struct FolderEntry {
+    pub name: str
+    pub kind: std.sys.FileKind
+    /// Size and time, when they come with the name (Windows).
+    priv stat: Option<std.sys.Stat> = .None
+}
+
+/// The files and folders in a folder by name. .None when it cannot be read.
+pub fn list_folder(dir: str) -> Option<Vec<FolderEntry>> needs { std.sys.Fs, Native } {
+    if std.os.target() is .Windows { return windows_list(dir) }
+    let .Ok(list) = try std.sys.Fs.list(dir) else { return .None }
+    .Some([FolderEntry { name: e.name.clone(), kind: e.kind } for e in list])
+}
+
+/// std.sys.Fs.list fails on Windows drives that have no file ids, such as the shared folders of a
+/// virtual machine. This works there, and the size and time of a file need no other call.
+priv fn windows_list(dir: str) -> Option<Vec<FolderEntry>> needs { Native } {
+    let pattern = wide_path(core.join_path(dir, "*"))
+    if pattern.is_empty() { return .None }
+    let out: Vec<FolderEntry> = []
+    let data = NO_FIND_DATA
+    let find = Native.find_first(pattern, FIND_BASIC, mut data, 0, 0, FIND_LARGE_FETCH)
+    // The root of an empty drive has no entry, also not ".".
+    if find == std.os.WIN_INVALID_HANDLE { return if Native.last_error() == ERROR_FILE_NOT_FOUND { .Some(out) } else { .None } }
+    let more = true
+    while more {
+        if find_entry(data) is .Some(e) { out.push(e) }
+        more = Native.find_next(find, mut data) != 0
+    }
+    let end = Native.last_error()
+    let _ = Native.find_close(find)
+    // After another error the list has a hole.
+    if end != ERROR_NO_MORE_FILES { return .None }
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    .Some(out)
+}
+
+priv const FIND_BASIC: i32 = 1
+priv const FIND_LARGE_FETCH: u32 = 2
+priv const ERROR_FILE_NOT_FOUND: u32 = 2
+priv const ERROR_NO_MORE_FILES: u32 = 18
+priv const ATTRIBUTE_REPARSE_POINT: u32 = 0x400
+priv const NO_FIND_DATA: std.sys.WinFindDataW = std.sys.WinFindDataW {
+    attrs: 0, creation_lo: 0, creation_hi: 0, access_lo: 0, access_hi: 0, write_lo: 0, write_hi: 0, size_hi: 0, size_lo: 0, reserved0: 0, reserved1: 0
+    file_name: [0; 260], alt_file_name: [0; 14]
+}
+
+/// .None for ".", ".." and the recycle bin of a drive, and for a name that is not text.
+priv fn find_entry(d: std.sys.WinFindDataW) -> Option<FolderEntry> {
+    let n: u64 = 0
+    while n < d.file_name.len() && d.file_name[n] != 0 { n += 1 }
+    let .Ok(name) = try std.utf16.utf16_to_utf8_strict(d.file_name[..n]) else { return .None }
+    if name is "." | ".." || name.eq_ignore_ascii_case("$$RECYCLE.BIN") { return .None }
+    let st = std.sys.zero_stat()
+    std.sys.win_fill_cstat_from_find(mut st, d, if d.attrs & ATTRIBUTE_REPARSE_POINT != 0 { d.reserved0 } else { 0 })
+    let stat = std.sys.stat_meta(st)
+    .Some(FolderEntry { name, kind: stat.kind, stat: .Some(stat) })
+}
+
+/// Longest path of realpath (PATH_MAX of macOS).
+priv const PATH_MAX: u64 = 1024
+
+/// Longest path of Windows, with its NUL.
+priv const WIDE_PATH_MAX: u64 = 32768
+
+/// Something stands at path. Follows links.
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+/// path is a folder. Follows links.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    st is .Ok(s) && s.kind == .Dir
+}
+
+/// Opens a folder for stat_in. .None on Windows.
+priv fn open_folder(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    if std.os.target() is .Windows { .None } else { (try std.sys.Fs.open(path, .Read)).ok() }
+}
+
+/// The metadata of the file name at path. Follows links. With the open folder the system does
+/// not look up all folders above the file again, which takes longer than the rest of a scan.
+priv fn stat_in(folder: Option<std.os.Fd>, name: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs, Native } {
+    if std.os.target() is .Windows {} else if folder is .Some(fd) {
+        let c = std.bytes.of_str(name)
+        c.push(0)
+        let st = std.sys.zero_stat()
+        return if Native.stat_at(fd.borrow().raw_fd(), c, mut st, 0) == 0 { .Some(std.sys.stat_meta(st)) } else { .None }
+    }
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+/// True when a and b exist and are the same file or folder (same volume and file id), so links
+/// and spellings that differ in case compare equal. FAT32 and exFAT give Windows no file id and
+/// have no links: there the paths decide.
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) else { return false }
+    let .Ok(t) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) else { return false }
+    if s.file_id().is_none() && t.file_id().is_none() {
+        return std.os.target() is .Windows && core.clean_path(a).eq_fold(core.clean_path(b))
+    }
+    s.file_id() == t.file_id()
+}
+
+priv fn rename_replace(from: str, to: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.rename(from, to)).is_ok() }
+
+@derive(Copy, Eq)
+priv enum RenameResult { Done, Exists, Failed }
+
+/// Atomic rename that fails when to exists.
+priv fn rename_new(from: str, to: str) -> RenameResult needs { std.sys.Fs, Native } {
+    if std.os.target() is .Windows { return windows_rename_new(from, to) }
+    match (try macos_rename_new(from, to)).err() {
+        .None => .Done
+        .Some(e) if e.code == std.os.EEXIST => .Exists
+        .Some(e) if e.code == std.os.ENOTSUP || e.code == std.os.EINVAL => {
+            // Volumes without exclusive rename: link fails when the name exists.
+            match (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).err() {
+                .None => {
+                    let _ = try std.sys.Fs.remove(from)
+                    .Done
+                }
+                .Some(l) if l.kind == .Exists => .Exists
+                _ => if !path_exists(to) && rename_replace(from, to) { .Done } else { .Failed }
+            }
+        }
+        _ => .Failed
+    }
+}
+
+priv fn macos_rename_new(from: str, to: str) needs { Native } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(from) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.ENOENT } }
+        let b = std.ffi.CStr.from_str(to) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.ENOENT } }
+        let _ = Native.rename_flags(a, b, std.os.RENAME_EXCL)?
+    }
+}
+
+/// A NUL-terminated wide path, empty for a path that Windows cannot have.
+priv fn wide_path(path: str) -> Vec<u16> { (try std.path.OsPath.from_str(path).to_win32_wide()).ok() ?? [] }
+
+/// MoveFileEx without replace is atomic on one volume.
+priv fn windows_rename_new(from: str, to: str) -> RenameResult needs { Native } {
+    let a = wide_path(from)
+    let b = wide_path(to)
+    if a.is_empty() || b.is_empty() { return .Failed }
+    if Native.move_file(a, b, 0) != 0 { return .Done }
+    // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+    if Native.last_error() is 80 | 183 { .Exists } else { .Failed }
+}
+
+/// The absolute path of a file or folder that exists: links resolved and the spelling of the
+/// disk on macOS, only the text made complete on Windows. .None when the system has no such path.
+pub fn absolute_path(path: str) -> Option<str> needs { Native } {
+    let p = if path.is_empty() { "." } else { path.clone() }
+    if std.os.target() is .Windows { windows_absolute_path(p) } else { macos_absolute_path(p) }
+}
+
+priv fn macos_absolute_path(path: str) -> Option<str> needs { Native } {
+    let out: Vec<u8> = Vec.zeroed_u8(PATH_MAX)
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
+        if Native.real_path(p, mut out) == 0 { return .None }
+    }
+    let n = std.bytes.find_byte_opt(out, 0) ?? return .None
+    (try std.text.from_utf8_slice(out.view_of()[..n])).ok()
+}
+
+/// Text of a wide string, up to its NUL.
+priv fn from_wide(w: [u16]) -> str {
+    let n: u64 = 0
+    while n < w.len() && w[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(w[..n])
+}
+
+priv fn windows_absolute_path(path: str) -> Option<str> needs { Native } {
+    if wide_path(path).is_empty() { return .None }
+    // Not wide_path: the prefix that it gives a long path would stay in the result.
+    let p = std.sys.utf8_to_utf16_nul(path)
+    let out: Vec<u16> = Vec.filled(WIDE_PATH_MAX, 0)
+    let n = Native.full_path(p, WIDE_PATH_MAX.to_u32(), mut out, 0)
+    if n == 0 || n.to_u64() >= WIDE_PATH_MAX { return .None }
+    .Some(from_wide(out))
+}
+
+priv fn windows_folder(id: Guid) -> Option<str> needs { Native } {
+    let out: Vec<u16> = Vec.filled(WIDE_PATH_MAX, 0)
+    let p: u64 = 0
+    let code = Native.known_folder(id, 0, 0, mut p)
+    if code == 0 && p != 0 { Native.copy_wide(mut out, p, WIDE_PATH_MAX.to_i32()) }
+    Native.free_task_memory(p)
+    if code != 0 { return .None }
+    .Some(from_wide(out))
+}
+
+/// Folders of the user: application data, caches and pictures.
+priv struct UserDirs { data: str, cache: str, pictures: Option<str> }
+
+priv fn user_dirs() -> Option<UserDirs> needs { std.sys.Env, Native } {
+    if std.os.target() is .Windows { return windows_user_dirs() }
+    let home = std.sys.Env.var_non_empty("HOME") ?? return .None
+    .Some(UserDirs { data: "$home/Library/Application Support", cache: "$home/Library/Caches", pictures: .Some("$home/Pictures") })
+}
+
+priv fn windows_user_dirs() -> Option<UserDirs> needs { Native } {
+    let data = windows_folder(FOLDER_LOCAL_APP_DATA) ?? return .None
+    .Some(UserDirs { data: data.clone(), cache: move data, pictures: windows_folder(FOLDER_PICTURES) })
+}
+
+/// "com.apple.backupd" as a binary property list.
+const NO_BACKUP: [u8; 61] = [
+    0x62, 0x70, 0x6C, 0x69, 0x73, 0x74, 0x30, 0x30, 0x5F, 0x10, 0x11, 0x63, 0x6F, 0x6D, 0x2E, 0x61, 0x70, 0x70, 0x6C, 0x65,
+    0x2E, 0x62, 0x61, 0x63, 0x6B, 0x75, 0x70, 0x64, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x1C,
+]
+
+/// Time Machine leaves the folder out: the app can make its files again.
+priv fn no_backup(dir: str) needs { Native } {
+    if std.os.target() is .Windows { return }
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => return }
+        let _ = Native.set_attribute(p, c"com.apple.metadata:com_apple_backup_excludeItem", NO_BACKUP, NO_BACKUP.len(), 0, 0)
+    }
+}
+
+/// Local wall time of a moment.
+@derive(Copy, Eq)
+priv struct LocalTime {
+    year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64
+    /// Minutes east of UTC.
+    offset_minutes: i64
+}
+
+/// Unix seconds to local wall time.
+priv fn local_time(t: i64) -> Option<LocalTime> needs { std.sys.Clock } {
+    // The zone is asked in nanoseconds: a time outside of 1678..2262 has the offset of the limit.
+    let limit = std.i64.MAX / 1_000_000_000
+    let at = std.time.Timestamp { ns: std.num.clamp(t, -limit, limit) * 1_000_000_000 }
+    let .Ok(offset) = try std.sys.Clock.zone_offset(at) else { return .None }
+    let s = (try t.checked_add(offset)).ok() ?? return .None
+    let day = s.div_floor(86400)
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return .None }
+    let left = s - day * 86400
+    let d = std.time.civil_from_days(day)
+    .Some(LocalTime {
+        year: d.year.to_i64(), month: d.month.to_i64(), day: d.day.to_i64()
+        hour: left / 3600, minute: left / 60 % 60, second: left % 60
+        offset_minutes: offset / 60
+    })
+}
+
+/// Path separators: '/' on macOS, '\' and '/' on Windows.
+@inline
+priv fn is_sep(c: u8) -> bool { c == '/' || (c == '\\' && std.os.target() is .Windows) }
+
+/// Paths from outside (dialogs, drops, arguments) in the form of the catalog: backslashes on
+/// Windows, as the folder scan and the system give them.
+pub fn native_path(path: str) -> str {
+    if std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() }
+}
+
+/// The path without the separators at its end. It keeps a volume root ("C:\") whole: "C:" alone
+/// is the working folder of that drive.
+priv fn trim_seps(path: str) -> str {
+    let n = path.len()
+    while n > 0 && is_sep(path.byte(n - 1)) { n -= 1 }
+    if std.os.target() is .Windows && n == 2 && path.byte(1) == ':' && path.len() > 2 { n = 3 }
+    path[..n].clone()
+}
+
+/// Length of the volume at the start of a Windows path: "C:", "\\\\host\\share", "\\\\?\\C:".
+priv fn volume_len(path: [u8]) -> u64 {
+    let n = path.len()
+    if n < 2 { return 0 }
+    if path[1] == ':' && std.text.is_ascii_alpha(path[0]) { return 2 }
+    if !is_sep(path[0]) || !is_sep(path[1]) { return 0 }
+    // A device path is a volume.
+    if n >= 5 && path[2] == '.' && is_sep(path[3]) { return n }
+    let from: u64 = 2
+    if n >= 5 && path[2] == '?' && is_sep(path[3]) {
+        if is_sep(path[4]) { from = 5 }
+        if n >= 6 && path[5] == ':' { return if std.text.is_ascii_alpha(path[4]) { 6 } else { 0 } }
+    }
+    let seps: u64 = 0
+    let host = false
+    for i in from..n {
+        if is_sep(path[i]) {
+            seps += 1
+            if seps == 2 && host { return i }
+        } else {
+            host = true
+            if seps == 1 && i == n - 1 { return n }
+        }
+    }
+    0
+}
+
+/// Where the folder of a path ends and where its file name starts. The folder has no separator
+/// at its end, but the root of a volume keeps it ("/", "C:\\").
+priv fn split_path(path: str) -> (u64, u64) {
+    let volume = if std.os.target() is .Windows { volume_len(path) } else { 0 }
+    let i = path.len()
+    while i > volume && !is_sep(path.byte(i - 1)) { i -= 1 }
+    if i == volume { return (0, 0) }
+    (if i == volume + 1 { i } else { i - 1 }, i)
+}
+
+/// The folder of a path, "" when it has none.
+priv fn dir_of(path: str) -> view str { path[..split_path(path).0] }
+
+/// The extension with its dot, "" when there is none.
+priv fn ext_of(path: str) -> view str {
+    let i = path.len()
+    while i > 0 && !is_sep(path.byte(i - 1)) {
+        i -= 1
+        if path.byte(i) == '.' { return path[i..] }
+    }
+    path[path.len()..]
+}
+
+/// True when path is root or inside it. Only the root of a volume has a separator at its end.
+priv fn under(path: str, root: str) -> bool {
+    path.starts_with(root) && (path.len() == root.len() || is_sep(path.byte(root.len())) || (!root.is_empty() && is_sep(root.byte(root.len() - 1))))
+}
+
+/// A file name that Windows takes: no reserved device name, no dot or space at the end.
+priv fn safe_export_stem(original: str) -> str {
+    let end = original.len()
+    while end > 0 && original.byte(end - 1) is ' ' | '.' { end -= 1 }
+    let name: view str = original[..end]
+    if name.is_empty() { return "export" }
+    let base = std.text.upper(name[..std.bytes.find_byte_opt(name, '.') ?? name.len()].trim_end_view())
+    let reserved = base is "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    if base.starts_with("COM") || base.starts_with("LPT") {
+        reserved = base[3..] is "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+    }
+    if reserved { "_$name" } else { name.to_owned() }
+}
+
+/// ICC profile of the color space: the one of the system for sRGB and Display P3 on macOS, else
+/// built here (Windows has no Display P3 profile). .None when the system file does not read.
+pub fn icc_profile(cs: ExportColorSpace) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if std.os.target() is .Windows || cs is .AdobeRGB | .ProPhoto { return .Some(build_icc_profile(cs)) }
+    let name = if cs is .SRGB { "sRGB Profile" } else { "Display P3" }
+    (try std.sys.Fs.read("/System/Library/ColorSync/Profiles/$name.icc")).ok()
+}
+
+/// Writes data to a temporary file in the same folder, then renames it over path.
+priv fn write_file_atomic(path: str, data: [u8]) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write_atomic(path, data)).is_ok() }
+
+/// Writes path in place.
+priv fn write_file(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Ok(f) = try std.sys.Fs.open(path, .Truncate) else { return false }
+    let written = (try std.sys.Fs.write_all(f, data)).is_ok()
+    (try std.sys.Fs.close(move f)).is_ok() && written
+}

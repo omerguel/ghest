@@ -1,0 +1,383 @@
+/// Add Folder with options: copy to a folder with a name template, a second copy to a backup
+/// folder, a develop preset, copyright, creator and keywords, and no suspected duplicates. Without
+/// options it is open_path.
+namespace app
+
+pub const MODAL_IMPORT: str = "import"
+
+/// The fields of the dialog.
+struct ImportFields {
+    /// The folder that is added.
+    src: str = ""
+    copy: bool = false
+    dest: str = ""
+    backup: str = ""
+    template: str = "{name}"
+    /// 0 = none, else index + 1 into the presets.
+    preset: u64 = 0
+    copyright: str = ""
+    creator: str = ""
+    /// Separated by commas.
+    keywords: str = ""
+    skip_dupes: bool = false
+}
+
+/// What the photos of an import get once the scan has added them.
+struct ImportPending {
+    /// The folder of the photos.
+    src: str = ""
+    /// The folder of the copies, which joins the library. "" = src does.
+    dest: str = ""
+    /// The job makes copies.
+    copies: bool = false
+    /// Photos to set up.
+    paths: Vec<str> = []
+    /// In place: duplicates to remove.
+    drop: Vec<str> = []
+    /// Index into the presets.
+    preset: Option<u64> = .None
+    copyright: str = ""
+    creator: str = ""
+    keywords: Vec<str> = []
+}
+
+pub struct ImportState {
+    priv fields: ImportFields = ImportFields {}
+    priv job: JobId = NO_JOB
+    priv pending: Option<ImportPending> = .None
+}
+
+pub enum ImportJob {
+    Folder(FolderImport)
+    /// Moves the photos to dest (auto import).
+    Move { paths: Vec<str>, dest: str }
+}
+
+/// Finds the photos of a folder and copies them.
+struct FolderImport {
+    src: str
+    /// "name|size" of the photos in the catalog. None: duplicates are imported too.
+    known: Option<Set<str>>
+    /// "" = add in place.
+    copy_root: str
+    /// "" = no backup copy.
+    backup_root: str
+    /// {date}, {name}, {seq}; "/" makes folders.
+    template: str
+}
+
+struct ImportItem {
+    src: str
+    /// Nanoseconds. The date when the file has no capture time.
+    mtime: i64
+}
+
+pub enum ImportDone {
+    /// The photos of the folder and the suspected duplicates in it. The copies start now.
+    Found { paths: Vec<str>, skipped: Vec<str> }
+    /// The files in copy_root, and how many files were not copied.
+    Copied { copies: Vec<str>, failed: u64 }
+    /// The new paths of the photos that moved.
+    Moved { paths: Vec<str> }
+}
+
+pub fn ImportJob.run(move j: ImportJob, id: JobId) -> ImportDone needs { Jobs, JobSys } {
+    match move j {
+        .Folder(f) => f.run(id)
+        .Move { paths, dest } => {
+            let moved: Vec<str> = []
+            for src in paths {
+                if Jobs.canceled(id) { break }
+                let dst = free_path(dest, core.file_name(src))
+                if move_file(src, dst) { moved.push(move dst) }
+            }
+            .Moved { paths: move moved }
+        }
+    }
+}
+
+priv fn FolderImport.run(j: FolderImport, id: JobId) -> ImportDone needs { Jobs, JobSys } {
+    let (items, skipped) = j.walk()
+    Jobs.post(id, .Import(.Found { paths: [i.src.clone() for i in items], skipped: move skipped }))
+    platform.Wake.request_redraw()
+    let copies: Vec<str> = []
+    let failed: u64 = 0
+    if j.copy_root == "" && j.backup_root == "" { return .Copied { copies, failed } }
+    for i in 0..items.len() {
+        if Jobs.canceled(id) { break }
+        let name = import_name(items[i], j.template, i + 1)
+        if j.copy_root != "" {
+            let dst = free_path(j.copy_root, name)
+            if !copy_file(items[i].src, dst) { failed += 1 }
+            copies.push(move dst)
+        }
+        if j.backup_root != "" && !copy_file(items[i].src, free_path(j.backup_root, name)) { failed += 1 }
+    }
+    .Copied { copies, failed }
+}
+
+/// The photos below the folder, and those that are suspected duplicates: same file name and size
+/// as a photo in the catalog.
+priv fn FolderImport.walk(j: FolderImport) -> (Vec<ImportItem>, Vec<str>) needs { std.sys.Fs, catalog.Native } {
+    let items: Vec<ImportItem> = []
+    let skipped: Vec<str> = []
+    let dirs: Vec<str> = [j.src.clone()]
+    while dirs.try_pop() is .Some(dir) {
+        for e in catalog.list_folder(dir) ?? [] {
+            if e.name.starts_with(".") { continue }
+            let path = core.join_path(dir, e.name)
+            if e.kind == .Dir {
+                dirs.push(move path)
+                continue
+            }
+            if e.kind != .File || !catalog.is_supported(e.name) { continue }
+            let .Ok(st) = try std.sys.Fs.stat(path) else { continue }
+            if j.known is .Some(names) && names.contains("${e.name}|${st.len}") {
+                skipped.push(move path)
+            } else {
+                items.push(ImportItem { src: move path, mtime: st.modified.ns })
+            }
+        }
+    }
+    (items, skipped)
+}
+
+/// The path of a copy below its folder: the template with its tokens and the extension of the
+/// source. seq counts from 1.
+priv fn import_name(item: ImportItem, template: str, seq: u64) -> str needs { std.sys.Fs, decode.Native } {
+    let t = item.mtime.div_floor(1_000_000_000)
+    if decode.read_metadata(item.src) is .Some(m) && m.capture_time != 0 { t = m.capture_time }
+    let (stem, ext) = split_name(core.file_name(item.src))
+    expand_import_name(template, date_text(t), stem, seq, ext)
+}
+
+priv fn expand_import_name(template: str, date: str, stem: str, seq: u64, ext: str) -> str {
+    let s = std.text.replace(template, "{date}", date)
+    s = std.text.replace(s, "{name}", stem)
+    s = std.text.replace(s, "{seq}", zero_pad(seq.to_i64(), 4))
+    "$s$ext"
+}
+
+/// A file name at its last dot: ("DSC1", ".ARW").
+priv fn split_name(name: str) -> (str, str) {
+    let i = name.len()
+    let b: [u8] = name
+    while i > 0 {
+        i -= 1
+        if b[i] == '.' { return (name[..i].clone(), name[i..].clone()) }
+    }
+    (name.clone(), "")
+}
+
+/// The path of a new file with this name in dir. Its folder is made. When the file exists: "name 2",
+/// "name 3".
+priv fn free_path(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let path = core.clean_path("$dir/$name")
+    let _ = try std.sys.Fs.make_dir_all(core.parent_path(path))
+    if !file_exists(path) { return path }
+    let folder = core.parent_path(path)
+    let (stem, ext) = split_name(core.file_name(path))
+    for n in 2..10_000 {
+        let next = core.join_path(folder, "$stem $n$ext")
+        if !file_exists(next) { return next }
+    }
+    core.join_path(folder, "$stem 9999$ext")
+}
+
+/// Copies the content, not the dates and the rights of the file.
+priv fn copy_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read(src) else { return false }
+    (try std.sys.Fs.write_atomic(dst, data)).is_ok()
+}
+
+/// Renames the file. To another volume: copies it and removes the source.
+priv fn move_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.rename(src, dst)).is_ok() || (copy_file(src, dst) && (try std.sys.Fs.remove(src)).is_ok())
+}
+
+/// Add Folder: the dialog for the folder, with plain add as the default.
+pub fn App.import_open(mut a: App, folder: str) needs { AppSys } {
+    a.importing.fields = ImportFields { src: folder.clone() }
+    a.focus_field = false
+    a.request_modal(MODAL_IMPORT)
+}
+
+/// Imports with the options, or adds the folder when none is set.
+priv fn App.import_run(mut a: App) needs { AppSys } {
+    let f = a.importing.fields.clone()
+    if !f.copy && f.backup == "" && f.preset == 0 && f.copyright == "" && f.creator == "" && f.keywords == "" && !f.skip_dupes {
+        a.open_path(f.src)
+        return
+    }
+    if a.import_busy() {
+        a.ui.toast("Import running")
+        return
+    }
+    if f.copy && f.dest == "" {
+        a.ui.toast("Choose a folder")
+        return
+    }
+    let known: Option<Set<str>> = .None
+    if f.skip_dupes {
+        let names: Set<str> = Set.new()
+        for p in a.cat.photos { if !p.missing { let _ = names.insert("${p.name()}|${p.size}") } }
+        known = .Some(move names)
+    }
+    a.importing.pending = .Some(ImportPending {
+        src: f.src.clone(), dest: if f.copy { f.dest.clone() } else { "" }, copies: f.copy || f.backup != ""
+        preset: preset_index(f.preset), copyright: f.copyright.trim(), creator: f.creator.trim(), keywords: comma_words(f.keywords)
+    })
+    a.importing.job = Jobs.start(.Import(.Folder(FolderImport {
+        src: f.src.clone(), known: move known, copy_root: if f.copy { f.dest.clone() } else { "" }, backup_root: f.backup.clone(), template: f.template.clone()
+    })))
+}
+
+/// The preset of a list that starts with "No develop preset".
+priv fn preset_index(i: u64) -> Option<u64> { if i > 0 { .Some(i - 1) } else { .None } }
+
+priv fn comma_words(s: str) -> Vec<str> { [w.trim() for w in s.split(",") if w.trim() != ""] }
+
+/// An import runs or waits for the scan.
+fn App.import_busy(a: App) -> bool { !a.importing.job.is_none() || a.importing.pending.is_some() }
+
+/// Moves complete photos of the watched folder to dest and sets them up.
+fn App.import_move(mut a: App, move paths: Vec<str>, dest: str, preset: Option<u64>, move keywords: Vec<str>) needs { AppSys } {
+    a.importing.pending = .Some(ImportPending { dest: dest.clone(), preset, keywords: move keywords })
+    a.importing.job = Jobs.start(.Import(.Move { paths: move paths, dest: dest.clone() }))
+}
+
+pub fn App.import_on_done(mut a: App, id: JobId, move r: ImportDone) needs { AppSys } {
+    if id != a.importing.job { return }
+    let .Some(p) = std.mem.replace(mut a.importing.pending, .None) else {
+        // No photos were found.
+        if r is .Copied { .. } { a.importing.job = NO_JOB }
+        return
+    }
+    match move r {
+        .Found { paths, skipped } => {
+            if paths.is_empty() {
+                a.ui.toast("No photos")
+                return
+            }
+            if p.copies { a.ui.toast("Importing ${paths.len()}") }
+            if p.dest == "" {
+                // The folder joins the library; suspected duplicates leave it after the scan.
+                let _ = a.cat.add_source(p.src, true)
+                p.paths = move paths
+                p.drop = move skipped
+            }
+        }
+        .Copied { copies, failed } => {
+            a.importing.job = NO_JOB
+            if failed > 0 { a.ui.toast("$failed not copied") }
+            if p.dest != "" {
+                let _ = a.cat.add_source(p.dest, true)
+                p.paths = move copies
+            }
+        }
+        .Moved { paths } => {
+            a.importing.job = NO_JOB
+            if paths.is_empty() { return }
+            a.cat.scan_folder_of(paths[0])
+            a.query_dirty = true
+            a.ui.toast("Imported ${paths.len()}")
+            p.paths = move paths
+        }
+    }
+    a.importing.pending = .Some(move p)
+}
+
+/// Removes duplicates and sets up the photos that the scan has added. Called once per frame.
+pub fn App.import_update(mut a: App) needs { AppSys } {
+    if !a.importing.job.is_none() { return }
+    let .Some(p) = std.mem.replace(mut a.importing.pending, .None) else { return }
+    let drop = [catalog.photo_id_from_path(path) for path in p.drop if a.cat.at(catalog.photo_id_from_path(path)).is_some()]
+    if !drop.is_empty() { a.cat.remove_photos(drop) }
+    let busy = a.cat.scan_status().busy
+    let rest: Vec<str> = []
+    for path in p.paths {
+        let id = catalog.photo_id_from_path(path)
+        if a.cat.at(id).is_some() { a.import_apply(id, p) } else { rest.push(path.clone()) }
+    }
+    if busy {
+        p.paths = move rest
+        a.importing.pending = .Some(move p)
+    } else {
+        // What is still missing was not found.
+        a.query_dirty = true
+    }
+}
+
+priv fn App.import_apply(mut a: App, id: catalog.PhotoId, p: ImportPending) needs { AppSys } {
+    if p.preset is .Some(i) { a.apply_import_preset(id, i) }
+    if p.copyright != "" { a.cat.set_info_text([id], .Copyright, p.copyright) }
+    if p.creator != "" { a.cat.set_info_text([id], .Creator, p.creator) }
+    if !p.keywords.is_empty() { a.cat.add_keywords([id], p.keywords) }
+}
+
+/// Applies a preset to a new photo.
+priv fn App.apply_import_preset(mut a: App, id: catalog.PhotoId, preset: u64) needs { AppSys } {
+    if preset >= a.cat.presets.len() { return }
+    let (params, _) = a.cat.load_edit(id)
+    catalog.preset_apply(a.cat.presets[preset], mut params)
+    a.cat.save_edit(id, params)
+    a.cat.history_note(id, "Import Preset", params)
+}
+
+pub fn App.import_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_IMPORT, core.v2(340.0, 0.0)) { return }
+    let h = a.ui.theme.button_h
+    a.ui.label(shown_name(a.importing.fields.src), font: .Medium)
+    a.ui.space(6.0)
+
+    a.ui.row(h, [.Fill])
+    let _ = a.ui.toggle("Copy to folder", mut a.importing.fields.copy)
+    if a.importing.fields.copy {
+        a.ui.row(h, [.Fill, .Fixed(84.0)])
+        let _ = a.ui.text_field("dest##import", mut a.importing.fields.dest, "Destination")
+        if a.ui.button("Choose##dest") { a.import_choose_folder(.ImportDestination) }
+        a.ui.row(h, [.Fill])
+        let _ = a.ui.text_field("template##import", mut a.importing.fields.template, "{date}/{name}")
+    }
+    a.ui.space(4.0)
+    a.ui.row(h, [.Fill, .Fixed(84.0)])
+    let _ = a.ui.text_field("backup##import", mut a.importing.fields.backup, "Backup folder")
+    if a.ui.button("Choose##backup") { a.import_choose_folder(.ImportBackup) }
+    a.ui.space(4.0)
+
+    let names: Vec<str> = ["No develop preset"]
+    for p in a.cat.presets { names.push(p.name.clone()) }
+    a.ui.row(h, [.Fill])
+    let _ = a.ui.dropdown("preset##import", names, mut a.importing.fields.preset)
+    a.ui.space(4.0)
+    a.ui.row(h, [.Fill])
+    let _ = a.ui.text_field("copyright##import", mut a.importing.fields.copyright, "Copyright")
+    a.ui.row(h, [.Fill])
+    let _ = a.ui.text_field("creator##import", mut a.importing.fields.creator, "Creator")
+    a.ui.row(h, [.Fill])
+    let _ = a.ui.text_field("keywords##import", mut a.importing.fields.keywords, "Keywords")
+    a.ui.space(4.0)
+    a.ui.row(h, [.Fill])
+    let _ = a.ui.toggle("Skip duplicates", mut a.importing.fields.skip_dupes)
+    a.ui.space(6.0)
+
+    a.ui.row(h, [.Fill, .Fixed(84.0), .Fixed(84.0)])
+    let _ = a.ui.next_rect()
+    if a.ui.button("Cancel") { a.ui.modal_close() }
+    let f = a.importing.fields.clone()
+    if a.ui.button(if f.copy || f.backup != "" || f.preset > 0 || f.skip_dupes { "Import" } else { "Add" }, primary: true) {
+        a.import_run()
+        a.ui.modal_close()
+    }
+    a.ui.modal_end()
+}
+
+fn App.import_choose_folder(mut a: App, kind: LibraryDialog) needs { AppSys } {
+    a.set_library_dialog(kind, catalog.NO_PHOTO, "")
+    let _ = a.win.open_folder_dialog(home_dir())
+}
+
+/// Destination or backup folder that the user picked for the dialog.
+pub fn App.import_folder_result(mut a: App, kind: LibraryDialog, path: str) needs { AppSys } {
+    if kind == .ImportDestination { a.importing.fields.dest = path.clone() } else { a.importing.fields.backup = path.clone() }
+}

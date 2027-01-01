@@ -1,0 +1,613 @@
+/// Stock preparation (f64): turns a Stock into linear spectra and target curves on a
+/// uniform log H grid. calibrate.blood and scan.blood solve the calibration on top; the
+/// heavy tables are built on the GPU.
+namespace film
+
+/// Samples of every 1D curve table.
+pub const CURVE_N: u64 = 4096
+
+/// A stock ready for the engine. Layers are B, G, R, dyes Y, M, C.
+pub struct Prepared {
+    pub stock: Stock = Stock {}
+    /// One silver or dye image in all three layers.
+    pub mono: bool = false
+    /// Layer that carries the data of a mono stock.
+    pub li: u64 = 1
+    /// Multigrade paper: high (B slot) and low (R slot) contrast emulsion sensitivities.
+    pub split: bool = false
+    pub reversal: bool = false
+    /// Linear, peak 1.
+    pub sens: [Spectrum; 3] = [Spectrum {}; 3]
+    /// Per dye slot; mono stocks use dye / 3 in each slot.
+    pub dye: [Spectrum; 3] = [Spectrum {}; 3]
+    pub dmin: Spectrum = Spectrum {}
+    /// Densitometer of the curves (Status M / A).
+    pub dens: [Spectrum; 3] = [Spectrum {}; 3]
+    /// Densitometer times the base transmittance, and its sums.
+    pub dens_base: [Spectrum; 3] = [Spectrum {}; 3]
+    pub dens_sum: [f64; 3] = [0.0; 3]
+    /// Net density curves on the stock's own grid.
+    pub lo: f64 = 0.0
+    pub step: f64 = 0.0
+    pub net: [Vec<f64>; 3] = [[], [], []]
+    /// Reversal: the data curves before the neutral balance (neutral_slide).
+    pub net_src: [Vec<f64>; 3] = [[], [], []]
+    /// Optional fast/mid/slow density contributions.
+    pub share_src: [[Vec<f64>; 3]; 3] = [[[], [], []], [[], [], []], [[], [], []]]
+    /// Base (lowest) density of the push rows with full curves, per layer.
+    pub push_base: Vec<[f64; 3]> = []
+    pub model: CurveModel = CurveModel {}
+    /// log H of the gray card at box speed (camera stocks): 0 by the data convention.
+    pub log_h_ref: f64 = 0.0
+    /// log H domain of the curve table.
+    pub dom: [f64; 2] = [0.0; 2]
+    /// Dye amounts at the top of the nominal curve.
+    pub dye_max: [f64; 3] = [0.0; 3]
+    /// Scale of the stock's DIR matrix that keeps the development model unfolded.
+    pub dir_gain: f64 = 0.0
+}
+
+priv fn nonzero(a: [f32]) -> bool {
+    for v in a { if v != 0.0 { return true } }
+    false
+}
+
+priv fn gauss(l: f64, mu: f64, s: f64) -> f64 {
+    let d = (l - mu) / s
+    (-0.5 * d * d).exp()
+}
+
+/// Lowest density of a curve that includes the base.
+priv fn base_of(samples: [f32]) -> f64 {
+    let b = samples[0].to_f64()
+    for v in samples { b = b.min(v.to_f64()) }
+    b
+}
+
+/// None: the stock lacks spectral data or curves.
+pub fn Prepared.new(t: SpectralTables, s: Stock) -> Option<Prepared> {
+    let model = s.curves.model
+    // Layer that carries the data of a B&W stock.
+    let layer: Option<u64> = .None
+    for i in [1u64, 0, 2] {
+        if s.curves.samples[i].len() > 1 || model.amplitudes[i] != [0.0; 3] {
+            layer = .Some(i)
+            break
+        }
+    }
+    let .Some(li) = layer else { return .None }
+    let p = Prepared { stock: s.clone(), mono: s.is_mono(), li, reversal: s.kind == .Reversal, model }
+    // Multigrade papers may store the high and low contrast emulsions in rows 0 and 2.
+    if s.kind == .BWPaper && nonzero(s.spectral.log_sensitivity[0]) && nonzero(s.spectral.log_sensitivity[2]) {
+        p.split = s.spectral.log_sensitivity[0] != s.spectral.log_sensitivity[2]
+    }
+    if !p.fill_spectra(t) || !p.fill_curves() { return .None }
+
+    // Data convention: camera log H 0 is the gray card at box speed.
+    p.log_h_ref = 0.0
+    let end = if p.reversal { p.dom[0] } else { p.dom[1] }
+    p.dye_max = p.net3(end)
+    p.dir_gain = p.dir_scale()
+    .Some(move p)
+}
+
+/// Sensitivities, dyes, base and densitometer.
+priv fn Prepared.fill_spectra(mut p: Prepared, t: SpectralTables) -> bool {
+    let li = p.li
+    for i in 0..3 {
+        let src = if p.mono && !p.split { li } else { i }
+        let sens = p.stock.spectral.log_sensitivity[src]
+        if nonzero(sens) {
+            let peak: f64 = -1.0e9
+            for v in sens { peak = peak.max(v.to_f64()) }
+            for k in 0..81 {
+                let v = sens[k].to_f64()
+                p.sens[i].v[k] = if v < -20.0 { 0.0 } else { (10.0f64).pow(v - peak) }
+            }
+        } else if p.mono {
+            // Panchromatic film / blue-green paper defaults.
+            for k in 0..81 {
+                let l = wavelength(k)
+                p.sens[i].v[k] = if p.stock.kind == .BWPaper {
+                    gauss(l, 450.0, 40.0) + 0.6 * gauss(l, 520.0, 25.0)
+                } else {
+                    1.0 / (1.0 + ((l - 660.0) / 12.0).exp()) / (1.0 + ((400.0 - l) / 10.0).exp())
+                }
+            }
+        } else {
+            return false
+        }
+    }
+
+    if p.mono {
+        let e = Spectrum {}
+        if nonzero(p.stock.spectral.dye_density[li]) {
+            for k in 0..81 { e.v[k] = p.stock.spectral.dye_density[li][k].to_f64() }
+        } else if p.stock.process != .BW && nonzero(p.stock.spectral.midscale_neutral) {
+            // Chromogenic B&W (XP2): the dye shape is the midscale neutral above Dmin.
+            let peak: f64 = 0.0
+            for k in 0..81 {
+                e.v[k] = (p.stock.spectral.midscale_neutral[k] - p.stock.spectral.dmin[k]).to_f64().max(0.0)
+                peak = peak.max(e.v[k])
+            }
+            if peak > 0.0 { for k in 0..81 { e.v[k] /= peak } }
+        } else {
+            // Silver: nearly flat.
+            e.v = [1.0; 81]
+        }
+        for i in 0..3 { for k in 0..81 { p.dye[i].v[k] = e.v[k] / 3.0 } }
+    } else {
+        for i in 0..3 {
+            if !nonzero(p.stock.spectral.dye_density[i]) { return false }
+            for k in 0..81 { p.dye[i].v[k] = p.stock.spectral.dye_density[i][k].to_f64() }
+        }
+    }
+    for k in 0..81 { p.dmin.v[k] = p.stock.spectral.dmin[k].to_f64() }
+
+    p.dens = if p.stock.densitometry == .StatusA { t.status_a } else { t.status_m }
+    // B&W densities are visual (ISO 5-3: illuminant A x y-bar) in all channels.
+    if p.mono { p.dens = t.visual }
+    for j in 0..3 {
+        let sum: f64 = 0.0
+        for k in 0..81 {
+            p.dens_base[j].v[k] = p.dens[j].v[k] * exp10(-p.dmin.v[k])
+            sum += p.dens_base[j].v[k]
+        }
+        p.dens_sum[j] = sum
+    }
+    true
+}
+
+/// Net density curves and the log H domain.
+priv fn Prepared.fill_curves(mut p: Prepared) -> bool {
+    let li = p.li
+    let included = p.stock.curves.dmin_included
+    p.lo = p.stock.curves.log_h_min.to_f64()
+    p.step = p.stock.curves.log_h_step.to_f64()
+    if p.step <= 0.0 { p.step = 0.01 }
+    let n: u64 = 0
+    for i in 0..3 {
+        let src = if p.mono { li } else { i }
+        let len = p.stock.curves.samples[src].len()
+        if len > 1 {
+            let base = if included { base_of(p.stock.curves.samples[src]) } else { 0.0 }
+            p.net[i] = [(v.to_f64() - base).max(0.0) for v in p.stock.curves.samples[src]]
+            n = std.num.max(n, len)
+            for sl in 0..3 { if p.stock.curves.sublayers[src][sl].len() == len { p.share_src[i][sl] = [v.to_f64() for v in p.stock.curves.sublayers[src][sl]] } }
+        } else if !p.stock.curves.model.cdf3 {
+            return false
+        }
+        if p.mono {
+            p.model.centers[i] = p.stock.curves.model.centers[li]
+            p.model.sigmas[i] = p.stock.curves.model.sigmas[li]
+            p.model.amplitudes[i] = p.stock.curves.model.amplitudes[li]
+        }
+    }
+    for r in 0..p.stock.push_pull.len() {
+        let base: [f64; 3] = [0.0; 3]
+        for i in 0..3 { if included && p.stock.push_pull[r].samples[i].len() > 1 { base[i] = base_of(p.stock.push_pull[r].samples[i]) } }
+        p.push_base.push(base)
+    }
+    if n > 1 {
+        p.dom = [p.lo - 1.5, p.lo + (n - 1).to_f64() * p.step + 0.5]
+    } else {
+        let lo: f64 = 1.0e9
+        let hi: f64 = -1.0e9
+        for i in 0..3 {
+            for c in 0..3 {
+                let mu = p.model.centers[i][c].to_f64()
+                let sg = p.model.sigmas[i][c].to_f64()
+                lo = lo.min(mu - 4.0 * sg)
+                hi = hi.max(mu + 4.0 * sg)
+            }
+        }
+        p.dom = [lo - 1.0, hi + 0.5]
+    }
+    true
+}
+
+/// Scale of DIR matrices marked "dir: estimated" in the provenance: they are spektrafilm's
+/// default coupler parameters converted to density units, not fitted per stock. At full
+/// strength they raise the ColorChecker chroma of every colour negative by about x1.45 over
+/// the no-DIR result (prints x1.5, scans x1.6 in total). 0.4 gives x1.1-1.3, the range of
+/// real prints and lab scans, and is also where the fold limit below puts the slide films.
+/// Fitted matrices are used as they are.
+const DIR_SCALE_ESTIMATED: f64 = 0.4
+
+/// The DIR model warps the exposure axis by x_i = L - sum_k M_ki q_k(L). Where
+/// sum_k M_ki dq_k/dL nears 1 the warp folds and the uniform-field inversion fails.
+/// Reversal stocks reach that: their inhibitor source (Dmax - D) is as steep as the slide
+/// curve. The matrix is scaled so the slope stays <= 0.6.
+priv fn Prepared.dir_scale(p: Prepared) -> f64 {
+    let m = p.stock.dir.coupling
+    let worst: f64 = 0.0
+    let h: f64 = 0.025
+    let l = p.dom[0]
+    while l <= p.dom[1] {
+        let a = p.net3(l - h)
+        let b = p.net3(l + h)
+        for i in 0..3 {
+            let s: f64 = 0.0
+            for k in 0..3 { s += m[k][i].to_f64() * (b[k] - a[k]).abs() / (2.0 * h) }
+            worst = worst.max(s)
+        }
+        l += h
+    }
+    let scale = if p.stock.provenance.notes.contains("dir: estimated") { DIR_SCALE_ESTIMATED } else { 1.0 }
+    scale.min(if worst > 0.0 { 0.6 / worst } else { 1.0 })
+}
+
+const SQRT_TWO: f64 = 1.41421356237309504880
+
+/// Density of term c of layer i of the CDF model at log H l.
+priv fn CurveModel.term(m: CurveModel, i: u64, c: u64, l: f64) -> f64 {
+    let sg = m.sigmas[i][c].to_f64().max(1.0e-3)
+    m.amplitudes[i][c].to_f64() * 0.5 * (1.0 + ((l - m.centers[i][c].to_f64()) / (sg * SQRT_TWO)).erf())
+}
+
+/// Net density of layer i at log H l on the stock's nominal curve.
+pub fn Prepared.net_density(p: Prepared, i: u64, l: f64) -> f64 {
+    let a = p.net[i].view_of()
+    let n = a.len()
+    if n > 1 {
+        let x = (l - p.lo) / p.step
+        if x <= 0.0 { return a[0] }
+        if x >= (n - 1).to_f64() { return a[n - 1] }
+        let k = x.to_u64()
+        let f = x - k.to_f64()
+        return a[k] + (a[k + 1] - a[k]) * f
+    }
+    let d: f64 = 0.0
+    for c in 0..3 { d += p.model.term(i, c, l) }
+    if p.reversal {
+        // CDF models of reversal stocks give the density that falls with exposure.
+        let sum: f64 = 0.0
+        for c in 0..3 { sum += p.model.amplitudes[i][c].to_f64() }
+        return sum - d
+    }
+    d
+}
+
+/// Dye amounts of the three layers at log H l (curve samples are dye amounts in units of
+/// the peak-normalized dye, data/film/README.md).
+pub fn Prepared.net3(p: Prepared, l: f64) -> [f64; 3] { [p.net_density(0, l), p.net_density(1, l), p.net_density(2, l)] }
+
+/// Fast/mid/slow share of layer i at log H l (sums to 1).
+pub fn Prepared.sublayer_share(p: Prepared, i: u64, l: f64) -> [f64; 3] {
+    let n = p.share_src[i][0].len()
+    if n > 1 {
+        let v: [f64; 3] = [0.0; 3]
+        let x = ((l - p.lo) / p.step).clamp(0.0, (n - 1).to_f64())
+        let k = std.num.min(x.to_u64(), n - 2)
+        let f = x - k.to_f64()
+        for sl in 0..3 {
+            let a = p.share_src[i][sl].view_of()
+            if a.len() == n { v[sl] = (a[k] + (a[k + 1] - a[k]) * f).max(0.0) }
+        }
+        let s = sum3(v)
+        if s > 1.0e-9 { return div3(v, s) }
+    } else if p.model.cdf3 && p.net[i].len() <= 1 {
+        // Components sorted by center: lowest = fast.
+        let order: [u64; 3] = [0, 1, 2]
+        let cs = p.model.centers[i]
+        for a in 0..3 { for b in a + 1..3 { if cs[order[b]] < cs[order[a]] { order.swap(a, b) } } }
+        let v: [f64; 3] = [0.0; 3]
+        for rank in 0..3 { v[rank] = p.model.term(i, order[rank], l) }
+        let s = sum3(v)
+        if s > 1.0e-9 { return div3(v, s) }
+    }
+    // Default: fast grains carry the toe, slow grains the shoulder.
+    let top = p.net_density(i, p.dom[1]).max(1.0e-3)
+    let f = (p.net_density(i, l) / top).clamp(0.0, 1.0)
+    if p.reversal { f = 1.0 - f }
+    [(1.0 - f) * (1.0 - f), 2.0 * f * (1.0 - f), f * f]
+}
+
+/// Densitometer reading (net of base) of dye amounts c, and its Jacobian.
+pub fn Prepared.status_density(p: Prepared, c: [f64; 3]) -> ([f64; 3], Mat3d) {
+    let num: [f64; 3] = [0.0; 3]
+    // [channel][dye]
+    let dn: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let t = transmittance(p.dye, Spectrum {}, c)
+    for k in 0..81 {
+        for j in 0..3 {
+            let tr = p.dens_base[j].v[k] * t.v[k]
+            num[j] += tr
+            for m in 0..3 { dn[j][m] += tr * p.dye[m].v[k] }
+        }
+    }
+    let d: [f64; 3] = [0.0; 3]
+    let jac = Mat3d {}
+    for j in 0..3 {
+        d[j] = -(num[j] / p.dens_sum[j]).max(1.0e-30).log10()
+        for m in 0..3 { jac.m[j][m] = dn[j][m] / num[j].max(1.0e-300) }
+    }
+    (d, jac)
+}
+
+/// Dye amounts whose densitometer reading (net of base) is `net` (Newton), for measured
+/// densities such as LAD aims. Mono stocks keep the three slots equal and match the green
+/// channel. guess: where the search starts, None = net.
+pub fn Prepared.dye_for_density(p: Prepared, net: [f64; 3], guess: Option<[f64; 3]>) -> [f64; 3] {
+    let c = guess ?? net
+    if p.mono {
+        let x = c[1]
+        for _ in 0..30 {
+            let (d, j) = p.status_density([x, x, x])
+            let g = j.m[1][0] + j.m[1][1] + j.m[1][2]
+            let dx = (d[1] - net[1]) / g.max(1.0e-6)
+            x -= dx
+            if dx.abs() < 1.0e-10 { break }
+        }
+        return [x, x, x]
+    }
+    for _ in 0..30 {
+        let (d, j) = p.status_density(c)
+        let .Some(dx) = solve3(j, sub3(d, net)) else { break }
+        c = sub3(c, dx)
+        if dx[0].abs() + dx[1].abs() + dx[2].abs() < 1.0e-10 { break }
+    }
+    c
+}
+
+/// Densitometer reading of the base alone (gross minus net).
+pub fn Prepared.base_density(p: Prepared) -> [f64; 3] {
+    let d: [f64; 3] = [0.0; 3]
+    for j in 0..3 {
+        let num: f64 = 0.0
+        let den: f64 = 0.0
+        for k in 0..81 {
+            num += p.dens[j].v[k] * (10.0f64).pow(-p.dmin.v[k])
+            den += p.dens[j].v[k]
+        }
+        d[j] = -(num / den).max(1.0e-30).log10()
+    }
+    d
+}
+
+/// Per-layer log H change from reciprocity failure at exposure time t (s).
+pub fn Stock.reciprocity_offset(s: Stock, t: f64) -> [f64; 3] {
+    if t <= 0.0 { return [0.0; 3] }
+    let n = s.reciprocity.len()
+    if n == 0 {
+        // No data: mild Schwarzschild loss (p = 0.92) beyond 1 s.
+        if t <= 1.0 { return [0.0; 3] }
+        let v = -(1.0 - 0.92) * t.log10()
+        return [v, v, v]
+    }
+    if t < s.reciprocity[0].t_s.to_f64() { return [0.0; 3] }
+    let out: [f64; 3] = [0.0; 3]
+    for k in 1..n {
+        let lo = s.reciprocity[k - 1]
+        let hi = s.reciprocity[k]
+        if t <= hi.t_s.to_f64() {
+            let a = lo.t_s.to_f64().max(1.0e-6).log10()
+            let b = hi.t_s.to_f64().log10()
+            let f = (t.log10() - a) / (b - a).max(1.0e-9)
+            for i in 0..3 { out[i] = lo.dlog_h[i].to_f64() + (hi.dlog_h[i].to_f64() - lo.dlog_h[i].to_f64()) * f }
+            return out
+        }
+    }
+    for i in 0..3 { out[i] = s.reciprocity[n - 1].dlog_h[i].to_f64() }
+    out
+}
+
+/// Change of the negative curves by push or pull: D' = fog + gamma * D(log H - toe_shift).
+@derive(Copy)
+pub struct CurveMorph {
+    pub gamma: f64 = 1.0
+    pub toe_shift: f64 = 0.0
+    pub fog: f64 = 0.0
+    /// Index of a push_pull row of the stock. Its full curves (same sampling as the stock),
+    /// if it has them, replace the stock's.
+    pub row: Option<u64> = Option.None
+}
+
+/// Generic morph of a push (or pull) of some stops.
+priv fn generic_push(stops: f64) -> CurveMorph {
+    if stops >= 0.0 { return CurveMorph { gamma: (1.08f64).pow(stops), toe_shift: -0.09 * stops, fog: 0.01 * stops } }
+    CurveMorph { gamma: (0.88f64).pow(-stops), toe_shift: -0.07 * stops }
+}
+
+priv fn CurveMorph.extend(m: CurveMorph, extra: f64) -> CurveMorph {
+    let g = generic_push(extra)
+    CurveMorph { gamma: m.gamma * g.gamma, toe_shift: m.toe_shift + g.toe_shift, fog: m.fog + g.fog, row: m.row }
+}
+
+priv fn Stock.push_row(s: Stock, i: u64) -> CurveMorph {
+    let gamma = s.push_pull[i].gamma.to_f64()
+    let m = CurveMorph {
+        gamma: if gamma <= 0.0 { 1.0 } else { gamma }
+        toe_shift: s.push_pull[i].toe_shift.to_f64()
+        fog: s.push_pull[i].fog.to_f64()
+        row: .Some(i)
+    }
+    // Full curves replace the morph.
+    if s.push_pull[i].samples[0].len() > 1 || s.push_pull[i].samples[1].len() > 1 {
+        m.gamma = 1.0
+        m.toe_shift = 0.0
+        m.fog = 0.0
+    }
+    m
+}
+
+/// Morphs of the two push/pull rows around `stops` and the blend factor. Rows with samples
+/// are used as they are. Beyond the last row a generic morph per stop extends it.
+pub fn Stock.push_rows(s: Stock, stops: f64) -> (CurveMorph, CurveMorph, f64) {
+    let ident = CurveMorph {}
+    if stops == 0.0 { return (ident, ident, 0.0) }
+    let (lo_s, hi_s): (f64, f64) = (0.0, 0.0)
+    let lo_m = ident
+    let hi_m = ident
+    let found_lo = stops > 0.0
+    let found_hi = stops < 0.0
+    for i in 0..s.push_pull.len() {
+        let rs = s.push_pull[i].stops.to_f64()
+        if stops > 0.0 && rs > 0.0 {
+            if rs <= stops && rs > lo_s {
+                lo_s = rs
+                lo_m = s.push_row(i)
+            }
+            if rs >= stops && (!found_hi || rs < hi_s) {
+                hi_s = rs
+                hi_m = s.push_row(i)
+                found_hi = true
+            }
+        }
+        if stops < 0.0 && rs < 0.0 {
+            if rs >= stops && rs < hi_s {
+                hi_s = rs
+                hi_m = s.push_row(i)
+            }
+            if rs <= stops && (!found_lo || rs > lo_s) {
+                lo_s = rs
+                lo_m = s.push_row(i)
+                found_lo = true
+            }
+        }
+    }
+    if stops > 0.0 && !found_hi {
+        let m = lo_m.extend(stops - lo_s)
+        return (m, m, 0.0)
+    }
+    if stops < 0.0 && !found_lo {
+        let m = hi_m.extend(stops - hi_s)
+        return (m, m, 0.0)
+    }
+    (lo_m, hi_m, if hi_s == lo_s { 0.0 } else { (stops - lo_s) / (hi_s - lo_s) })
+}
+
+/// Net density of layer i at log H l under the blend of two morphs.
+priv fn Prepared.pushed_density(p: Prepared, a: CurveMorph, b: CurveMorph, f: f64, i: u64, l: f64) -> f64 {
+    let d = p.morph_density(a, i, l)
+    if f > 0.0 { d + (p.morph_density(b, i, l) - d) * f } else { d }
+}
+
+/// log10 exposure of one stop.
+const STOP: f64 = 0.30103
+
+/// Push of `stops` as morph rows. A push of n stops is a film rated at EI x 2^n (the engine
+/// exposes it n stops less) and developed so that the gray card exposed at that EI reaches
+/// the normal gray density. B&W negatives store one row per developer time (stops = log2 t
+/// / t_normal): the push is the developer time where that happens. Other stocks keep the
+/// gamma and fog of their push rows (or the generic morph) and shift the curve along log H.
+pub fn Prepared.push_morph(p: Prepared, stops: f64) -> (CurveMorph, CurveMorph, f64) {
+    if stops == 0.0 { return p.stock.push_rows(stops) }
+    let timed = false
+    if p.mono { for r in p.stock.push_pull { if r.samples[p.li].len() > 1 { timed = true } } }
+    let l = -STOP * stops
+    if !timed {
+        let (a, b, f) = p.stock.push_rows(stops)
+        let li = if p.mono { p.li } else { 1 }
+        let target = p.net_density(li, 0.0)
+        // Density falls as the shift grows.
+        let lo: f64 = -3.0
+        let hi: f64 = 3.0
+        for _ in 0..40 {
+            let m = (lo + hi) / 2.0
+            if p.pushed_density(a, b, f, li, l - m) > target { lo = m } else { hi = m }
+        }
+        let t = (lo + hi) / 2.0
+        a.toe_shift += t
+        b.toe_shift += t
+        return (a, b, f)
+    }
+    let lo: f64 = 1.0e9
+    let hi: f64 = -1.0e9
+    for r in p.stock.push_pull {
+        lo = lo.min(r.stops.to_f64())
+        hi = hi.max(r.stops.to_f64())
+    }
+    lo = lo.min(0.0) - 1.0
+    hi = hi.max(0.0) + 1.0
+    let target = p.net_density(p.li, 0.0)
+    for _ in 0..40 {
+        let m = (lo + hi) / 2.0
+        let (a, b, f) = p.stock.push_rows(m)
+        if p.pushed_density(a, b, f, p.li, l) < target { lo = m } else { hi = m }
+    }
+    p.stock.push_rows((lo + hi) / 2.0)
+}
+
+priv fn Prepared.morph_density(p: Prepared, m: CurveMorph, i: u64, l: f64) -> f64 {
+    if m.row is .Some(r) {
+        let src = if p.mono { p.li } else { i }
+        let a = p.stock.push_pull[r].samples[src].view_of()
+        let n = a.len()
+        if n > 1 {
+            let x = ((l - m.toe_shift - p.lo) / p.step).clamp(0.0, (n - 1).to_f64())
+            let k = std.num.min(x.to_u64(), n - 2)
+            let f = x - k.to_f64()
+            return m.fog + m.gamma * (a[k].to_f64() + (a[k + 1].to_f64() - a[k].to_f64()) * f - p.push_base[r][src]).max(0.0)
+        }
+    }
+    m.fog + m.gamma * p.net_density(i, l - m.toe_shift)
+}
+
+/// log H of curve table sample n of a stock.
+@inline
+priv fn curve_log_h(p: Prepared, n: u64) -> f64 { p.dom[0] + n.to_f64() * (p.dom[1] - p.dom[0]) / (CURVE_N - 1).to_f64() }
+
+/// Appends one curve sample in the layout of a GPU buffer: B, G, R, 0.
+@inline
+priv fn push_sample(mut out: Vec<f32>, v: [f64; 3]) {
+    out.push(v[0].to_f32())
+    out.push(v[1].to_f32())
+    out.push(v[2].to_f32())
+    out.push(0.0)
+}
+
+/// Target dye amounts of the negative after push/pull and contrast: CURVE_N samples of 4
+/// values (B, G, R, 0) at log H dom[0] + n (dom[1] - dom[0]) / (CURVE_N - 1). shares: 3 x 4
+/// values per sample, for B, G and R the fast, mid and slow share.
+pub fn Prepared.neg_targets(p: Prepared, push: f64, contrast: f64, mut out: Vec<f32>, mut shares: Vec<f32>) {
+    let (a, b, f) = p.push_morph(push)
+    let c = contrast.max(0.05)
+    out.clear()
+    shares.clear()
+    out.reserve(4 * CURVE_N)
+    shares.reserve(12 * CURVE_N)
+    for n in 0..CURVE_N {
+        let l = p.log_h_ref + (curve_log_h(p, n) - p.log_h_ref) * c
+        let v: [f64; 3] = [0.0; 3]
+        for i in 0..3 {
+            v[i] = p.pushed_density(a, b, f, i, l).max(0.0)
+            push_sample(mut shares, p.sublayer_share(i, l))
+        }
+        push_sample(mut out, v)
+    }
+}
+
+/// Print curve targets with a contrast stretch around each layer's aim log H. out: as
+/// neg_targets.
+pub fn Prepared.print_targets(p: Prepared, aim: [f64; 3], contrast: f64, mut out: Vec<f32>) {
+    let c = contrast.max(0.05)
+    out.clear()
+    out.reserve(4 * CURVE_N)
+    for n in 0..CURVE_N {
+        let l = curve_log_h(p, n)
+        let v: [f64; 3] = [0.0; 3]
+        for i in 0..3 { v[i] = p.net_density(i, aim[i] + (l - aim[i]) * c).max(0.0) }
+        push_sample(mut out, v)
+    }
+}
+
+/// log H at which layer j reaches dye amount target (bisection on its curve).
+pub fn Prepared.log_h_for(p: Prepared, j: u64, target: f64) -> f64 {
+    let lo = p.dom[0]
+    let hi = p.dom[1]
+    for _ in 0..48 {
+        let m = (lo + hi) / 2.0
+        if (p.net_density(j, m) < target) != p.reversal { lo = m } else { hi = m }
+    }
+    (lo + hi) / 2.0
+}
+
+/// Contrast factor of a grade from the ISO range of multigrade grades 0..5 (ISO 6846 R
+/// values, typical Ilford/Kodak).
+pub fn multigrade_contrast(grade: f64) -> f64 {
+    let r: [f64; 6] = [140.0, 120.0, 105.0, 88.0, 70.0, 55.0]
+    let g = grade.clamp(0.0, 5.0)
+    let k = std.num.min(g.to_u64(), 4)
+    105.0 / (r[k] + (r[k + 1] - r[k]) * (g - k.to_f64()))
+}

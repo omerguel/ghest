@@ -1,0 +1,105 @@
+/// The geometry and the helpers of the Nodes panel that need no window.
+namespace app
+
+/// The first node, a second one after it and Output.
+priv fn two_nodes() -> core.Graph {
+    let g = core.Graph {}
+    let _ = g.add_after(0)
+    g
+}
+
+test "a card snaps to a quarter column and a half row" {
+    assert node_snap(core.v2(0.0, 0.0)) == core.v2(0.0, 0.0)
+    assert node_snap(core.v2(0.13, 0.24)) == core.v2(0.25, 0.0)
+    assert node_snap(core.v2(0.38, -0.62)) == core.v2(0.5, -0.5)
+    assert node_at(node_point(core.v2(1.5, -2.0))) == core.v2(1.5, -2.0)
+}
+
+test "the node view fits the graph and zooms around the mouse" {
+    let g = two_nodes()
+    let area = core.rect(100.0, 50.0, 800.0, 240.0)
+    let v = fit_view(g, area)
+    assert v.scale >= NODE_ZOOM_MIN && v.scale <= NODE_ZOOM_FIT
+    // The graph with Source and Output is inside the area, and it is centered.
+    let b = v.rect(area, graph_bounds(g))
+    assert b.x >= area.x + 20.0 && b.right() <= area.right() - 20.0 && b.y >= area.y + 20.0 && b.bottom() <= area.bottom() - 20.0
+    assert (b.center().x - area.center().x).abs() < 0.01 && (b.center().y - area.center().y).abs() < 0.01
+    // Zoom keeps the graph point under the mouse, also half way.
+    let mouse = core.v2(300.0, 170.0)
+    let w = v.world(area, mouse)
+    let z = v.zoom_at(area, mouse, 1.6)
+    assert z.scale > v.scale && z.world(area, mouse).sub(w).length() < 0.01
+    assert v.lerp(z, 0.5).world(area, mouse).sub(w).length() < 0.01
+    // The zoom stops at the limits.
+    assert v.zoom_at(area, mouse, 100.0).scale == NODE_ZOOM_MAX && v.zoom_at(area, mouse, 0.001).scale == NODE_ZOOM_MIN
+}
+
+test "the pins of a row are at one height" {
+    let g = two_nodes()
+    let r = node_rect(g.nodes[0])
+    let zero = core.Vec2 {}
+    let anc = graph_anchors(g)
+    let image = pin_point(g, .Image(0, 0)) ?? zero
+    let out = wire_start(g, .Node(0), .Image(1, 0)) ?? zero
+    assert image.x == r.x && out.x == r.right() && image.y == out.y && anc.source.y == image.y && anc.output.y == image.y
+    assert anc.source.x < r.x && anc.output.x > r.right()
+    // The mask pins are in the name row.
+    let key = pin_point(g, .Key(0)) ?? zero
+    let key_out = wire_start(g, .Node(0), .Key(1)) ?? zero
+    assert key.x == r.x && key_out.x == r.right() && key.y == key_out.y && key.y > r.y + CARD_PIC_H && key.y < r.bottom()
+    // The first input and the output of a mixer are in the row of its branch.
+    for kind in [core.NodeKind.Parallel, .Layer] {
+        let m = two_nodes()
+        let n = m.add_branch(1, kind) ?? 99
+        let .Node(mixer) = m.out else { assert false }
+        let first = pin_point(m, .Image(mixer, 0)) ?? zero
+        let second = pin_point(m, .Image(mixer, 1)) ?? zero
+        assert first.y == image.y && second.y == first.y + MIXER_ROW && pin_point(m, .Image(mixer, 2)).is_none() && pin_point(m, .Key(mixer)).is_none()
+        assert (wire_start(m, .Node(mixer), .Output) ?? zero).y == image.y && graph_anchors(m).output.y == image.y
+        let box = node_rect(m.nodes[mixer])
+        assert second.y < box.bottom() && box.y < first.y && m.nodes[n].at.y == 1.0
+    }
+}
+
+test "wires have level ends and round corners" {
+    let (a, b) = (core.v2(10.0, 20.0), core.v2(200.0, 80.0))
+    let pts = wire_points(a, b, 1.0)
+    assert pts[0] == a && pts[pts.len() - 1] == b
+    assert pts[1].y == a.y && (pts[pts.len() - 2].y - b.y).abs() < 0.001
+    for p in pts { assert p.x > a.x - 0.01 && p.x < b.x + 0.01 && p.y > a.y - 0.01 && p.y < b.y + 0.01 }
+    let m = polyline_middle(pts)
+    assert polyline_dist(pts, m) < 0.01 && polyline_dist(pts, core.v2(168.0, 50.0)) < 0.01
+    // A wire that goes back leaves to the right and comes in from the left.
+    let back = wire_points(b, a, 1.0)
+    assert back.any({ q => q.x > b.x + 10.0 }) && back.any({ q => q.x < a.x - 10.0 })
+    let loose = loose_wire_points(a, b, 1.0)
+    assert loose[0] == a && loose[28].distance(b) < 0.001
+    let line = wire_points(core.v2(0.0, 0.0), core.v2(100.0, 0.0), 1.0)
+    assert line.len() == 2 && polyline_middle(line) == core.v2(50.0, 0.0)
+    assert (polyline_dist(line, core.v2(50.0, 10.0)) - 10.0).abs() < 0.001 && (polyline_dist(line, core.v2(-5.0, 0.0)) - 5.0).abs() < 0.001
+}
+
+test "a card says what its node changes" {
+    let p = core.EditParams { graph: two_nodes() }
+    assert node_changes(p, 0) == ""
+    p.exposure = 0.5
+    p.temperature = 20.0
+    assert node_changes(p, 0) == "Temperature, Exposure"
+    p.curve_rgb = core.ToneCurve { count: 3 }
+    p.curve_rgb.points[1] = core.v2(0.5, 0.6)
+    p.grade_shadows = core.GradeWheel { hue: 200.0, saturation: 10.0 }
+    p.hsl[0].hue = 10.0
+    p.exposure = 0.0
+    assert node_changes(p, 0) == "Temperature, Curve, Wheels, Mixer"
+    p.select_node(1)
+    assert node_changes(p, 0) == "Temperature, Curve, Wheels, Mixer" && node_changes(p, 1) == ""
+    p.graph.nodes[1].key = .Node(0)
+    assert node_changes(p, 1) == "Mask"
+}
+
+test "the history name of a moved card" {
+    let a = core.EditParams { graph: two_nodes() }
+    let b = a
+    b.graph.nodes[1].at = core.v2(1.0, 0.25)
+    assert catalog.change_name(a, b) == "Move Node"
+}

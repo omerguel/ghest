@@ -1,0 +1,2 @@
+/// Contract types that every package shares. Pure code, no services.
+Package { name: "core" }

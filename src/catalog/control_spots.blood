@@ -1,0 +1,90 @@
+/// Retouch spots in patches and in the schema. The coordinates are those of core.RetouchSpot:
+/// the center and the path are fractions of the decoded image, the radius is a fraction of its
+/// long edge, and source is an offset from the center.
+namespace catalog
+
+/// The largest radius that the Size slider of the retouch tool can make: a fraction of the
+/// decoded long edge.
+pub const SPOT_RADIUS_MAX: f32 = 0.125
+
+// The values of a new spot in the retouch tool, for the keys that a patch does not give: a spot
+// with only its kind, center and radius has an effect (opacity 0 would hide it).
+pub const SPOT_FEATHER: f32 = 50.0
+pub const SPOT_OPACITY: f32 = 100.0
+pub const SPOT_PUPIL: f32 = 50.0
+pub const SPOT_DARKEN: f32 = 50.0
+
+priv fn patch_spot(label: str, v: std.json.Value) -> core.RetouchSpot fails { PatchError } {
+    check_object(label, v, ["kind", "center", "radius", "feather", "opacity", "source", "pupil", "darken", "path"])?
+    let .Some(name) = value_name(label, v, "kind")? else { fail PatchError { text: "$label.kind: missing" } }
+    let .Some(kind) = find_case<core.RetouchKind>(name) else { fail PatchError { text: "$label.kind: unknown value ${quoted(name)}" } }
+    let .Some(center) = v.get_view("center") else { fail PatchError { text: "$label.center: missing" } }
+    let s = core.RetouchSpot { kind, center: value_pair("$label.center", center)? }
+    if v.get_view("radius").is_none() { fail PatchError { text: "$label.radius: missing" } }
+    s.radius = patch_num(label, v, "radius", 0.0, (0.0, SPOT_RADIUS_MAX))?
+    s.feather = patch_num(label, v, "feather", SPOT_FEATHER, (0.0, 100.0))?
+    s.opacity = patch_num(label, v, "opacity", SPOT_OPACITY, (0.0, 100.0))?
+    if v.get_view("source") is .Some(x) {
+        s.source = value_pair("$label.source", x)?
+    } else if kind is .Heal | .Clone {
+        // Without the offset the spot would copy itself: no effect.
+        fail PatchError { text: "$label.source: missing (heal and clone copy from center + source)" }
+    }
+    s.pupil = patch_num(label, v, "pupil", SPOT_PUPIL, (0.0, 100.0))?
+    s.darken = patch_num(label, v, "darken", SPOT_DARKEN, (0.0, 100.0))?
+    if v.get_view("path") is .Some(x) {
+        let .Some(items) = as_list(x) else { fail PatchError { text: "$label.path: expected an array of [x, y] points" } }
+        if items.len() == 1 { fail PatchError { text: "$label.path: expected 0 or 2..${core.STROKE_POINTS} points" } }
+        if items.len() > core.STROKE_POINTS { fail PatchError { text: "$label.path: at most ${core.STROKE_POINTS} points" } }
+        for i in 0..items.len() {
+            let .Some(xy) = as_list(items[i]) else { fail PatchError { text: "$label.path[$i]: expected [x, y]" } }
+            if xy.len() != 2 { fail PatchError { text: "$label.path[$i]: expected [x, y]" } }
+            s.path[i] = value_pair("$label.path[$i]", items[i])?
+        }
+        s.path_n = items.len()
+    }
+    s
+}
+
+priv fn patch_spots(mut p: core.EditParams, v: std.json.Value) fails { PatchError } {
+    let .Some(items) = as_list(v) else { fail PatchError { text: "spots: expected an array" } }
+    if items.len() > core.MAX_SPOTS { fail PatchError { text: "spots: at most ${core.MAX_SPOTS} spots" } }
+    p.spots = [core.RetouchSpot {}; 32]
+    for i in 0..items.len() { p.spots[i] = patch_spot("spots[$i]", items[i])? }
+    p.spot_count = items.len()
+}
+
+priv fn write_spots_schema(mut b: str) {
+    push_field(mut b, "spots", "array")
+    b.push(", \"max\": ${core.MAX_SPOTS}")
+    b.push(r#", "default": [], "description": "Retouch spots: heal, clone, red eye and generative remove. "#)
+    b.push(r#"Fewer than two path points is a circle spot.""#)
+    b.push(r#", "coordinates": {"space": "stored normalized", "origin": "top-left of the decoded, unrotated image""#)
+    b.push(r#", "center": "[x, y], fractions of decoded image width and height""#)
+    b.push(r#", "source": "offset from center to the source circle, stored normalized""#)
+    b.push(r#", "radius": "fraction of the decoded long edge", "path": "stroke points in stored normalized coordinates"}"#)
+    b.push(r#", "item": {"type": "object", "required": ["kind", "center", "radius"], "fields": {"#)
+    push_field(mut b, "kind", "enum")
+    b.push(", \"values\": ")
+    write_names(mut b, [k.name() for k in core.RetouchKind.values()])
+    b.push(", \"default\": \"heal\"}")
+    push_field(mut b, "center", "array")
+    b.push(r#", "length": 2, "item": {"type": "number"}, "coordinates": "stored normalized", "default": [0, 0]}"#)
+    push_field(mut b, "radius", "number")
+    push_range(mut b, (0.0, SPOT_RADIUS_MAX))
+    b.push(", \"default\": 0.01}")
+    push_field(mut b, "feather", "number")
+    b.push(", \"min\": 0, \"max\": 100, \"default\": ${num_text(SPOT_FEATHER)}}")
+    push_field(mut b, "opacity", "number")
+    b.push(", \"min\": 0, \"max\": 100, \"default\": ${num_text(SPOT_OPACITY)}}")
+    push_field(mut b, "source", "array")
+    b.push(r#", "length": 2, "item": {"type": "number"}, "coordinates": "stored normalized offset", "note": "required for heal and clone"}"#)
+    push_field(mut b, "pupil", "number")
+    b.push(", \"min\": 0, \"max\": 100, \"default\": ${num_text(SPOT_PUPIL)}, \"note\": \"red eye correction radius\"}")
+    push_field(mut b, "darken", "number")
+    b.push(", \"min\": 0, \"max\": 100, \"default\": ${num_text(SPOT_DARKEN)}, \"note\": \"red eye darkening\"}")
+    push_field(mut b, "path", "array")
+    b.push(", \"min_points\": 2, \"max_points\": ${core.STROKE_POINTS}, \"allow_empty\": true, \"point_format\": \"[x, y]\"")
+    b.push(r#", "coordinates": "stored normalized", "default": []}"#)
+    b.push("}}}")
+}

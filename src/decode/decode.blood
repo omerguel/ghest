@@ -1,0 +1,556 @@
+/// Loads photos on worker tasks. JPEG uses libjpeg-turbo (DCT scaling for fast thumbnails), RAW
+/// and DNG use LibRaw, everything else (HEIC, PNG, TIFF, WebP) uses the decoders of macOS, or FFmpeg
+/// on Windows.
+namespace decode
+
+@derive(Copy, Eq, Hash, Default)
+pub struct JobId { pub n: u64 = 0 }
+
+@derive(Copy, Eq, Hash)
+pub enum RequestKind {
+    /// Scaled to max_size, fast (RAW: the raw data, never the embedded JPEG).
+    Thumbnail
+    /// Best quick image up to max_size (RAW: the raw data).
+    Preview
+    /// Full resolution, 16-bit, demosaiced RAW.
+    Full
+}
+
+/// Outcome of the preview file given to request.
+@derive(Copy, Eq, Hash)
+pub enum CacheStatus {
+    /// No preview file asked.
+    None
+    Hit
+    /// Decoded from the original; the caller may write the preview file.
+    Miss
+    /// A preview made from the full resolution file; the caller may write the preview file.
+    Full
+}
+
+/// The metadata comes from the original, not only the size and the orientation from a file.
+pub fn Decoded.has_exif(r: Decoded) -> bool { r.cache == .None || r.cache == .Miss }
+
+@derive(Copy, Eq, Hash)
+pub enum DecodeError {
+    /// The job was canceled. Its result goes to nobody.
+    Canceled
+    NotFound
+    Unsupported
+    DecodeFailed
+}
+
+/// Scaled Bayer frame after LibRaw unpack and color preparation (no demosaic) for the AHD path on
+/// the GPU.
+pub struct RawGpu {
+    /// width * height, 3-color Bayer pattern (filters).
+    pub bayer: Vec<u16> = []
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// FC() pattern after pre_interpolate (greens merged into channel 1).
+    pub filters: u32 = 0
+    /// White balance multipliers after scale_colors, max = 1.
+    pub pre_mul: [f32; 3] = [0.0; 3]
+    /// LibRaw camera -> linear ProPhoto matrix.
+    pub rgb_cam: [[f32; 3]; 3] = [[0.0; 3]; 3]
+}
+
+pub struct Decoded {
+    pub id: JobId = JobId {}
+    pub path: str = ""
+    pub kind: RequestKind = RequestKind.Thumbnail
+    pub image: core.PixelBuffer = core.PixelBuffer {}
+    pub metadata: core.PhotoMetadata = core.PhotoMetadata {}
+    pub error: Option<DecodeError> = Option.None
+    /// Time on the decode thread.
+    pub decode_ms: f32 = 0.0
+    /// Time in the queue.
+    pub wait_ms: f32 = 0.0
+    pub cache: CacheStatus = CacheStatus.None
+    /// Preview and Thumbnail: a quick decode (raw: half size without demosaic, JPEG: DCT scaling),
+    /// also when it comes from a preview file. A best one has the same pixels as a mip level of the
+    /// full resolution.
+    pub draft: bool = false
+    /// raw holds the scaled Bayer values; image has no pixels.
+    pub gpu_raw: bool = false
+    pub raw: RawGpu = RawGpu {}
+    /// Full of a large JPEG that was not in the cache: the file, for full_data.
+    pub original: Vec<u8> = []
+}
+
+/// Demosaic on the GPU for the decode workers. The app provides it.
+pub shareable service Demosaic default Demosaic.Off {
+    /// False: LibRaw demosaics on the CPU (2.5 s for 24 MP on one core).
+    fn available() -> bool
+    /// Bayer frame -> RGBA16 linear ProPhoto with the AHD demosaic. False: it did not work.
+    fn run(raw: RawGpu, mut out: [u16]) -> bool
+}
+
+pub layer Demosaic.Off: Demosaic {
+    fn available() -> bool { false }
+    fn run(_raw: RawGpu, mut _out: [u16]) -> bool { false }
+}
+
+/// What decodes a photo: the C libraries and the state that all jobs share.
+pub bundle Load = {
+    std.sys.Fs, std.sys.Clock, std.tasks.Tasks, core.Trace, Native, Disks, Frames, Demosaic,
+}
+
+/// The layers of this package: `provide { decode.Live } { .. }`.
+pub bundle Live = { Native, Disks.Live, Frames.Live, Pool.Live }
+
+/// What a decoder needs to know about a job.
+priv struct Job {
+    id: JobId = JobId {}
+    path: str
+    /// Preview file, or full resolution file of a Full job, to try first.
+    cache: str = ""
+    /// Full resolution file for a Preview or Thumbnail without a preview file.
+    full: str = ""
+    kind: RequestKind
+    max_size: u64
+    flags: Flags
+    /// Nanoseconds, core.now().
+    queued: i64 = 0
+    skip_post_decode: bool = false
+    /// post_decode gets no path.
+    no_file_analysis: bool = false
+    gpu_raw: bool = false
+    fill: bool = false
+    best: bool = false
+    /// Tests: LibRaw does everything.
+    libraw_only: bool = false
+}
+
+/// Decoder state of one worker: its own library handles and buffers.
+priv struct Worker {
+    turbo: TurboHandle
+    raw: RawHandle
+    file: std.bytes.Bytes
+    scratch: Vec<u8> = []
+    /// Threads that LibRaw may use now.
+    team: u64 = 1
+}
+
+/// LibRaw demosaic and process threads for a Full decode (at most 8).
+priv fn full_decode_threads() -> u64 needs { Plat } { std.num.clamp(Plat.cores(), 2, 8).to_u64() }
+
+/// Jobs at this priority or above may also run on the reserved workers.
+pub const URGENT_PRIORITY: i64 = 90
+/// Workers that only run urgent jobs, so the photo on screen never waits behind prefetch and
+/// thumbnail work (a progressive 100 MP JPEG can hold a worker for over a second).
+pub const URGENT_THREADS: u64 = 2
+
+/// Normal workers: half the physical cores, at least 2. LibRaw is memory-bound per file, so more
+/// only slow each file and leave no cores for GPU and preview encoding.
+pub fn thread_count() -> u64 needs { Plat } { std.num.max(Plat.cores().to_u64() / 2, 2) }
+
+/// What the app adds to the decode workers. Called on their threads.
+pub shareable service Hooks default Hooks.Off {
+    /// Runs for each decoded image that has pixels. path is "" for a request without
+    /// file_analysis.
+    fn post_decode(mut img: core.PixelBuffer, mut meta: core.PhotoMetadata, path: str)
+    /// Pool.poll has new results. Must be quick.
+    fn wake()
+}
+
+pub layer Hooks.Off: Hooks {
+    fn post_decode(mut _img: core.PixelBuffer, mut _meta: core.PhotoMetadata, _path: str) {}
+    fn wake() {}
+}
+
+pub struct RequestOptions {
+    /// A preview file (see write_preview) used instead of the original when it is large enough, or
+    /// for Full the full resolution file (write_full). Decoded.cache tells which one was read.
+    pub cache: str = ""
+    /// Preview and Thumbnail: the full resolution file, to use before the original.
+    pub full: str = ""
+    /// False: post_decode gets no path, so it skips the analysis of the original file (develop:
+    /// the person matte, a second decode and two models). For renders that do not read it.
+    pub file_analysis: bool = true
+    /// Full: the scaled Bayer values instead of pixels, where the camera allows it.
+    pub gpu_raw: bool = false
+    /// Full: only what full_data needs, with few threads. Unsupported when a full resolution file
+    /// has no use for the photo.
+    pub fill: bool = false
+    /// Preview: from the demosaic at full size, also when half size is enough, in the size of a
+    /// mip level (mip_fit). It takes longer.
+    pub best: bool = false
+}
+
+/// The jobs of the decode workers. The app forks `worker` thread_count() times, and
+/// URGENT_THREADS times with urgent_only.
+pub shareable service Pool {
+    /// Higher priority runs first; newest first within the same priority. max_size limits the
+    /// long edge for Thumbnail and Preview (0 = no limit).
+    fn request(path: str, kind: RequestKind, max_size: u64, priority: i64, o: RequestOptions) -> JobId
+    /// Requests between batch_begin and batch_end wake no worker: idle ones then see all of them
+    /// and take the newest first, not the first one made.
+    fn batch_begin()
+    fn batch_end()
+    /// Changes the priority of a job. A running job keeps its worker; urgent, it reads its file
+    /// before the others.
+    fn set_priority(id: JobId, priority: i64)
+    /// Queued jobs are removed. Running jobs stop at the next check point. A canceled job never
+    /// posts a result.
+    fn cancel(id: JobId)
+    /// The results since the last call.
+    fn poll() -> Vec<Decoded>
+    /// Jobs that are queued, running, or finished but held back.
+    fn pending_count() -> u64
+    /// Ends all workers. Queued jobs are dropped, running ones canceled.
+    fn close()
+    /// Waits for a job. None: closed.
+    priv fn take(urgent_only: bool) -> Option<Job>
+    priv fn finish(job: Job, move r: Decoded)
+    /// One Full decode at a time uses LibRaw's OpenMP team; previews and thumbnails, and a second
+    /// concurrent Full, stay single-threaded.
+    priv fn team_take() -> bool
+    priv fn team_give()
+}
+
+priv struct RunningJob { id: JobId, path: str, kind: RequestKind, flags: Flags }
+
+priv struct PoolState {
+    queue: Vec<Job> = []
+    running: Vec<RunningJob> = []
+    out: Vec<Decoded> = []
+    /// Full results waiting for a Preview of the same file.
+    held: Vec<Decoded> = []
+    next_id: u64 = 0
+    quit: bool = false
+    /// Depth of batch_begin.
+    batch: u64 = 0
+    /// A Full decode is using the LibRaw thread team.
+    full_parallel: bool = false
+}
+
+priv fn PoolState.preview_pending(st: PoolState, path: str) -> bool needs { Plat } {
+    st.queue.any({ j => j.kind == .Preview && j.path == path }) || st.running.any({ j => j.kind == .Preview && j.path == path && !is_canceled(j.flags) })
+}
+
+/// Posts held Full results whose Preview finished or went away. Returns their number.
+priv fn PoolState.release_held(mut st: PoolState) -> u64 needs { Plat } {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < st.held.len() {
+        if st.preview_pending(st.held[i].path) {
+            i += 1
+        } else if (try st.held.remove(i)) is .Ok(r) {
+            st.out.push(move r)
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn PoolState.next(st: PoolState, urgent_only: bool) -> Option<u64> needs { Plat } {
+    let best: Option<u64> = .None
+    let best_priority: i32 = 0
+    let best_seq: u64 = 0
+    for i in 0..st.queue.len() {
+        let p = Plat.priority(st.queue[i].flags)
+        if urgent_only && p.to_i64() < URGENT_PRIORITY { continue }
+        if best.is_none() || p > best_priority || (p == best_priority && st.queue[i].id.n > best_seq) {
+            best = .Some(i)
+            best_priority = p
+            best_seq = st.queue[i].id.n
+        }
+    }
+    let i = best?
+    // Preroll: run a queued Preview of the same file before its Full decode.
+    if st.queue[i].kind == .Full {
+        let found = st.queue.find_index({ j => j.kind == .Preview && j.path == st.queue[i].path })
+        if found.is_some() { return found }
+    }
+    .Some(i)
+}
+
+priv fn PoolState.take(mut st: PoolState, urgent_only: bool) -> Option<Job> needs { Plat } {
+    let i = st.next(urgent_only)?
+    let .Ok(job) = try st.queue.remove(i) else { return .None }
+    st.running.push(RunningJob { id: job.id, path: job.path.clone(), kind: job.kind, flags: job.flags })
+    .Some(move job)
+}
+
+priv fn pool_state() -> std.sync.Mutex<PoolState> needs { Plat } {
+    Plat.init()
+    std.sync.Mutex.new(PoolState {})
+}
+
+pub layer Pool.Live: Pool needs { Plat, Hooks } {
+    let state: std.sync.Mutex<PoolState> = pool_state()
+    /// Normal workers sleep here, the ones for urgent jobs at `urgent`.
+    let normal: core.Gate = core.Gate.new()
+    let normal_bell: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    defer core.drop_bell(move normal_bell)
+    let urgent: core.Gate = core.Gate.new()
+    let urgent_bell: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    defer core.drop_bell(move urgent_bell)
+
+    fn request(path: str, kind: RequestKind, max_size: u64, priority: i64, o: RequestOptions) -> JobId {
+        let flags = Plat.flags_new(priority.to_i32())
+        state.with { mut st =>
+            st.next_id += 1
+            let id = JobId { n: st.next_id }
+            if st.quit {
+                Plat.flags_free(flags)
+            } else {
+                st.queue.push(Job {
+                    id, path: path.clone(), cache: o.cache.clone(), full: o.full.clone(), kind, max_size, flags, queued: core.now()
+                    no_file_analysis: !o.file_analysis, gpu_raw: o.gpu_raw, fill: o.fill, best: o.best
+                })
+                if st.batch == 0 {
+                    normal.wake(normal_bell)
+                    if priority >= URGENT_PRIORITY { urgent.wake(urgent_bell) }
+                }
+            }
+            id
+        }
+    }
+    fn batch_begin() { state.with { mut st => st.batch += 1 } }
+    fn batch_end() {
+        state.with { mut st =>
+            st.batch -= 1
+            if st.batch == 0 && !st.queue.is_empty() {
+                normal.wake(normal_bell)
+                urgent.wake(urgent_bell)
+            }
+        }
+    }
+    fn set_priority(id: JobId, priority: i64) {
+        state.with { mut st =>
+            if st.queue.find({ j => j.id == id }) is .Some(j) {
+                Plat.set_priority(j.flags, priority.to_i32())
+                if priority >= URGENT_PRIORITY {
+                    normal.wake(normal_bell)
+                    urgent.wake(urgent_bell)
+                }
+            } else if st.running.find({ j => j.id == id }) is .Some(j) {
+                Plat.set_priority(j.flags, priority.to_i32())
+            }
+        }
+    }
+    fn cancel(id: JobId) {
+        // Dropped after the lock: a large result takes a while.
+        let _dropped: Option<Decoded> = state.with { mut st =>
+            if st.queue.find_index({ j => j.id == id }) is .Some(i) {
+                Plat.flags_free(st.queue[i].flags)
+                let _ = try st.queue.remove(i)
+                let _ = st.release_held()
+                Option.None
+            } else {
+                if st.running.find({ j => j.id == id }) is .Some(j) { Plat.cancel(j.flags) }
+                match st.held.find_index({ r => r.id == id }) {
+                    .Some(i) => std.Result.ok(try st.held.remove(i))
+                    .None => Option.None
+                }
+            }
+        }
+    }
+    fn poll() -> Vec<Decoded> { state.with { mut st => std.mem.take(mut st.out) } }
+    fn pending_count() -> u64 { state.with { mut st => st.queue.len() + st.running.len() + st.held.len() } }
+    fn close() {
+        state.with { mut st =>
+            st.quit = true
+            for j in st.queue { Plat.flags_free(j.flags) }
+            st.queue.clear()
+            for j in st.running { Plat.cancel(j.flags) }
+            normal.wake(normal_bell)
+            urgent.wake(urgent_bell)
+        }
+    }
+    fn take(urgent_only: bool) -> Option<Job> {
+        loop {
+            let (job, quit) = state.with { mut st =>
+                let job: Option<Job> = if st.quit { .None } else { st.take(urgent_only) }
+                if job.is_none() && !st.quit { if urgent_only { urgent.enter() } else { normal.enter() } }
+                (move job, st.quit)
+            }
+            if quit || job.is_some() { return move job }
+            if urgent_only { urgent.sleep(urgent_bell) } else { normal.sleep(normal_bell) }
+        }
+    }
+    fn finish(job: Job, move r: Decoded) {
+        let result: Option<Decoded> = .Some(move r)
+        let posted = state.with { mut st =>
+            if st.running.find_index({ x => x.id == job.id }) is .Some(i) { let _ = try st.running.swap_remove(i) }
+            let n: u64 = 0
+            // A dropped result stays in `result`, and goes after the lock.
+            if !is_canceled(job.flags) && !st.quit {
+                if result.take() is .Some(x) {
+                    if x.kind == .Full && st.preview_pending(job.path) {
+                        st.held.push(move x)
+                    } else {
+                        st.out.push(move x)
+                        n += 1
+                    }
+                }
+            }
+            n += st.release_held()
+            Plat.flags_free(job.flags)
+            n > 0
+        }
+        if posted { Hooks.wake() }
+    }
+    fn team_take() -> bool {
+        state.with { mut st =>
+            let free = !st.full_parallel
+            st.full_parallel = true
+            free
+        }
+    }
+    fn team_give() { state.with { mut st => st.full_parallel = false } }
+}
+
+/// Decodes the jobs of Pool until it closes. The app forks it, see Pool.
+pub fn worker(urgent_only: bool) needs { Load, Pool, Hooks } {
+    let w = worker_new()
+    loop {
+        let .Some(job) = Pool.take(urgent_only) else { break }
+        let parallel = job.kind == .Full && !job.fill && Pool.team_take()
+        w.team = if parallel { full_decode_threads() } else { 1 }
+        let r = run_job(job, mut w)
+        if parallel { Pool.team_give() }
+        Pool.finish(job, move r)
+        // Do not keep the buffers of one huge file around.
+        if w.scratch.cap() > SCRATCH_KEEP { w.scratch = [] }
+        if w.file.cap() > SCRATCH_KEEP { w.file = std.bytes.Bytes.with_capacity(0) }
+    }
+    worker_close(w)
+}
+
+const SCRATCH_KEEP: u64 = 64 << 20
+
+priv fn worker_new() -> Worker needs { Native } {
+    Worker { turbo: Turbo.new(TJINIT_DECOMPRESS), raw: Raw.new(), file: std.bytes.Bytes.with_capacity(0) }
+}
+
+priv fn worker_close(w: Worker) needs { Native } {
+    Turbo.destroy(w.turbo)
+    Raw.close(w.raw)
+}
+
+/// Decodes one file on the calling thread, outside the pool. Used by the merge tools. post_process:
+/// with Hooks.post_decode.
+pub fn load_sync(path: str, kind: RequestKind, max_size: u64, post_process: bool) -> Decoded needs { Load, Hooks } {
+    let job = Job { path: path.clone(), kind, max_size, flags: Plat.flags_new(0), queued: core.now(), skip_post_decode: !post_process }
+    let w = worker_new()
+    let r = run_job(job, mut w)
+    worker_close(w)
+    Plat.flags_free(job.flags)
+    r
+}
+
+priv fn run_job(job: Job, mut w: Worker) -> Decoded needs { Load, Hooks } {
+    let r = Decoded { id: job.id, path: job.path.clone(), kind: job.kind }
+    let start = core.now()
+    let name = match job.kind { .Thumbnail => "Thumbnail", .Preview => "Preview", .Full => "Full size" }
+    let s = core.Trace.begin(.Decode, .Decode, name, job.path, job.queued)
+    defer core.Trace.end(s)
+    r.wait_ms = ms_between(job.queued, start)
+    if !job.cache.is_empty() {
+        let hit = if job.kind == .Full { decode_full_file(job, job.cache, mut w, mut r) } else { decode_preview_file(job, job.cache, mut w, mut r) }
+        if hit {
+            r.cache = .Hit
+        } else {
+            r.cache = .Miss
+            r.draft = false
+            r.image = core.PixelBuffer {}
+            r.metadata = core.PhotoMetadata {}
+        }
+    }
+    if !job.full.is_empty() && r.cache != .Hit {
+        if decode_full_file(job, job.full, mut w, mut r) {
+            r.cache = .Full
+        } else {
+            r.raw = RawGpu {}
+            r.gpu_raw = false
+            r.image = core.PixelBuffer {}
+            r.metadata = core.PhotoMetadata {}
+        }
+    }
+    if r.has_exif() {
+        match try decode_file(job, mut w, mut r) {
+            .Ok(_) => {}
+            .Err(e) => { r.error = .Some(e) }
+        }
+    }
+    if is_canceled(job.flags) { r.error = .Some(.Canceled) }
+    if r.cache != .Hit && job.kind != .Full { r.draft = !job.best && !(r.cache == .Full && r.image.is_raw) }
+    if r.error.is_none() && !job.skip_post_decode && !r.gpu_raw && !job.fill {
+        let p = core.Trace.part("Photo analysis")
+        Hooks.post_decode(mut r.image, mut r.metadata, if job.no_file_analysis { "" } else { job.path })
+        core.Trace.end(p)
+    }
+    r.decode_ms = ms_between(start, core.now())
+    if r.error.is_some() { r.image = core.PixelBuffer {} }
+    r
+}
+
+priv fn ms_between(start: i64, end: i64) -> f32 { ((end - start).to_f64() / 1.0e6).to_f32() }
+
+priv fn decode_file(t: Job, mut w: Worker, mut r: Decoded) needs { Load } fails { DecodeError } {
+    if is_canceled(t.flags) { fail .Canceled }
+    match file_type_from_path(t.path) {
+        .JPEG => decode_jpeg_file(t, mut w, mut r)?
+        .RAW => decode_raw(t, mut w, mut r)?
+        _ if t.fill => fail .Unsupported
+        .HEIF => decode_heif(t, mut r)?
+        .PNG => decode_picture(t, mut r)?
+        .WebP => decode_picture(t, mut r)?
+        .TIFF => {
+            decode_picture(t, mut r)?
+            apply_linear_tiff_marker(t.path, mut r.image)
+        }
+        .Unknown => fail .Unsupported
+    }
+}
+
+/// An image that libjpeg-turbo and LibRaw do not read: PNG, TIFF, WebP and some kinds of JPEG.
+priv fn decode_picture(t: Job, mut r: Decoded) needs { Load } fails { DecodeError } {
+    let (w, h) = if std.os.target() is .Windows { ffmpeg_picture(t, mut r.image)? } else { imageio_picture(t, mut r.image)? }
+    if r.metadata.full_width != 0 { return }
+    let _ = read_metadata_into(t.path, mut r.metadata)
+    if r.metadata.full_width == 0 && t.kind != .Thumbnail {
+        r.metadata.full_width = w
+        r.metadata.full_height = h
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FileType { Unknown, JPEG, HEIF, PNG, TIFF, WebP, RAW }
+
+const RAW_EXTENSIONS: [str; 24] = [
+    ".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf",
+    ".rw2", ".rwl", ".pef", ".srw", ".iiq", ".3fr", ".fff", ".erf", ".kdc", ".dcr", ".mos",
+    ".mrw", ".x3f",
+]
+
+const FILE_TYPES: [(str, FileType); 11] = [
+    (".jpg", FileType.JPEG), (".jpeg", FileType.JPEG), (".jpe", FileType.JPEG),
+    (".heic", FileType.HEIF), (".heif", FileType.HEIF), (".hif", FileType.HEIF), (".avif", FileType.HEIF),
+    (".png", FileType.PNG), (".tif", FileType.TIFF), (".tiff", FileType.TIFF), (".webp", FileType.WebP),
+]
+
+/// The path ends with this extension (with its dot, any case).
+priv fn has_ext(path: str, ext: str) -> bool {
+    let .Some(dot) = std.bytes.rfind_byte(path, '.') else { return false }
+    std.text.eq_ignore_ascii_case(path[dot..], ext)
+}
+
+priv fn file_type_from_path(path: str) -> FileType {
+    for (ext, kind) in FILE_TYPES { if has_ext(path, ext) { return kind } }
+    for ext in RAW_EXTENSIONS { if has_ext(path, ext) { return .RAW } }
+    .Unknown
+}
+
+pub fn is_supported(path: str) -> bool { file_type_from_path(path) != .Unknown }
+
+test "file types" {
+    assert file_type_from_path("/a/b.JPG") == .JPEG
+    assert file_type_from_path("/a.x/b.dng") == .RAW
+    assert file_type_from_path("/a/b.X3F") == .RAW
+    assert file_type_from_path("/a.png/b") == .Unknown
+    assert !is_supported("notes.txt") && !is_supported("")
+}

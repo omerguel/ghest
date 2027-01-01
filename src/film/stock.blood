@@ -1,0 +1,209 @@
+/// Stock data model. JSON files in film/stocks of the assets. The schema follows
+/// docs/film/science.md 5.8; field names are the JSON keys. Spectral arrays are
+/// 380-780 nm at 5 nm (SPECTRAL_N samples).
+/// Layer order everywhere: B, G, R (blue-sensitive layer first). Dye order: Y, M, C.
+namespace film
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum StockKind {
+    @std.Name(text: "Negative") Negative
+    @std.Name(text: "Reversal") Reversal
+    @std.Name(text: "Print_Film") PrintFilm
+    @std.Name(text: "Paper") Paper
+    @std.Name(text: "BW_Negative") BWNegative
+    @std.Name(text: "BW_Paper") BWPaper
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Process {
+    @std.Name(text: "C41") C41
+    @std.Name(text: "ECN2") ECN2
+    @std.Name(text: "E6") E6
+    @std.Name(text: "RA4") RA4
+    @std.Name(text: "ECP2") ECP2
+    @std.Name(text: "BW") BW
+    /// Kodachrome: dyes added in processing, no couplers in the film.
+    @std.Name(text: "K14") K14
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Densitometry {
+    @std.Name(text: "Status_M") StatusM
+    @std.Name(text: "Status_A") StatusA
+    @std.Name(text: "APD") APD
+    /// ISO 5-3 visual density (CIE A x y-bar), all three channels equal; B&W stocks.
+    @std.Name(text: "Visual") Visual
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum AntihalationKind { None, Remjet, AHU, Gray }
+
+pub struct Base {
+    pub thickness_um: f32 = 0.0
+    pub refractive_index: f32 = 0.0
+    /// "remjet", "ahu", "gray" or "none".
+    pub antihalation: str = ""
+    pub ah_density: f32 = 0.0
+}
+
+pub struct Spectral {
+    /// log10, per layer B G R.
+    pub log_sensitivity: [[f32; 81]; 3] = [[0.0; 81]; 3]
+    pub sensitivity_density_ref: f32 = 0.0
+    /// Peak-normalized, per dye Y M C.
+    pub dye_density: [[f32; 81]; 3] = [[0.0; 81]; 3]
+    pub dmin: [f32; 81] = [0.0; 81]
+    pub midscale_neutral: [f32; 81] = [0.0; 81]
+    /// "negative_lobes", "separate" or "".
+    pub masking_mode: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct CurveModel {
+    /// The model has values ("cdf3" in the file): a sum of three normal CDFs per layer.
+    pub cdf3: bool = false
+    pub centers: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    pub sigmas: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    pub amplitudes: [[f32; 3]; 3] = [[0.0; 3]; 3]
+}
+
+pub struct Curves {
+    pub log_h_min: f32 = 0.0
+    pub log_h_step: f32 = 0.0
+    pub dmin_included: bool = false
+    /// Density per layer B G R vs log H.
+    pub samples: [Vec<f32>; 3] = [[], [], []]
+    pub model: CurveModel = CurveModel {}
+    /// Fast/mid/slow share per layer, same sampling; optional.
+    pub sublayers: [[Vec<f32>; 3]; 3] = [[[], [], []], [[], [], []], [[], [], []]]
+}
+
+pub struct PushPull {
+    pub stops: f32 = 0.0
+    /// Optional full curves.
+    pub samples: [Vec<f32>; 3] = [[], [], []]
+    /// Else a morph of the base curve.
+    pub gamma: f32 = 0.0
+    pub toe_shift: f32 = 0.0
+    pub fog: f32 = 0.0
+}
+
+pub struct Granularity {
+    /// Densities of the rms48 rows.
+    pub rms48_density: Vec<f32> = []
+    /// RMS x1000 at 48 um aperture per layer vs density.
+    pub rms48: [Vec<f32>; 3] = [[], [], []]
+    /// Single diffuse RMS if only that is known.
+    pub rms48_at_1: f32 = 0.0
+    /// Kodak print grain index (4x6 from 135), if known.
+    pub pgi: f32 = 0.0
+}
+
+pub struct MTF {
+    pub freq_cpmm: Vec<f32> = []
+    pub response: [Vec<f32>; 3] = [[], [], []]
+}
+
+@derive(Copy, Eq)
+pub struct ReciprocityRow {
+    pub t_s: f32 = 0.0
+    pub dlog_h: [f32; 3] = [0.0; 3]
+}
+
+@derive(Copy, Eq)
+pub struct DIR {
+    /// M_ki, inhibitor from layer k onto layer i ("matrix" in the file).
+    pub coupling: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    pub radius_um: f32 = 0.0
+    pub tail_um: f32 = 0.0
+    pub tail_weight: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct Grain {
+    /// Dye cloud diameter per layer and sublayer (fast, mid, slow).
+    pub cloud_um: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    pub clumping: f32 = 0.0
+    pub seed: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Halation {
+    /// Per-layer share B G R.
+    pub color: [f32; 3] = [0.0; 3]
+    pub amount: f32 = 0.0
+}
+
+/// One multigrade paper grade (B&W papers). Same density units and log H convention as
+/// `curves` (0 = Dmin + 0.6 on grade 2), one layer.
+pub struct Grade {
+    /// Filter grade; 00 = -0.5, half grades x.5.
+    pub grade: f32 = 0.0
+    /// ISO paper speed P = 1000 / H(Dmin + 0.6), 0 = unknown.
+    pub iso_p: f32 = 0.0
+    /// ISO paper range R = 100 x log H range (Dmin + 0.04 .. 0.9 Dmax), 0 = unknown.
+    pub iso_r: f32 = 0.0
+    pub log_h_min: f32 = 0.0
+    pub log_h_step: f32 = 0.0
+    pub samples: Vec<f32> = []
+}
+
+pub struct Provenance {
+    pub source_urls: Vec<str> = []
+    pub digitized_by: str = ""
+    pub date: str = ""
+    pub licence: str = ""
+    pub notes: str = ""
+}
+
+pub struct Stock {
+    pub id: str = ""
+    pub name: str = ""
+    pub maker: str = ""
+    pub kind: StockKind = StockKind.Negative
+    pub process: Process = Process.C41
+    /// Lab scanner profile when it differs from the process (CineStill 800T: ECN2, the
+    /// Vision3 emulsion); C41 = same as process.
+    pub scan_process: Process = Process.C41
+    pub iso: f32 = 0.0
+    /// "D55", "3200K".
+    pub balance_illuminant: str = ""
+    /// "D50", "xenon", ...
+    pub viewing_illuminant: str = ""
+    pub densitometry: Densitometry = Densitometry.StatusM
+    /// 1 = one silver layer (B&W), 3 = colour; 0 = legacy file (3 copies).
+    pub layers: u32 = 0
+    /// Absolute log10 lux s at curve log H 0; valid when log_h_ref_source is not "".
+    pub log_h_ref_abs: f32 = 0.0
+    /// "" (unknown), "datasheet", "sheet_axis" or "iso_estimate".
+    pub log_h_ref_source: str = ""
+    /// Stock id or "".
+    pub default_print: str = ""
+    pub base: Base = Base {}
+    pub spectral: Spectral = Spectral {}
+    pub curves: Curves = Curves {}
+    pub push_pull: Vec<PushPull> = []
+    /// B&W papers; push_pull keeps the same curves as rows (legacy).
+    pub grades: Vec<Grade> = []
+    pub granularity: Granularity = Granularity {}
+    pub mtf: MTF = MTF {}
+    pub reciprocity: Vec<ReciprocityRow> = []
+    pub dir: DIR = DIR {}
+    pub grain: Grain = Grain {}
+    pub halation: Halation = Halation {}
+    pub provenance: Provenance = Provenance {}
+    /// Filled by parse_stock and System.add_stock.
+    pub ref: core.StockRef = core.NO_STOCK
+    /// FNV-1a 32 of the file bytes; 0 = no file.
+    pub data_hash: u32 = 0
+}
+
+@inline
+pub fn Stock.is_camera(s: Stock) -> bool { s.kind is .Negative | .Reversal | .BWNegative }
+
+@inline
+pub fn Stock.is_print(s: Stock) -> bool { s.kind is .PrintFilm | .Paper | .BWPaper }
+
+/// One silver or dye image in all three layers.
+@inline
+pub fn Stock.is_mono(s: Stock) -> bool { s.kind is .BWNegative | .BWPaper }

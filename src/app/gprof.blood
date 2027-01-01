@@ -1,0 +1,294 @@
+/// Stage profiler. GHEST_PROF=1 or the script command "mark" turns it on. Each frame records its
+/// CPU time, the CPU time of the develop stages and the GPU time of each part of the frame: the
+/// frame command buffer is split at the stage ends, and each part reports its GPU times.
+/// Offscreen scripts group frames with "mark LABEL"; a window prints frames over 8 ms, and a
+/// summary at exit.
+namespace app
+
+@derive(Copy, Eq, std.Enum)
+pub enum GprofStage {
+    /// Uploads, film previews, mips.
+    Pre
+    Analysis, Canvas, FilmTables, FilmScene, FilmField, Film, Develop
+    /// Text atlas.
+    Ui
+    /// Tile painter and present.
+    Paint
+}
+
+priv const SLOW_MS: f32 = 8.0
+/// Command buffers of a frame that are measured.
+priv const MAX_CMDS: u64 = 16
+
+/// The name in the printed lines.
+priv fn GprofStage.label(s: GprofStage) -> str {
+    match s {
+        .Pre => "Pre"
+        .Analysis => "Analysis"
+        .Canvas => "Canvas"
+        .FilmTables => "Film_Tables"
+        .FilmScene => "Film_Scene"
+        .FilmField => "Film_Field"
+        .Film => "Film"
+        .Develop => "Develop"
+        .Ui => "Ui"
+        .Paint => "Paint"
+    }
+}
+
+/// Kind and name in the timeline of the Performance window.
+priv fn GprofStage.span(s: GprofStage) -> (core.SpanKind, str) {
+    match s {
+        .Pre => (.Files, "Uploads")
+        .Analysis => (.Photo, "Analysis")
+        .Canvas => (.Photo, "Canvas")
+        .FilmTables => (.Film, "Film tables")
+        .FilmScene => (.Film, "Film scene")
+        .FilmField => (.Film, "Film field")
+        .Film => (.Film, "Film")
+        .Develop => (.Photo, "Develop")
+        .Ui => (.Interface, "Text")
+        .Paint => (.Paint, "Paint")
+    }
+}
+
+/// Milliseconds, by stage.
+@derive(Copy)
+priv struct StageSample {
+    cpu: f32 = 0.0
+    gpu: f32 = 0.0
+    stage_cpu: [f32; 10] = [0.0; 10]
+    stage_gpu: [f32; 10] = [0.0; 10]
+}
+
+/// A part of a frame. cmd is retained.
+@derive(Copy)
+priv struct StageCommands { cmd: mtl.CommandBuffer, stage: GprofStage }
+
+pub struct GprofFrame {
+    priv frame: u64 = 0
+    priv sample: StageSample = StageSample {}
+    priv cmds: Vec<StageCommands> = []
+}
+
+priv fn GprofFrame.add(mut f: GprofFrame, cmd: mtl.CommandBuffer, stage: GprofStage) needs { mtl.Gpu } {
+    if cmd.is_none() || f.cmds.len() >= MAX_CMDS { return }
+    cmd.retain()
+    f.cmds.push(StageCommands { cmd, stage })
+}
+
+priv fn GprofFrame.release(f: GprofFrame) needs { mtl.Gpu } { for c in f.cmds { c.cmd.release() } }
+
+/// The frame that runs. A develop render reports its stages here, through StageTimes.
+pub shareable service Gprof {
+    fn on() -> bool
+    fn set_on(on: bool)
+    fn frame_begin(cmd: mtl.CommandBuffer)
+    /// Start of a develop render: the CPU times of its stages count from here.
+    fn tick()
+    /// Commits the frame commands so far as a stage and gives the buffer for the next ones.
+    fn split(cmd: mtl.CommandBuffer, stage: GprofStage) -> mtl.CommandBuffer
+    /// End of a stage of a develop render: only the commands of the frame are split.
+    fn stage_end(cmd: mtl.CommandBuffer, stage: GprofStage) -> mtl.CommandBuffer
+    fn frame_end() -> GprofFrame
+}
+
+priv struct GprofNow {
+    frame: GprofFrame = GprofFrame {}
+    /// The command buffer of the frame.
+    cmd: mtl.CommandBuffer = mtl.CommandBuffer.none()
+    /// End of the last stage.
+    tick: i64 = 0
+}
+
+priv fn GprofNow.split(mut n: GprofNow, cmd: mtl.CommandBuffer, stage: GprofStage) -> mtl.CommandBuffer needs { mtl.Gpu } {
+    n.frame.add(cmd, stage)
+    n.cmd = gpu.split_commands(cmd)
+    n.cmd
+}
+
+pub layer Gprof.Live: Gprof needs { mtl.Gpu, core.Trace } {
+    let active: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let state: std.sync.Mutex<GprofNow> = std.sync.Mutex.new(GprofNow {})
+    fn on() -> bool { active.load(.Relaxed) }
+    fn set_on(on: bool) {
+        active.store(on, .Relaxed)
+        if !on { state.with { mut n => { n.frame.release(); n = GprofNow {} } } }
+    }
+    fn frame_begin(cmd: mtl.CommandBuffer) { state.with { mut n => { n.cmd = cmd } } }
+    fn tick() { state.with { mut n => { n.tick = core.now() } } }
+    fn split(cmd: mtl.CommandBuffer, stage: GprofStage) -> mtl.CommandBuffer { state.with { mut n => n.split(cmd, stage) } }
+    fn stage_end(cmd: mtl.CommandBuffer, stage: GprofStage) -> mtl.CommandBuffer {
+        let (kind, name) = stage.span()
+        state.with { mut n =>
+            let now = core.now()
+            n.frame.sample.stage_cpu[stage.index()] += ((now - n.tick).to_f64() / 1.0e6).to_f32()
+            core.Trace.record(kind, name, n.tick)
+            n.tick = core.now()
+            if cmd == n.cmd { n.split(cmd, stage) } else { cmd }
+        }
+    }
+    fn frame_end() -> GprofFrame {
+        state.with { mut n =>
+            n.cmd = mtl.CommandBuffer.none()
+            std.mem.replace(mut n.frame, GprofFrame {})
+        }
+    }
+}
+
+pub layer StageTimes: develop.StageHook needs { Gprof } {
+    fn stage_end(cmd: mtl.CommandBuffer, stage: develop.Stage) -> mtl.CommandBuffer {
+        if !Gprof.on() { return cmd }
+        let s: GprofStage = match stage {
+            .Analysis => .Analysis
+            .Canvas => .Canvas
+            .FilmTables => .FilmTables
+            .FilmScene => .FilmScene
+            .FilmField => .FilmField
+            .Film => .Film
+            .Develop => .Develop
+        }
+        Gprof.stage_end(cmd, s)
+    }
+}
+
+/// The finished frames since the last mark.
+priv struct GprofBucket { label: str, samples: Vec<StageSample> = [] }
+
+pub struct GprofLog {
+    /// Print; off when only the Performance window reads the frames.
+    priv print: bool = false
+    /// Frames that are still on the GPU.
+    priv pending: Vec<GprofFrame> = []
+    priv bucket: Option<GprofBucket> = .None
+}
+
+pub fn App.gprof_init(mut a: App) needs { AppSys } {
+    if !env_on("GHEST_PROF") { return }
+    a.gprof_enable()
+    if !a.headless { a.gprof.bucket = .Some(GprofBucket { label: "window" }) }
+}
+
+priv fn App.gprof_enable(mut a: App) needs { Gprof } {
+    a.gprof.print = true
+    Gprof.set_on(true)
+}
+
+/// Measures the frames for the Performance window.
+pub fn App.gprof_trace(mut a: App, on: bool) needs { AppSys } {
+    if on {
+        Gprof.set_on(true)
+    } else if !a.gprof.print && Gprof.on() {
+        for f in std.mem.take(mut a.gprof.pending) { f.release() }
+        Gprof.set_on(false)
+    }
+}
+
+pub fn App.gprof_frame_begin(mut a: App) needs { AppSys } {
+    if !Gprof.on() { return }
+    Gprof.frame_begin(a.cmd)
+    a.gprof_collect(false)
+}
+
+/// Commits the frame command buffer so far as a stage.
+pub fn App.gprof_split(mut a: App, stage: GprofStage) needs { AppSys } {
+    if !Gprof.on() || a.cmd.is_none() { return }
+    a.cmd = Gprof.split(a.cmd, stage)
+    a.gpu.set_frame_commands(a.cmd)
+}
+
+/// After the end of the frame: it waits for its GPU numbers.
+pub fn App.gprof_frame_end(mut a: App, cpu_ms: f32) needs { AppSys } {
+    if !Gprof.on() { return }
+    let f = Gprof.frame_end()
+    f.add(a.gpu.last_frame_cmd(), .Paint)
+    f.frame = a.frame
+    f.sample.cpu = cpu_ms
+    a.gprof.pending.push(move f)
+}
+
+/// Reads the GPU times of finished frames, for the trace and the printed lines. wait: until all
+/// are done.
+pub fn App.gprof_collect(mut a: App, wait: bool) needs { AppSys } {
+    let left: Vec<GprofFrame> = []
+    for f in move std.mem.take(mut a.gprof.pending) {
+        if wait { for c in f.cmds { c.cmd.wait() } }
+        if f.cmds.any({ c => !c.cmd.is_done() }) {
+            left.push(move f)
+            continue
+        }
+        for c in f.cmds {
+            let (kind, name) = c.stage.span()
+            core.Trace.gpu(kind, name, c.cmd.gpu_start(), c.cmd.gpu_end(), f.frame)
+            let ms = c.cmd.gpu_ms().max(0.0).to_f32()
+            f.sample.stage_gpu[c.stage.index()] += ms
+            f.sample.gpu += ms
+        }
+        f.release()
+        if a.gprof.print && f.sample.cpu.max(f.sample.gpu) > SLOW_MS { print_slow_stages(f) }
+        if a.gprof.bucket.take() is .Some(b) {
+            b.samples.push(f.sample)
+            a.gprof.bucket = .Some(move b)
+        }
+    }
+    a.gprof.pending = move left
+}
+
+priv fn print_slow_stages(f: GprofFrame) needs { std.sys.Stdio } {
+    let s = f.sample
+    let b = "perf frame ${f.frame}: cpu ${decimal(s.cpu, 1)} gpu ${decimal(s.gpu, 1)} ms |"
+    for st in GprofStage.values() {
+        let c = s.stage_cpu[st.index()]
+        let g = s.stage_gpu[st.index()]
+        if c >= 0.05 || g >= 0.05 { b.push(" ${st.label()} ${decimal(c, 1)}/${decimal(g, 1)}") }
+    }
+    say(b)
+}
+
+/// Prints the frames since the last mark and starts the group label, "" = none.
+pub fn App.gprof_mark(mut a: App, label: str) needs { AppSys } {
+    a.gprof_enable()
+    a.gprof_finish()
+    if label != "" { a.gprof.bucket = .Some(GprofBucket { label: label.clone() }) }
+}
+
+pub fn App.gprof_shutdown(mut a: App) needs { AppSys } { if Gprof.on() { a.gprof_finish() } }
+
+priv fn App.gprof_finish(mut a: App) needs { AppSys } {
+    a.gpu.wait_idle()
+    a.gprof_collect(true)
+    if a.gprof.bucket.take() is .Some(b) { b.print() }
+}
+
+priv fn sorted(move v: Vec<f32>) -> Vec<f32> {
+    sort_numbers(mut v)
+    v
+}
+
+/// The value at the part q of a sorted list.
+priv fn at_part(v: [f32], q: f32) -> f32 { v[std.num.min((v.len().to_f32() * q).to_u64(), v.len() - 1)] }
+
+/// One line: frame (the longer one of CPU and GPU), CPU and GPU as p50, p95 and max, then the p95
+/// of each stage that costs anything (CPU/GPU).
+priv fn GprofBucket.print(b: GprofBucket) needs { std.sys.Stdio } {
+    let n = b.samples.len()
+    if n == 0 { return }
+    let frame = sorted([s.cpu.max(s.gpu) for s in b.samples])
+    let cpu = sorted([s.cpu for s in b.samples])
+    let gpu_ms = sorted([s.gpu for s in b.samples])
+    let over: u64 = 0
+    for v in frame { if v > SLOW_MS { over += 1 } }
+    let line = "bench ${pad_end(b.label, 28)} n ${pad_start("$n", 4)}"
+    for (name, v) in [("frame", frame), ("cpu", cpu), ("gpu", gpu_ms)] {
+        line.push("  $name ${pad_start(decimal(at_part(v, 0.5), 2), 5)} ${pad_start(decimal(at_part(v, 0.95), 2), 5)} ${pad_start(decimal(v[n - 1], 2), 6)}")
+    }
+    line.push("  >8ms $over |")
+    for st in GprofStage.values() {
+        let i = st.index()
+        let c = sorted([s.stage_cpu[i] for s in b.samples])
+        let g = sorted([s.stage_gpu[i] for s in b.samples])
+        if c[n - 1] < 0.05 && g[n - 1] < 0.05 { continue }
+        line.push(" ${st.label()} ${decimal(at_part(c, 0.95), 2)}/${decimal(at_part(g, 0.95), 2)} (max ${decimal(c[n - 1], 1)}/${decimal(g[n - 1], 1)})")
+    }
+    say(line)
+}

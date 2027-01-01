@@ -1,0 +1,98 @@
+/// Small renders of the photo on screen for pickers (film stock previews).
+namespace develop
+
+/// Long edge of the film coarse field.
+pub const THUMB_COARSE: u64 = 256
+
+/// It owns its canvas, film tables and coarse field, so the caches of the view stay valid; many renders in a row reuse the
+/// canvas and only rebuild what the edit changes.
+pub struct ThumbRenderer {
+    pub canvas: Canvas = Canvas {}
+    pub luts: film.Luts = film.Luts {}
+    pub coarse: FilmCoarse = FilmCoarse {}
+    pub pool: ImagePool = ImagePool {}
+}
+
+pub fn ThumbRenderer.release(mut t: ThumbRenderer) needs { mtl.Gpu } {
+    t.canvas.release()
+    t.luts.release()
+    t.coarse.release()
+    t.pool.release()
+}
+
+/// Renders the cropped frame, scaled to cover box (px), into dst: RGBA16Float linear Display P3, SDR, allocated here and
+/// owned by the caller. False when the source is gone or the film of p cannot run. The film engine must be ready
+/// (film.Films.is_ready), else this waits for it.
+pub fn Develop.render_thumb(mut d: Develop, mut cmd: mtl.CommandBuffer, mut t: ThumbRenderer, id: SourceId, p_in: core.EditParams, strokes: Option<view core.BrushStore>, box: [u64; 2], mut dst: mtl.Texture) -> bool needs { Host } {
+    let p = p_in
+    if !p.bypass.is_empty() {
+        let q = p
+        q.resolve_bypass()
+        return d.render_thumb(mut cmd, mut t, id, q, strokes, box, mut dst)
+    }
+    let p0 = p.whole()
+    if !p0.bypass.is_empty() {
+        let q = p0
+        q.resolve_bypass()
+        p0 = q
+    }
+    if p0.has_graph() { return d.render_thumb_graph(mut cmd, mut t, id, p0, strokes, box, mut dst) }
+    if t.pool.slots.len() > 0 { t.pool.release() }
+    let p = p0
+    let .Some(at) = d.sources.index_of_opt(id) else { return false }
+    d.collect_staging()
+    let list = d.sources.values_view_mut()
+    let g = list[at].geometry(p, false)
+    let scale = (box[0].to_f32() / g.frame.x).max(box[1].to_f32() / g.frame.y)
+    let size = [std.num.max((g.frame.x * scale).round().to_i64(), 1), std.num.max((g.frame.y * scale).round().to_i64(), 1)]
+    let r = Region { scale, size }
+
+    list[at].brush_prepare(p, strokes)
+    d.passes.curves.update(p)
+    list[at].ensure_analysis(d.passes.kernels, cmd, p)
+    t.canvas.encode(d.passes.kernels, cmd, list[at], p, g, r, false)
+    let film_out = mtl.Texture.none()
+    if p.film.enabled {
+        if !d.passes.film_active(p, true) { return false }
+        t.coarse.max_size = THUMB_COARSE
+        film_out = d.passes.encode_film(d.cams, mut cmd, list[at], p, g, mut t.canvas, r, mut t.luts, mut t.coarse, FilmOptions {}).film
+        if film_out.is_none() { return false }
+    }
+
+    ensure_texture(mut dst, size[0].to_u64(), size[1].to_u64(), .RGBA16Float)
+    let target = Target { image_size: size, white: 1.0, space: .DisplayP3, film: if film_out.is_none() { .None } else { .Post }, film_white: 1.0 }
+    let on = d.passes.fill_develop(d.cams, list[at], p, g, t.canvas, r, target)
+    let off = d.passes.film_off(d.cams, list[at], p, g, t.canvas, r, target, on.u, film_out)
+    let enc = cmd.compute()
+    d.passes.encode_develop(enc, list[at], mut t.canvas, on, off, p.film.amount, DevelopIo {
+        dst
+        film: film_out
+        curves: d.passes.curves.current()
+        cam: list[at].camera_buffer(d.cams, p)
+        cube: d.passes.cubes.buffer(p)
+    })
+    enc.end()
+    true
+}
+
+priv fn Develop.render_thumb_graph(mut d: Develop, mut cmd: mtl.CommandBuffer, mut t: ThumbRenderer, id: SourceId, p: core.EditParams, strokes: Option<view core.BrushStore>, box: [u64; 2], mut dst: mtl.Texture) -> bool needs { Host } {
+    let .Some(at) = d.sources.index_of_opt(id) else { return false }
+    d.collect_staging()
+    let list = d.sources.values_view_mut()
+    let g = list[at].geometry(p, false)
+    let scale = (box[0].to_f32() / g.frame.x).max(box[1].to_f32() / g.frame.y)
+    let size = [std.num.max((g.frame.x * scale).round().to_i64(), 1), std.num.max((g.frame.y * scale).round().to_i64(), 1)]
+    let r = Region { scale, size }
+    list[at].brush_prepare(p, strokes)
+    if graph_uses_analysis(p) { list[at].ensure_analysis(d.passes.kernels, cmd, p) }
+    t.canvas.encode(d.passes.kernels, cmd, list[at], p, g, r, false)
+    let use_film = p.film.enabled
+    if use_film && !d.passes.film_active(p, true) { return false }
+    if use_film { t.coarse.max_size = THUMB_COARSE }
+    ensure_texture(mut dst, size[0].to_u64(), size[1].to_u64(), .RGBA16Float)
+    let pass = DevelopPass { image_size: size, headroom: 1.0 }
+    let opts = GraphOptions { pass, dst, space: .DisplayP3, exporting: false, film_reference: false, view_film: false, split: false, heavy: false, use_film, allow_cache: false, active: 0, view_gen: 0, omit_node: .None }
+    let cache = NodeImageCache {}
+    let res = d.passes.render_graph(d.cams, mut cmd, list[at], p, g, mut t.canvas, r, mut t.luts, mut t.coarse, opts, mut t.pool, mut cache)
+    !res.pending
+}

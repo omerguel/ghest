@@ -1,0 +1,313 @@
+/// "Copy report" of the Performance window: the recording as Markdown for a reader who does not see
+/// the window, such as an AI. It has file names, but no folders.
+namespace app
+
+/// Rows of the longest tables.
+priv const REPORT_JOBS: u64 = 100
+priv const REPORT_STEPS: u64 = 40
+priv const REPORT_FRAMES: u64 = 12
+priv const REPORT_MARKS: u64 = 60
+
+priv const REPORT_HELP: str = """
+    Times are in ms, from the start of the section. "Queue" is the time between the request of a
+    job and its start. The "Total" of a step is its own time, without the steps inside it, summed
+    over all threads. "Elapsed" is the time in which one or more of them ran. "Disk wait" is a job that
+    waits for its turn: on a slow disk one job reads at a time. "Interval" is the time between two
+    frames on the display, "Missed" the refreshes without a new frame. File reads above 2000 MB/s
+    come from the file cache of the system, not from the photo disk.
+    """
+
+/// A part of the recording.
+@derive(Copy)
+priv struct ReportRange { a: i64, b: i64 }
+
+priv fn ReportRange.has(r: ReportRange, s: core.Span) -> bool { s.end >= r.a && s.start <= r.b }
+
+/// The part of a span in the range.
+priv fn ReportRange.cut(r: ReportRange, s: core.Span) -> (i64, i64) { (std.num.max(s.start, r.a), std.num.min(s.end, r.b)) }
+
+/// Time that the ranges cover. Where they overlap it counts once.
+priv fn covered(ranges: [(i64, i64)]) -> i64 {
+    let sorted = [x for x in ranges]
+    sorted.sort_by { x, y => x.0.cmp(y.0) }
+    let sum: i64 = 0
+    let done: i64 = 0
+    for (a, b) in sorted {
+        let from = std.num.max(a, done)
+        if b <= from { continue }
+        sum += b - from
+        done = b
+    }
+    sum
+}
+
+/// The most ranges at one time.
+priv fn most_at_once(ranges: [(i64, i64)]) -> u64 {
+    let ends: Vec<(i64, i64)> = []
+    for (a, b) in ranges {
+        if b <= a { continue }
+        ends.push((a, 1))
+        ends.push((b, -1))
+    }
+    ends.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    let n: i64 = 0
+    let most: i64 = 0
+    for (_, d) in ends {
+        n += d
+        most = std.num.max(most, n)
+    }
+    most.to_u64()
+}
+
+/// Of sorted times, 0 for none.
+priv fn percentile(sorted: [i64], p: u64) -> i64 { if sorted.is_empty() { 0 } else { sorted[(sorted.len() - 1) * p / 100] } }
+
+/// "12.3", "1234"
+priv fn ms_cell(ns: i64) -> str {
+    let ms = ms_of(ns)
+    decimal(ms, if ms >= 100.0 { 0 } else if ms >= 1.0 { 1 } else { 2 })
+}
+
+priv fn mb_cell(bytes: u64) -> str { if bytes == 0 { "" } else { decimal((bytes.to_f64() / 1.0e6).to_f32(), if bytes < 10_000_000 { 1 } else { 0 }) } }
+
+priv fn is_job(s: core.Span) -> bool { s.depth == 0 && !(s.group is .Main | .Gpu | .Mark) }
+
+/// A step with all its times.
+priv struct ReportStep {
+    name: str
+    group: core.SpanGroup
+    own: Vec<i64> = []
+    ranges: Vec<(i64, i64)> = []
+    sum: i64 = 0
+    bytes: u64 = 0
+}
+
+/// Own time and bytes of a step inside a job or a frame.
+priv struct ReportPart { name: str, ns: i64 = 0, bytes: u64 = 0 }
+
+priv fn add_part(mut parts: Vec<ReportPart>, s: PwSpan) {
+    let at = parts.find_index({ p => p.name == s.span.name }) ?? parts.len()
+    if at == parts.len() { parts.push(ReportPart { name: s.span.name.clone() }) }
+    parts[at].ns += s.own
+    parts[at].bytes += s.span.bytes
+}
+
+/// "Read 612 (25 MB), Unpack 80", the longest first.
+priv fn parts_text(mut parts: Vec<ReportPart>, least: i64) -> str {
+    parts.sort_by { x, y => y.ns.cmp(x.ns) }
+    let b = ""
+    for p in parts {
+        if p.ns < least { break }
+        if b != "" { b.push(", ") }
+        b.push("${p.name} ${ms_cell(p.ns)}")
+        if p.bytes > 0 { b.push(" (${mb_cell(p.bytes)} MB)") }
+    }
+    b
+}
+
+/// "612 ms (50 %)"
+priv fn share(ns: i64, length: i64) -> str { "${ms_cell(ns)} ms (${decimal((ns.to_f64() * 100.0 / length.to_f64()).to_f32(), 0)} %)" }
+
+/// What limits a load: how long the threads, the disk and the GPU worked.
+priv fn PerfWindow.report_overview(w: PerfWindow, mut b: str, r: ReportRange) {
+    let length = std.num.max(r.b - r.a, 1)
+    let jobs: Vec<(i64, i64)> = []
+    let reads: Vec<(i64, i64)> = []
+    let steps: Vec<(i64, i64)> = []
+    let bytes: u64 = 0
+    for s in w.spans {
+        if !r.has(s.span) { continue }
+        if is_job(s.span) { jobs.push(r.cut(s.span)) }
+        if s.span.bytes > 0 {
+            reads.push(r.cut(s.span))
+            bytes += s.span.bytes
+        } else if s.span.depth > 0 && !(s.span.group is .Main | .Gpu | .Mark) && !(s.span.kind is .Files | .Wait) {
+            steps.push(r.cut(s.span))
+        }
+    }
+    for g in core.SpanGroup.values() {
+        if g == .Mark { continue }
+        let ranges = [r.cut(s.span) for s in w.spans if s.span.group == g && r.has(s.span) && (if g == .Main { s.span.depth == 1 && s.span.kind != .Wait } else { s.span.depth == 0 })]
+        if ranges.is_empty() { continue }
+        b.push("- ${group_label(g)}: worked ${share(covered(ranges), length)}")
+        if g != .Main && g != .Gpu { b.push(", ${ranges.len()} jobs, at most ${most_at_once(ranges)} at once") }
+        b.push("\n")
+    }
+    b.push("- No job ran: ${share(length - covered(jobs), length)}\n")
+    if bytes > 0 {
+        let time = std.num.max(covered(reads), 1)
+        b.push("- File reads: ${mb_cell(bytes)} MB in ${share(time, length)}, ${decimal((bytes.to_f64() * 1.0e3 / time.to_f64()).to_f32(), 0)} MB/s\n")
+        let both = [x for x in steps]
+        for x in reads { both.push(x) }
+        b.push("- Only file reads, no decode step at the same time: ${share(covered(both) - covered(steps), length)}\n")
+    }
+}
+
+priv fn PerfWindow.report_steps(w: PerfWindow, mut b: str, r: ReportRange) {
+    let steps: Vec<ReportStep> = []
+    let places: Map<str, u64> = Map.new()
+    for s in w.spans {
+        let g = s.span.group
+        if g == .Mark || !r.has(s.span) || (g == .Main && (s.span.depth == 0 || s.span.name == PW_OWN)) { continue }
+        let key = "${g.index()}${s.span.name}"
+        let at = places.lookup(key) ?? steps.len()
+        if at == steps.len() {
+            steps.push(ReportStep { name: s.span.name.clone(), group: g })
+            places.insert(key, at)
+        }
+        steps[at].own.push(s.own)
+        steps[at].sum += s.own
+        steps[at].bytes += s.span.bytes
+        steps[at].ranges.push(r.cut(s.span))
+    }
+    steps.sort_by { x, y => y.sum.cmp(x.sum) }
+    b.push("\n### Steps\n\n| Step | Thread | Count | Total | Elapsed | Mean | p95 | Max | MB |\n|---|---|---|---|---|---|---|---|---|\n")
+    for i in 0..std.num.min(steps.len(), REPORT_STEPS) {
+        let n = steps[i].own.len()
+        if steps[i].sum < std.num.max(500_000, (r.b - r.a) / 5000) { break }
+        steps[i].own.sort()
+        let p95 = percentile(steps[i].own, 95)
+        b.push("| ${steps[i].name} | ${group_label(steps[i].group)} | $n | ${ms_cell(steps[i].sum)} | ${ms_cell(covered(steps[i].ranges))} | ${ms_cell(steps[i].sum / n.to_i64())} | ${ms_cell(p95)} | ${ms_cell(steps[i].own[n - 1])} | ${mb_cell(steps[i].bytes)} |\n")
+    }
+}
+
+priv fn PerfWindow.report_jobs(w: PerfWindow, mut b: str, r: ReportRange) {
+    let jobs = [i for i in 0..w.spans.len() if is_job(w.spans[i].span) && r.has(w.spans[i].span)]
+    let all = jobs.len()
+    if all == 0 { return }
+    jobs.sort_by { x, y => (w.spans[y].span.end - w.spans[y].span.start).cmp(w.spans[x].span.end - w.spans[x].span.start) }
+    if all > REPORT_JOBS { jobs.truncate(REPORT_JOBS) }
+    jobs.sort_by { x, y => w.spans[x].span.start.cmp(w.spans[y].span.start) }
+    b.push("\n### Jobs\n\n")
+    if all > REPORT_JOBS { b.push("The longest $REPORT_JOBS of $all.\n\n") }
+    b.push("| Start | Queue | Run | Job | File | Steps |\n|---|---|---|---|---|---|\n")
+    for i in jobs {
+        let s = w.spans[i].span
+        // The steps of a job come before it, and end after its start.
+        let parts: Vec<ReportPart> = []
+        let k = i
+        while k > 0 && w.spans[k - 1].at >= s.start {
+            k -= 1
+            let p = w.spans[k]
+            if p.span.group == s.group && p.span.lane == s.lane && p.span.depth > 0 && p.span.start >= s.start { add_part(mut parts, p) }
+        }
+        if !parts.is_empty() { parts.push(ReportPart { name: "other", ns: w.spans[i].own }) }
+        let queue = if s.queued > 0 { ms_cell(std.num.max(s.start - s.queued, 0)) } else { "" }
+        b.push("| ${ms_cell(s.start - r.a)} | $queue | ${ms_cell(s.end - s.start)} | ${s.name} | ${s.detail} | ${parts_text(mut parts, 500_000)} |\n")
+    }
+}
+
+priv fn PwFrame.cost(f: PwFrame) -> i64 { std.num.max(work_time(f.cpu), work_time(f.gpu)) }
+
+priv fn PerfWindow.report_frames(w: PerfWindow, mut b: str, r: ReportRange) {
+    let ids = [i for i in 0..w.frames.len() if w.frames[i].end > 0 && w.frames[i].start >= r.a && w.frames[i].start <= r.b]
+    if ids.is_empty() { return }
+    let cpu = [work_time(w.frames[i].cpu) for i in ids]
+    let gpu_time = [work_time(w.frames[i].gpu) for i in ids]
+    cpu.sort()
+    gpu_time.sort()
+    let shown: u64 = 0
+    let missed: u64 = 0
+    for i in ids {
+        if w.frames[i].shown > 0 { shown += 1 }
+        missed += w.frames[i].missed
+    }
+    let last = ids.len() - 1
+    b.push("\n### Frames\n\n- ${ids.len()} frames, $shown on the display, $missed refreshes missed\n")
+    b.push("- CPU: median ${ms_cell(percentile(cpu, 50))}, p95 ${ms_cell(percentile(cpu, 95))}, max ${ms_cell(cpu[last])}\n")
+    b.push("- GPU: median ${ms_cell(percentile(gpu_time, 50))}, p95 ${ms_cell(percentile(gpu_time, 95))}, max ${ms_cell(gpu_time[last])}\n")
+
+    ids.sort_by { x, y => w.frames[y].cost().cmp(w.frames[x].cost()) }
+    let slow = [i for i in ids if w.frames[i].cost() >= 2_000_000]
+    if slow.is_empty() { return }
+    slow.truncate(REPORT_FRAMES)
+    b.push("\nThe slowest:\n\n| Start | CPU | GPU | Wait | Interval | Missed | Steps |\n|---|---|---|---|---|---|---|\n")
+    for i in slow {
+        let f = w.frames[i]
+        let parts: Vec<ReportPart> = []
+        for k in w.first_span(f.start)..w.spans.len() {
+            let s = w.spans[k]
+            if s.span.start > f.last() + 1_000_000_000 { break }
+            let mine = s.span.frame == f.id && (s.span.group == .Gpu || (s.span.group == .Main && s.span.depth > 0))
+            if !mine { continue }
+            add_part(mut parts, s)
+        }
+        let interval = if f.interval > 0 { ms_cell(f.interval) } else { "" }
+        b.push("| ${ms_cell(f.start - r.a)} | ${ms_cell(work_time(f.cpu))} | ${ms_cell(work_time(f.gpu))} | ${ms_cell(f.cpu[core.SpanKind.Wait.index()])} | $interval | ${f.missed} | ${parts_text(mut parts, 300_000)} |\n")
+    }
+}
+
+/// "Open" of a photo, then its first, sharp and full image.
+priv fn PerfWindow.report_marks(w: PerfWindow, mut b: str, r: ReportRange) {
+    let marks = [i for i in 0..w.spans.len() if w.spans[i].span.group == .Mark && r.has(w.spans[i].span)]
+    if marks.is_empty() { return }
+    if marks.len() > REPORT_MARKS { marks.truncate(REPORT_MARKS) }
+    b.push("\n### Photo on screen\n\n| Time | Event | File |\n|---|---|---|\n")
+    for i in marks {
+        let s = w.spans[i].span
+        b.push("| ${ms_cell(s.start - r.a)} | ${s.name} | ${s.detail} |\n")
+    }
+}
+
+/// note: what ends the range.
+priv fn PerfWindow.report_range(w: PerfWindow, mut b: str, title: str, note: str, r: ReportRange) {
+    b.push("\n## $title\n\n- Length: ${ms_cell(r.b - r.a)} ms$note\n")
+    w.report_overview(mut b, r)
+    w.report_marks(mut b, r)
+    w.report_steps(mut b, r)
+    w.report_jobs(mut b, r)
+    w.report_frames(mut b, r)
+}
+
+/// The recording: the cold load and what came after it, else all.
+priv fn PerfWindow.report(w: PerfWindow) -> str {
+    let b = ""
+    let whole = ReportRange { a: w.base, b: std.num.max(w.end, w.base + 1) }
+    if w.load is .Some(ns) {
+        w.report_range(mut b, "Cold load: ${w.load_text}", ", until all on screen was loaded", ReportRange { a: w.base, b: w.base + ns })
+        let after = ReportRange { a: w.base + ns, b: whole.b }
+        if after.b - after.a > 100_000_000 { w.report_range(mut b, "After the cold load", "", after) }
+    } else {
+        w.report_range(mut b, "Recording", "", whole)
+    }
+    b
+}
+
+pub fn App.perf_report(mut a: App) -> str needs { AppSys } {
+    a.pw_ingest()
+    let b = "# Ghest performance report\n\n"
+    b.push("- App: Ghest ${a.build.label()} (${a.build.revision})\n")
+    let gb = decimal((platform.system_memory().to_f64() / 1073741824.0).to_f32(), 0)
+    b.push("- Computer: ${platform.system_name()}, $gb GB memory, ${decode.thread_count()} decode threads\n")
+    if a.pw.period > 0 { b.push("- Display: ${decimal((1.0e9 / a.pw.period.to_f64()).to_f32(), 0)} Hz\n") }
+    let place = if a.module is .Develop { "Develop" } else if a.loupe { "Library, one photo" } else { "Library, grid" }
+    b.push("- View: $place, ${a.ids.len()} photos, ${a.thumbs_on_screen().len()} thumbnails on screen\n")
+    let on_screen = a.cold_photos()
+    let gone = [id for id in on_screen if a.cat.photo(id) is .Some(p) && !file_exists(p.path)].len()
+    if gone > 0 { b.push("- The disk of $gone of the ${on_screen.len()} photos on screen is not connected: they came from the preview files, and a cold load of them is not cold\n") }
+    if a.pw.cut > a.pw.base { b.push("- Steps of the main thread and the GPU below 0.5 ms are gone before ${ms_cell(a.pw.cut - a.pw.base)} ms\n") }
+    b.push("\n$REPORT_HELP\n")
+    b.push(a.pw.report())
+    b
+}
+
+test "time that ranges cover" {
+    assert covered([(5i64, 10i64), (0, 6), (20, 30), (22, 25)]) == 20
+    assert most_at_once([(0i64, 10i64), (5, 12), (10, 20)]) == 2
+    assert percentile([1i64, 2, 3, 4, 5], 50) == 3 && percentile([], 95) == 0
+}
+
+test "a report of a recording" {
+    let w = PerfWindow {}
+    let ms: i64 = 1_000_000
+    w.add(core.Span { start: 10 * ms, end: 60 * ms, name: "Read", kind: .Files, group: .Decode, depth: 1, bytes: 25_000_000 }, 60 * ms)
+    w.add(core.Span { start: 60 * ms, end: 90 * ms, name: "Unpack", kind: .Decode, group: .Decode, depth: 1 }, 90 * ms)
+    w.add(core.Span { start: 10 * ms, end: 100 * ms, queued: 4 * ms, name: "Preview", detail: "a.arw", kind: .Decode, group: .Decode }, 100 * ms)
+    w.load = .Some(100 * ms)
+    w.load_text = "Preview 90 ms"
+    let text = w.report()
+    assert text.contains("## Cold load: Preview 90 ms\n\n- Length: 100 ms, until all on screen was loaded\n")
+    assert text.contains("| 10.0 | 6.0 | 90.0 | Preview | a.arw | Read 50.0 (25 MB), Unpack 30.0, other 10.0 |")
+    assert text.contains("File reads: 25 MB in 50.0 ms (50 %), 500 MB/s")
+    assert text.contains("Only file reads, no decode step at the same time: 50.0 ms (50 %)")
+}

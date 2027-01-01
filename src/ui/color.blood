@@ -1,0 +1,291 @@
+namespace ui
+
+/// h in degrees, s and v in 0..1.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32, a: f32 = 1.0) -> core.Color {
+    let d = mod32(h, 360.0)
+    if d < 0.0 { d += 360.0 }
+    let c = v * s
+    let x = c * (1.0 - (mod32(d / 60.0, 2.0) - 1.0).abs())
+    let m = v - c
+    let p = if d < 60.0 {
+        core.rgba(c, x, 0.0, a)
+    } else if d < 120.0 {
+        core.rgba(x, c, 0.0, a)
+    } else if d < 180.0 {
+        core.rgba(0.0, c, x, a)
+    } else if d < 240.0 {
+        core.rgba(0.0, x, c, a)
+    } else if d < 300.0 {
+        core.rgba(x, 0.0, c, a)
+    } else {
+        core.rgba(c, 0.0, x, a)
+    }
+    core.rgba(p.r + m, p.g + m, p.b + m, a)
+}
+
+/// Degrees, by core.HslBand.
+pub const HSL_BAND_HUES: [f32; 8] = [0.0, 30.0, 55.0, 120.0, 180.0, 220.0, 275.0, 315.0]
+
+pub fn hsl_band_color(b: core.HslBand) -> core.Color { hsv_to_rgb(HSL_BAND_HUES[b.index()], 0.62, 0.86) }
+
+/// Wheel display color for a hue and a 0..1 saturation.
+pub fn wheel_color(hue: f32, sat: f32) -> core.Color { hsv_to_rgb(hue, sat * 0.78, 0.42 + 0.36 * sat) }
+
+/// Part of the radius inside the hue ring: the point moves there.
+pub const WHEEL_INNER: f32 = 0.90
+
+/// The face of the wheel at distance d (0..1): a dark field that takes a little
+/// of its hue toward the edge, then a bright ring.
+pub fn wheel_face(hue: f32, d: f32) -> core.Color {
+    let k = clamped(d / WHEEL_INNER, 0.0, 1.0)
+    let field = core.rgba(0.105, 0.105, 0.105, 1.0).lerp(hsv_to_rgb(hue, 0.55, 0.36), k * k * 0.8)
+    field.lerp(hsv_to_rgb(hue, 0.72, 0.86), smoothstep((d - WHEEL_INNER) / 0.018))
+}
+
+/// RGBA8 sRGB pixels of the hue/saturation disk (size x size, transparent
+/// outside). The app uploads it and sets Ui.wheel_texture.
+pub fn wheel_image(size: u64) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity(size * size * 4)
+    let r = size.to_f32() / 2.0
+    for y in 0..size {
+        let dy = (y.to_f32() + 0.5 - r) / r
+        for x in 0..size {
+            let dx = (x.to_f32() + 0.5 - r) / r
+            let d = (dx * dx + dy * dy).sqrt()
+            let c = wheel_face(degrees(core.v2(dx, dy)), d)
+            px.push(byte(c.r))
+            px.push(byte(c.g))
+            px.push(byte(c.b))
+            px.push(byte(clamped((1.0 - d) * r + 0.5, 0.0, 1.0)))
+        }
+    }
+    px
+}
+
+@inline
+priv fn byte(v: f32) -> u8 { (v * 255.0 + 0.5).to_u8() }
+
+/// The angle of v (y down) in degrees, -180..180.
+@inline
+priv fn degrees(v: core.Vec2) -> f32 { atan32(-v.y, v.x) * 180.0 / PI }
+
+/// Place of the wheel point in the unit disk.
+priv fn wheel_point(w: core.GradeWheel) -> core.Vec2 {
+    let p = unit(w.hue * PI / 180.0)
+    core.v2(p.x, -p.y).scale(w.saturation / 100.0)
+}
+
+// Histogram. bins are 4 x 256: R, G, B, luma.
+
+/// Peak used to normalize: highest R, G, B bin without the clipped end bins.
+pub fn histogram_peak(bins: [[u32; 256]]) -> f32 {
+    let peak: u32 = 1
+    for c in 0u64..3 {
+        for i in 1u64..255 { peak = std.num.max(peak, bins[c][i]) }
+    }
+    peak.to_f32() * 1.04
+}
+
+/// Lightly smoothed, normalized points of one channel.
+pub fn histogram_points(r: core.Rect, bins: [u32], peak: f32) -> Vec<core.Vec2> {
+    let n = bins.len()
+    let pts: Vec<core.Vec2> = Vec.with_capacity(n)
+    if n == 0 { return pts }
+    let last = (n - 1).to_f32()
+    for i in 0..n {
+        let a = bins[if i > 0 { i - 1 } else { 0 }].to_f32()
+        let b = bins[i].to_f32()
+        let c = bins[std.num.min(i + 1, n - 1)].to_f32()
+        let v = ((a + 2.0 * b + c) / 4.0 / peak).min(1.0)
+        pts.push(core.v2(r.x + r.w * i.to_f32() / last, r.y + r.h * (1.0 - v)))
+    }
+    pts
+}
+
+/// Histogram: one gray area, 3 RGB lines. None = the empty box.
+pub fn Ui.histogram(mut u: Ui, bins: Option<[[u32; 256]]>, height: f32 = 0.0) -> core.Rect {
+    let r = u.next_rect(if height > 0.0 { height } else { 104.0 })
+    u.draw_histogram(r, bins)
+    r
+}
+
+priv const HISTOGRAM_COLORS: [core.Color; 3] = [
+    core.Color { r: 0.92, g: 0.36, b: 0.34, a: 1.0 },
+    core.Color { r: 0.40, g: 0.82, b: 0.44, a: 1.0 },
+    core.Color { r: 0.38, g: 0.56, b: 0.98, a: 1.0 },
+]
+
+pub fn Ui.draw_histogram(mut u: Ui, r: core.Rect, bins: Option<[[u32; 256]]>) {
+    u.draw_rect(r, u.theme.inset, radius: u.theme.radius)
+    let b = bins ?? return
+    let area = core.rect(r.x + 1.0, r.y + 8.0, r.w - 2.0, r.h - 9.0)
+    let base = area.y + area.h
+    let peak = histogram_peak(b)
+    // Faint quarter lines behind the data.
+    for k in 1u64..4 {
+        let x = area.x + area.w * k.to_f32() / 4.0
+        u.draw_vline(x, area.y, base, u.theme.separator.fade(0.8))
+    }
+    u.draw_area(histogram_points(area, b[3], peak), base, core.rgba(0.62, 0.62, 0.62, 0.3))
+    for i in 0u64..3 {
+        u.draw_polyline(histogram_points(area, b[i], peak), u.px(), HISTOGRAM_COLORS[i].fade(0.9))
+    }
+}
+
+/// Hue/saturation disk with a draggable point and a luminance track below.
+/// Drag sets the point (Shift = fine, relative). Double-click resets. In a
+/// section with revert icons, one in the top right corner resets the wheel.
+/// The label (one short word) shows under the wheel; "##id" hides it.
+pub fn Ui.color_wheel(mut u: Ui, label: str, mut wheel: core.GradeWheel) -> bool needs { Host } {
+    let id = u.id(label)
+    let text = display_text(label)
+    let label_h: f32 = if text.len() > 0 { 16.0 } else { 0.0 }
+    let cell = u.next_rect(u.layout_width() + 18.0 + label_h)
+    let d = cell.w.min(cell.h - 18.0 - label_h)
+    let disk = core.rect(cell.x + (cell.w - d) / 2.0, cell.y, d, d)
+    let c = disk.center()
+    let radius = d / 2.0
+    let inner = radius * WHEEL_INNER
+    let changed = false
+
+    // Before the disk: the corner is inside its hit rect.
+    if u.reverts_shown() {
+        let rc = core.v2(disk.x + d - 4.0, disk.y + 4.0)
+        let hit = core.rect(rc.x - 8.0, rc.y - 8.0, 16.0, 16.0)
+        if u.revert_icon(sub_id(id, 2), hit, rc, cell, wheel != core.GradeWheel {}) {
+            wheel = core.GradeWheel {}
+            changed = true
+        }
+    }
+    let ia = u.interact(id, disk)
+    if drag_wheel(mut u, ia, c, inner, mut wheel) { changed = true }
+
+    if u.wheel_texture.is_none() {
+        draw_wheel_rings(mut u, c, radius)
+    } else {
+        u.draw_image(disk, u.wheel_texture, radius: radius)
+    }
+    u.draw_circle(c, radius, core.CLEAR, border: u.px(), border_color: core.rgba(0.0, 0.0, 0.0, 0.35))
+    let axis = core.rgba(1.0, 1.0, 1.0, 0.07)
+    u.draw_hline(c.x - inner, c.x + inner, c.y, axis)
+    u.draw_vline(c.x, c.y - inner, c.y + inner, axis)
+
+    let p = c.add(wheel_point(wheel).scale(inner))
+    if wheel.saturation > 0.0 { u.draw_line(c, p, 1.25, core.rgba(1.0, 1.0, 1.0, 0.3)) }
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    let pr = 4.5 + h
+    u.draw_circle(p, pr + 1.0, core.rgba(0.0, 0.0, 0.0, 0.35))
+    u.draw_circle(p, pr, wheel_color(wheel.hue, wheel.saturation / 100.0), border: 1.5, border_color: core.rgba(1.0, 1.0, 1.0, 0.95))
+
+    // Luminance track.
+    u.push_id(id.n)
+    u.set_next_rect(core.rect(disk.x, disk.y + d + 4.0, d, 14.0))
+    if u.slider("lum", mut wheel.luminance, -100.0, 100.0, bare: true) { changed = true }
+    u.pop_id()
+    if text.len() > 0 { wheel_caption(mut u, text, core.rect(cell.x, disk.y + d + 18.0, cell.w, label_h), wheel) }
+    changed
+}
+
+/// The mouse on the disk. True when the hue or the saturation changed.
+priv fn drag_wheel(mut u: Ui, ia: Interaction, c: core.Vec2, inner: f32, mut wheel: core.GradeWheel) -> bool {
+    if ia.pressed && ia.double_clicked {
+        u.drag_lock = true
+        u.reverted = true
+        if wheel.saturation == 0.0 && wheel.hue == 0.0 { return false }
+        wheel.hue = 0.0
+        wheel.saturation = 0.0
+        return true
+    }
+    let delta = u.input.mouse_delta
+    if !ia.active || u.drag_lock || (!ia.pressed && delta == core.Vec2 {}) { return false }
+    let fine = u.input.modifiers.contains(.Shift)
+    if fine && ia.pressed { return false }
+    let r = core.v2(inner, inner)
+    let v = if fine { wheel_point(wheel).add(delta.div(r).scale(0.2)) } else { u.input.mouse_pos.sub(c).div(r) }
+    let hue = degrees(v)
+    if hue < 0.0 { hue += 360.0 }
+    let digits: u64 = if fine { 1 } else { 0 }
+    let nh = round_to(hue, digits)
+    let ns = round_to(v.length().min(1.0) * 100.0, digits)
+    if ns == 0.0 { nh = wheel.hue }
+    if nh == wheel.hue && ns == wheel.saturation { return false }
+    wheel.hue = nh
+    wheel.saturation = ns
+    true
+}
+
+/// The label, then the hue and the saturation. The numbers stay when both do not fit.
+priv fn wheel_caption(mut u: Ui, text: str, line: core.Rect, wheel: core.GradeWheel) needs { Font } {
+    let t = TextOpts { size: u.theme.font_size_small }
+    if wheel.saturation == 0.0 {
+        let color = if wheel != (core.GradeWheel {}) { u.theme.text_strong } else { u.theme.text_dim }
+        u.draw_text_rect(text, line, color, TextOpts { align: .Center, ..t })
+        return
+    }
+    let medium = TextOpts { font: .Medium, ..t }
+    let read = "${wheel.hue.round().to_i64()}° ${wheel.saturation.round().to_i64()}"
+    let rw = u.measure(read, medium).x
+    let tw = u.measure(text, t).x
+    if tw + 6.0 + rw > line.w {
+        u.draw_text_rect(read, line, u.theme.text_strong, TextOpts { align: .Center, ..medium })
+        return
+    }
+    let x = line.x + (line.w - tw - 6.0 - rw) / 2.0
+    u.draw_text_rect(text, core.rect(x, line.y, tw + 1.0, line.h), u.theme.text_dim, t)
+    u.draw_text_rect(read, core.rect(x + tw + 6.0, line.y, rw + 1.0, line.h), u.theme.text_strong, medium)
+}
+
+priv const WHEEL_RINGS: u64 = 7
+priv const WHEEL_SEGMENTS: u64 = 64
+/// 2 pi / WHEEL_SEGMENTS, rounded once.
+priv const WHEEL_STEP: f32 = 0.09817477042468103
+
+/// Vector fallback for the hue/saturation disk: rings of short chords.
+pub fn draw_wheel_rings(mut u: Ui, c: core.Vec2, radius: f32) {
+    u.draw_circle(c, radius, wheel_face(0.0, 0.0))
+    let rings = WHEEL_RINGS.to_f32()
+    let ring_w = radius / rings
+    let step = WHEEL_STEP
+    for k in 1..WHEEL_RINGS {
+        let rr = ring_w * (k.to_f32() + 0.5)
+        let sat = (k.to_f32() + 0.5) / rings
+        for s in 0..WHEEL_SEGMENTS {
+            let a0 = s.to_f32() * step - step * 0.04
+            let a1 = (s + 1).to_f32() * step + step * 0.04
+            let am = (s.to_f32() + 0.5) * step
+            let e0 = unit(a0)
+            let e1 = unit(a1)
+            let p0 = c.add(core.v2(e0.x, -e0.y).scale(rr))
+            let p1 = c.add(core.v2(e1.x, -e1.y).scale(rr))
+            u.draw_line(p0, p1, ring_w + 0.6, wheel_face(am * 180.0 / PI, sat))
+        }
+    }
+}
+
+/// HSL band picker: 8 colored dots. edited (by core.HslBand) draws a pip under
+/// the dot of a changed band.
+pub fn Ui.hsl_band_picker(mut u: Ui, label: str, mut band: core.HslBand, edited: [bool; 8] = [false; 8]) -> bool {
+    let id = u.id(label)
+    let r = u.next_rect(24.0)
+    let step = r.w / 8.0
+    let changed = false
+    for b in core.HslBand.values() {
+        let i = b.index()
+        let cell = core.rect(r.x + i.to_f32() * step, r.y, step, r.h)
+        let c = cell.center()
+        let bid = sub_id(id, i + 1)
+        let ia = u.interact(bid, cell)
+        if ia.pressed && band != b {
+            band = b
+            changed = true
+        }
+        let h = u.hover_fade(bid, ia.hovered)
+        let sel = band == b
+        let col = hsl_band_color(b)
+        u.draw_circle(c, 5.0 + h * 0.75, if sel { col } else { col.fade(0.75 + 0.25 * h) })
+        if sel { u.draw_circle(c, 8.5, core.CLEAR, border: 1.25, border_color: u.theme.text.fade(0.85)) }
+        // 2 pt below the dot, or below the selection ring.
+        if edited[i] { u.draw_circle(core.v2(c.x, c.y + (if sel { 11.0 } else { 8.5 })), 1.5, u.theme.track_fill) }
+    }
+    changed
+}

@@ -1,0 +1,262 @@
+/// Small previews of the photo on screen through film stocks and LUTs, for the pickers, and the
+/// preview of the one below the mouse in the main view.
+///
+/// A cell asks for its preview while the interface is built. The next frame renders the asked ones
+/// in their order within a time budget, into the command buffer of the frame. A preview belongs to
+/// a photo and its edit, and never changes.
+namespace app
+
+/// Device pixels that a film preview covers.
+priv const FILM_PREVIEW_BOX: [u64; 2] = [96, 66]
+priv const PREVIEW_BUDGET_MS: f64 = 4.0
+priv const MAX_PREVIEWS: u64 = 96
+/// Pickers closed for this many frames: the renderer goes.
+priv const PREVIEW_IDLE_FRAMES: u64 = 90
+/// Seconds that the mouse rests on a LUT before the main view shows it.
+priv const LUT_DWELL: f64 = 0.06
+
+/// What a preview puts on the photo, in place of its own film or LUT.
+@derive(Copy, Eq, Hash)
+priv enum PreviewLook {
+    Film { film: core.FilmParams }
+    /// box: device pixels that the image covers.
+    Lut { lut: core.LutRef, box: [u64; 2] }
+}
+
+@derive(Copy)
+struct PreviewImage { id: core.TextureId, size: [u64; 2] }
+
+@derive(Copy)
+priv struct Preview {
+    look: PreviewLook
+    /// Key of the PreviewBase that it is made from.
+    base: u64
+    tex: mtl.Texture = mtl.Texture.none()
+    image: Option<PreviewImage> = .None
+    failed: bool = false
+    /// Frame of the last request.
+    used: u64 = 0
+}
+
+/// The edit under all previews of a kind, made once per frame.
+@derive(Copy)
+priv struct PreviewBase {
+    frame: Option<u64> = .None
+    /// Photo, source and edit.
+    key: u64 = 0
+    params: core.EditParams = core.EditParams {}
+}
+
+pub struct FilmPreviews {
+    /// The Film panel of this frame, points.
+    panel: Option<core.Rect> = .None
+    priv renderer: develop.ThumbRenderer = develop.ThumbRenderer {}
+    /// The renderer holds textures.
+    priv live: bool = false
+    priv entries: Map<u64, Preview> = Map.new()
+    /// Asked in this frame and not ready.
+    priv want: Vec<u64> = []
+    /// Frame of the last request.
+    priv asked: u64 = 0
+    /// The photo without its film.
+    priv film_base: PreviewBase = PreviewBase {}
+    /// The photo without its LUT: a new choice or Amount does not render the tiles again.
+    priv lut_base: PreviewBase = PreviewBase {}
+    /// Average time of one render.
+    priv cost_ms: f64 = 0.0
+
+    /// Film below the mouse, and the frame that saw it last.
+    priv hover: core.FilmParams = core.FilmParams {}
+    priv hover_at: Option<u64> = .None
+    /// Frame when the look on the main view last changed.
+    priv hover_changed: u64 = 0
+    /// LUT below the mouse, since when, and the frame that saw it last.
+    priv lut_wanted: core.LutRef = core.LutRef {}
+    priv lut_since: f64 = 0.0
+    priv lut_at: Option<u64> = .None
+    /// LUT on the main view.
+    priv lut_shown: core.LutRef = core.LutRef {}
+}
+
+fn PreviewImage.draw(im: PreviewImage, mut u: ui.Ui, r: core.Rect, fit: ui.ImageFit, radius: f32, alpha: f32) {
+    let p = ui.image_placement(r, core.v2(im.size[0].to_f32(), im.size[1].to_f32()), fit)
+    u.draw_image(p.dst, im.id, uv: p.uv, tint: core.WHITE.fade(alpha), radius: radius)
+}
+
+/// A flat tile until the preview is ready, then a short fade in.
+fn draw_preview(mut u: ui.Ui, id: ui.Id, r: core.Rect, image: Option<PreviewImage>, radius: f32, alpha: f32 = 1.0) {
+    u.draw_rect(r, u.theme.inset, radius: radius)
+    let t = u.animate(ui.sub_id(id, 2), if image.is_some() { 1.0 } else { 0.0 }, 28.0)
+    if image is .Some(im) && t > 0.0 { im.draw(mut u, r, .Fill, radius, t * alpha) }
+}
+
+/// The photo on screen through a film. None until it is rendered. Without grain, which only adds
+/// noise at this size.
+fn App.film_preview(mut a: App, f: core.FilmParams) -> Option<PreviewImage> needs { AppSys } { a.preview(.Film { film: core.FilmParams { grain: 0.0, ..f } }) }
+
+/// The photo on screen through a LUT. None until it is rendered. box: device pixels that the image covers.
+fn App.lut_preview(mut a: App, lut: core.LutRef, box: [u64; 2]) -> Option<PreviewImage> needs { AppSys } { a.preview(.Lut { lut, box }) }
+
+priv fn App.preview(mut a: App, look: PreviewLook) -> Option<PreviewImage> needs { AppSys } {
+    if a.viewer.photo.is_none() || a.viewer.src.is_none() { return .None }
+    let base = a.preview_base(look)
+    let key = base
+    core.hash_mix(mut key, look)
+    a.fp.asked = a.frame
+    let e = a.fp.entries.lookup(key) ?? Preview { look, base }
+    e.used = a.frame
+    a.fp.entries.insert(key, e)
+    if e.image.is_none() && !e.failed && a.preview_table_ready(look) { a.fp.want.push(key) }
+    e.image
+}
+
+/// The table of a LUT loads on a worker first: a load in the render stops the frame.
+priv fn App.preview_table_ready(mut a: App, look: PreviewLook) -> bool needs { AppSys } { if look is .Lut { lut, .. } { a.lut_table_ready(lut.id) } else { true } }
+
+/// Prepares the base of this look for the frame and gives its key.
+priv fn App.preview_base(mut a: App, look: PreviewLook) -> u64 needs { AppSys } {
+    let is_lut = look is .Lut { .. }
+    let old: view PreviewBase = if is_lut { a.fp.lut_base } else { a.fp.film_base }
+    if old.frame == .Some(a.frame) { return old.key }
+
+    let p = a.source_params(a.edit.params)
+    if is_lut {
+        p.lut = core.LutRef {}
+        p.film.grain = 0.0
+    } else {
+        p.film = core.FilmParams {}
+    }
+    let key = core.HASH_SEED
+    core.hash_mix(mut key, a.viewer.photo)
+    core.hash_mix(mut key, a.viewer.src_raw)
+    core.hash_mix(mut key, p)
+    core.hash_mix(mut key, a.dev.cube_generation())
+    let base = PreviewBase { frame: .Some(a.frame), key, params: p }
+    if is_lut { a.fp.lut_base = base } else { a.fp.film_base = base }
+    key
+}
+
+/// Once per frame before the interface: renders what the last frame asked for, frees what is old.
+pub fn App.film_previews_update(mut a: App) needs { AppSys } {
+    let want = std.mem.take(mut a.fp.want)
+    a.fp.panel = .None
+    if a.fp.live && a.fp.asked + PREVIEW_IDLE_FRAMES < a.frame {
+        a.fp.renderer.release()
+        a.fp.live = false
+    }
+    a.previews_prune()
+    if want.is_empty() || a.cmd.is_none() || a.viewer.src.is_none() { return }
+    // The film engine still loads, or a new hover renders the main view in this frame and the next.
+    if !film.Films.is_ready() || a.fp.hover_changed + 2 > a.frame {
+        a.wake_in(0.03)
+        return
+    }
+    let start = core.now()
+    let rendered = 0u64
+    for key in want {
+        let .Some(e) = a.fp.entries.lookup(key) else { continue }
+        // The cache can drop a table: then the cell asks again.
+        if !a.preview_table_ready(e.look) { continue }
+        // At least one each frame, more while the budget lasts.
+        if rendered > 0 && ms_since(start) + a.fp.cost_ms > PREVIEW_BUDGET_MS { break }
+        rendered += 1
+        a.preview_render(key, e)
+    }
+    a.redraw()
+}
+
+priv fn App.preview_render(mut a: App, key: u64, entry: Preview) needs { AppSys } {
+    let e = entry
+    let start = core.now()
+    let _ = a.preview_base(e.look)
+    let (p, box) = match e.look {
+        .Film { film } => (core.EditParams { film, ..a.fp.film_base.params }, FILM_PREVIEW_BOX)
+        .Lut { lut, box } => (core.EditParams { lut, ..a.fp.lut_base.params }, box)
+    }
+    a.fp.live = true
+    if a.dev.render_thumb(mut a.cmd, mut a.fp.renderer, a.viewer.src, p, a.cat.brush(a.viewer.photo), box, mut e.tex) {
+        e.image = .Some(a.preview_image(e.tex))
+        let ms = ms_since(start)
+        a.fp.cost_ms = if a.fp.cost_ms == 0.0 { ms } else { a.fp.cost_ms * 0.7 + ms * 0.3 }
+    } else {
+        e.failed = true
+    }
+    a.fp.entries.insert(key, e)
+}
+
+/// Makes a finished render drawable.
+fn App.preview_image(mut a: App, tex: mtl.Texture) -> PreviewImage needs { AppSys } { PreviewImage { id: a.gpu.register_texture(tex), size: [tex.width(), tex.height()] } }
+
+/// Drops the previews of other photos and edits, then the least recently used.
+priv fn App.previews_prune(mut a: App) needs { AppSys } {
+    for key in a.fp.entries.keys() {
+        if a.fp.entries.lookup(key) is .Some(e) && e.base != a.preview_base(e.look) { a.preview_drop(key) }
+    }
+    while a.fp.entries.len() > MAX_PREVIEWS {
+        let list = a.fp.entries.values_view()
+        let oldest = 0u64
+        for i in 1..list.len() { if list[i].used < list[oldest].used { oldest = i } }
+        let key = a.fp.entries.keys_view()[oldest]
+        a.preview_drop(key)
+    }
+}
+
+priv fn App.preview_drop(mut a: App, key: u64) needs { AppSys } {
+    let .Some(e) = a.fp.entries.remove(key) else { return }
+    if e.image is .Some(im) { a.gpu.unregister_texture(im.id) }
+    if !e.tex.is_none() { e.tex.release() }
+}
+
+pub fn App.film_previews_destroy(mut a: App) needs { AppSys } {
+    for key in a.fp.entries.keys() { a.preview_drop(key) }
+    a.fp.renderer.release()
+    a.fp = FilmPreviews {}
+}
+
+// The look below the mouse
+
+/// The main view shows this film while the mouse is on its cell.
+fn App.film_hover(mut a: App, f: core.FilmParams) {
+    if a.fp.hover_at.is_none() || a.fp.hover != f { a.fp.hover_changed = a.frame }
+    a.fp.hover = f
+    a.fp.hover_at = .Some(a.frame)
+}
+
+/// The view renders before the panel, so it takes the hover of this frame or the last one.
+pub fn App.film_hover_apply(a: App, mut p: core.EditParams) needs { AppSys } { if a.hover_is_new(a.fp.hover_at) { p.film = a.fp.hover } }
+
+priv fn App.hover_is_new(a: App, at: Option<u64>) -> bool { at is .Some(frame) && frame + 1 >= a.frame }
+
+/// The main view shows this LUT when the mouse rests on its tile. The LUT before stays until then.
+fn App.lut_hover(mut a: App, lut: core.LutRef) needs { AppSys } {
+    let now = a.ui.input.time
+    if a.fp.lut_wanted != lut {
+        a.fp.lut_wanted = lut
+        a.fp.lut_since = now
+    }
+    a.fp.lut_at = .Some(a.frame)
+    // The end of a load gives a new frame.
+    if a.fp.lut_shown == lut || !a.lut_table_ready(lut.id) { return }
+    let left = a.fp.lut_since + LUT_DWELL - now
+    if left > 0.0 {
+        a.wake_in(left)
+    } else {
+        a.fp.lut_shown = lut
+        a.fp.hover_changed = a.frame
+        a.redraw()
+    }
+}
+
+pub fn App.lut_hover_apply(mut a: App, mut p: core.EditParams) needs { AppSys } {
+    if !a.hover_is_new(a.fp.lut_at) {
+        a.fp.lut_wanted = core.LutRef {}
+        a.fp.lut_shown = core.LutRef {}
+        return
+    }
+    // The cache can drop the table while the mouse rests: the view waits for the load.
+    let lut = a.fp.lut_shown
+    if lut.id != 0 && a.lut_table_ready(lut.id) { p.lut = lut }
+}
+
+/// After the interface: the mouse left the tile in this frame, so one more frame takes the LUT off.
+fn App.lut_hover_end(mut a: App) { if a.fp.lut_shown.id != 0 && a.fp.lut_at is .Some(at) && at + 1 == a.frame { a.redraw() } }

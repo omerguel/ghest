@@ -1,0 +1,69 @@
+namespace build
+
+/// The certificate for apps outside the App Store. Only a paid developer account has it.
+const DEVELOPER_ID: str = "Developer ID Application"
+/// The item in the keychain with the login for the notary service of Apple.
+const NOTARY_LOGIN: str = "ghest"
+const MAC_ZIP: str = "build/Ghest-macos-arm64.zip"
+
+/// Makes the app that other Macs open without a warning: signed with the Developer ID, checked
+/// by Apple, and with the ticket of Apple inside, so the first start needs no network.
+priv fn notarize(mut c: Console, v: Version) needs { Host } fails { Stop, std.sys.IoError } {
+    // What the user must set up comes first, not after a long build.
+    let signing = developer_id()?
+    signing.timestamp = true
+    c.step("notary", "login")
+    run(notarytool(["history"])) catch {
+        Stop { output, .. } => fail Stop { why: "the notary service needs a login: xcrun notarytool store-credentials $NOTARY_LOGIN", output }
+    }
+    c.done("")
+
+    let _ = build_app(mut c, v, true, false)?
+    bundle_mac(mut c, v, min_macos()?, signing)?
+
+    c.step("notary", "Apple checks $APP")
+    zip_mac()?
+    let (id, status) = notary_reply(output(notarytool(["submit", MAC_ZIP, "--wait", "--output-format", "json"]))?)?
+    if status != "Accepted" {
+        fail Stop { why: "Apple did not accept the app: $status", output: ask(notarytool(["log", id])) ?? "" }
+    }
+    run(command("xcrun", ["stapler", "staple", APP]))?
+    run(command("spctl", ["--assess", "--type", "execute", "--verbose=2", APP]))?
+    c.done(status)
+
+    c.step("zip", MAC_ZIP)
+    zip_mac()?
+    c.done("")
+    c.ok("$MAC_ZIP ${size_text(std.sys.Fs.stat(MAC_ZIP)?.len)}")
+}
+
+/// GHEST_SIGN_ID, else the Developer ID in the keychain.
+priv fn developer_id() -> Signing needs { Host } fails { Stop } {
+    if std.sys.Env.var_non_empty("GHEST_SIGN_ID") is .Some(_) { return signing_identity() }
+    let .Some(signing) = find_identity(DEVELOPER_ID) else {
+        fail Stop { why: "no $DEVELOPER_ID certificate; make it on developer.apple.com/account/resources/certificates" }
+    }
+    signing
+}
+
+priv fn notarytool(args: [str]) -> std.sys.Command {
+    let all: Vec<str> = ["notarytool"]
+    for a in args { all.push(a.clone()) }
+    all.append_move(["--keychain-profile", NOTARY_LOGIN])
+    command("xcrun", move all)
+}
+
+/// The id and the status in the reply of `notarytool submit --wait`.
+priv fn notary_reply(text: str) -> (str, str) fails { Stop } {
+    try {
+        let bytes = std.bytes.of_str(text)
+        let reply = std.json.Cursor.new(bytes)
+        (reply.field("id")?.as_str()?, reply.field("status")?.as_str()?)
+    } catch { std.json.Bad { .. } => fail Stop { why: "notarytool gave no status", output: text.clone() } }
+}
+
+/// The app as a zip that Finder opens. ditto keeps the signature.
+priv fn zip_mac() needs { Host } fails { Stop, std.sys.IoError } {
+    std.sys.Fs.remove_tree(MAC_ZIP)?
+    run(command("ditto", ["-c", "-k", "--keepParent", APP, MAC_ZIP]))?
+}

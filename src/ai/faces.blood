@@ -1,0 +1,230 @@
+/// Faces: YuNet (MIT, OpenCV Zoo) finds faces on a preview-size photo, with five
+/// landmarks each. SFace (Apache-2.0, OpenCV Zoo) embeds the face aligned to the
+/// 112 x 112 template as a 128-value unit vector.
+namespace ai
+
+pub const FACE_DIM: u64 = 128
+pub const FACE_CROP: u64 = 112
+/// Side of the detector input.
+pub const FACE_DETECT_SIZE: u64 = 640
+pub const FACE_MIN_SCORE: f32 = 0.6
+pub const FACE_NMS_IOU: f32 = 0.3
+
+/// Landmarks of the aligned template (right eye, left eye, nose tip, right and left mouth
+/// corner), x y pairs in the 112 x 112 crop.
+priv const FACE_TEMPLATE: [f32; 10] = [38.2946, 51.6963, 73.5318, 51.5014, 56.0252, 71.7366, 41.5493, 92.3655, 70.7299, 92.2041]
+
+/// A detected face in the pixels of the photo as given to detect_faces.
+@derive(Copy, Eq)
+pub struct Face {
+    /// x0, y0, x1, y1
+    pub box: [f32; 4] = [0.0; 4]
+    pub score: f32 = 0.0
+    /// Five landmarks, x y pairs.
+    pub lm: [f32; 10] = [0.0; 10]
+}
+
+/// YuNet on an RGB photo (floats 0..1, row-major, w x h). Faces come back in the photo's
+/// pixels, the best score first.
+pub fn detect_faces(rgb: [f32], w: u64, h: u64) -> Vec<Face> needs { Models } fails { AiError } {
+    if !Models.available() { fail .NoRuntime }
+    if w < 32 || h < 32 || rgb.len() != w * h * 3 { fail .BadInput }
+    Models.load(.FaceDetect)?
+    let scale = FACE_DETECT_SIZE.to_f32() / std.num.max(w, h).to_f32()
+    let input = detector_input(rgb, w, h, scale)
+    let side = FACE_DETECT_SIZE.to_i64()
+    let outs = Models.run_all(.FaceDetect, [Input { data: input, shape: [1, 3, side, side] }])?
+    let found = decode_faces(outs, 1.0 / scale)?
+    found.sort_by { a, b => b.score.cmp(a.score) }
+    keep_best(found)
+}
+
+/// The exported model takes a fixed square input, planar BGR 0..255: the long edge of the
+/// photo fits, the rest is black.
+@overflow(wrap)
+priv fn detector_input(rgb: [f32], w: u64, h: u64, scale: f32) -> Vec<f32> {
+    let side = FACE_DETECT_SIZE
+    let nw = std.num.max(1, (w.to_f32() * scale).round().to_u64())
+    let nh = std.num.max(1, (h.to_f32() * scale).round().to_u64())
+    let small = resample(rgb, w, h, 3, nw, nh)
+    let input: Vec<f32> = std.Vec.filled(3 * side * side, 0.0)
+    for y in 0..nh {
+        for x in 0..nw {
+            let src = (y * nw + x) * 3
+            let dst = y * side + x
+            input[dst] = small[src + 2] * 255.0
+            input[side * side + dst] = small[src + 1] * 255.0
+            input[2 * side * side + dst] = small[src] * 255.0
+        }
+    }
+    input
+}
+
+/// The faces above FACE_MIN_SCORE of the three strides, in px of the photo (px photo
+/// pixels per input pixel).
+priv fn decode_faces(outs: [Output], px: f32) -> Vec<Face> fails { AiError } {
+    let found: Vec<Face> = []
+    for s in [8u64, 16, 32] {
+        let n = FACE_DETECT_SIZE / s
+        let cells = n * n
+        let cls = output_named(outs, "cls_$s", cells)?
+        let obj = output_named(outs, "obj_$s", cells)?
+        let box = output_named(outs, "bbox_$s", cells * 4)?
+        let pts = output_named(outs, "kps_$s", cells * 10)?
+        let fs = s.to_f32()
+        for i in 0..cells {
+            let c = (i % n).to_f32()
+            let r = (i / n).to_f32()
+            let score = (unit(cls[i]) * unit(obj[i])).sqrt()
+            if score < FACE_MIN_SCORE { continue }
+            let cx = (c + box[i * 4]) * fs
+            let cy = (r + box[i * 4 + 1]) * fs
+            let bw = box[i * 4 + 2].exp() * fs
+            let bh = box[i * 4 + 3].exp() * fs
+            let f = Face { box: [(cx - bw / 2.0) * px, (cy - bh / 2.0) * px, (cx + bw / 2.0) * px, (cy + bh / 2.0) * px], score }
+            for p in 0..5u64 {
+                f.lm[p * 2] = (pts[i * 10 + p * 2] + c) * fs * px
+                f.lm[p * 2 + 1] = (pts[i * 10 + p * 2 + 1] + r) * fs * px
+            }
+            found.push(f)
+        }
+    }
+    found
+}
+
+@inline
+priv fn unit(v: f32) -> f32 { v.max(0.0).min(1.0) }
+
+/// Drops each face that overlaps a better one. The faces are sorted by score.
+priv fn keep_best(found: [Face]) -> Vec<Face> {
+    let keep: Vec<Face> = []
+    for f in found { if !keep.view_of().any({ k => box_iou(k.box, f.box) > FACE_NMS_IOU }) { keep.push(f) } }
+    keep
+}
+
+/// The values of the output that has the given name; at least n.
+priv fn output_named(outs: [Output], name: str, n: u64) -> [f32] fails { AiError } {
+    for o in outs { if o.name == name && o.data.len() >= n { return o.data } }
+    fail .Failed
+}
+
+/// Intersection over union.
+@inline
+priv fn box_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+    // Most pairs do not touch.
+    if a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1] { return 0.0 }
+    let ix = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0)
+    let iy = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0)
+    let inter = ix * iy
+    let area = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    if area > 0.0 { inter / area } else { 0.0 }
+}
+
+/// SFace embedding of the face with landmarks lm in the RGB photo (w x h). The result has
+/// unit length, so the cosine similarity is a dot product.
+pub fn face_embed(rgb: [f32], w: u64, h: u64, lm: [f32; 10]) -> [f32; 128] needs { Models } fails { AiError } {
+    if !Models.available() { fail .NoRuntime }
+    if w < 1 || h < 1 || rgb.len() != w * h * 3 { fail .BadInput }
+    Models.load(.FaceEmbed)?
+    let crop = align_face(rgb, w, h, lm)
+    let side = FACE_CROP.to_i64()
+    let out = Models.run(.FaceEmbed, [Input { data: crop, shape: [1, 3, side, side] }])?
+    unit_vector(out)?
+}
+
+/// The first FACE_DIM values at unit length.
+priv fn unit_vector(v: [f32]) -> [f32; 128] fails { AiError } {
+    if v.len() < FACE_DIM { fail .Failed }
+    let norm: f32 = 0.0
+    for i in 0..FACE_DIM { norm += v[i] * v[i] }
+    norm = norm.sqrt()
+    if norm < 1.0e-8 { fail .Failed }
+    let out: [f32; 128] = [0.0; 128]
+    for i in 0..FACE_DIM { out[i] = v[i] / norm }
+    out
+}
+
+/// The face warped to the template: planar RGB, values 0..255. The similarity transform is
+/// the least-squares fit of the landmarks to the template.
+priv fn align_face(rgb: [f32], w: u64, h: u64, lm: [f32; 10]) -> Vec<f32> {
+    let mp: [f32; 2] = [0.0; 2]
+    let mq: [f32; 2] = [0.0; 2]
+    for i in 0..5u64 {
+        for k in 0..2u64 {
+            mp[k] += lm[i * 2 + k]
+            mq[k] += FACE_TEMPLATE[i * 2 + k]
+        }
+    }
+    for k in 0..2u64 {
+        mp[k] /= 5.0
+        mq[k] /= 5.0
+    }
+    let dot: f32 = 0.0
+    let cross: f32 = 0.0
+    let spread: f32 = 0.0
+    for i in 0..5u64 {
+        let px = lm[i * 2] - mp[0]
+        let py = lm[i * 2 + 1] - mp[1]
+        let qx = FACE_TEMPLATE[i * 2] - mq[0]
+        let qy = FACE_TEMPLATE[i * 2 + 1] - mq[1]
+        dot += px * qx + py * qy
+        cross += px * qy - py * qx
+        spread += px * px + py * py
+    }
+    // Source to template: q = [a -b; b a] p + t. Template to source: the inverse.
+    let a = dot / spread.max(1.0e-6)
+    let b = cross / spread.max(1.0e-6)
+    let tx = mq[0] - (a * mp[0] - b * mp[1])
+    let ty = mq[1] - (b * mp[0] + a * mp[1])
+    let det = (a * a + b * b).max(1.0e-6)
+
+    let n = FACE_CROP
+    let out: Vec<f32> = std.Vec.filled(3 * n * n, 0.0)
+    for y in 0..n {
+        for x in 0..n {
+            let dx = x.to_f32() - tx
+            let dy = y.to_f32() - ty
+            let c = sample_rgb(rgb, w, h, (a * dx + b * dy) / det, (-b * dx + a * dy) / det)
+            for k in 0..3u64 { out[(k * n + y) * n + x] = 255.0 * c[k] }
+        }
+    }
+    out
+}
+
+/// Bilinear sample at (x, y) in pixels, clamped to the image.
+priv fn sample_rgb(rgb: [f32], w: u64, h: u64, x: f32, y: f32) -> [f32; 3] {
+    let px = x.max(0.0).min((w - 1).to_f32())
+    let py = y.max(0.0).min((h - 1).to_f32())
+    let x0 = px.to_u64()
+    let y0 = py.to_u64()
+    let x1 = std.num.min(x0 + 1, w - 1)
+    let y1 = std.num.min(y0 + 1, h - 1)
+    let fx = px - x0.to_f32()
+    let fy = py - y0.to_f32()
+    let out: [f32; 3] = [0.0; 3]
+    for c in 0..3u64 {
+        let v00 = rgb[(y0 * w + x0) * 3 + c]
+        let v01 = rgb[(y0 * w + x1) * 3 + c]
+        let v10 = rgb[(y1 * w + x0) * 3 + c]
+        let v11 = rgb[(y1 * w + x1) * 3 + c]
+        out[c] = (v00 * (1.0 - fx) + v01 * fx) * (1.0 - fy) + (v10 * (1.0 - fx) + v11 * fx) * fy
+    }
+    out
+}
+
+/// Square RGBA8 thumbnail (n x n, sRGB) around the face box, with a margin.
+pub fn face_thumb(rgb: [f32], w: u64, h: u64, box: [f32; 4], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.filled(n * n * 4, 255)
+    let cx = (box[0] + box[2]) / 2.0
+    let cy = (box[1] + box[3]) / 2.0
+    let half = (box[2] - box[0]).max(box[3] - box[1]) * 0.7
+    for y in 0..n {
+        for x in 0..n {
+            let sx = cx - half + (x.to_f32() + 0.5) / n.to_f32() * 2.0 * half
+            let sy = cy - half + (y.to_f32() + 0.5) / n.to_f32() * 2.0 * half
+            let c = sample_rgb(rgb, w, h, sx, sy)
+            for k in 0..3u64 { out[(y * n + x) * 4 + k] = code8(c[k]) }
+        }
+    }
+    out
+}

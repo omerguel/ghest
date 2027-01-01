@@ -1,0 +1,103 @@
+/// The rows of the lens profile in the Optics band: the lens that fits the EXIF of the photo, and
+/// the pickers for another maker and model.
+namespace app
+
+pub struct LensPick {
+    /// The photo of auto and mount.
+    priv photo: catalog.PhotoId = catalog.NO_PHOTO
+    /// Index of the lens that fits the photo.
+    priv auto: Option<u64> = .None
+    /// Mount of the camera, "" = unknown.
+    priv mount: str = ""
+    /// "Auto", then the makers by name. Empty: there is no database.
+    priv makers: Vec<str> = []
+    /// Index of the maker of models, 0 = none.
+    priv maker: u64 = 0
+    /// Names and ids of the lenses of the maker that fit the camera, by name. Without lenses the
+    /// name "Auto".
+    priv models: Vec<str> = ["Auto"]
+    priv ids: Vec<u64> = []
+}
+
+/// Finds the lens of the photo in Develop when the photo is a new one.
+priv fn App.lens_pick_update(mut a: App) needs { AppSys } {
+    if a.lens_pick.makers.is_empty() { a.lens_pick.makers = lens_makers() }
+    let id = a.edit.photo
+    if a.lens_pick.photo == id { return }
+    a.lens_pick = LensPick { makers: std.mem.take(mut a.lens_pick.makers) }
+    let .Some(p) = a.cat.photo(id) else { return }
+    if !p.has_meta { return }
+    let (auto, shot) = lens.read { db => db.match_shot(p.meta.camera_make, p.meta.camera_model, p.meta.lens, p.meta.focal_mm, p.meta.aperture, 0.0) }
+    a.lens_pick.photo = id
+    a.lens_pick.auto = auto
+    a.lens_pick.mount = shot.mount.clone()
+}
+
+priv fn lens_makers() -> Vec<str> needs { lens.Profiles } {
+    let names: Set<str> = Set.new()
+    lens.read { db => { for l in db.lenses { let _ = names.insert(l.maker.clone()) } } }
+    if names.is_empty() { return [] }
+    let list = names.items()
+    list.sort()
+    let out = ["Auto"]
+    out.append_move(move list)
+    out
+}
+
+/// Lists the lenses of a maker.
+priv fn App.lens_models_update(mut a: App, maker: u64) needs { AppSys } {
+    if a.lens_pick.maker == maker { return }
+    let name = a.lens_pick.makers[maker].clone()
+    let mount = a.lens_pick.mount.clone()
+    let (models, ids) = lens.read { db =>
+        let list: Vec<u64> = []
+        if maker > 0 { list = [i for i in 0..db.lenses.len() if db.lenses[i].maker == name && db.mount_fits(db.lenses[i], mount)] }
+        list.sort_by { x, y => db.lenses[x].model.cmp(db.lenses[y].model) }
+        ([db.lenses[i].model.clone() for i in list], [db.lenses[i].id for i in list])
+    }
+    a.lens_pick.maker = maker
+    a.lens_pick.models = if models.is_empty() { ["Auto"] } else { move models }
+    a.lens_pick.ids = move ids
+}
+
+/// The name of the lens in use.
+priv fn App.lens_name(a: App) -> str needs { AppSys } {
+    lens.read { db =>
+        let picked = db.find_lens(a.edit.params.lens_profile_id)
+        if (if picked.is_some() { picked } else { a.lens_pick.auto }) is .Some(i) { db.lenses[i].model.clone() } else { "No match" }
+    }
+}
+
+/// The switch with the lens, the pickers for another one, and how much of the profile is in use.
+pub fn App.lens_profile_rows(mut a: App, d: core.EditParams) needs { AppSys } {
+    // The lists cost more than the rows.
+    let collect = a.ui.row_mode == .Collect
+    if !collect { a.lens_pick_update() }
+    let name = if collect { "" } else { a.lens_name() }
+    a.ui.toggle("Lens Profile", mut a.edit.params.lens_profile_enable, default: .Some(d.lens_profile_enable), note: name, lead: true)
+    let dim = !a.edit.params.lens_profile_enable
+    if collect {
+        let _ = a.ui.row_gate("Maker", a.edit.params.lens_profile_id != 0)
+        let _ = a.ui.row_gate("Model", false)
+    } else if !a.lens_pick.makers.is_empty() {
+        let p = a.edit.params
+        a.lens_picker_rows(mut p, dim)
+        a.edit.params = p
+    }
+    a.ui.slider("Fix Distortion", mut a.edit.params.lens_profile_distortion, 0.0, 200.0, default: d.lens_profile_distortion, dim: dim)
+    let _ = a.ui.slider("Fix Falloff", mut a.edit.params.lens_profile_vignette, 0.0, 200.0, default: d.lens_profile_vignette, dim: dim)
+}
+
+priv fn App.lens_picker_rows(mut a: App, mut p: core.EditParams, dim: bool) needs { AppSys } {
+    let picked = lens.read { db => if db.find_lens(p.lens_profile_id) is .Some(i) { db.lenses[i].maker.clone() } else { "Auto" } }
+    let maker = a.lens_pick.makers.find_index({ m => m == picked }) ?? 0
+    let chosen = a.ui.dropdown_row("Maker", a.lens_pick.makers, mut maker, default: 0, dim: dim)
+    a.lens_models_update(maker)
+    if chosen {
+        if maker == 0 { p.lens_profile_id = 0 } else if !a.lens_pick.ids.is_empty() { p.lens_profile_id = a.lens_pick.ids[0] }
+    }
+
+    let none = a.lens_pick.ids.is_empty()
+    let model = a.lens_pick.ids.find_index({ id => id == p.lens_profile_id }) ?? 0
+    if a.ui.dropdown_row("Model", a.lens_pick.models, mut model, dim: dim || none) && !none { p.lens_profile_id = a.lens_pick.ids[model] }
+}

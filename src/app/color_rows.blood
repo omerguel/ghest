@@ -1,0 +1,247 @@
+/// The rows of the Color band: the mixer, the grading wheels, Point Color, the curve and the
+/// calibration.
+namespace app
+
+const COLOR_PARTS: [str; 3] = ["Point Color", "Curve", "Calibration"]
+/// Between the tiles and between the wheels.
+priv const SWATCH_W: f32 = 34.0
+/// Size of a wheel that a filter shows alone.
+priv const WHEEL_ALONE: f32 = 96.0
+
+/// The parts of the mixer.
+@derive(Copy, Eq, std.Enum)
+enum MixerPart { Hue, Sat, Lum }
+
+fn MixerPart.title(p: MixerPart) -> str { match p { .Hue => "Hue", .Sat => "Sat", .Lum => "Lum" } }
+
+fn hsl_band_name(b: core.HslBand) -> str {
+    match b {
+        .Red => "Red"
+        .Orange => "Orange"
+        .Yellow => "Yellow"
+        .Green => "Green"
+        .Aqua => "Aqua"
+        .Blue => "Blue"
+        .Purple => "Purple"
+        .Magenta => "Magenta"
+    }
+}
+
+fn App.color_body(mut a: App) needs { AppSys } {
+    a.ui.push_id("color")
+    if a.ui.row_mode == .Draw {
+        let edited: [bool; 8] = [false; 8]
+        for i in 0..8u64 { edited[i] = a.edit.params.hsl[i] != core.HslAdjust {} }
+        a.ui.hsl_band_picker("band", mut a.edit.hsl_band, edited)
+        a.ui.space(4.0)
+        for part in MixerPart.values() { mixer_slider(mut a.ui, part.title(), mut a.edit.params, a.edit.hsl_band, part) }
+    } else {
+        for b in core.HslBand.values() {
+            for part in MixerPart.values() { mixer_slider(mut a.ui, "${hsl_band_name(b)} ${part.title()}", mut a.edit.params, b, part) }
+        }
+    }
+
+    a.ui.group_rule()
+    grade_wheels(mut a.ui, mut a.edit.params)
+    a.ui.slider("Blending", mut a.edit.params.grade_blending, 0.0, 100.0, default: 50.0)
+    signed_slider(mut a.ui, "Balance", mut a.edit.params.grade_balance)
+    a.ui.slider("Highlight Fade", mut a.edit.params.rolloff_highlights, 0.0, 100.0)
+    a.ui.slider("Shadow Fade", mut a.edit.params.rolloff_shadows, 0.0, 100.0)
+
+    a.ui.group_rule()
+    a.band_parts(.Color, COLOR_PARTS)
+    if a.part_on(.Color, 0) { a.point_rows() }
+    if a.part_on(.Color, 1) { a.curve_row() }
+    if a.part_on(.Color, 2) { calibration_rows(mut a.ui, mut a.edit.params) }
+    a.part_end()
+    a.ui.pop_id()
+}
+
+/// The slider of one part of a color.
+fn mixer_slider(mut u: ui.Ui, label: str, mut p: core.EditParams, b: core.HslBand, part: MixerPart) needs { ui.Host } {
+    let h = ui.HSL_BAND_HUES[b.index()]
+    let i = b.index()
+    match part {
+        .Hue => hue_slider(mut u, label, mut p.hsl[i].hue, h)
+        .Sat => sat_slider(mut u, label, mut p.hsl[i].saturation, h)
+        .Lum => { let _ = u.slider(label, mut p.hsl[i].luminance, -100.0, 100.0, gradient: .Some([ui.hsv_to_rgb(h, 0.6, 0.25), ui.hsv_to_rgb(h, 0.4, 0.95)])) }
+    }
+}
+
+/// The hues around h.
+priv fn hue_slider(mut u: ui.Ui, label: str, mut v: f32, h: f32) needs { ui.Host } {
+    let track = [ui.hsv_to_rgb(h - 40.0, 0.65, 0.85), ui.hsv_to_rgb(h, 0.65, 0.85), ui.hsv_to_rgb(h + 40.0, 0.65, 0.85)]
+    let _ = u.slider(label, mut v, -100.0, 100.0, gradient: .Some(track))
+}
+
+priv fn sat_slider(mut u: ui.Ui, label: str, mut v: f32, h: f32) needs { ui.Host } {
+    let _ = u.slider(label, mut v, -100.0, 100.0, gradient: .Some([ui.hsv_to_rgb(h, 0.0, 0.55), ui.hsv_to_rgb(h, 0.85, 0.85)]))
+}
+
+/// Four wheels in one row. A filter gives each hit its own row.
+priv fn grade_wheels(mut u: ui.Ui, mut p: core.EditParams) needs { ui.Host } {
+    if u.row_mode == .Draw {
+        let d = (u.layout_width() - u.theme.spacing * 6.0) / 4.0
+        u.row(d + WHEEL_FOOT_H, [.Fill, .Fill, .Fill, .Fill])
+        u.color_wheel("Shadows", mut p.grade_shadows)
+        u.color_wheel("Midtones", mut p.grade_midtones)
+        u.color_wheel("Highlights", mut p.grade_highlights)
+        u.color_wheel("Global", mut p.grade_global)
+        return
+    }
+    wheel_row(mut u, "Grade Shadows", "Shadows", mut p.grade_shadows)
+    wheel_row(mut u, "Grade Mids", "Midtones", mut p.grade_midtones)
+    wheel_row(mut u, "Grade Highs", "Highlights", mut p.grade_highlights)
+    wheel_row(mut u, "Grade Global", "Global", mut p.grade_global)
+}
+
+priv fn wheel_row(mut u: ui.Ui, long: str, label: str, mut w: core.GradeWheel) needs { ui.Host } {
+    if !u.row_gate(long, w != core.GradeWheel {}) { return }
+    u.row(WHEEL_ALONE + WHEEL_FOOT_H, [.Fixed(WHEEL_ALONE), .Fill])
+    u.color_wheel(label, mut w)
+    let _ = u.next_rect()
+}
+
+priv fn App.curve_row(mut a: App) needs { AppSys } {
+    let d = a.edit_defaults()
+    let p: view core.EditParams = a.edit.params
+    let changed = p.curve_rgb != d.curve_rgb || p.curve_r != d.curve_r || p.curve_g != d.curve_g || p.curve_b != d.curve_b || p.color_curves != d.color_curves
+    if !a.ui.row_gate("Curve", changed) { return }
+    a.ui.push_id("curve")
+    a.curve_editor(0.0)
+    a.ui.pop_id()
+}
+
+/// The curves of the photo over its histogram.
+fn App.curve_editor(mut a: App, max_h: f32) needs { AppSys } {
+    let bins = a.dev.curve_histogram()
+    let _ = a.ui.curve_editor_color(
+        "curve", mut a.edit.params.curve_rgb, mut a.edit.params.curve_r, mut a.edit.params.curve_g, mut a.edit.params.curve_b,
+        mut a.edit.params.color_curves, bins: .Some(bins), max_h: max_h
+    )
+}
+
+// Point Color
+
+/// Up to core.MAX_POINT_SAMPLES samples picked on the photo. The selected one has sliders for its
+/// shift and range.
+fn App.point_rows(mut a: App) needs { AppSys } {
+    a.ui.push_id("point")
+    if a.ui.row_gate("Point", false) { a.point_swatches() }
+    let n = a.edit.params.point_count
+    if a.ui.row_mode != .Draw && n > 0 {
+        for i in 0..n {
+            a.ui.push_id(i)
+            point_sliders(mut a.ui, mut a.edit.params.points[i], i, mut a.edit.point_view, false)
+            a.ui.pop_id()
+        }
+    } else if n > 0 {
+        a.edit.point_sel = std.num.min(a.edit.point_sel, n - 1)
+        let i = a.edit.point_sel
+        point_sliders(mut a.ui, mut a.edit.params.points[i], i, mut a.edit.point_view, false)
+    } else {
+        let empty = develop.point_sample([0.0; 3])
+        point_sliders(mut a.ui, mut empty, a.edit.point_sel, mut a.edit.point_view, true)
+    }
+    a.ui.pop_id()
+}
+
+/// The rows of sample i. view is the sample whose range the photo shows.
+priv fn point_sliders(mut u: ui.Ui, mut s: core.PointSample, i: u64, mut view_of: Option<u64>, dim: bool) needs { ui.Host } {
+    // Search and Changed name the sample.
+    let short = u.row_mode == .Draw
+    let name = "Point ${i + 1}"
+    u.slider(if short { "Point Hue" } else { "$name Hue" }, mut s.shift[0], -100.0, 100.0, gradient: .Some(GRAD_TINT), dim: dim)
+    u.slider(if short { "Point Sat" } else { "$name Sat" }, mut s.shift[1], -100.0, 100.0, gradient: .Some(GRAD_SAT), dim: dim)
+    u.slider(if short { "Point Lum" } else { "$name Lum" }, mut s.shift[2], -100.0, 100.0, dim: dim)
+    u.group_rule()
+    u.slider(if short { "Hue Range" } else { "$name Hue Range" }, mut s.range[0], 0.0, 100.0, default: 50.0, dim: dim)
+    u.slider(if short { "Sat Range" } else { "$name Sat Range" }, mut s.range[1], 0.0, 100.0, default: 50.0, dim: dim)
+    u.slider(if short { "Lum Range" } else { "$name Lum Range" }, mut s.range[2], 0.0, 100.0, default: 50.0, dim: dim)
+    u.slider(if short { "Variance" } else { "$name Variance" }, mut s.variance, 0.0, 100.0, default: 50.0, dim: dim)
+    let show = view_of == .Some(i)
+    if u.toggle(if short { "Visualize" } else { "$name Visualize" }, mut show, default: .Some(false), dim: dim) { view_of = if show { .Some(i) } else { .None } }
+}
+
+/// A + tile with the dropper, then one tile per sample. Hover shows the x.
+priv fn App.point_swatches(mut a: App) needs { AppSys } {
+    let th = a.ui.theme
+    let r = a.ui.next_rect(th.row_h)
+    let cell = core.rect(r.x, r.y, SWATCH_W, r.h)
+    let id = a.ui.id("pick")
+    let ia = a.ui.interact(id, cell)
+    let on = a.edit.point_pick
+    draw_swatch(mut a.ui, id, ia, cell, on)
+    draw_app_icon(mut a.ui, .Plus, ui.inset(cell, (cell.w - 14.0) / 2.0, (cell.h - 14.0) / 2.0), if on { th.text_strong } else { th.text_dim })
+    a.ui.tooltip("Pick Color")
+    if ia.clicked { a.edit.point_pick = !on }
+
+    let remove: Option<u64> = .None
+    for i in 0..a.edit.params.point_count {
+        cell.x += SWATCH_W + th.spacing * 2.0
+        let close = core.rect(cell.x + cell.w - 14.0, cell.y, 14.0, cell.h)
+        let id = ui.sub_id(a.ui.id("sample"), i)
+        let ia = a.ui.interact(id, cell)
+        let over_close = ia.hovered && close.contains(a.ui.input.mouse_pos)
+        if ia.clicked && over_close {
+            remove = .Some(i)
+        } else if ia.clicked {
+            a.edit.point_sel = i
+            a.edit.point_view = .None
+        }
+        let on = a.edit.point_sel == i
+        draw_swatch(mut a.ui, id, ia, cell, on)
+        let text = if ia.hovered { core.rect(cell.x, cell.y, cell.w - 10.0, cell.h) } else { cell }
+        a.ui.draw_text_rect("${i + 1}", text, if on { th.text_strong } else { th.text_dim }, align: .Center, font: .Medium, size: th.font_size_small)
+        if ia.hovered {
+            let x = core.rect(close.x, close.y + (close.h - 10.0) / 2.0, 10.0, 10.0)
+            draw_app_icon(mut a.ui, .Close, x, if over_close { th.text_strong } else { th.text_faint })
+        }
+    }
+    if remove is .Some(i) { a.point_delete(i) }
+}
+
+priv fn draw_swatch(mut u: ui.Ui, id: ui.Id, ia: ui.Interaction, r: core.Rect, on: bool) {
+    let th = u.theme
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    u.draw_rect(r, if on { th.raised_active } else { th.raised.lerp(th.raised_hover, h) }, radius: th.radius_sm)
+}
+
+/// The dropper: a new sample of this color.
+fn App.point_add(mut a: App, rgb: [f32; 3]) needs { AppSys } {
+    let p = a.edit.params
+    if p.point_count == core.MAX_POINT_SAMPLES { return }
+    p.points[p.point_count] = develop.point_sample(rgb)
+    a.edit.point_sel = p.point_count
+    p.point_count += 1
+    a.edit_set(p, "Add Point")
+}
+
+priv fn App.point_delete(mut a: App, at: u64) needs { AppSys } {
+    let p = a.edit.params
+    p.point_count -= 1
+    for i in at..p.point_count { p.points[i] = p.points[i + 1] }
+    a.edit.point_sel = std.num.min(a.edit.point_sel, std.num.max(p.point_count, 1) - 1)
+    a.edit.point_view = .None
+    a.edit_set(p, "Delete Point")
+}
+
+// Calibration
+
+/// The three primaries and the tint of the shadows. Search and Changed show the long names.
+fn calibration_rows(mut u: ui.Ui, mut p: core.EditParams) needs { ui.Host } {
+    u.push_id("calibration")
+    let short = u.row_mode == .Draw
+    let pre = if short { "" } else { "Cal " }
+    hue_slider(mut u, "${pre}Red Hue", mut p.calib_red_hue, 0.0)
+    sat_slider(mut u, "${pre}Red Sat", mut p.calib_red_sat, 0.0)
+    u.group_rule()
+    hue_slider(mut u, "${pre}Green Hue", mut p.calib_green_hue, 120.0)
+    sat_slider(mut u, "${pre}Green Sat", mut p.calib_green_sat, 120.0)
+    u.group_rule()
+    hue_slider(mut u, "${pre}Blue Hue", mut p.calib_blue_hue, 225.0)
+    sat_slider(mut u, "${pre}Blue Sat", mut p.calib_blue_sat, 225.0)
+    u.group_rule()
+    u.slider(if short { "Shadow Tint" } else { "Cal Shadows" }, mut p.calib_shadow_tint, -100.0, 100.0, gradient: .Some(GRAD_TINT))
+    u.pop_id()
+}

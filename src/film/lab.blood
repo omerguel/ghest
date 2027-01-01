@@ -1,0 +1,26 @@
+/// Pipeline v2 lab stage (docs/film/engine.md); see shaders/lab.h. Zero leaves the stage
+/// as identity: the flag in lab[3][3] stays 0.
+namespace film
+
+/// Highlight stretch at +-1.
+const LAB_CONTRAST_STRETCH: f32 = 0.5
+/// Richness and vibrance gain at +-1.
+const LAB_CHROMA_GAIN: f32 = 0.5
+/// De-fog floor at 1, dye amount per layer.
+const LAB_FOG_FLOOR: f32 = 0.05
+/// Dye push of the split tone at 1.
+const LAB_SPLIT_PUSH: f32 = 0.15
+
+priv fn lab_uniforms(t: Tables, mut u: Uniforms, p: core.FilmParams) {
+    if !p.lab_enabled { return }
+    let split = p.split_intensity != 0.0 && (p.split_high != 0.0 || p.split_shadow != 0.0)
+    if p.lab_contrast == 0.0 && p.lab_richness == 0.0 && p.lab_vibrance == 0.0 && p.lab_hisat == 1.0 && p.lab_de_fog == 0.0 && !split { return }
+    u.lab[0] = vec4(t.cal.neg_gray)
+    u.lab[0][3] = p.lab_contrast * LAB_CONTRAST_STRETCH
+    u.lab[1] = [p.lab_richness * LAB_CHROMA_GAIN, p.lab_vibrance * LAB_CHROMA_GAIN, p.lab_hisat - 1.0, p.lab_de_fog * LAB_FOG_FLOOR]
+    u.lab[2] = [
+        p.split_hue * 2.0 * std.f32.PI, p.split_intensity * p.split_high * LAB_SPLIT_PUSH, p.split_intensity * p.split_shadow * LAB_SPLIT_PUSH,
+        p.split_pivot,
+    ]
+    u.lab[3] = [p.split_dead_zone, 0.0, 0.0, 1.0]
+}

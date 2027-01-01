@@ -1,0 +1,289 @@
+/// The LUT store. <support>/luts holds manifest.json and a copy of each imported file,
+/// <id>.cube. <cache>/luts holds a binary copy of the tables over 33 nodes. The id is the hash
+/// of the parsed table (cubelut Table.id), so a rename, a new TITLE or other line endings never
+/// break an edit that names it.
+///
+/// Catalog.luts is the list in display order, for the main thread. The functions with Dirs work
+/// on any thread.
+namespace catalog
+
+/// Names of deleted LUTs in the manifest.
+priv const GONE_MAX: u64 = 256
+
+/// Tables over this size get a binary cache file.
+priv const CACHE_ABOVE_NODES: u64 = 33
+
+/// "GLUT", little endian.
+priv const LUT_BIN_MAGIC: u32 = 0x5455_4C47
+priv const LUT_BIN_VERSION: u32 = 1
+
+/// Magic, version, n1, n3 (u32), then the domains: low and high of the 1D table, then of the 3D table (f32).
+priv const LUT_BIN_HEAD: u64 = 64
+
+/// What Catalog.lut_import_finish did.
+@derive(Copy, Eq)
+pub struct LutImported {
+    pub id: u64
+    /// The list had the table already. The name of that entry stays.
+    pub duplicate: bool
+    /// The table is new in the list or came back: photos that name it can look different now.
+    pub changed: bool
+}
+
+priv fn Catalog.lut_at(c: Catalog, id: u64) -> Option<u64> { c.luts.find_index({ e => e.id == id }) }
+
+pub fn Catalog.lut_find(c: Catalog, id: u64) -> Option<view LutEntry> {
+    let .Some(i) = c.lut_at(id) else { return .None }
+    c.luts.get_view(i)
+}
+
+/// The name of a LUT, also of a deleted one. "" when nobody knows it.
+pub fn Catalog.lut_name(c: Catalog, id: u64) -> str {
+    if c.lut_find(id) is .Some(e) { return e.name.clone() }
+    for g in c.luts_gone { if g.id == id { return g.name.clone() } }
+    ""
+}
+
+pub fn lut_cube_path(dirs: Dirs, id: u64) -> str { "${dirs.luts}/${std.text.fmt_hex_u64(id, 16)}.cube" }
+
+priv fn lut_cache_path(dirs: Dirs, id: u64) -> str { "${dirs.luts_cache}/${std.text.fmt_hex_u64(id, 16)}.bin" }
+
+priv fn manifest_path(dirs: Dirs) -> str { core.join_path(dirs.luts, "manifest.json") }
+
+/// Reads the manifest.
+pub fn Catalog.luts_load(mut c: Catalog) needs { std.sys.Fs } {
+    c.luts = []
+    c.luts_gone = []
+    c.luts_dirty_gen += 1
+    let .Ok(data) = try std.sys.Fs.read(manifest_path(c.dirs)) else { return }
+    let .Some(root) = parse_json5(data) else { return }
+    for o in get_list(root, "luts") ?? [] {
+        let id = get_hex(o, "id") ?? 0
+        if id == 0 { continue }
+        c.luts.push(LutEntry {
+            id, name: get_str(o, "name"), source: get_str(o, "source"), added: get_f64(o, "added").to_i64()
+            space: lut_space_from(get_str(o, "space")) ?? .SRGB, favorite: get_bool(o, "favorite", false)
+            n1: get_f64(o, "n1").to_u64(), n3: get_f64(o, "n3").to_u64()
+            missing: !path_exists(lut_cube_path(c.dirs, id))
+        })
+    }
+    for o in get_list(root, "gone") ?? [] {
+        let id = get_hex(o, "id") ?? 0
+        if id != 0 { c.luts_gone.push(LutGone { id, name: get_str(o, "name") }) }
+    }
+}
+
+priv fn get_f64(obj: std.json.Value, key: str) -> f64 {
+    if obj.get_view(key) is .Some(.Number { value }) { json_number(value.text) } else { 0.0 }
+}
+
+/// Queues the manifest.
+priv fn Catalog.luts_save(mut c: Catalog) needs { Writer } {
+    c.luts_dirty_gen += 1
+    let luts: Vec<str> = []
+    for e in c.luts {
+        luts.push("${lut_row(e.id, e.name)}, \"source\": ${json_text(e.source)}, \"added\": ${e.added}, \"space\": \"${lut_space_key(e.space)}\", \"favorite\": ${e.favorite}, \"n1\": ${e.n1}, \"n3\": ${e.n3}}")
+    }
+    let gone = ["${lut_row(g.id, g.name)}}" for g in c.luts_gone]
+    Writer.write(manifest_path(c.dirs), "{\n\t\"ghest_luts\": 1,\n\t\"luts\": ${json_rows(luts)},\n\t\"gone\": ${json_rows(gone)}\n}\n")
+}
+
+/// The start of a row, without its end.
+priv fn lut_row(id: u64, name: str) -> str { "{\"id\": \"${std.text.fmt_hex_u64(id, 16)}\", \"name\": ${json_text(name)}" }
+
+priv fn json_text(s: str) -> str {
+    let b = ""
+    json_write_string(mut b, s)
+    b
+}
+
+/// An array with one item on each line.
+priv fn json_rows(rows: Vec<str>) -> str {
+    if rows.is_empty() { return "[]" }
+    "[\n\t\t${std.text.join(rows, ",\n\t\t")}\n\t]"
+}
+
+/// Copies a .cube file to the store. Writes nothing when it does not parse. For a worker; the
+/// main thread gives the entry to Catalog.lut_import_finish.
+pub fn lut_import_prepare(dirs: Dirs, path: str) -> LutEntry needs { std.sys.Fs, std.sys.Clock } fails { cubelut.ParseError } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.len > cubelut.MAX_FILE_BYTES { fail cubelut.ParseError { err: .FileTooLarge } }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail cubelut.ParseError { err: .CannotRead } }
+    let t = cubelut.parse(data)?
+    let id = t.id()
+    let cube = lut_cube_path(dirs, id)
+    if !path_exists(cube) && !write_file_atomic(cube, data) { fail cubelut.ParseError { err: .DiskFull } }
+    lut_cache_write(dirs, id, t)
+    let (_, file) = split_file(path)
+    let title = trim_space(t.title)
+    LutEntry {
+        id, name: if title.is_empty() { trim_space(split_ext(file).0.replace("_", " ")) } else { title.clone() }
+        space: cubelut.detect_space(file, title), source: move file
+        added: std.sys.Clock.wall().ns / 1_000_000_000, n1: t.n1, n3: t.n3
+    }
+}
+
+/// Adds the entry of lut_import_prepare, or finds the one with this table, and saves the manifest.
+pub fn Catalog.lut_import_finish(mut c: Catalog, move e: LutEntry) -> LutImported needs { std.sys.Fs, Writer } fails { cubelut.ParseError } {
+    let id = e.id
+    let old = c.lut_at(id)
+    // A delete ran after prepare and took the file: the delete wins. prepare can have written
+    // the cache file after it.
+    if !path_exists(lut_cube_path(c.dirs, id)) {
+        if old.is_none() { let _ = try std.sys.Fs.remove(lut_cache_path(c.dirs, id)) }
+        fail cubelut.ParseError { err: .CannotRead }
+    }
+    let gone = c.luts_gone.len()
+    c.luts_gone.retain { g => g.id != id }
+    let changed = c.luts_gone.len() != gone
+    if old is .Some(i) {
+        // The file came back.
+        if std.mem.replace(mut c.luts[i].missing, false) { changed = true }
+    } else {
+        e.name = c.lut_free_name(e.name)
+        c.luts.push(move e)
+        changed = true
+    }
+    if changed { c.luts_save() }
+    LutImported { id, duplicate: old.is_some(), changed }
+}
+
+/// name, or "name 2", "name 3" when the list has it.
+priv fn Catalog.lut_free_name(c: Catalog, name: str) -> str {
+    let out = name.clone()
+    let n: u64 = 2
+    while c.luts.any({ e => e.name == out }) {
+        out = "$name $n"
+        n += 1
+    }
+    out
+}
+
+/// Prepare and finish in one step, for tools and tests.
+pub fn Catalog.lut_import(mut c: Catalog, path: str) -> LutImported needs { std.sys.Fs, std.sys.Clock, Writer } fails { cubelut.ParseError } {
+    c.lut_import_finish(lut_import_prepare(c.dirs, path)?)?
+}
+
+/// False for an unknown LUT and for an empty name.
+pub fn Catalog.lut_rename(mut c: Catalog, id: u64, name: str) -> bool needs { Writer } {
+    let new = trim_space(name)
+    let .Some(i) = c.lut_at(id) else { return false }
+    if new.is_empty() { return false }
+    if c.luts[i].name != new {
+        c.luts[i].name = new
+        c.luts_save()
+    }
+    true
+}
+
+/// Removes the entry and its files. The name stays in the gone list and edits keep the id; a
+/// new import of the table brings it back. The caller also tells develop (cube_changed).
+pub fn Catalog.lut_delete(mut c: Catalog, id: u64) -> bool needs { std.sys.Fs, Writer } {
+    let .Some(i) = c.lut_at(id) else { return false }
+    if c.luts.try_remove(i) is .Some(e) { c.luts_gone.push(LutGone { id, name: e.name }) }
+    while c.luts_gone.len() > GONE_MAX { let _ = c.luts_gone.try_remove(0) }
+    c.luts_save()
+    let _ = try std.sys.Fs.remove(lut_cube_path(c.dirs, id))
+    let _ = try std.sys.Fs.remove(lut_cache_path(c.dirs, id))
+    true
+}
+
+pub fn Catalog.lut_set_favorite(mut c: Catalog, id: u64, on: bool) needs { Writer } {
+    let .Some(i) = c.lut_at(id) else { return }
+    if std.mem.replace(mut c.luts[i].favorite, on) != on { c.luts_save() }
+}
+
+/// The input space for the next use of this LUT. A photo that uses it keeps its own.
+pub fn Catalog.lut_set_space(mut c: Catalog, id: u64, space: core.LutSpace) needs { Writer } {
+    let .Some(i) = c.lut_at(id) else { return }
+    if std.mem.replace(mut c.luts[i].space, space) != space { c.luts_save() }
+}
+
+pub fn Catalog.lut_move(mut c: Catalog, id: u64, to: u64) needs { Writer } {
+    let .Some(i) = c.lut_at(id) else { return }
+    let at = std.num.min(to, c.luts.len() - 1)
+    if at == i { return }
+    if c.luts.try_remove(i) is .Some(e) { c.luts.insert(at, move e) ?? () }
+    c.luts_save()
+}
+
+/// The table of a LUT, from its cache file or else from the .cube file. None when the file is
+/// gone or damaged.
+pub fn lut_load(dirs: Dirs, id: u64) -> Option<cubelut.Table> needs { std.sys.Fs } {
+    if lut_cache_read(dirs, id) is .Some(t) { return .Some(t) }
+    let .Ok(t) = try cubelut.parse_file(lut_cube_path(dirs, id)) else { return .None }
+    lut_cache_write(dirs, id, t)
+    .Some(t)
+}
+
+/// Without the cache file, each load parses the .cube file.
+priv fn lut_cache_write(dirs: Dirs, id: u64, t: cubelut.Table) needs { std.sys.Fs } {
+    if t.n3 <= CACHE_ABOVE_NODES { return }
+    let out = std.bytes.Bytes.with_capacity(LUT_BIN_HEAD + t.data.len() * 4)
+    for x in [LUT_BIN_MAGIC, LUT_BIN_VERSION, t.n1.to_u32(), t.n3.to_u32()] { out.push_u32_le(x) }
+    for xs in [t.dom1.lo, t.dom1.hi, t.dom3.lo, t.dom3.hi] { for x in xs { out.push_u32_le(x.to_bits()) } }
+    for x in t.data { out.push_u32_le(x.to_bits()) }
+    let _ = write_file_atomic(lut_cache_path(dirs, id), out)
+}
+
+priv fn lut_cache_read(dirs: Dirs, id: u64) -> Option<cubelut.Table> needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read(lut_cache_path(dirs, id)) else { return .None }
+    if b.len() < LUT_BIN_HEAD || std.bytes.load_u32_le(b, 0) != LUT_BIN_MAGIC || std.bytes.load_u32_le(b, 4) != LUT_BIN_VERSION { return .None }
+    let t = cubelut.Table { n1: std.bytes.load_u32_le(b, 8).to_u64(), n3: std.bytes.load_u32_le(b, 12).to_u64() }
+    if t.n1 > cubelut.MAX_1D || t.n3 > cubelut.MAX_3D || (t.n1 == 0 && t.n3 == 0) { return .None }
+    let n = t.entries() * 3
+    if b.len() != LUT_BIN_HEAD + n * 4 { return .None }
+    let d: [f32; 12] = [0.0; 12]
+    for i in 0..12u64 { d[i] = std.f32.from_bits(std.bytes.load_u32_le(b, 16 + i * 4)) }
+    t.dom1 = cubelut.Domain { lo: [d[0], d[1], d[2]], hi: [d[3], d[4], d[5]] }
+    t.dom3 = cubelut.Domain { lo: [d[6], d[7], d[8]], hi: [d[9], d[10], d[11]] }
+    t.data = [std.f32.from_bits(std.bytes.load_u32_le(b, LUT_BIN_HEAD + i * 4)) for i in 0..n]
+    .Some(t)
+}
+
+/// A file as it will be when the queued writes are done.
+priv fn read_pending(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, Writer } {
+    match Writer.pending(path) {
+        .Data(d) => .Some(d)
+        .Removed => .None
+        .None => (try std.sys.Fs.read(path)).ok()
+    }
+}
+
+/// The id of the LUT that the sidecar of a photo names.
+priv fn sidecar_lut(dirs: Dirs, id: PhotoId) -> Option<u64> needs { std.sys.Fs, Writer } {
+    let text = std.text.from_utf8_lossy(read_pending("${dirs.edits}/${std.text.fmt_hex_u64(id.raw, 16)}.json")?)
+    let lut = parse_hex((text_between(text, "\"lut\": {\"id\": \"", "\"")?).to_owned())?
+    if lut == 0 { .None } else { .Some(lut) }
+}
+
+/// The photos with edits, for luts_using and luts_missing_count.
+pub fn Catalog.lut_edit_ids(c: Catalog) -> Vec<PhotoId> { [p.id for p in c.photos if p.has_edits] }
+
+/// The ids of the tables on disk, for luts_missing_count.
+pub fn Catalog.luts_present(c: Catalog) -> Vec<u64> { [e.id for e in c.luts if !e.missing] }
+
+/// Photos of ids whose sidecar names this LUT.
+pub fn luts_using(dirs: Dirs, ids: [PhotoId], lut_id: u64) -> Vec<PhotoId> needs { std.sys.Fs, Writer } {
+    luts_using_any(dirs, ids, [lut_id])
+}
+
+/// Photos of ids whose sidecar names one of lut_ids.
+pub fn luts_using_any(dirs: Dirs, ids: [PhotoId], lut_ids: [u64]) -> Vec<PhotoId> needs { std.sys.Fs, Writer } {
+    let out: Vec<PhotoId> = []
+    for id in ids { if sidecar_lut(dirs, id) is .Some(lut) && lut_ids.any({ x => x == lut }) { out.push(id) } }
+    out
+}
+
+/// How many photos of ids name a LUT whose table is not in present.
+pub fn luts_missing_count(dirs: Dirs, ids: [PhotoId], present: [u64]) -> u64 needs { std.sys.Fs, Writer } {
+    let n: u64 = 0
+    for id in ids { if sidecar_lut(dirs, id) is .Some(lut) && !present.any({ x => x == lut }) { n += 1 } }
+    n
+}
+
+/// How many presets set this LUT.
+pub fn Catalog.luts_preset_refs(c: Catalog, id: u64) -> u64 {
+    let n: u64 = 0
+    for p in c.presets { if p.groups.contains(.Lut) && p.params.lut.id == id { n += 1 } }
+    n
+}

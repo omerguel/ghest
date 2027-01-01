@@ -1,0 +1,253 @@
+/// The frame of the window: title row, side panels, center, filmstrip and dialogs. The Develop
+/// workspace under the title row is the dock.
+namespace app
+
+pub const LEFT_W: f32 = 224.0
+pub const RIGHT_W: f32 = 304.0
+const PANEL_MIN_W: f32 = 200.0
+const PANEL_MAX_W: f32 = 420.0
+priv const FILM_H: f32 = 104.0
+priv const STATUS_H: f32 = 22.0
+/// Between widget groups in the title row.
+priv const GROUP_GAP: f32 = 20.0
+/// One module tab in the title row.
+priv const RAIL_CELL_W: f32 = 76.0
+
+/// Width of the inspector in the Edit layout: 17 percent of the window.
+pub fn develop_inspector_width(window_w: f32) -> f32 { if window_w < 1180.0 { 320.0 } else { (window_w * 0.17).max(360.0).min(480.0) } }
+
+priv fn unit(on: bool) -> f32 { if on { 1.0 } else { 0.0 } }
+
+pub fn App.build_ui(mut a: App) needs { AppSys } {
+    let win = a.ui.window_rect()
+    a.ui.draw_rect(win, a.ui.theme.bg)
+    a.title_claims.clear()
+    if a.slideshow.active {
+        a.slideshow_view(win)
+        return
+    }
+
+    let develop = a.module is .Develop
+    let show_top = !a.hide_all && !a.fullscreen
+    let show_sides = show_top && !a.hide_sides
+    let speed = a.ui.theme.expand_speed
+    a.ui.approach(mut a.top_t, unit(show_top), speed)
+    a.ui.approach(mut a.left_t, unit(show_sides && !develop), speed)
+    // The right panel stays open in Library, so a click does not move the grid.
+    a.ui.approach(mut a.right_t, unit(show_sides), speed)
+    a.ui.approach(mut a.film_t, unit(show_top && (develop || a.loupe)), speed)
+
+    let rest = win
+    let title_h = a.title_h()
+    let top = ui.cut_top(mut rest, title_h * ease(a.top_t))
+    // The row slides out; its content keeps the full height.
+    let title_row = core.rect(top.x, top.y + top.h - title_h, top.w, title_h)
+    if develop {
+        a.develop_viewer_sync()
+        a.edit.hover_preset = .None
+        if !a.dock_visible(.Presets) { a.edit.hover_hold = .None }
+        a.dock_frame(rest)
+        if top.h > 0.5 { let photo = a.dock.photo; a.title_bar(title_row, photo) }
+        a.photo_menu()
+        a.modals()
+        return
+    }
+    let status = ui.cut_bottom(mut rest, STATUS_H * ease(a.top_t))
+    let film = ui.cut_bottom(mut rest, FILM_H * ease(a.film_t))
+    let left = ui.cut_left(mut rest, a.left_w * ease(a.left_t))
+    let right = ui.cut_right(mut rest, a.right_w * ease(a.right_t))
+    // Panels slide out; their content keeps the full width.
+    let left_full = core.rect(left.x + left.w - a.left_w, left.y, a.left_w, left.h)
+    let right_full = core.rect(right.x, right.y, a.right_w, right.h)
+
+    // Before the panels, so the edges win over their scrollbars.
+    if a.left_t >= 1.0 { a.panel_resizer(false, left) }
+    if a.right_t >= 1.0 { a.panel_resizer(true, right) }
+
+    a.library_center(rest)
+    if left.w > 0.5 { a.library_left(left_full) }
+    if right.w > 0.5 { a.library_right(right_full) }
+    if film.h > 0.5 { a.filmstrip(core.rect(film.x, film.y, film.w, FILM_H)) }
+    if status.h > 0.5 { a.status_bar(core.rect(status.x, status.y, status.w, STATUS_H)) }
+    if top.h > 0.5 { a.title_bar(title_row, rest) }
+    a.photo_menu()
+    a.modals()
+}
+
+/// Drag handle on the inner edge of a side panel.
+priv fn App.panel_resizer(mut a: App, right: bool, panel: core.Rect) needs { AppSys } {
+    let x = if right { panel.x } else { panel.x + panel.w }
+    let id = a.ui.id(if right { "right edge" } else { "left edge" })
+    let ia = a.ui.interact(id, core.rect(x - 3.0, panel.y, 6.0, panel.h))
+    if ia.hovered || ia.active { a.platform_cursor(.ResizeH) }
+    if ia.pressed { a.ui.drag_value = panel.w }
+    if !ia.active || !ia.dragged { return }
+    let d = a.ui.input.mouse_pos.x - a.ui.drag_start.x
+    let w = (a.ui.drag_value + (if right { -d } else { d })).round().max(PANEL_MIN_W).min(PANEL_MAX_W)
+    if right { a.right_w = w } else { a.left_w = w }
+    a.prefs_dirty = true
+}
+
+/// Marks a title row widget, so a press there does not drag the window.
+pub fn App.title_claim(mut a: App, r: core.Rect) { a.title_claims.push(r) }
+
+/// Settings gear: a ring and eight short teeth in a 16 point box.
+priv fn draw_gear(mut u: ui.Ui, center: core.Vec2, color: core.Color) {
+    let c = core.v2(u.snap(center.x), u.snap(center.y))
+    let w = u.theme.icon_stroke
+    // Thick short teeth on a ring read as a gear, not a sun.
+    u.draw_circle(c, 4.6, core.CLEAR, border: w, border_color: color)
+    u.draw_circle(c, 1.8, core.CLEAR, border: w, border_color: color)
+    for i in 0..8u64 {
+        let t = i.to_f32() * std.f32.PI / 4.0 + std.f32.PI / 8.0
+        let d = core.v2(t.cos(), t.sin())
+        u.draw_line(c.add(d.scale(4.8)), c.add(d.scale(7.0)), 2.6, color)
+    }
+}
+
+/// Height of the title row in interface points.
+pub fn App.title_h(a: App) -> f32 { platform.title_row_height(a.ui_scale) }
+
+/// The title row of the window: window buttons at the left, module tools in the middle, module
+/// switch at the right. Empty space drags the window. center: the rect of the photo or the grid.
+priv fn App.title_bar(mut a: App, r: core.Rect, center: core.Rect) needs { AppSys } {
+    a.ui.push_clip(r)
+    let th = a.ui.theme
+    let px = a.ui.px()
+    a.ui.draw_rect(r, th.panel)
+    a.ui.draw_hline(r.x, r.x + r.w, r.y + r.h - px, th.separator)
+    let brand_end = a.title_brand(r)
+    let switch_x = a.title_switch(r)
+
+    // Middle: the grid tools above the grid, else the file name.
+    let mid = core.rect((center.x + GRID_PAD).max(brand_end + GROUP_GAP), r.y, 0.0, r.h)
+    mid.w = ((center.x + center.w - GRID_PAD).min(switch_x - GROUP_GAP) - mid.x).max(0.0)
+    if a.module is .Library && !a.loupe {
+        if mid.w > 0.0 { a.filter_bar(mid) }
+    } else {
+        a.title_photo(r, mid, center)
+    }
+    a.title_progress(r, brand_end + 12.0, mid.x - GROUP_GAP)
+    a.draw_window_buttons()
+    a.ui.pop_clip()
+}
+
+/// The app name and the build. Gives the end of the text.
+priv fn App.title_brand(mut a: App, r: core.Rect) -> f32 needs { AppSys } {
+    let th = a.ui.theme
+    let buttons_w = if a.headless || !a.win.is_fullscreen() { platform.window_buttons_width(a.ui_scale) } else { 12.0 }
+    // Keep the app name quiet and leave the title-row space draggable.
+    a.ui.draw_text_rect("Ghest", core.rect(r.x + buttons_w + 12.0, r.y, 64.0, r.h), th.text, font: .Medium, size: 13.0)
+    let x = r.x + buttons_w + 12.0 + a.ui.measure("Ghest", font: .Medium, size: 13.0).x + 8.0
+    let build = a.build.label()
+    let rect = core.rect(x, r.y, a.ui.measure(build, size: 11.0).x, r.h)
+    a.ui.draw_text_rect(build, rect, th.text_dim, size: 11.0)
+    a.ui.last_item = ui.Item { id: a.ui.id("build version"), rect, hovered: a.ui.hoverable(rect) }
+    a.ui.tooltip(a.build.revision)
+    rect.x + rect.w
+}
+
+/// Module switch, settings gear and, in Develop, the layout menu. Gives their left edge.
+priv fn App.title_switch(mut a: App, r: core.Rect) -> f32 needs { AppSys } {
+    let th = a.ui.theme
+    let px = a.ui.px()
+    // The tabs stay clear beside the window controls of the system.
+    let x = r.x + r.w - 10.0
+    if !a.win.is_fullscreen() { x -= platform.window_buttons_right_width() }
+    let pad = ((r.h - 28.0) / 2.0).max(3.0).min(6.0)
+    let rail = core.rect(x - RAIL_CELL_W * 2.0, r.y + pad, RAIL_CELL_W * 2.0, r.h - 2.0 * pad)
+    a.ui.draw_rect(rail, th.inset, radius: th.radius, border: px, border_color: th.separator)
+    a.title_claim(rail)
+    let cw = rail.w / 2.0
+    let develop = a.module is .Develop
+    let pos = a.ui.animate("workspace tab position", unit(develop), th.expand_speed * 1.4)
+    a.ui.draw_rect(core.rect(rail.x + pos * cw + 2.0, rail.y + 2.0, cw - 4.0, rail.h - 4.0), th.raised_active, radius: (th.radius - 1.0).max(1.0))
+    if a.module_tab("Library", core.rect(rail.x, rail.y, cw, rail.h), !develop) { a.set_module(.Library) }
+    if a.module_tab("Develop", core.rect(rail.x + cw, rail.y, cw, rail.h), develop) { a.set_module(.Develop) }
+
+    // Settings gear, 8 points left of the module switch.
+    let gs = rail.h.min(26.0)
+    let gear = core.rect(rail.x - 8.0 - gs, r.y + (r.h - gs) / 2.0, gs, gs)
+    a.title_claim(gear)
+    let id = a.ui.id("settings gear")
+    let ia = a.ui.interact(id, gear)
+    if ia.clicked { a.request_modal(MODAL_SETTINGS) }
+    let h = a.ui.hover_fade(id, ia.hovered)
+    if h > 0.0 { a.ui.draw_rect(gear, th.raised_hover.fade(h), radius: th.radius_sm) }
+    draw_gear(mut a.ui, gear.center(), th.text_dim.lerp(th.text, h))
+    a.ui.tooltip(if std.os.target() is .Windows { "Settings  Ctrl+," } else { "Settings  Cmd+," })
+    if a.module is .Develop { a.dock_layout_button(gear.x - 8.0, r).x } else { gear.x }
+}
+
+priv fn App.module_tab(mut a: App, name: str, cell: core.Rect, selected: bool) -> bool needs { AppSys } {
+    let th = a.ui.theme
+    let id = a.ui.id(name)
+    let ia = a.ui.interact(id, cell)
+    let h = a.ui.hover_fade(id, ia.hovered)
+    let c = if selected { th.text_strong } else { th.text_dim.lerp(th.text, h) }
+    a.ui.draw_text_rect(name, cell, c, align: .Center, font: .Medium, size: th.font_size)
+    ia.clicked
+}
+
+/// The name of the current photo and its place, or what the AI does.
+priv fn App.title_photo(mut a: App, r: core.Rect, mid: core.Rect, center: core.Rect) needs { AppSys } {
+    let .Some(p) = a.cat.photo(a.current) else { return }
+    let full = catalog.photo_name(p)
+    if a.module is .Develop {
+        let ai = a.ai_status_text()
+        if ai != "" { full = move ai } else if a.current_index() is .Some(i) { full = "$full   ${i + 1} / ${a.ids.len()}" }
+    }
+    let size = a.ui.theme.font_size
+    let name = a.ui.fit_text(full, mid.w, size: size)
+    // Centered on the image when there is room, else in the free space.
+    let w = a.ui.measure(name, size: size).x
+    let x = (center.x + center.w / 2.0 - w / 2.0).max(mid.x).min(mid.x + mid.w - w)
+    a.ui.draw_text_rect(name, core.rect(x, r.y, w + 1.0, r.h), a.ui.theme.text_dim, size: size)
+}
+
+/// Background work in the title row: merge, enhance, export and scan. part < 0 = unknown.
+priv fn App.work_status(a: App) -> (str, f32) needs { AppSys } {
+    if a.merge_running() { return a.merge_status() }
+    if a.enhance_running() { return a.enhance_status() }
+    let n = a.export.ids.len()
+    if a.export.running { return ("${a.export.done} / $n", a.export.done.to_f32() / std.num.max(n, 1).to_f32()) }
+    let scan = a.cat.scan_status()
+    if scan.busy { ("${scan.files_found}", -1.0) } else { ("", -1.0) }
+}
+
+/// A bar and the status between x and right.
+priv fn App.title_progress(mut a: App, r: core.Rect, x: f32, right: f32) needs { AppSys } {
+    let (status, part) = a.work_status()
+    if status == "" { return }
+    let th = a.ui.theme
+    let room = right - x
+    let bar = core.rect(x, r.y + r.h / 2.0 - 1.5, (room - 36.0).max(0.0).min(84.0), 3.0)
+    if bar.w < 12.0 { return }
+    a.ui.draw_rect(bar, th.track, radius: 1.5)
+    if part >= 0.0 {
+        a.ui.draw_rect(core.rect(bar.x, bar.y, bar.w * part, bar.h), th.accent, radius: 1.5)
+    } else {
+        a.ui.animating = true
+        let time = a.ui.input.time
+        let t = (time - time.floor()).to_f32()
+        let stripe = bar.w.min(30.0)
+        a.ui.draw_rect(core.rect(bar.x + (bar.w - stripe) * ui.smoothstep(t), bar.y, stripe, bar.h), th.accent, radius: 1.5)
+    }
+    let w = (room - bar.w - 8.0).max(0.0)
+    let label = a.ui.fit_text(status, w, size: th.font_size_small)
+    a.ui.draw_text_rect(label, core.rect(bar.x + bar.w + 8.0, r.y, w, r.h), th.text_dim, size: th.font_size_small)
+}
+
+/// Panel background with the separator line toward the center.
+pub fn App.panel_bg(mut a: App, r: core.Rect, line_right: bool) {
+    a.ui.draw_rect(r, a.ui.theme.panel)
+    let x = if line_right { r.x + r.w - a.ui.px() } else { r.x }
+    a.ui.draw_vline(x, r.y, r.y + r.h, a.ui.theme.separator)
+}
+
+pub fn App.app_toast_count(mut a: App, n: u64) { a.ui.toast("$n updated") }
+
+pub fn App.open_folder_dialog(mut a: App) needs { AppSys } {
+    a.set_library_dialog(.AddFolder, catalog.NO_PHOTO, "")
+    if !a.win.open_folder_dialog(home_dir()) { a.lib.dialog = .None }
+}

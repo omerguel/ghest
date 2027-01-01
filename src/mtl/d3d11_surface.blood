@@ -1,0 +1,158 @@
+/// Windows of the Direct3D 11 layer: a flip swap chain with 3 buffers and one frame of
+/// latency. All frames of a surface have the same texture: buffer 0 of the swap chain
+/// is always the one to draw into.
+namespace mtl
+
+priv fn dx_new_surface(mut s: DxState, window: u64, readable: bool) -> u64 needs { Dx, std.sys.Stdio } {
+    if s.factory == 0 || window == 0 { return 0 }
+    let r = DxRect {}
+    let _ = Dx.client_rect(window, mut r)
+    let w = std.num.max(r.x1 - r.x0, 1).to_u32()
+    let h = std.num.max(r.y1 - r.y0, 1).to_u32()
+    let d = DxSwapDesc {
+        w
+        h
+        format: dx_format(.BGRA8Unorm).res
+        usage: DX_USE_TARGET | (if readable { DX_USE_READ } else { 0 })
+        count: 3
+        scaling: DX_SCALE_NONE
+        effect: DX_FLIP_DISCARD
+        alpha: DX_ALPHA_IGNORE
+        flags: DX_SWAP_WAITABLE
+    }
+    let swap: u64 = 0
+    let create = dx_fn(s.factory, DX_CREATE_SWAP)
+    let hr = Dx.create_swap(create, s.factory, s.dev, window, d, 0, 0, mut swap)
+    if hr < 0 {
+        // Windows 7 has only this one.
+        d.scaling = DX_SCALE_STRETCH
+        hr = Dx.create_swap(create, s.factory, s.dev, window, d, 0, 0, mut swap)
+    }
+    if hr < 0 || swap == 0 {
+        dx_log("no swap chain, ${dx_hr(hr)}")
+        return 0
+    }
+    let _ = Dx.associate(dx_fn(s.factory, DX_ASSOCIATE), s.factory, window, DX_NO_ALT_ENTER)
+    let ready: u64 = 0
+    let c = dx_query(swap, DX_IID_SWAP_CHAIN2)
+    if c != 0 {
+        let _ = Dx.latency(dx_fn(c, DX_LATENCY), c, 1)
+        ready = Dx.word(dx_fn(c, DX_WAITABLE), c)
+        dx_free(c)
+    }
+    let back = dx_put(mut s.textures, DxTexture { format: .BGRA8Srgb, w: w.to_u64(), h: h.to_u64(), res_levels: 0 })
+    let id = dx_put(mut s.surfaces, DxSurface { swap, ready, back, readable })
+    dx_take_back(mut s, back, swap, readable)
+    id
+}
+
+/// Gives the texture of a surface the buffer to draw into and its views.
+priv fn dx_take_back(mut s: DxState, back: u64, swap: u64, readable: bool) needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_at(s.textures, back) else { return }
+    let t = s.textures.items[i]
+    let hr = Dx.swap_buffer(dx_fn(swap, DX_GET_BUFFER), swap, 0, DX_IID_TEXTURE2D, mut t.res)
+    if hr < 0 || t.res == 0 {
+        dx_log("no back buffer, ${dx_hr(hr)}")
+        return
+    }
+    let f = dx_format(t.format)
+    let d = DxTargetDesc { format: f.target, kind: DX_RTV_2D }
+    hr = Dx.create_target(dx_fn(s.dev, DX_CREATE_RTV), s.dev, t.res, d, mut t.target)
+    if hr < 0 {
+        t.target = 0
+        dx_log("no render target view of the back buffer, ${dx_hr(hr)}")
+    }
+    if readable {
+        // Direct3D promises the sRGB view of a UNORM back buffer only for targets.
+        for format in [f.read, dx_format(.BGRA8Unorm).read] {
+            let r = DxReadDesc { format, kind: DX_SRV_2D, b: 1 }
+            if Dx.create_read(dx_fn(s.dev, DX_CREATE_SRV), s.dev, t.res, r, mut t.read) >= 0 { break }
+            t.read = 0
+        }
+    }
+    s.textures.items[i] = t
+}
+
+priv fn dx_surface_size(s: DxState, id: u64) -> [u64; 2] {
+    let .Some(i) = dx_at(s.surfaces, id) else { return [0, 0] }
+    let .Some(k) = dx_at(s.textures, s.surfaces.items[i].back) else { return [0, 0] }
+    [s.textures.items[k].w, s.textures.items[k].h]
+}
+
+priv fn dx_resize(mut s: DxState, id: u64, w: u64, h: u64) needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_at(s.surfaces, id) else { return }
+    let back = s.surfaces.items[i].back
+    let .Some(k) = dx_at(s.textures, back) else { return }
+    let t = s.textures.items[k]
+    let size = [std.num.clamp(w, 1, 16384), std.num.clamp(h, 1, 16384)]
+    if t.w == size[0] && t.h == size[1] { return }
+    // The swap chain resizes only when nothing refers to its buffers.
+    dx_free_views(t)
+    dx_free(t.res)
+    let empty = DxTexture { format: t.format, w: t.w, h: t.h, res_levels: 0 }
+    Dx.set_targets(dx_fn(s.ctx, DX_TARGETS), s.ctx, 0, [0], 0)
+    Dx.run(dx_fn(s.ctx, DX_FLUSH), s.ctx)
+    let swap = s.surfaces.items[i].swap
+    let hr = Dx.swap_resize(dx_fn(swap, DX_RESIZE), swap, 0, size[0].to_u32(), size[1].to_u32(), 0, DX_SWAP_WAITABLE)
+    if hr < 0 {
+        // The old size stays, so the next frame tries again.
+        dx_log("no window of ${size[0]} x ${size[1]}, ${dx_hr(hr)}")
+        dx_check_device(mut s, hr)
+    } else {
+        empty.w = size[0]
+        empty.h = size[1]
+    }
+    s.textures.items[k] = empty
+    dx_take_back(mut s, back, swap, s.surfaces.items[i].readable)
+}
+
+/// The handle to wait on before the next frame, 0 = nothing was presented since the
+/// last wait.
+priv fn dx_waitable(mut s: DxState, id: u64) -> u64 {
+    let .Some(i) = dx_at(s.surfaces, id) else { return 0 }
+    if !s.surfaces.items[i].shown { return 0 }
+    s.surfaces.items[i].shown = false
+    s.surfaces.items[i].ready
+}
+
+/// A drawable is a frame of a surface. 0 = the surface has no buffer to draw into.
+priv fn dx_next(mut s: DxState, id: u64) -> u64 {
+    let .Some(i) = dx_at(s.surfaces, id) else { return 0 }
+    let .Some(k) = dx_at(s.textures, s.surfaces.items[i].back) else { return 0 }
+    if s.textures.items[k].target == 0 { return 0 }
+    dx_put(mut s.drawables, id)
+}
+
+priv fn dx_drawable_texture(s: DxState, id: u64) -> u64 {
+    let .Some(i) = dx_at(s.drawables, id) else { return 0 }
+    let .Some(k) = dx_at(s.surfaces, s.drawables.items[i]) else { return 0 }
+    s.surfaces.items[k].back
+}
+
+/// The command buffer shows a drawable after its commit.
+priv fn dx_present(mut s: DxState, c: u64, id: u64) {
+    let .Some(i) = dx_recording(s, c) else { return }
+    let .Some(k) = dx_at(s.drawables, id) else { return }
+    let x = s.drawables.items[k]
+    if dx_hold(mut s, i, x) { s.commands.items[i].record.show.push(x) }
+}
+
+priv fn dx_show(mut s: DxState, id: u64) needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_at(s.surfaces, id) else { return }
+    let swap = s.surfaces.items[i].swap
+    let ready = s.surfaces.items[i].ready
+    // A new swap chain has one credit, and frames that nobody waited for left more:
+    // without them the next wait is for this frame.
+    if ready != 0 { for _ in 0..4u64 { if Dx.wait_one(ready, 0, 0) != 0 { break } } }
+    let hr = Dx.present(dx_fn(swap, DX_PRESENT), swap, 1, 0)
+    s.surfaces.items[i].shown = hr >= 0
+    if hr < 0 {
+        dx_log("no present, ${dx_hr(hr)}")
+        dx_check_device(mut s, hr)
+    }
+}
+
+/// After a failed call: all work fails from now on if the device is gone.
+priv fn dx_check_device(mut s: DxState, hr: i32) needs { Dx, std.sys.Stdio } {
+    if Dx.result(dx_fn(s.dev, DX_REMOVED_REASON), s.dev) < 0 { dx_device_lost(mut s, hr) }
+}

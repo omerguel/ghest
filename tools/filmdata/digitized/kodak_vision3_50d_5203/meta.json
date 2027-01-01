@@ -1,0 +1,85 @@
+{
+  "stock_id": "kodak_vision3_50d_5203",
+  "name": "Kodak Vision3 50D 5203 / 7203",
+  "maker": "Kodak",
+  "documents": [
+    {
+      "title": "H-1-5203",
+      "url": "https://www.kodak.com/content/products-brochures/motion-picture/KODAK-VISION3-50D-5203-7203-technical-information.pdf",
+      "revision": "2026-03 (H-1-5203, March 2026)",
+      "pages": [
+        1,
+        2,
+        3,
+        4
+      ]
+    }
+  ],
+  "method": "raster tracing of the embedded plot images (tools/filmdata/digitize_color.py)",
+  "log_h_axis": "log lux-seconds (curves.csv); log relative exposure (rms.csv, curves_granularity.csv)",
+  "log_h_ref": null,
+  "facts": {
+    "iso": null,
+    "ei": {
+      "daylight_5500K": 50
+    },
+    "ei_filtered": [
+      {
+        "light": "daylight 5500 K, metal halide, HMI, KINO FLO 55",
+        "filter": "none",
+        "ei": 50
+      },
+      {
+        "light": "tungsten 3000-3200 K, KINO FLO 29/32",
+        "filter": "WRATTEN 2 Optical Filter / 80A",
+        "ei": 12
+      },
+      {
+        "light": "fluorescent warm white",
+        "filter": "CC20M + CC05R",
+        "ei": 25
+      },
+      {
+        "light": "fluorescent cool white",
+        "filter": "CC40B",
+        "ei": 20
+      },
+      {
+        "light": "unknown fluorescent",
+        "filter": "CC20M + CC10B",
+        "ei": 25
+      }
+    ],
+    "process": "ECN-2",
+    "densitometry": "Status M",
+    "base_type": "acetate safety base",
+    "base_thickness_um": null,
+    "reciprocity": [
+      {
+        "t_s": 0.001,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 1,
+        "stops": 0,
+        "filter": ""
+      }
+    ],
+    "lad_status_m": {
+      "R": 0.8,
+      "G": 1.2,
+      "B": 1.6,
+      "source": "Kodak H-61 (not printed in this sheet; the sheet only describes LAD)"
+    },
+    "camera_stops_zero_log_h": -0.515,
+    "rms48_at_1": null,
+    "pgi": null,
+    "antihalation": "antihalation undercoat (AHU); 'replaces the traditional remjet backing layer' (2026 sheet)",
+    "exposure_curves": "5500K daylight, 1/50 s",
+    "exposure_mtf": "5500K daylight",
+    "sensitivity_exposure": "effective exposure 1/10 s, density 0.2 above D-min"
+  },
+  "rms_x": "log relative exposure (granularity plot x axis, 0..5); values sigma D x 1000",
+  "notes": "p1: EI, base, AHU note; p2: filter/EI table, reciprocity; p3: MTF (to 700 c/mm axis), granularity, sensitometric curves; p4: spectral sensitivity, dye density. curves.csv axis: the top axis prints only -3.03 (left frame), -0.515 (centre tick = 0 camera stops) and 2.006 (right frame); these three are collinear in the image and used as printed (5.036 log H over 16 stops = 0.3148 per stop, not 0.301). The red curve is drawn dotted. Granularity plot: grain curves are thick lines; G and R grain lie on top of each other from log rel. exposure 0 to ~3.0, so rms.csv G and R are identical there. The G density line is hidden under the B grain line near log rel. exposure 1.3-1.6 (+/-0.03 there). Spectral sensitivity: the printed y labels 3.0/2.0/1.0/0.0 sit ~0.8 below the grid lines (4.0 is at the top frame, 0.0 is printed below the frame). The grid lines are evenly spaced with 4.0 at the frame top, so the grid was used (4,3,2,1,0 at the frame and grid lines). With the printed label positions instead, every value would be ~0.8 higher (layer peaks ~2.6 instead of ~1.8). The grid reading puts 50D about 0.6-0.7 log below 250D (2.4 peaks), which matches the 5x speed ratio, so the grid reading is preferred; this is a judgement, check against spektrafilm. No base thickness, no RMS number, no Log H Ref. All plots on p3-p4 are embedded raster images (~220 dpi); traced with the guided raster tracer in tools/filmdata/digitize_color.py (column tracing for MTF / granularity / sensitometry, arc tracing for spectral plots), axes calibrated from frame and grid pixels. Expected error: density ~0.01-0.02, log H ~0.01 (plus the axis issue below), nm ~1-2, MTF ~2-3 % of value. MTF: below ~10-20 c/mm the three curves overlap within one line width, so B/G/R there are not separable (values identical or +/-3 %). rms.csv: x = LOG RELATIVE EXPOSURE (0..5) of the granularity plot, values = diffuse rms granularity sigma D x 1000 (48 um aperture, microdensitometer), read on the printed log sigma-D scale. curves_granularity.csv: the solid B/G/R density curves printed in the same granularity plot (same relative log exposure axis), so rms can be mapped to density; the sheet says sensitometric and granularity curves come from different equipment. curves.csv: x = LOG EXPOSURE (lux-seconds) from the top axis of the Sensitometric Curves plot (the bottom axis is camera stops). Spectral sensitivity: log10 of 1/(erg/cm^2) for density 0.2 above D-min, Status M. dye.csv: Y, M, C are peak-normalized (sheet note), midscale = 'Midscale Neutral' with D-mins subtracted (plot note 'D-mins subtracted'), dmin = 'Minimum Density' (dashed). Cells are empty where curves cross or touch and could not be followed (each gap <= ~36 nm, mostly <= 20 nm, on flat or smooth parts; the builder must interpolate)."
+}

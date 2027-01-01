@@ -1,0 +1,314 @@
+/// Tests of the parts of the Direct3D 11 layer that need no device. They run on all
+/// systems.
+namespace mtl
+
+test "d3d11 structs have the sizes of the Windows SDK" {
+    let got: Vec<u64> = [
+        std.mem.size_of<DxBufferDesc>(), std.mem.size_of<DxTex2Desc>(), std.mem.size_of<DxTex3Desc>()
+        std.mem.size_of<DxReadDesc>(), std.mem.size_of<DxWriteDesc>(), std.mem.size_of<DxTargetDesc>()
+        std.mem.size_of<DxSamplerDesc>(), std.mem.size_of<DxBlendTarget>(), std.mem.size_of<DxBlendDesc>()
+        std.mem.size_of<DxRasterDesc>(), std.mem.size_of<DxInput>(), std.mem.size_of<DxQueryDesc>()
+        std.mem.size_of<DxTicks>(), std.mem.size_of<DxMapped>(), std.mem.size_of<DxBox>()
+        std.mem.size_of<DxViewport>(), std.mem.size_of<DxRect>(), std.mem.size_of<DxAdapterDesc>()
+        std.mem.size_of<DxSwapDesc>(), std.mem.size_of<DxShaderDesc>(), std.mem.size_of<DxBindDesc>()
+        std.mem.size_of<DxInputDesc>(), std.mem.size_of<DxConstDesc>(), std.mem.size_of<DxMessage>()
+    ]
+    let want: Vec<u64> = [24, 44, 36, 24, 20, 20, 52, 32, 264, 40, 32, 8, 16, 16, 24, 24, 16, 312, 48, 160, 40, 40, 24, 32]
+    assert got == want
+}
+
+test "d3d11 ids of objects" {
+    let t: DxTable<u64> = DxTable { kind: DX_IS_BUFFER }
+    let a = dx_put(mut t, 10)
+    let b = dx_put(mut t, 20)
+    assert a != b && (a >> 24) & 0xff == DX_IS_BUFFER
+    assert dx_at(t, a) == .Some(0) && dx_at(t, b) == .Some(1)
+    assert dx_at(t, 0) == .None && dx_at(t, b + 1) == .None
+    let other: DxTable<u64> = DxTable { kind: DX_IS_TEXTURE }
+    assert dx_at(t, dx_put(mut other, 1)) == .None
+    assert dx_keep(mut t, a) && dx_drop(mut t, a) == .None && dx_at(t, a) == .Some(0)
+    assert dx_drop(mut t, a) == .Some(0)
+    assert dx_take(mut t, 0, 0) == 10
+    assert dx_at(t, a) == .None && !dx_keep(mut t, a) && dx_drop(mut t, a) == .None
+    // The next object gets the place, not the id.
+    let c = dx_put(mut t, 30)
+    assert c != a && dx_at(t, c) == .Some(0) && dx_at(t, a) == .None && t.items[0] == 30
+    // After the last generation comes the first one: an id is never 0.
+    t.gens[0] = 0xffffffff
+    assert dx_take(mut t, 0, 0) == 30 && t.gens[0] == 1
+}
+
+test "d3d11 registers of a shader" {
+    assert dx_slot(DX_SIT_CONST, 0, 12) == .Some(DxSlot { kind: .Const, slot: 12, index: 12 })
+    assert dx_slot(DX_SIT_CONST, 0, DX_GRID) == .None
+    assert dx_slot(DX_SIT_RAW, DX_DIM_BUFFER, 31) == .Some(DxSlot { kind: .BufferRead, slot: 31, index: 31 })
+    assert dx_slot(DX_SIT_RAW, DX_DIM_BUFFER, 32) == .None
+    assert dx_slot(DX_SIT_STRUCTURED, DX_DIM_BUFFER, 2) == .Some(DxSlot { kind: .BufferRead, slot: 2, index: 2 })
+    assert dx_slot(DX_SIT_RW_RAW, DX_DIM_BUFFER, 5) == .Some(DxSlot { kind: .BufferWrite, slot: 5, index: 5 })
+    assert dx_slot(DX_SIT_RW_RAW, DX_DIM_BUFFER, 32) == .None
+    assert dx_slot(DX_SIT_TEXTURE, DX_SRV_2D, 32) == .Some(DxSlot { kind: .TextureRead, slot: 32, index: 0 })
+    assert dx_slot(DX_SIT_TEXTURE, DX_SRV_3D, 127) == .Some(DxSlot { kind: .TextureRead, slot: 127, index: 95 })
+    assert dx_slot(DX_SIT_TEXTURE, DX_SRV_2D, 128) == .None
+    // Buffer<T> is a buffer.
+    assert dx_slot(DX_SIT_TEXTURE, DX_DIM_BUFFER, 3) == .Some(DxSlot { kind: .BufferRead, slot: 3, index: 3 })
+    assert dx_slot(DX_SIT_RW_TYPED, DX_SRV_2D, 33) == .Some(DxSlot { kind: .TextureWrite, slot: 33, index: 1 })
+    assert dx_slot(DX_SIT_RW_TYPED, DX_SRV_2D, 64) == .None
+    assert dx_slot(DX_SIT_SAMPLER, 0, 7) == .Some(DxSlot { kind: .Sampler, slot: 7, index: 7 })
+    // Always bound.
+    assert dx_slot(DX_SIT_SAMPLER, 0, 8) == .None
+    // RWStructuredBuffer with a counter.
+    assert dx_slot(11, DX_DIM_BUFFER, 0) == .None
+}
+
+/// Copies rows from src into size zero bytes. c has offsets, not addresses. Gives the
+/// bytes and the end of the last row.
+priv fn copied_rows(c: DxCopy, src: [u8], size: u64, limit: u64) -> (Vec<u8>, u64) needs { Dx } {
+    let from = Dx.alloc(dx_size(src.len()), dx_size(1))
+    let to = Dx.alloc(dx_size(size), dx_size(1))
+    let _ = Dx.put_u8(from, src, dx_size(src.len()))
+    let end = dx_copy_rows(DxCopy { dst: to + c.dst, src: from + c.src, ..c }, to + limit)
+    let out = dx_bytes_at(to, size)
+    Dx.free(from)
+    Dx.free(to)
+    (out, end - to)
+}
+
+test "d3d11 rows between two pitches" {
+    // Dx has calls through addresses: that needs Unsafe around it.
+    provide { std.Unsafe } { provide { D3d11Sys } { check_rows() } }
+}
+
+priv fn check_rows() needs { Dx } {
+    let src: Vec<u8> = [(i + 1).to_u8() for i in 0..48u64]
+    let c = DxCopy { dst: 2, dst_row: 4, dst_image: 8, src: 0, src_row: 8, src_image: 24, bytes: 3, h: 2, d: 2 }
+    let (all, end) = copied_rows(c, src, 20, 20)
+    assert all == [0u8, 0, 1, 2, 3, 0, 9, 10, 11, 0, 25, 26, 27, 0, 33, 34, 35, 0, 0, 0] && end == 17
+    // The last row does not fit.
+    let (cut, stop) = copied_rows(c, src, 20, 16)
+    assert cut == [0u8, 0, 1, 2, 3, 0, 9, 10, 11, 0, 25, 26, 27, 0, 0, 0, 0, 0, 0, 0] && stop == 13
+    let dense = DxCopy { dst: 0, dst_row: 4, dst_image: 8, src: 1, src_row: 4, src_image: 16, bytes: 4, h: 2, d: 2 }
+    let (whole, last) = copied_rows(dense, src, 16, 16)
+    assert whole == [2u8, 3, 4, 5, 6, 7, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25] && last == 16
+    let (none, begin) = copied_rows(dense, src, 16, 3)
+    assert none == Vec.zeroed_u8(16) && begin == 0
+}
+
+/// Whether the parts of an upload cover w x h x d texels once, in order, and point at
+/// the right rows of the source.
+priv fn parts_cover(b: DxBands, h: u64, d: u64) -> bool {
+    let z: u64 = 0
+    let y: u64 = 0
+    for k in 0..b.n {
+        let (box, at) = dx_band(b, k)
+        if box.x0 != b.box.x0 || box.x1 != b.box.x1 { return false }
+        if box.z0.to_u64() != b.box.z0.to_u64() + z || box.y0.to_u64() != b.box.y0.to_u64() + y { return false }
+        if box.y1 <= box.y0 || box.z1 <= box.z0 || at != z * b.image + y * b.row { return false }
+        if (box.y1 - box.y0).to_u64() * b.row > std.num.max(DX_BAND, b.row) && b.n > 1 { return false }
+        y += (box.y1 - box.y0).to_u64()
+        if y == h {
+            y = 0
+            z += (box.z1 - box.z0).to_u64()
+        }
+    }
+    z == d && y == 0
+}
+
+test "d3d11 uploads in parts" {
+    let small = dx_cut(DxBands { box: DxBox { x0: 3, y0: 4, z0: 1, x1: 13, y1: 14, z1: 5 }, row: 100, image: 1000 }, 10, 4)
+    assert small.n == 1 && parts_cover(small, 10, 4)
+    let tall = dx_cut(DxBands { box: DxBox { x0: 0, y0: 7, x1: 64, y1: 10007 }, row: 1024, image: 10240000 }, 10000, 1)
+    assert tall.n == 3 && tall.rows == 4096 && parts_cover(tall, 10000, 1)
+    let deep = dx_cut(DxBands { box: DxBox { x0: 0, y0: 0, z0: 2, x1: 512, y1: 700, z1: 5 }, row: 8192, image: 5734400 }, 700, 3)
+    assert deep.n == 6 && parts_cover(deep, 700, 3)
+    // One row is larger than a part.
+    let wide = dx_cut(DxBands { box: DxBox { x0: 0, x1: 1, y1: 3 }, row: DX_BAND + 16, image: (DX_BAND + 16) * 3 }, 3, 1)
+    assert wide.n == 3 && parts_cover(wide, 3, 1)
+}
+
+test "d3d11 scissor stays inside of the target" {
+    assert dx_scissor([2, 3, 10, 20], 8, 100) == DxRect { x0: 2, y0: 3, x1: 8, y1: 23 }
+    assert dx_scissor([0, 0, 0xffffffff, 0xffffffff], 640, 480) == DxRect { x0: 0, y0: 0, x1: 640, y1: 480 }
+    assert dx_scissor([100, 0, 5, 5], 16, 8) == DxRect { x0: 16, y0: 0, x1: 16, y1: 5 }
+}
+
+test "d3d11 staging buffers of a buffer" {
+    let b = DxBuffer { room: 64 }
+    assert dx_pick_stage(b, 0) == .New && !dx_pending(b, 0)
+    b.stages.push(DxStage { res: 1, serial: 1 })
+    assert dx_pending(b, 0) && dx_front(b, 0) == .None && dx_pick_stage(b, 0) == .New
+    // Done and not read yet: a new result does not replace it.
+    assert !dx_pending(b, 1) && dx_front(b, 1) == .Some(0) && dx_pick_stage(b, 1) == .New
+    // The CPU copy is newer.
+    b.merged = 1
+    assert dx_front(b, 1) == .None && dx_pick_stage(b, 1) == .Free(0)
+    b.stages.push(DxStage { res: 2, serial: 2 })
+    b.stages.push(DxStage { res: 3, serial: 3 })
+    b.merged = 0
+    assert dx_front(b, 3) == .Some(2) && dx_pick_stage(b, 3) == .Free(0)
+    assert dx_front(b, 2) == .Some(1) && dx_pick_stage(b, 2) == .Free(0)
+    // Three on their way: the newest one is filled again, the oldest one is done first.
+    assert dx_pick_stage(b, 0) == .Again(2)
+    b.stages[0].readers = 1
+    assert dx_pick_stage(b, 1) == .Again(2) && dx_pick_stage(b, 3) == .Free(1)
+    // All are done and in use.
+    b.stages[1].readers = 1
+    b.stages[2].readers = 1
+    assert dx_pick_stage(b, 3) == .New
+    // A large buffer has one.
+    let large = DxBuffer { room: DX_LARGE + 16, stages: [DxStage { res: 1, serial: 4 }] }
+    assert dx_pick_stage(large, 3) == .Again(0) && dx_pick_stage(large, 4) == .Again(0)
+    large.merged = 4
+    assert dx_pick_stage(large, 4) == .Free(0)
+}
+
+test "d3d11 bytes that the GPU lacks" {
+    let b = DxBuffer {}
+    dx_dirty(mut b, 100, 4)
+    assert b.lo == 100 && b.hi == 104
+    dx_dirty(mut b, 20, 8)
+    dx_dirty(mut b, 30, 1)
+    assert b.lo == 20 && b.hi == 104
+}
+
+test "d3d11 views of textures" {
+    let t = DxTexture { res: 5, w: 16, h: 6, layers: 4, levels: 5, res_levels: 5, kind: .D2Array, format: .RGBA16Float }
+    assert dx_texture_bytes(t) == (96 + 24 + 4 + 2 + 1) * 4 * 8
+    let v = dx_view_of(t, .R32Float, .D2Array, 1, 2, 2, 9)
+    assert v.res == 5 && v.w == 8 && v.h == 3 && v.level == 1 && v.levels == 2 && v.slice == 2 && v.layers == 2 && v.format == .R32Float
+    // A view of a view.
+    let u = dx_view_of(v, .R32Float, .D2, 1, 9, 1, 1)
+    assert u.w == 4 && u.h == 1 && u.level == 2 && u.levels == 1 && u.slice == 3 && u.layers == 1
+    assert dx_sub(t, 4, 3) == 19 && dx_sub(v, 1, 1) == 17 && dx_sub(u, 0, 0) == 17
+    let box = DxTexture { w: 8, h: 8, d: 8, levels: 4, kind: .D3 }
+    assert dx_view_of(box, .R32Float, .D3, 2, 1, 0, 1).d == 2
+    let r = Region { x: 1, y: 2, z: 3, w: 4, h: 5, d: 2 }
+    assert dx_box(box, r) == DxBox { x0: 1, y0: 2, z0: 3, x1: 5, y1: 7, z1: 5 }
+    assert dx_box(t, r) == DxBox { x0: 1, y0: 2, z0: 0, x1: 5, y1: 7, z1: 1 }
+    assert dx_inside(box, 0, 0, r) && !dx_inside(box, 1, 0, r) && !dx_inside(box, 4, 0, Region { w: 1, h: 1 })
+    assert dx_inside(t, 4, 3, Region { w: 1, h: 1 }) && !dx_inside(t, 4, 4, Region { w: 1, h: 1 }) && !dx_inside(t, 0, 0, Region { x: 16, w: 1, h: 1 }) && !dx_inside(t, 0, 0, Region { w: 0, h: 1 })
+}
+
+test "d3d11 reads and writes of one texture" {
+    let a = DxTexture { levels: 3, res_levels: 3, layers: 2, kind: .D2Array }
+    let low = DxTexture { level: 2, res_levels: 3, layers: 2, kind: .D2Array, parent: 1 }
+    let second = DxTexture { slice: 1, levels: 3, res_levels: 3, parent: 1 }
+    assert dx_overlap(a, 1, a, 1) && dx_overlap(a, 1, low, 2) && dx_overlap(a, 1, second, 3)
+    // A write view shows the first level.
+    assert !dx_overlap(low, 2, a, 1) && dx_overlap(second, 3, low, 2)
+    assert !dx_overlap(a, 1, a, 9)
+    let first = DxTexture { levels: 3, res_levels: 3, parent: 1 }
+    assert !dx_overlap(first, 4, second, 3) && !dx_overlap(second, 3, first, 4)
+}
+
+test "d3d11 times of the GPU on the clock of the CPU" {
+    // The work began after the commit, at 101, and ended before 103.
+    assert dx_sync(-1e300, [1.0, 1.5], 101.0, 103.0) == 100.0
+    // The offset stays while it fits.
+    assert dx_sync(100.25, [2.0, 2.5], 102.0, 103.0) == 100.25
+    assert dx_sync(100.75, [2.0, 2.5], 102.0, 103.0) == 100.5
+    assert dx_sync(99.0, [2.0, 2.5], 102.0, 103.0) == 100.0
+}
+
+test "d3d11 choice of the adapter" {
+    let d = DxAdapterDesc { video: 1000 }
+    let name = "NVIDIA RTX"
+    for i in 0..name.len() { d.name[i] = name.byte(i).to_u16() }
+    assert dx_wide(d.name) == name
+    assert dx_score(d, "") == 1000 && dx_score(d, "intel") == 1000 && dx_score(d, "rtx") == 0xffffffffffffffff
+    d.flags = DX_SOFTWARE
+    assert dx_score(d, "rtx") == 0
+}
+
+test "d3d11 cache of shaders" {
+    let l = DxLibrary { name: "film", source: std.bytes.of_str("abc") }
+    let a = dx_cache_name(l, "grain", "cs_5_0")
+    assert std.text.starts_with(a, "film_grain_") && std.text.ends_with(a, ".cso") && a.len() == 11 + 16 + 4
+    assert dx_cache_name(l, "grain", "cs_5_0") == a
+    assert dx_cache_name(l, "grain", "ps_5_0") != a && dx_cache_name(l, "grain2", "cs_5_0") != a
+    let other = DxLibrary { name: "film", source: std.bytes.of_str("abd") }
+    assert dx_cache_name(other, "grain", "cs_5_0") != a
+    let code: Vec<u8> = Vec.zeroed_u8(40)
+    for i in 0..4u64 { code[i] = "DXBC".byte(i) }
+    assert !dx_whole(code)
+    code[24] = 40
+    assert dx_whole(code) && !dx_whole(code[0..39]) && !dx_whole([])
+    code[0] = 0
+    assert !dx_whole(code)
+    assert dx_line(std.bytes.of_str("error X1\nline\r\n\0")) == "error X1\nline" && dx_line([]) == ""
+    assert dx_hr(-2005270523) == "0x887a0005"
+}
+
+test "d3d11 constant buffers" {
+    assert dx_const_class(1) == 0 && dx_const_class(256) == 0 && dx_const_class(257) == 1 && dx_const_class(65536) == 4 && dx_const_class(100000) == 4
+    let seen: Vec<bool> = Vec.filled(2 * DX_CONST_SLOTS * DX_CONST_SIZES.len() * 2, false)
+    for fragment in [false, true] {
+        for slot in 0..DX_CONST_SLOTS {
+            for class in 0..DX_CONST_SIZES.len() {
+                for gpu in [false, true] {
+                    let i = dx_const_at(fragment, slot, class, gpu)
+                    assert !seen[i]
+                    seen[i] = true
+                }
+            }
+        }
+    }
+}
+
+test "d3d11 formats" {
+    for f in PixelFormat.values() {
+        let x = dx_format(f)
+        let srgb = f is .RGBA8Srgb | .BGRA8Srgb
+        assert x.read == x.target && (x.write == x.read) == !srgb && (x.res == x.read) == !srgb
+        for g in PixelFormat.values() { assert f == g || dx_format(g).read != x.read }
+    }
+    // Typeless, sRGB for reads and targets, UNORM for writes.
+    assert dx_format(.RGBA8Srgb) == DxFormat { res: 27, read: 29, write: 28, target: 29 }
+    assert dx_format(.BGRA8Srgb) == DxFormat { res: 90, read: 91, write: 87, target: 91 }
+}
+
+test "d3d11 records of encoders" {
+    let s = DxState { dev: 1 }
+    let q = dx_put(mut s.queues, true)
+    let slots: Vec<DxSlot> = [
+        DxSlot { kind: .Const, slot: 0, index: 0, size: 16 }
+        DxSlot { kind: .BufferWrite, slot: 1, index: 1 }
+        DxSlot { kind: .TextureRead, slot: 34, index: 2 }
+    ]
+    let k = dx_put(mut s.kernels, DxShader { slots, group: [8, 8, 1] })
+    let b = dx_put(mut s.buffers, DxBuffer { size: 64, room: 64 })
+    let c = dx_new_commands(mut s, q)
+    assert dx_encode(mut s, c) == c && s.queues.refs[0] == 2
+    // No kernel yet.
+    dx_dispatch(mut s, c, [1, 1, 1], false)
+    dx_set_pipe(mut s, c, k)
+    dx_set_bytes(mut s, c, 0, [1u8, 2, 3])
+    dx_set_buffer(mut s, c, 1, b, 16)
+    dx_set_buffer(mut s, c, 1, b, 32)
+    dx_dispatch(mut s, c, [17, 8, 1], true)
+    dx_dispatch(mut s, c, [2, 3, 0], false)
+    dx_dispatch(mut s, c, [0, 3, 1], true)
+    let i = dx_at(s.commands, c) ?? 99
+    // The record keeps each object once.
+    assert s.buffers.refs[0] == 2 && s.kernels.refs[0] == 2 && s.commands.items[i].record.held == [k, b]
+    assert s.commands.items[i].record.ops.len() == 2 && s.commands.items[i].record.binds.len() == 4
+    // The texture is not bound: no bind for it.
+    match s.commands.items[i].record.ops[0] {
+        .Dispatch { pipe, from, n, groups, grid } => assert pipe == k && from == 0 && n == 2 && groups == [3, 1, 1] && grid == [17, 8, 1]
+        _ => assert false
+    }
+    match s.commands.items[i].record.ops[1] {
+        .Dispatch { pipe, from, n, groups, grid } => assert pipe == k && from == 2 && n == 2 && groups == [2, 3, 1] && grid == [16, 24, 1]
+        _ => assert false
+    }
+    assert s.commands.items[i].record.binds[1].arg == DxArg { id: b, at: 32 }
+    assert s.commands.items[i].record.binds[0].arg == DxArg { at: 0, n: 3, bytes: true }
+    // A new encoder has no bindings.
+    let _ = dx_encode(mut s, c)
+    dx_dispatch(mut s, c, [1, 1, 1], false)
+    assert s.commands.items[i].record.ops.len() == 2
+    // After the commit nothing is recorded.
+    s.commands.items[i].status = .Committed
+    assert dx_encode(mut s, c) == 0
+    dx_step(mut s, c, b, 0, DxOp.Fill { dst: b, at: 0, n: 4, value: 1 })
+    assert s.commands.items[i].record.ops.len() == 2 && s.buffers.refs[0] == 2
+}

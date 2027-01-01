@@ -1,0 +1,209 @@
+/// Frame pacing of the window. Before the app reads the input of a frame, the GPU must
+/// have finished the frame it presented last, and the presented frame before that must
+/// be on the display. So the CPU work of a frame never waits behind the window server:
+/// it runs while the last frame waits for its refresh. At most two presented frames
+/// wait for the display, and an input reaches the screen one or two refreshes later.
+/// Frames that present nothing (idle frames) never wait.
+///
+/// There are no presented and completed handlers: the wait looks at the drawables and
+/// their command buffers in short steps. The swap chain of Windows has a frame latency
+/// of one and signals when the last present is done, so there the wait is for that.
+///
+/// GHEST_PACE_MODE=glass waits until the last presented frame is on the display (CPU, GPU
+/// and composite in one refresh: 120 Hz drops to 60 or 40 Hz when they do not fit).
+/// GHEST_PACE_MODE=overlap does not wait for the GPU (the CPU runs one frame ahead, more
+/// latency when the GPU is slow). GHEST_NO_PACE=1 turns the wait off (A/B runs).
+namespace gpu
+
+/// Seconds. A frame that does not come on the display (window hidden) ends the wait here.
+priv const PACE_TIMEOUT: f64 = 0.05
+/// Seconds after its GPU work when a frame counts as never shown.
+priv const FORGET: f64 = 1.0
+/// Nanoseconds between two looks at the drawables.
+priv const PACE_STEP: u64 = 250_000
+/// Presented frames that the app may hold while it asks for the next drawable. The
+/// window has three.
+priv const MAX_WAITING: u64 = 2
+/// Presents and latencies that are kept for a reader.
+priv const HISTORY: u64 = 512
+
+@derive(Copy, Eq)
+priv enum PaceMode { Gpu, Glass, Overlap, Off }
+
+/// A presented frame that was not seen on the display yet.
+@derive(Copy)
+priv struct Waiting {
+    /// Both retained.
+    drawable: mtl.Drawable
+    cmd: mtl.CommandBuffer
+    frame: u64
+    input: f64
+    /// When the GPU was first seen done with it, 0 = not yet.
+    done: f64 = 0.0
+}
+
+priv struct Pace {
+    mode: PaceMode = PaceMode.Gpu
+    /// When the last input was read.
+    input: f64 = 0.0
+    /// Oldest first.
+    waiting: Vec<Waiting> = []
+    /// Windows: input time of a frame that was presented since the last wait.
+    presented: Option<f64> = .None
+    // Rings of the last HISTORY entries, and how many there were.
+    lat: Vec<f32> = []
+    lat_n: u64 = 0
+    lat_read: u64 = 0
+    shows: Vec<Present> = []
+    shows_n: u64 = 0
+    shows_read: u64 = 0
+}
+
+priv fn pace_mode() -> PaceMode needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("GHEST_NO_PACE").is_some() { return .Off }
+    match std.sys.Env.var_non_empty("GHEST_PACE_MODE") ?? "" {
+        "glass" => .Glass
+        "overlap" => .Overlap
+        _ => .Gpu
+    }
+}
+
+priv fn release_pace(mut p: Pace) needs { mtl.Gpu } {
+    for w in p.waiting {
+        w.drawable.release()
+        w.cmd.release()
+    }
+    p.waiting.clear()
+}
+
+/// Waits as the pace mode says (see the top of the file). Call it before the input of
+/// the next frame is read. No wait without a window or a present.
+pub fn Renderer.wait_for_display(mut r: Renderer) needs { mtl.Gpu, std.sys.Clock } {
+    let .Some(s) = r.surface else { return }
+    if std.os.target() is .Windows {
+        let .Some(input) = r.pace.presented else { return }
+        if r.pace.mode == .Off { return }
+        r.pace.presented = .None
+        if s.wait_ready((PACE_TIMEOUT * 1000.0).to_u64()) && input > 0.0 { add_latency(mut r.pace, mtl.Gpu.clock() - input) }
+        return
+    }
+    match r.pace.mode {
+        .Gpu => wait_presents(mut r.pace, 1, true)
+        .Glass => wait_presents(mut r.pace, 0, false)
+        .Overlap => wait_presents(mut r.pace, 1, false)
+        .Off => {}
+    }
+}
+
+/// Marks the time the input of the coming frame is read.
+pub fn Renderer.input_read(mut r: Renderer) needs { mtl.Gpu } { r.pace.input = mtl.Gpu.clock() }
+
+/// Input to display times (ms) of the frames shown since the last call.
+pub fn Renderer.take_latencies(mut r: Renderer) -> Vec<f32> needs { mtl.Gpu } {
+    let _ = poll_presents(mut r.pace)
+    let from = std.num.max(r.pace.lat_read, r.pace.lat_n - std.num.min(r.pace.lat_n, HISTORY))
+    r.pace.lat_read = r.pace.lat_n
+    [r.pace.lat[i % HISTORY] for i in from..r.pace.lat_n]
+}
+
+/// Presented frames since the last call, in present order. Display times are not known
+/// on Windows: there it is always empty.
+pub fn Renderer.take_presents(mut r: Renderer) -> Vec<Present> needs { mtl.Gpu } {
+    let cursor = r.pace.shows_read
+    let out = r.presents_since(mut cursor)
+    r.pace.shows_read = cursor
+    out
+}
+
+/// Presented frames after the cursor, for a second reader. A cursor of std.u64.MAX starts
+/// at the next one.
+pub fn Renderer.presents_since(mut r: Renderer, mut cursor: u64) -> Vec<Present> needs { mtl.Gpu } {
+    let _ = poll_presents(mut r.pace)
+    let n = r.pace.shows_n
+    let from = std.num.max(std.num.min(cursor, n), n - std.num.min(n, HISTORY))
+    cursor = n
+    [r.pace.shows[i % HISTORY] for i in from..n]
+}
+
+/// A frame was committed that presents d. Takes the reference of d.
+priv fn pace_present(mut p: Pace, d: mtl.Drawable, c: mtl.CommandBuffer, frame: u64) needs { mtl.Gpu } {
+    if std.os.target() is .Windows {
+        d.release()
+        p.presented = .Some(p.input)
+        return
+    }
+    c.retain()
+    p.waiting.push(Waiting { drawable: d, cmd: c, frame, input: p.input })
+}
+
+/// Waits until at most limit presented frames can still come on the display and, with
+/// gpu_done, the GPU is done with the last one. Ends after PACE_TIMEOUT.
+priv fn wait_presents(mut p: Pace, limit: u64, gpu_done: bool) needs { mtl.Gpu, std.sys.Clock } {
+    if p.waiting.len() == 0 { return }
+    let end = mtl.Gpu.clock() + PACE_TIMEOUT
+    loop {
+        let open = poll_presents(mut p)
+        let n = p.waiting.len()
+        if open <= limit && (!gpu_done || n == 0 || p.waiting[n - 1].done > 0.0) { return }
+        if mtl.Gpu.clock() >= end { return }
+        std.sys.Clock.sleep(std.time.nanos(PACE_STEP))
+    }
+}
+
+/// Before the next drawable: lets go of the drawables, so the window can use them
+/// again. Waits while all wait for the display.
+priv fn make_room(mut p: Pace) needs { mtl.Gpu, std.sys.Clock } {
+    wait_presents(mut p, MAX_WAITING, false)
+    let n = p.waiting.len()
+    if n > MAX_WAITING { finish_presents(mut p, n - MAX_WAITING) }
+}
+
+/// Takes the frames out of the queue that are on the display, or never come there.
+/// Returns how many of the others the wait still counts: a late one holds no frame,
+/// but its display time may still come.
+priv fn poll_presents(mut p: Pace) -> u64 needs { mtl.Gpu } {
+    let now = mtl.Gpu.clock()
+    let finished: u64 = 0
+    let open: u64 = 0
+    for i in 0..p.waiting.len() {
+        let w = p.waiting[i]
+        if w.done == 0.0 && w.cmd.is_done() {
+            w.done = now
+            p.waiting[i].done = now
+        }
+        let age = if w.done > 0.0 { now - w.done } else { 0.0 }
+        if age > FORGET || w.drawable.presented_time() > 0.0 {
+            // The frames before it were replaced by it.
+            finished = i + 1
+            open = 0
+        } else if age <= PACE_TIMEOUT { open += 1 }
+    }
+    if finished > 0 { finish_presents(mut p, finished) }
+    open
+}
+
+/// Records the oldest n frames of the queue and frees them.
+priv fn finish_presents(mut p: Pace, n: u64) needs { mtl.Gpu } {
+    let now = mtl.Gpu.clock()
+    for i in 0..n {
+        let w = p.waiting[i]
+        let time = w.drawable.presented_time()
+        keep(mut p.shows, p.shows_n, Present { frame: w.frame, time, input: w.input, seen: now })
+        p.shows_n += 1
+        if time > 0.0 { add_latency(mut p, time - w.input) }
+        w.drawable.release()
+        w.cmd.release()
+    }
+    p.waiting.drop_front(n)
+}
+
+priv fn add_latency(mut p: Pace, seconds: f64) {
+    keep(mut p.lat, p.lat_n, (seconds * 1000.0).to_f32())
+    p.lat_n += 1
+}
+
+/// Writes entry n of a ring.
+priv fn keep<T: std.Copy>(mut ring: Vec<T>, n: u64, x: T) {
+    let y: T = x
+    if ring.len() < HISTORY { ring.push(move y) } else { ring[n % HISTORY] = move y }
+}

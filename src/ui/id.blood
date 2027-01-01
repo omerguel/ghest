@@ -1,0 +1,70 @@
+namespace ui
+
+/// Names a widget from frame to frame: a hash of its label and the id stack.
+@derive(Copy, Eq, Hash, Default)
+pub struct Id { pub n: u64 = 0 }
+
+pub const NO_ID: Id = Id {}
+
+@inline
+pub fn Id.is_none(id: Id) -> bool { id.n == 0 }
+
+/// What names a widget: a label (all of it, also the part after "##"), a
+/// number, or an Id that is already known.
+pub trait Key { fn id_in(k: Self, seed: u64) -> Id }
+
+impl Key for str { fn id_in(k: Self, seed: u64) -> Id { nonzero(hash_bytes(seed, k)) } }
+impl Key for u64 { fn id_in(k: Self, seed: u64) -> Id { hash_number(seed, k) } }
+impl Key for i64 { fn id_in(k: Self, seed: u64) -> Id { hash_number(seed, k.to_u64()) } }
+impl Key for Id { fn id_in(k: Self, seed: u64) -> Id { k } }
+
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+priv const FNV_PRIME: u64 = 0x0000_0100_0000_01b3
+priv const NUMBER_SALT: u64 = 0x9e37_79b9_7f4a_7c15
+
+@overflow(wrap)
+priv fn hash_bytes(seed: u64, data: [u8]) -> u64 {
+    let h = seed
+    for b in data { h = (h ^ b.to_u64()) * FNV_PRIME }
+    h
+}
+
+/// The hash of the 8 little endian bytes of n.
+@overflow(wrap)
+priv fn hash_number(seed: u64, n: u64) -> Id {
+    let h = seed ^ NUMBER_SALT
+    let v = n
+    for _ in 0u64..8 {
+        h = (h ^ (v & 0xff)) * FNV_PRIME
+        v >>= 8
+    }
+    nonzero(h)
+}
+
+@inline
+priv fn nonzero(h: u64) -> Id { Id { n: if h == 0 { 1 } else { h } } }
+
+/// Derived id for parts of one widget (thumb, value field, animations).
+@overflow(wrap)
+pub fn sub_id(id: Id, n: u64) -> Id { nonzero((id.n ^ (n * NUMBER_SALT)) * FNV_PRIME) }
+
+/// The id of a label or a number under the id stack.
+pub fn Ui.id<K: Key>(u: Ui, key: K) -> Id { key.id_in(u.ids[u.ids.len() - 1].n) }
+
+/// Ids after this are under key. Use it around the rows of a list. Pair with pop_id.
+pub fn Ui.push_id<K: Key>(mut u: Ui, key: K) {
+    let id = u.id(key)
+    u.ids.push(id)
+}
+
+pub fn Ui.pop_id(mut u: Ui) {
+    let n = u.ids.len()
+    assert n > 1
+    u.ids.truncate(n - 1)
+}
+
+/// Visible part of a label: everything before "##".
+pub fn display_text(label: view str) -> view str {
+    let at = (try label.find("##")).ok() ?? label.len()
+    label[0..at]
+}

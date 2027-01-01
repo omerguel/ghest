@@ -1,0 +1,77 @@
+{
+  "stock_id": "fujifilm_pro_400h",
+  "name": "Fujicolor Pro 400H Professional",
+  "maker": "Fujifilm",
+  "documents": [
+    {
+      "title": "AF3-176E",
+      "url": "https://asset.fujifilm.com/www/uk/files/2019-09/d68b00b13f1b6234629342317be9cf2b/films_pro-400h_datasheet_01.pdf",
+      "revision": "2005-01 (PDF date; Ref. AF3-176E, EIGI-05.1)",
+      "pages": [
+        1,
+        2,
+        7,
+        8
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF; all axis labels are outlined glyphs (no text), so every axis was set from the grid lines with the label values read off a render (tools/filmdata/digitize_color.py)",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": null,
+  "facts": {
+    "iso": 400,
+    "iso_filtered": [
+      {
+        "light": "tungsten 3200 K",
+        "filter": "Wratten 80A (or Fuji LBB-12)",
+        "iso": 100
+      }
+    ],
+    "base_type": "cellulose triacetate",
+    "base_thickness_um": {
+      "135": 122,
+      "120": 98,
+      "220": 98
+    },
+    "antihalation": "antihalation layer between the lowest interlayer and the base (film structure diagram, p7)",
+    "process": "C-41 / CN-16",
+    "densitometry": "Status M",
+    "rms_granularity": 4,
+    "rms_note": "diffuse RMS granularity 4, 48 um aperture, density +1.0 above D-min, Fujifilm measurement; 'comparison with color reversal film is not possible'",
+    "rms48_at_1": 4,
+    "resolving_power_lpmm": {
+      "1.6:1": 50,
+      "1000:1": 125
+    },
+    "reciprocity": [
+      {
+        "t_s": 0.00025,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 1,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 4,
+        "stops": 0.5,
+        "filter": ""
+      },
+      {
+        "t_s": 16,
+        "stops": 1.0,
+        "filter": ""
+      }
+    ],
+    "reciprocity_note": "longer than 16 s not recommended; no colour compensation from 1/4000 to 1 s",
+    "layers": "4th colour-sensitive (cyan-sensitive) layer between green and red layers; forms a light magenta image",
+    "pgi": null,
+    "gray_card_density": null
+  },
+  "rms_x": null,
+  "mtf_note": "mtf.csv has ONE curve (column S): Fujifilm prints a single MTF curve without layer/colour labels",
+  "sensitivity_note": "RELATIVE log sensitivity: the plot has no absolute y scale, only a bar marked 1.0 (one log unit). y = 0 is put at the lower end of that bar (arbitrary zero). Only shapes and relative offsets between layers are valid.",
+  "notes": "p1: ISO, base; p2: reciprocity; p7: structure (4th layer, antihalation layer), RMS 4, resolving power; p8: plots. Characteristic curves: daylight 1/125 s, C-41, Status M; no Log H Ref printed. sensitivity.csv column C4 = dashed 'Cyan Sensitive Layer' curve (Fuji 4th layer), same relative scale. Sensitivity density 1.0 above D-min. Spectral sensitivity is relative (see sensitivity_note). MTF: daylight, C-41, single curve. Discontinued stock; sheet from 2005."
+}

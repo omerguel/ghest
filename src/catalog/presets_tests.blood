@@ -1,0 +1,134 @@
+/// Presets and presets of Lightroom.
+namespace catalog
+
+priv fn preset_catalog(root: str) -> Catalog needs { std.sys.Fs } {
+    let c = Catalog { dirs: Dirs { presets: root.clone() } }
+    c.presets_reload()
+    c
+}
+
+test "presets: merge, save, reload and delete" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = preset_catalog(dir.path())
+        assert c.presets.len() == 23
+        assert c.presets.all({ p => p.builtin })
+
+        let params = core.EditParams.defaults(true)
+        params.exposure = 1.0
+        params.temperature = 5600.0
+        if c.preset_find("Soft Film") is .Some(film) { preset_apply(film, mut params) }
+        assert params.exposure == 0.0 && params.temperature == 5600.0
+        assert params.curve_rgb.points[0].y > 0.0 && params.grain_amount > 0.0 && params.sharpen_amount == 40.0
+
+        let mine = core.EditParams { exposure: 0.4, clarity: 30.0, vignette_amount: -20.0 }
+        let groups = std.Flags.of(EditGroup.Tone).with(.Presence)
+        assert !c.preset_save("  ", mine, groups)
+        assert !c.preset_save("Nothing", mine, std.Flags.empty())
+        assert c.preset_save(" My/Look ", mine, groups)
+        assert path_exists(dir.join("My_Look.json")?)
+        let .Some(p) = c.preset_find("My/Look") else { assert false; return }
+        assert p.groups == groups && p.params.exposure == 0.4 && p.params.vignette_amount == 0.0
+        let target = core.EditParams { vignette_amount: -5.0 }
+        preset_apply(p, mut target)
+        assert target.clarity == 30.0 && target.vignette_amount == -5.0
+        assert c.preset_delete("My/Look")
+        assert !c.preset_delete("My/Look")
+        assert !c.preset_delete("Natural")
+        assert c.presets.len() == 23
+    }
+}
+
+test "presets: the file text" {
+    let c = Catalog {}
+    let p = Preset {
+        name: "A \"b\"\\\n\u{1}", category: "Film", append_masks: true
+        groups: std.Flags.of(EditGroup.Tone).with(.HSL).with(.Masks), params: core.EditParams { contrast: 5.0, grain_amount: 9.0 }
+    }
+    let text = c.preset_to_json(p)
+    assert text == "{\n\t\"name\": \"A \\\"b\\\"\\\\\\n\\u0001\",\n\t\"category\": \"Film\",\n\t\"append_masks\": true,\n\t\"groups\": [\"tone\", \"hsl\", \"masks\"],\n\t\"params\": {\n\t\t\"ghest_edit\": 2,\n\t\t\"contrast\": 5\n\t}\n}\n"
+    let .Some(q) = c.preset_from_json(text) else { assert false; return }
+    assert q.name == p.name && q.category == "Film" && q.append_masks && q.groups == p.groups
+    assert q.params.contrast == 5.0 && q.params.grain_amount == 0.0
+    for bad in ["", "[]", "{\"name\": 1, \"groups\": [\"tone\"]}", "{\"name\": \"a\"}", "{\"name\": \"a\", \"groups\": [\"nothing\"]}"] {
+        assert c.preset_from_json(bad).is_none()
+    }
+}
+
+priv fn lr_text(settings: str) -> str {
+    "<rdf:Description xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\" $settings\n<crs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\"> Warm &amp; <!-- --></rdf:li></rdf:Alt></crs:Name>"
+}
+
+test "lightroom: sliders, profile, curves and colors" {
+    let .Some(p) = lr_preset_parse(lr_text("crs:Exposure2012=\"+0.50\" crs:Contrast2012=\"-12\" crs:HueAdjustmentAqua=\"7\" crs:RedHue=\"x\" crs:Sharpness=\"90\">
+<crs:Look><rdf:Description crs:Name=\"Adobe Vivid\" crs:Amount=\"0.5\"/></crs:Look>
+<crs:ColorGradeGlobalHue>+210</crs:ColorGradeGlobalHue>
+<crs:ToneCurvePV2012Red><rdf:Seq><rdf:li>0, 51</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012Red>")) else { assert false; return }
+    assert p.name == "Warm &" && p.category.is_empty() && !p.append_masks
+    assert p.groups == std.Flags.of(EditGroup.Tone).with(.Curve).with(.HSL).with(.Grading)
+    assert p.params.exposure == 0.5 && p.params.contrast == -12.0 && p.params.sharpen_amount == 0.0
+    assert p.params.profile_look == .Vivid && p.params.profile_amount == 50.0
+    assert p.params.hsl[core.HslBand.Aqua.index()].hue == 7.0 && p.params.grade_global.hue == 210.0
+    assert p.params.curve_r.count == 2 && p.params.curve_r.points[0].y == 0.2
+
+    // Full shadows of the parametric curve lift the dark end only.
+    let .Some(q) = lr_preset_parse(lr_text("crs:ParametricShadows=\"100\">")) else { assert false; return }
+    let c = q.params.curve_rgb
+    assert c.count == core.MAX_CURVE_POINTS && c.points[0].y == 0.0 && c.points[15].y == 1.0
+    assert c.points[2].y > c.points[2].x + 0.05 && (c.points[12].y - c.points[12].x).abs() < 0.001
+}
+
+test "lightroom: an add-on preset sets only what it changes" {
+    let .Some(p) = lr_preset_parse(lr_text("crs:GrainAmount=\"30\" crs:GrainSize=\"40\" crs:Texture=\"0\" crs:Vibrance=\"0\">")) else { assert false; return }
+    assert p.groups == std.Flags.of(EditGroup.Effects) && p.params.grain_size == 40.0
+    // Without an amount the size and roughness stay at the defaults, so nothing is left.
+    assert lr_preset_parse(lr_text("crs:GrainAmount=\"0\" crs:GrainSize=\"40\">")).is_none()
+    assert lr_preset_parse("crs:Texture=\"5\"").is_none()
+    assert lr_preset_parse("camera-raw-settings crs:Texture=\"5\"").is_none()
+}
+
+test "lightroom: masks join those of the photo" {
+    let .Some(p) = lr_preset_parse(lr_text("><crs:MaskGroupBasedCorrections><rdf:Seq>
+<rdf:li crs:What=\"Correction\" crs:CorrectionAmount=\"0.5\" crs:CorrectionName=\"A &lt;b&gt;\" crs:LocalExposure2012=\"0.25\" crs:LocalLuminanceNoise=\"-0.5\">
+ <rdf:li crs:What=\"Mask/Gradient\"/>
+ <rdf:li crs:What=\"Mask/RangeMask\" crs:MaskBlendMode=\"1\" crs:Type=\"2\"><x crs:LumRange=\"0.000000 0.000000 0.400000 0.600000\"/></rdf:li>
+ <rdf:li crs:What=\"Mask/Paint\" crs:MaskBlendMode=\"2\"><crs:Dabs><rdf:li>r 0.9</rdf:li><rdf:li>d 0.5 0.5</rdf:li></crs:Dabs></rdf:li>
+ <rdf:li crs:What=\"Mask/Paint\"><crs:Dabs><rdf:li>r 0.9</rdf:li></crs:Dabs></rdf:li></rdf:li>
+<rdf:li crs:What=\"Correction\" crs:CorrectionActive=\"false\"><rdf:li crs:What=\"Mask/Paint\"><rdf:li>r 2</rdf:li></rdf:li></rdf:li>
+<rdf:li crs:What=\"Correction\"><rdf:li crs:What=\"Mask/Paint\"><rdf:li>r 0.1</rdf:li></rdf:li></rdf:li>
+</rdf:Seq></crs:MaskGroupBasedCorrections>")) else { assert false; return }
+    assert p.append_masks && p.groups == std.Flags.of(EditGroup.Masks) && p.params.mask_count == 1
+    let g = p.params.mask_groups[0]
+    assert g.title() == "A <b>" && g.amount == 50.0 && g.count == 2
+    assert g.adjust.get(.Exposure) == 1.0 && g.adjust.get(.Noise) == 0.0
+    let m = g.masks[0]
+    assert m.kind == .LuminanceRange && m.op == .Add && (m.range[0] + 11.0).abs() < 0.001 && (m.range[1] - 50.0).abs() < 0.001 && (m.feather - 20.0).abs() < 0.001
+    assert g.masks[1].kind == .RadialGradient && g.masks[1].op == .Intersect && g.masks[1].b == [10.0, 10.0]
+
+    let params = core.EditParams { mask_count: 15 }
+    preset_apply(p, mut params)
+    assert params.mask_count == 16 && params.mask_groups[15] == g
+    preset_apply(p, mut params)
+    assert params.mask_count == 16
+}
+
+test "lightroom: import of files and folders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let pack = dir.join("pack")?
+        let c = preset_catalog(dir.join("presets")?)
+        std.sys.Fs.make_dir_all(c.dirs.presets)?
+        std.sys.Fs.make_dir_all(pack)?
+        assert !lr_preset_folder(pack) && !lr_preset_folder(dir.join("none")?)
+        std.sys.Fs.write("$pack/a.XMP", std.bytes.of_str(lr_text("crs:Texture=\"5\">")))?
+        std.sys.Fs.write("$pack/.hidden", [])?
+        assert lr_preset_folder(pack)
+        std.sys.Fs.write("$pack/readme.txt", [])?
+        assert !lr_preset_folder(pack)
+        std.sys.Fs.write("$pack/b.xmp", std.bytes.of_str("no preset"))?
+        assert c.lr_presets_import([pack.clone(), "$pack/b.xmp", "$pack/none.xmp"]) == 1
+        assert c.preset_find("Warm &") is .Some(p) && !p.builtin && p.params.texture == 5.0
+    }
+}

@@ -1,0 +1,294 @@
+/// The 1:1 view in the room below the rows of a panel: grain, sharpening, noise and fringes show only at full size. It has
+/// the pixels of the main view at 1:1 (develop/side_view.blood). It renders after the main view, so both share their tables.
+///
+/// A drag or a scroll moves it. While the mouse is on the photo, a frame there shows its place: a click on the photo brings
+/// it to that point, and at fit the frame takes a drag. The mouse held still in it shows the photo without the edits of its
+/// panel.
+namespace app
+
+/// Least height of the view: a panel with less room below its rows does not show it.
+const DETAIL_MIN_H: f32 = 140.0
+/// Height to width in the inspector, and the most there.
+priv const DETAIL_ROW_ASPECT: f32 = 0.62
+priv const DETAIL_ROW_MAX_H: f32 = 300.0
+/// Seconds of a still press before the edits of the panel go.
+priv const DETAIL_HOLD: f64 = 0.18
+/// Least seconds between two renders in a drag (detail_period).
+priv const DETAIL_PERIOD: f64 = 0.016
+priv const DETAIL_PERIOD_PHOTO: f64 = 0.1
+/// Frames without the view before its textures go.
+priv const DETAIL_IDLE_FRAMES: u64 = 120
+
+/// Where a panel shows the view in this frame.
+@derive(Copy)
+priv struct DetailPlace { r: core.Rect, clip: core.Rect, of: PanelSection }
+
+pub struct DetailView {
+    /// The menu of a tab turns it off. Saved in the prefs.
+    pub on: bool = true
+    priv side: develop.SideView = develop.SideView.new()
+    priv tex: OutTex = OutTex {}
+    /// The photo and the source in tex.
+    priv src: develop.SourceId = develop.SourceId {}
+    /// Middle of the view in the frame of the photo, 0..1.
+    priv center: [f32; 2] = [0.5; 2]
+    priv place: Option<DetailPlace> = .None
+    /// Device pixels of the view.
+    priv size: [u64; 2] = [1; 2]
+    /// The mouse is on the view or moves it.
+    priv hot: bool = false
+    /// The view has another center than in tex.
+    priv moved: bool = false
+    /// Input time of the last press.
+    priv pressed_at: f64 = 0.0
+    /// The edits of the panel are off.
+    priv held: bool = false
+    /// Input time of the last render.
+    priv rendered_at: f64 = 0.0
+    /// The photo starts no render in this frame: it is for the view alone.
+    priv turn: bool = false
+    /// The last frame with the view.
+    priv shown: u64 = 0
+}
+
+// In the panel
+
+/// Takes the room below rows of height h out of r for the view, when it is enough. r keeps the rows.
+fn App.detail_below(mut a: App, mut r: core.Rect, h: f32, of: PanelSection) needs { AppSys } {
+    let pad = a.ui.theme.pad
+    let left = r.h - h - pad
+    if !a.detail.on || left < DETAIL_MIN_H { return }
+    r.h = h
+    a.detail_view(core.rect(r.x + pad, r.y + h, r.w - 2.0 * pad, left), of, true)
+}
+
+/// The view in r. detail_render draws it, after the photo. scrolls: the wheel moves it, not the panel.
+fn App.detail_view(mut a: App, r: core.Rect, of: PanelSection, scrolls: bool) needs { AppSys } {
+    let r = a.ui.snap_rect(r)
+    let scale = a.ui.input.dpi_scale
+    a.ui.draw_rect(r, a.ui.theme.inset, radius: a.ui.theme.radius)
+    a.detail.place = .Some(DetailPlace { r, clip: a.ui.seen_clip(), of })
+    a.detail.size = [device_px(r.w, scale), device_px(r.h, scale)]
+    a.detail.shown = a.frame
+
+    let ia = a.ui.interact(a.ui.id("detail view"), r)
+    a.detail.hot = ia.hovered || ia.active
+    if a.detail.hot { a.platform_cursor(.Hand) }
+    if ia.active && ia.dragged {
+        let d = a.ui.input.mouse_delta
+        a.detail_pan(d)
+    } else if scrolls && a.ui.active.is_none() && a.ui.hoverable(r) {
+        let d = a.ui.input.scroll
+        a.detail_pan(d)
+    }
+    let now = a.ui.input.time
+    if ia.pressed { a.detail.pressed_at = now }
+    let still = ia.active && !ia.released && !ia.dragged
+    let left = a.detail.pressed_at + DETAIL_HOLD - now
+    if still && left > 0.0 { a.wake_in(left) }
+    a.detail.held = still && left <= 0.0
+}
+
+/// The view as a row of the inspector.
+fn App.detail_row(mut a: App, of: PanelSection) needs { AppSys } {
+    if !a.detail.on { return }
+    a.ui.space(4.0)
+    let h = (a.ui.layout_width() * DETAIL_ROW_ASPECT).min(DETAIL_ROW_MAX_H)
+    let r = a.ui.next_rect(h)
+    a.detail_view(r, of, false)
+}
+
+/// The photo in the view moves by d points.
+priv fn App.detail_pan(mut a: App, d: core.Vec2) needs { AppSys } {
+    if d == (core.Vec2 {}) || a.viewer.src.is_none() { return }
+    let px = a.frame_px()
+    let scale = a.ui.input.dpi_scale
+    let c = a.detail_center()
+    a.detail_move_to([c[0] - d.x * scale / px.x, c[1] - d.y * scale / px.y])
+}
+
+priv fn App.detail_move_to(mut a: App, center: [f32; 2]) needs { AppSys } {
+    let old = a.detail_center()
+    a.detail.center = center
+    a.detail.center = a.detail_center()
+    if a.detail.center == old { return }
+    a.detail.moved = true
+    a.redraw()
+}
+
+/// The middle of the view with no empty part beside the photo.
+priv fn App.detail_center(a: App) -> [f32; 2] needs { AppSys } {
+    let px = a.frame_px()
+    [clamp_pan(a.detail.center[0], px.x, a.detail.size[0].to_f32()), clamp_pan(a.detail.center[1], px.y, a.detail.size[1].to_f32())]
+}
+
+// On the photo
+
+/// The place of the view on the photo, points. None: the view does not show, or the photo shows more than the edit.
+priv fn App.detail_frame(a: App) -> Option<core.Rect> needs { AppSys } {
+    if a.detail.place.is_none() || a.viewer.src.is_none() || a.edit.before || a.edit.compare != .Off || a.masks.active || a.retouch.active || a.blur_shown() { return .None }
+    let px = a.frame_px()
+    let c = a.detail_center()
+    let image = a.viewer.image_rect
+    let w = (a.detail.size[0].to_f32() / px.x).min(1.0) * image.w
+    let h = (a.detail.size[1].to_f32() / px.y).min(1.0) * image.h
+    .Some(core.rect(image.x + c[0] * image.w - w / 2.0, image.y + c[1] * image.h - h / 2.0, w, h))
+}
+
+/// Draws the frame while the mouse is on the photo or in the view, and takes its drag before the navigation of the view.
+fn App.detail_on_photo(mut a: App, area: core.Rect) needs { AppSys } {
+    let .Some(f) = a.detail_frame() else { return }
+    // A zoomed photo moves with a drag.
+    let fit = a.viewer.zoom <= 0.0
+    let ia = if fit { a.ui.interact(a.ui.id("detail frame"), f.intersect(area)) } else { ui.Interaction {} }
+    if ia.hovered || ia.active { a.platform_cursor(.Hand) }
+    let image = a.viewer.image_rect
+    if ia.active && ia.dragged {
+        let d = a.ui.input.mouse_delta
+        let c = a.detail_center()
+        a.detail_move_to([c[0] + d.x / image.w.max(1.0), c[1] + d.y / image.h.max(1.0)])
+        f = a.detail_frame() ?? f
+    } else if ia.clicked {
+        let at = a.ui.input.mouse_pos
+        a.detail_to_point(at)
+    }
+    let on = a.detail.hot || ia.active || (a.ui.active.is_none() && a.ui.hoverable(area))
+    let t = a.ui.animate("detail frame fade", if on { 1.0 } else { 0.0 }, a.ui.theme.fade_speed)
+    if t <= 0.0 { return }
+    a.ui.push_clip(area)
+    a.ui.draw_frame(ui.inset(f, -a.ui.px(), -a.ui.px()), core.BLACK.fade(0.5 * t))
+    a.ui.draw_frame(f, core.WHITE.fade(0.9 * t))
+    a.ui.pop_clip()
+}
+
+/// Brings the view to a point of the photo on screen.
+fn App.detail_to_point(mut a: App, at: core.Vec2) needs { AppSys } {
+    let image = a.viewer.image_rect
+    if a.detail_frame().is_none() || !image.contains(at) { return }
+    a.detail_move_to([(at.x - image.x) / image.w, (at.y - image.y) / image.h])
+}
+
+// Render
+
+/// Each frame before the interface: the panels say again where the view is, and a view that no panel shows goes.
+pub fn App.detail_update(mut a: App) needs { AppSys } {
+    a.detail.place = .None
+    a.detail.hot = false
+    if !a.detail.side.is_empty() && a.detail.shown + DETAIL_IDLE_FRAMES < a.frame { a.detail_release() }
+}
+
+/// After the photo: renders the view when it must, and draws it in its panel.
+fn App.detail_render(mut a: App) needs { AppSys } {
+    let .Some(at) = a.detail.place else { return }
+    // Develop loads the full size of a photo that stays. The preview has no detail to show.
+    if !a.viewer.src.is_none() && a.viewer.is_full() { a.detail_sync(at) }
+    if a.detail.tex.ptr.is_none() { return }
+    if a.detail.src != a.viewer.src {
+        let left = a.viewer.hold_left(a.ui.input.time)
+        if left <= 0.0 { return }
+        a.wake_in(left)
+    }
+    a.ui.push_clip(at.clip, false)
+    a.ui.draw_image(at.r, a.detail.tex.id, radius: a.ui.theme.radius, version: a.detail.tex.rev)
+    a.ui.pop_clip()
+}
+
+/// Renders the edit that the photo shows, when it is not the one in the view.
+priv fn App.detail_sync(mut a: App, at: DetailPlace) needs { AppSys } {
+    let src = a.viewer.src
+    let view = develop.View { size: a.detail.size, zoom: 1.0, pan: a.detail_center(), hdr_headroom: 1.0, proof: a.proof_view() }
+    let key = a.viewer.params_key
+    core.hash_mix(mut key, src)
+    core.hash_mix(mut key, view)
+    core.hash_mix(mut key, a.dev.film_active(a.viewer.params, false))
+    core.hash_mix(mut key, a.dev.cube_generation())
+    if a.detail.held { core.hash_mix(mut key, at.of.index()) }
+    let turn = a.detail.turn
+    a.detail.turn = false
+    // While the photo renders in parts, the film field is the one of its next edit.
+    if key != a.detail.tex.key && !a.viewer.in_parts() {
+        let period = a.detail_period(at)
+        let wait = a.detail.rendered_at + period - a.ui.input.time
+        let drag = a.detail.src == src && !a.detail.moved && !a.ui.input.mouse_down.is_empty()
+        if drag && wait > 0.0 && wait <= period {
+            a.wake_in(wait)
+        } else if drag && !turn && a.viewer.was_in_parts() {
+            // The last part of the photo is in this frame.
+            a.detail.turn = true
+            a.redraw()
+        } else {
+            let p = a.viewer.params
+            if a.detail.held { without_edits(mut p, a.edit.defaults, at.of) }
+            a.detail_render_now(src, p, view, key)
+        }
+    }
+}
+
+/// The photo waits for one frame. A render in parts would begin in it and take the film field from the view.
+fn App.detail_turn(a: App) -> bool { a.detail.turn && a.detail.place.is_some() }
+
+/// A drag of a row beside the view is for what the view shows. Any other one, and the rows of Basic and Geometry, are for the
+/// photo as a whole: it goes first.
+priv fn App.detail_period(a: App, at: DetailPlace) -> f64 needs { AppSys } {
+    if at.clip.contains(a.ui.drag_start) && !(at.of is .Basic | .Geometry) { DETAIL_PERIOD } else { DETAIL_PERIOD_PHOTO }
+}
+
+priv fn App.detail_render_now(mut a: App, src: develop.SourceId, p: core.EditParams, view: develop.View, key: u64) needs { AppSys } {
+    let span = core.Trace.begin(.Main, .Photo, "Detail view", "", 0)
+    let tex = a.dev.render_side(mut a.cmd, mut a.detail.side, src, p, a.cat.brush(a.viewer.photo), view)
+    a.gpu.set_frame_commands(a.cmd)
+    core.Trace.end(span)
+    if tex.is_none() { return }
+    let old = a.detail.tex
+    let id = old.id
+    if tex != old.ptr {
+        a.gpu.unregister_texture(old.id)
+        id = a.gpu.register_texture(tex)
+    }
+    a.detail.tex = OutTex { ptr: tex, id, rev: old.rev + 1, key }
+    a.detail.src = src
+    a.detail.moved = false
+    a.detail.rendered_at = a.ui.input.time
+}
+
+/// Takes off what a still press in the view hides. d: the photo without an edit.
+fn without_edits(mut p: core.EditParams, d: core.EditParams, of: PanelSection) {
+    match of {
+        .Basic | .Geometry => panel_section_apply(mut p, d, of)
+        .Film => { p.film.enabled = false }
+        .Effects => {
+            p.vignette_amount = 0.0
+            p.grain_amount = 0.0
+            p.lens_blur_amount = 0.0
+        }
+        // The photo stays in its place.
+        .Optics => {
+            p.lens_profile_ca = false
+            p.defringe_purple_amount = 0.0
+            p.defringe_green_amount = 0.0
+            p.ca_red_cyan = 0.0
+            p.ca_blue_yellow = 0.0
+        }
+        _ => {
+            p.sharpen_amount = 0.0
+            p.nr_luminance = 0.0
+            p.nr_color = 0.0
+        }
+    }
+}
+
+/// A panel that can show the view.
+fn detail_in(p: Panel) -> bool { p is .Basic | .Film | .Effects | .Detail | .Optics | .Geometry | .Inspector }
+
+fn App.detail_toggle(mut a: App) {
+    a.detail.on = !a.detail.on
+    a.prefs_dirty = true
+    a.redraw()
+}
+
+pub fn App.detail_release(mut a: App) needs { AppSys } {
+    a.gpu.unregister_texture(a.detail.tex.id)
+    a.detail.side.release()
+    a.detail.tex = OutTex {}
+    a.detail.src = develop.SourceId {}
+}

@@ -1,0 +1,531 @@
+/// JSON of the catalog, byte for byte as the Odin version of the app read and wrote it: the
+/// hash of a sidecar is the key of cached thumbnails.
+///
+/// The reader takes JSON5 as Odin's core:encoding/json does, for files that users wrote by
+/// hand and for patches of the control API: commas are optional, keys can be names, strings
+/// can have single quotes, comments are skipped, and text after the first value is ignored.
+/// A number keeps the text of its token (json_number), so "Infinity", "NaN" and "0x1F" are
+/// possible. An object has no empty key and no key twice.
+namespace catalog
+
+@derive(Copy, Eq, std.Enum)
+pub enum JsonError {
+    @std.Name(text: "Unexpected_Token") UnexpectedToken
+    @std.Name(text: "Expected_Colon_After_Key") ExpectedColonAfterKey
+    @std.Name(text: "Expected_String_For_Object_Key") ExpectedStringForObjectKey
+    @std.Name(text: "Duplicate_Object_Key") DuplicateObjectKey
+}
+
+/// Objects and arrays in each other: more is refused, the parser is recursive.
+const JSON_DEPTH: u64 = 512
+
+@derive(Copy, Eq)
+priv enum TokenKind {
+    /// A character that starts no token, or a comment without an end.
+    Invalid
+    /// The end of the text, or a NUL.
+    End
+    Null
+    False
+    True
+    Name
+    Number
+    Text
+    Colon
+    Comma
+    OpenBrace
+    CloseBrace
+    OpenBracket
+    CloseBracket
+}
+
+/// A token is data[from..end], the next one starts at or after end.
+@derive(Copy)
+priv struct Token { kind: TokenKind = TokenKind.End, from: u64 = 0, end: u64 = 0 }
+
+pub fn parse_json5(data: [u8]) -> Option<std.json.Value> { (try parse_json(data)).ok() }
+
+pub fn parse_json(data: [u8]) -> std.json.Value fails { JsonError } {
+    let t = next_token(data, 0)
+    json_value(data, mut t, 0)?
+}
+
+/// The value that starts at t; t becomes the token after it.
+priv fn json_value(data: [u8], mut t: Token, depth: u64) -> std.json.Value fails { JsonError } {
+    let start = t
+    if depth > JSON_DEPTH { fail JsonError.UnexpectedToken }
+    t = next_token(data, start.end)
+    match start.kind {
+        .Null => .Null
+        .False => .Bool { value: false }
+        .True => .Bool { value: true }
+        .Number => .Number { value: std.json.Number { text: std.text.from_utf8_lossy(data[start.from..start.end]) } }
+        .Text => .Str { value: json_unquote(data[start.from..start.end]) }
+        .OpenBracket => {
+            let items: buf<std.json.Value> = std.buf.new()
+            while t.kind != .CloseBracket {
+                items.push(json_value(data, mut t, depth + 1)?)
+                if t.kind is .Comma { t = next_token(data, t.end) }
+            }
+            t = next_token(data, t.end)
+            .List { items: move items }
+        }
+        .OpenBrace => {
+            let keys: buf<str> = std.buf.new()
+            let values: buf<std.json.Value> = std.buf.new()
+            while t.kind != .CloseBrace {
+                let key = json_key(data, t)?
+                t = next_token(data, t.end)
+                if t.kind != .Colon { fail JsonError.ExpectedColonAfterKey }
+                t = next_token(data, t.end)
+                let v = json_value(data, mut t, depth + 1)?
+                for i in 0..keys.len() { if keys.get(i) == key { fail JsonError.DuplicateObjectKey } }
+                if !key.is_empty() {
+                    keys.push(move key)
+                    values.push(move v)
+                }
+                if t.kind is .Comma { t = next_token(data, t.end) }
+            }
+            t = next_token(data, t.end)
+            .Object { keys: move keys, values: move values }
+        }
+        _ => fail JsonError.UnexpectedToken
+    }
+}
+
+priv fn json_key(data: [u8], t: Token) -> str fails { JsonError } {
+    match t.kind {
+        .Name => std.text.from_utf8_lossy(data[t.from..t.end])
+        .Text => json_unquote(data[t.from..t.end])
+        _ => fail JsonError.ExpectedStringForObjectKey
+    }
+}
+
+/// The token at or after from. White space is also U+2028, U+2029 and U+FEFF.
+priv fn next_token(data: [u8], from: u64) -> Token {
+    let n = data.len()
+    let i = from
+    loop {
+        let c: u8 = if i < n { data[i] } else { 0 }
+        let c1: u8 = if i + 1 < n { data[i + 1] } else { 0 }
+        let c2: u8 = if i + 2 < n { data[i + 2] } else { 0 }
+        if c == ' ' || (c >= '\t' && c <= '\r') {
+            i += 1
+        } else if (c == 0xe2 && c1 == 0x80 && (c2 == 0xa8 || c2 == 0xa9)) || (c == 0xef && c1 == 0xbb && c2 == 0xbf) {
+            i += 3
+        } else if c == '/' && c1 == '/' {
+            i += 2
+            while i < n && data[i] != '\n' { i += 1 }
+        } else if c == '/' && c1 == '*' {
+            // The star of "/*" is never a part of "*/", and "**/" does not end a comment.
+            i += 2
+            while i < n && !(data[i] == '*' && i + 1 < n && data[i + 1] == '/') { i += if data[i] == '*' { 2 } else { 1 } }
+            if i >= n { return Token { kind: .Invalid, from: n, end: n } }
+            i += 2
+        } else {
+            break
+        }
+    }
+    if i >= n { return Token { kind: .End, from: n, end: n } }
+    let c = data[i]
+    let one = Token { kind: .Invalid, from: i, end: i + 1 }
+    match c {
+        '\0' => Token { kind: .End, ..one }
+        ',' => Token { kind: .Comma, ..one }
+        ':' => Token { kind: .Colon, ..one }
+        '{' => Token { kind: .OpenBrace, ..one }
+        '}' => Token { kind: .CloseBrace, ..one }
+        '[' => Token { kind: .OpenBracket, ..one }
+        ']' => Token { kind: .CloseBracket, ..one }
+        '"' | '\'' => Token { kind: .Text, from: i, end: string_end(data, i) }
+        _ => {
+            if is_name_byte(c) && !is_digit(c) {
+                let end = name_end(data, i)
+                return Token { kind: name_kind(data[i..end]), from: i, end }
+            }
+            let sign = c == '-' || c == '+'
+            if is_digit(c) || (sign && i + 1 < n && is_digit(data[i + 1])) {
+                return Token { kind: .Number, from: i, end: number_end(data, i) }
+            }
+            if c == '-' {
+                let end = name_end(data, i + 1)
+                if data[i..end].eq(b"-Infinity") || data[i..end].eq(b"-NaN") { return Token { kind: .Number, from: i, end } }
+            }
+            one
+        }
+    }
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_name_byte(c: u8) -> bool { c == '_' || is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'z') }
+
+priv fn name_end(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i < data.len() && is_name_byte(data[i]) { i += 1 }
+    i
+}
+
+priv fn name_kind(s: [u8]) -> TokenKind {
+    if s.eq(b"null") { return .Null }
+    if s.eq(b"false") { return .False }
+    if s.eq(b"true") { return .True }
+    if s.eq(b"Infinity") || s.eq(b"NaN") { return .Number }
+    .Name
+}
+
+priv fn digits_end(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i < data.len() && is_digit(data[i]) { i += 1 }
+    i
+}
+
+/// Where the number at from ends. "1." and "1e" are numbers too.
+priv fn number_end(data: [u8], from: u64) -> u64 {
+    let n = data.len()
+    let i = from + 1
+    if data[from] == '0' && i < n && (data[i] | 32) == 'x' {
+        // The character after the x is a part of the number, whatever it is.
+        i += 1
+        if i < n { i += decode_rune(data, i).1 }
+        while i < n && hex_digit(data[i]) is .Some(_) { i += 1 }
+        return i
+    }
+    i = digits_end(data, i)
+    if i < n && data[i] == '.' { i = digits_end(data, i + 1) }
+    if i < n && (data[i] | 32) == 'e' {
+        i += 1
+        if i < n && (data[i] == '+' || data[i] == '-') { i += 1 }
+        i = digits_end(data, i)
+    }
+    i
+}
+
+/// Where the string at from ends, quotes included: after the quote, at the end of the line or
+/// at the end of the text.
+priv fn string_end(data: [u8], from: u64) -> u64 {
+    let n = data.len()
+    let i = from + 1
+    while i < n && data[i] != '\n' {
+        let c = data[i]
+        i += 1
+        if c == data[from] { break }
+        if c == '\\' && i < n { i += 1 }
+    }
+    i
+}
+
+/// The text of a string token. A string without its end is "". A control byte, a bare quote
+/// and an escape that is not known end the text; a byte that is not UTF-8 becomes U+FFFD.
+priv fn json_unquote(token: [u8]) -> str {
+    let n = token.len()
+    if n <= 2 || token[0] != token[n - 1] { return "" }
+    let quote = token[0]
+    let s = token[1..n - 1]
+    let i: u64 = 0
+    while i < s.len() && s[i] >= ' ' && s[i] < 0x80 && s[i] != '\\' && s[i] != quote { i += 1 }
+    let out = std.text.from_utf8_lossy(s[..i])
+    while i < s.len() {
+        let c = s[i]
+        if c == quote || c < ' ' { break }
+        if c != '\\' {
+            let (r, width) = decode_rune(s, i)
+            std.text.push_scalar(mut out, r)
+            i += width
+            continue
+        }
+        if i + 1 >= s.len() { break }
+        let e = s[i + 1]
+        let r: u32 = match e {
+            '"' | '\'' | '\\' | '/' => e.to_u32()
+            'b' => 8
+            'f' => 12
+            'n' => 10
+            'r' => 13
+            't' => 9
+            'v' => 11
+            '0' => 0
+            'x' => {
+                let .Some(x) = hex_digits(s, i + 2, 2) else { break }
+                i += 2
+                x
+            }
+            'u' => {
+                let .Some(x) = hex_digits(s, i + 2, 4) else { break }
+                i += 4
+                if x >= 0xd800 && x < 0xdc00 && i + 3 < s.len() && s[i + 2] == '\\' && s[i + 3] == 'u' {
+                    let low = hex_digits(s, i + 4, 4) ?? 0
+                    if low >= 0xdc00 && low < 0xe000 {
+                        x = 0x10000 + ((x - 0xd800) << 10) + (low - 0xdc00)
+                        i += 6
+                    }
+                }
+                if x >= 0xd800 && x < 0xe000 { 0xfffd } else { x }
+            }
+            _ => break
+        }
+        std.text.push_scalar(mut out, r)
+        i += 2
+    }
+    out
+}
+
+@inline
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if is_digit(c) { return .Some((c - '0').to_u32()) }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { .Some((l - 'a').to_u32() + 10) } else { .None }
+}
+
+/// The value of count hex digits at from.
+priv fn hex_digits(s: [u8], from: u64, count: u64) -> Option<u32> {
+    if from + count > s.len() { return .None }
+    let x: u32 = 0
+    for i in from..from + count { x = x * 16 + hex_digit(s[i])? }
+    .Some(x)
+}
+
+/// The code point at i and its bytes. A byte that starts no valid UTF-8 is U+FFFD, 1 byte.
+priv fn decode_rune(s: [u8], i: u64) -> (u32, u64) {
+    let c = s[i]
+    if c < 0x80 { return (c.to_u32(), 1) }
+    let width: u64 = if c >= 0xc2 && c <= 0xdf { 2 } else if (c & 0xf0) == 0xe0 { 3 } else if c >= 0xf0 && c <= 0xf4 { 4 } else { 0 }
+    if width == 0 || i + width > s.len() { return (0xfffd, 1) }
+    let x = c.to_u32() & (0x7f >> width.to_u32())
+    for k in 1..width {
+        if (s[i + k] & 0xc0) != 0x80 { return (0xfffd, 1) }
+        x = (x << 6) | (s[i + k] & 0x3f).to_u32()
+    }
+    // Too long forms, surrogates and too large values.
+    let low: u32 = if width == 2 { 0x80 } else if width == 3 { 0x800 } else { 0x10000 }
+    if x < low || x > 0x10ffff || (x >= 0xd800 && x < 0xe000) { return (0xfffd, 1) }
+    (x, width)
+}
+
+/// The number of a token. "0x1F" and "1e" are 0, too large numbers are infinite.
+pub fn json_number(text: str) -> f64 { std.num.parse_f64(text) ?? 0.0 }
+
+/// The number of a value. None for another value, NaN and infinity.
+priv fn num(v: std.json.Value) -> Option<f32> {
+    let .Number { value } = v else { return .None }
+    let x = json_number(value.text)
+    if x.is_finite() { .Some(x.to_f32()) } else { .None }
+}
+
+/// The number of a value, also when it is not finite. 0 for another value.
+priv fn any_num(v: std.json.Value) -> f32 {
+    if v is .Number { value } { json_number(value.text).to_f32() } else { 0.0 }
+}
+
+/// x in lo..hi. With lo = 0 there is no -0, which would be written as "-0".
+priv fn clamped(x: f32, lo: f32, hi: f32) -> f32 { if x <= lo { lo } else if x >= hi { hi } else { x } }
+
+priv fn get_num(obj: std.json.Value, key: str, default: f32) -> f32 {
+    if obj.get_view(key) is .Some(v) { num(v) ?? default } else { default }
+}
+
+priv fn get_bool(obj: std.json.Value, key: str, default: bool) -> bool {
+    if obj.get_view(key) is .Some(.Bool { value }) { value } else { default }
+}
+
+/// The text under key, "" for another value.
+priv fn get_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(.Str { value }) { value.clone() } else { "" }
+}
+
+/// The items of an array.
+priv fn as_list(v: std.json.Value) -> Option<[std.json.Value]> {
+    match v {
+        .List { items } => .Some(items.view_of())
+        _ => .None
+    }
+}
+
+/// The items of the array under key, None when there is no array.
+priv fn get_list(obj: std.json.Value, key: str) -> Option<[std.json.Value]> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    as_list(v)
+}
+
+/// The 64-bit id in the hex text under key.
+priv fn get_hex(obj: std.json.Value, key: str) -> Option<u64> { parse_hex(get_str(obj, key)) }
+
+/// A 64-bit id in hex: an optional "+", then digits. "_" is skipped.
+pub fn parse_hex(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let x: u64 = 0
+    let first: u64 = if s.len() > 1 && s.byte(0) == '+' { 1 } else { 0 }
+    for i in first..s.len() {
+        if s.byte(i) == '_' { continue }
+        x = (x << 4) | hex_digit(s.byte(i))?.to_u64()
+    }
+    .Some(x)
+}
+
+/// x with the fewest digits that read back as x: "0.7", "100", "1e+06" from a million on and
+/// "1e-05" below 0.0001 ("%v" of Odin).
+priv fn write_f32(mut b: str, x: f32) {
+    if !x.is_finite() {
+        b.push(if x.is_nan() { "NaN" } else if x > 0.0 { "+Inf" } else { "-Inf" })
+        return
+    }
+    let s: str = ""
+    std.text.push_f32_shortest(mut s, x)
+    let size = x.abs()
+    if size == 0.0 || (size >= 0.0001 && size < 1000000.0) {
+        let n = if s.ends_with(".0") { s.len() - 2 } else { s.len() }
+        b.push(s[..n])
+        return
+    }
+    // s is "1234567.0", "1.5e-7" or "1e16", with a sign.
+    let digits: str = ""
+    let exp: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '-' {
+            b.push("-")
+        } else if c == '.' {
+            exp = digits.len().to_i64() - 1
+        } else if c == 'e' {
+            exp = std.num.parse_i64(s[i + 1..]) ?? 0
+            break
+        } else {
+            digits.push_byte(c)
+        }
+    }
+    let n = digits.len()
+    while n > 1 && digits.byte(n - 1) == '0' { n -= 1 }
+    b.push(digits[..1])
+    if n > 1 {
+        b.push(".")
+        b.push(digits[1..n])
+    }
+    b.push(if exp < 0 { "e-" } else { "e+" })
+    if exp.abs() < 10 { b.push("0") }
+    b.push_i64(exp.abs())
+}
+
+/// A JSON number. NaN and infinity have none: 0.
+priv fn write_num(mut b: str, x: f32) {
+    if x.is_finite() { write_f32(mut b, x) } else { b.push("0") }
+}
+
+priv fn num_text(x: f32) -> str {
+    let s: str = ""
+    write_num(mut s, x)
+    s
+}
+
+pub fn f32_text(x: f32) -> str {
+    let s: str = ""
+    write_f32(mut s, x)
+    s
+}
+
+/// Starts the next item of an array or object: ", " but not after its bracket.
+priv fn push_sep(mut b: str) {
+    let last = b.byte(b.len() - 1)
+    if last != '{' && last != '[' { b.push(", ") }
+}
+
+/// Starts the next member of an object. A key has no special characters.
+priv fn push_member(mut b: str, key: str) {
+    push_sep(mut b)
+    b.push("\"$key\": ")
+}
+
+/// "[1, 0.5]" with write_num.
+priv fn write_nums(mut b: str, xs: [f32]) {
+    b.push("[")
+    for i in 0..xs.len() {
+        push_sep(mut b)
+        write_num(mut b, xs[i])
+    }
+    b.push("]")
+}
+
+/// "[\"a\", \"b\"]" of names without special characters.
+priv fn write_names(mut b: str, names: [str]) {
+    b.push("[")
+    for name in names {
+        push_sep(mut b)
+        b.push("\"$name\"")
+    }
+    b.push("]")
+}
+
+/// "[0.5, +Inf]": numbers of a mask that are not finite stay as they are.
+priv fn write_pair(mut b: str, v: [f32; 2]) { b.push("[${f32_text(v[0])}, ${f32_text(v[1])}]") }
+
+/// An id as "\"1f\"", with at least width digits.
+priv fn write_hex(mut b: str, x: u64, width: u64) { b.push("\"${std.text.fmt_hex_u64(x, width)}\"") }
+
+/// The first count points of a curve: "[[0, 0], [1, 1]]".
+priv fn write_curve(mut b: str, c: core.ToneCurve) {
+    b.push("[")
+    for i in 0..std.num.min(c.count, core.MAX_CURVE_POINTS) {
+        push_sep(mut b)
+        write_nums(mut b, [c.points[i].x, c.points[i].y])
+    }
+    b.push("]")
+}
+
+/// An object of numbers: the members of always, and those of nonzero that are not 0.
+priv fn write_obj(mut b: str, always: [(str, f32)], nonzero: [(str, f32)]) {
+    b.push("{")
+    for (key, x) in always {
+        push_member(mut b, key)
+        write_num(mut b, x)
+    }
+    for (key, x) in nonzero {
+        if x == 0.0 { continue }
+        push_member(mut b, key)
+        write_num(mut b, x)
+    }
+    b.push("}")
+}
+
+/// A name in quotes. Control characters are left out.
+priv fn write_json_string(mut b: str, s: str) {
+    b.push("\"")
+    for r in s.chars() {
+        if r == '"' || r == '\\' { b.push("\\") }
+        if r >= ' ' { std.text.push_scalar(mut b, r) }
+    }
+    b.push("\"")
+}
+
+/// s in quotes for an error text, with Odin's escapes ("%q"): everything above U+00FF too.
+pub fn quoted(s: str) -> str {
+    let b: str = "\""
+    for r in s.chars() {
+        if r == '"' || r == '\\' {
+            b.push("\\")
+            std.text.push_scalar(mut b, r)
+            continue
+        }
+        if (r >= ' ' && r < 0x7f) || (r > 0xa0 && r <= 0xff && r != 0xad) {
+            std.text.push_scalar(mut b, r)
+            continue
+        }
+        match r {
+            7 => b.push("\\a")
+            8 => b.push("\\b")
+            9 => b.push("\\t")
+            10 => b.push("\\n")
+            11 => b.push("\\v")
+            12 => b.push("\\f")
+            13 => b.push("\\r")
+            27 => b.push("\\e")
+            _ => {
+                let (mark, width): (str, u64) = if r < ' ' { ("\\x", 2) } else if r < 0x10000 { ("\\u", 4) } else { ("\\U", 8) }
+                b.push(mark)
+                std.text.push_hex_u64(mut b, r.to_u64(), width)
+            }
+        }
+    }
+    b.push("\"")
+    b
+}

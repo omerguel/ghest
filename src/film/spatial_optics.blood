@@ -1,0 +1,655 @@
+/// Stage 2 (lens vignette, diffusion filters, veil) and stage 4 (in-emulsion irradiation,
+/// halation). Long-range light goes through the coarse field; short-range PSFs run at working
+/// resolution.
+namespace film
+
+/// Slices of the fine PSF: the core, two tail Gaussians, fine filter parts.
+pub const SCATTER_SLICES_MAX: u64 = 5
+
+/// One Gaussian of a light spread.
+@derive(Copy, Eq)
+pub struct Spread {
+    pub sigma_um: f32 = 0.0
+    pub weight: f32 = 0.0
+}
+
+/// A diffusion filter is a PSF = (1 - sum w) delta + parts, sized for a 135 frame (they act
+/// in angle, so they scale with the format).
+@derive(Copy)
+priv struct FilterPart {
+    /// Exponential, else Gaussian.
+    tail: bool
+    /// lambda or sigma on a 135 frame.
+    um: f32
+    /// Weight at strength 1.
+    w: f32
+}
+
+/// None: no filter.
+priv fn filter_parts(f: core.BloomFilter) -> Option<[FilterPart; 4]> {
+    let part: [(f32, f32); 4] = match f {
+        .None => return .None
+        .ProMist => [(14.0, 0.06), (110.0, 0.10), (650.0, 0.07), (6000.0, 0.04)]
+        .Glimmer => [(10.0, 0.08), (55.0, 0.09), (380.0, 0.03), (6000.0, 0.015)]
+        .BlackSatin => [(8.0, 0.04), (150.0, 0.07), (900.0, 0.05), (6000.0, 0.008)]
+        .CineBloom => [(18.0, 0.03), (320.0, 0.11), (1600.0, 0.08), (8000.0, 0.01)]
+    }
+    let out = [FilterPart { tail: false, um: 0.0, w: 0.0 }; 4]
+    // A Gaussian core and veil, exponential tails between them.
+    for i in 0..4 { out[i] = FilterPart { tail: i == 1 || i == 2, um: part[i].0, w: part[i].1 } }
+    .Some(out)
+}
+
+priv fn filter_scale(p: core.FilmParams) -> f32 {
+    let f = format_size_um(p.format)
+    (f[0] * f[0] + f[1] * f[1]).sqrt() / 43267.0
+}
+
+/// Gaussian components of the diffusion filter, split into fine and wide ones.
+@derive(Copy, Eq)
+pub struct FilterComponents {
+    pub fine: [Spread; 4] = [Spread {}; 4]
+    pub fine_n: u64 = 0
+    pub wide: [Spread; 8] = [Spread {}; 8]
+    pub wide_n: u64 = 0
+}
+
+/// split_um: sigma where the wide ones begin.
+pub fn FilterComponents.new(p: core.FilmParams, split_um: f32) -> FilterComponents {
+    let c = FilterComponents {}
+    if p.bloom <= 0.0 { return c }
+    let .Some(parts) = filter_parts(p.bloom_filter) else { return c }
+    let k = filter_scale(p)
+    let total: f32 = 0.0
+    for part in parts { total += part.w }
+    let strength = p.bloom.min(0.7 / total.max(1.0e-6))
+    for part in parts {
+        let w = part.w * strength
+        if part.tail {
+            for j in 0..3 { filter_add(mut c, Spread { sigma_um: EXP_FIT3.s[j] * part.um * k, weight: w * EXP_FIT3.c[j] }, split_um) }
+        } else {
+            filter_add(mut c, Spread { sigma_um: part.um * k, weight: w }, split_um)
+        }
+    }
+    c
+}
+
+priv fn filter_add(mut c: FilterComponents, s: Spread, split_um: f32) {
+    if s.sigma_um < split_um && c.fine_n < 4 {
+        c.fine[c.fine_n] = s
+        c.fine_n += 1
+    } else if c.wide_n < 8 {
+        c.wide[c.wide_n] = s
+        c.wide_n += 1
+    }
+}
+
+/// Everything that the coarse field depends on. key: content of its input.
+priv fn coarse_key(key: u64, size: [u64; 2], stock: Stock, p: core.FilmParams) -> u64 {
+    let h = core.HASH_SEED
+    core.hash_mix(mut h, key)
+    for x in size { core.hash_mix(mut h, x) }
+    core.hash_mix(mut h, stock.ref)
+    for x in [stock.base.thickness_um, stock.base.refractive_index, stock.base.ah_density, stock.halation.amount] { core.hash_mix(mut h, x) }
+    for x in stock.halation.color { core.hash_mix(mut h, x) }
+    core.hash_mix(mut h, p.format)
+    for x in p.halation_color { core.hash_mix(mut h, x) }
+    core.hash_mix(mut h, p.halation_profile)
+    core.hash_mix(mut h, p.antihalation)
+    core.hash_mix(mut h, p.aura_enabled)
+    core.hash_mix(mut h, p.bloom_filter)
+    for x in [p.halation, p.halation_radius, p.aura_radius, p.aura_strength, p.aura_green, p.halation_saturation, p.highlight_boost, p.bloom, p.vignette] {
+        core.hash_mix(mut h, x)
+    }
+    h
+}
+
+// Uniforms: the structs of spatial.metal. A test checks the sizes.
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpPrepUniforms {
+    vignette: f32 = 0.0
+    aspect: f32 = 0.0
+    /// EV.
+    boost: f32 = 0.0
+    pad: f32 = 0.0
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpOpticsUniforms {
+    /// Per layer weight of each wide component.
+    w: [[f32; 4]; 8] = [[0.0; 4]; 8]
+    count: u32 = 0
+    /// Direct fraction that the wide components take.
+    removed: f32 = 0.0
+    pad: [f32; 2] = [0.0; 2]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpHalUniforms {
+    radius: i32 = 0
+    rank: u32 = 0
+    pad: [f32; 2] = [0.0; 2]
+    /// Halation fraction per layer.
+    amount: [f32; 4] = [0.0; 4]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpHalMixUniforms {
+    sat: f32 = 1.0
+    /// 1: add the aura texture.
+    aura: u32 = 0
+    pad: [u32; 2] = [0; 2]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpScatterUniforms {
+    radius: i32 = 0
+    slices: u32 = 0
+    pad: [u32; 2] = [0; 2]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpExposureUniforms {
+    origin: [f32; 2] = [0.0; 2]
+    scale: f32 = 1.0
+    vignette: f32 = 0.0
+    frame_px: [f32; 2] = [0.0; 2]
+    aspect: f32 = 1.0
+    /// Weight of the unblurred image without a scatter pass.
+    direct: f32 = 1.0
+    /// 1 / (1 + a_i).
+    norm: [f32; 4] = [0.0; 4]
+    radius: i32 = 0
+    /// 0: no scatter pass.
+    slices: u32 = 0
+    use_src: u32 = 0
+    /// Wide parts from pyramid levels (textures 5, 6), their weights and level grids
+    /// (eps.xy, scale).
+    wide: u32 = 0
+    wide_w: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    wide_low: [[f32; 4]; 2] = [[0.0; 4]; 2]
+}
+
+/// False when the slot of f was given to another field since f was built (the view and the
+/// picker previews share slots).
+pub fn Spatial.field_alive(s: Spatial, f: CoarseField) -> bool {
+    if f.gen == 0 { return false }
+    for i in 0..SP_SLOTS { if s.slots[i].field.gen == f.gen { return true } }
+    false
+}
+
+/// Whole-frame analysis of the long-range light: diffusion filter halo and veil, and
+/// halation (the engine builds the DIR tail). exposure_coarse is the layer exposure H (B, G,
+/// R in xyz) of the whole uncropped oriented frame, ideally at spatial_coarse_size. key
+/// identifies its content (source, scene edits, exposure); 0 always rebuilds. exporting: the
+/// field goes to the export slot (exports and thumbnails on their own queue), else to the
+/// view slots.
+pub fn Spatial.prepare_coarse(mut s: Spatial, cmd: mtl.CommandBuffer, exposure_coarse: mtl.Texture, stock: Stock, p: core.FilmParams, key: u64, exporting: bool) -> CoarseField needs { mtl.Gpu } {
+    let size = sp_size(exposure_coarse.info())
+    let k = coarse_key(key, size, stock, p)
+    s.tick += 1
+    let first = if exporting { SP_VIEW_SLOTS } else { 0 }
+    let end = if exporting { SP_SLOTS } else { SP_VIEW_SLOTS }
+    if key != 0 {
+        for i in first..end {
+            if s.slots[i].field.key == k {
+                s.slots[i].used = s.tick
+                return s.slots[i].field
+            }
+        }
+    }
+    let at = first
+    for i in first..end { if s.slots[i].used < s.slots[at].used { at = i } }
+    // The slot is a value: work on a copy, store it at the end.
+    let slot = s.slots[at]
+    slot.used = s.tick
+    let halation = s.halation_amount(stock, p)
+    let aura = s.aura_amount(stock, p)
+    slot.field = CoarseField {
+        key: if key != 0 { k } else { 0 }
+        size
+        um_per_px: format_size_um(p.format)[0] / std.num.max(size[0], size[1]).to_f32()
+        // The energy renormalisation counts the aura too.
+        amount: [halation[0] + aura[0], halation[1] + aura[1], halation[2] + aura[2]]
+        gen: s.tick
+    }
+
+    sp_ensure(mut slot.hb, size, .RGBA32Float, 0)
+    if slot.max_buf.is_none() { slot.max_buf = mtl.Gpu.new_buffer(16, .Private) }
+    // Pyramid sizes.
+    let sizes: [[u64; 2]; 8] = [size; 8]
+    for i in 1..8 { sizes[i] = [(sizes[i - 1][0] + 1) / 2, (sizes[i - 1][1] + 1) / 2] }
+    for i in 0..8 { sp_ensure(mut slot.tmp[i], sizes[i], .RGBA32Float, 0) }
+
+    let blit = cmd.blit()
+    blit.fill(slot.max_buf, 0, 16, 0)
+    blit.end()
+
+    let enc = cmd.compute()
+    enc.texture(exposure_coarse, 0)
+    enc.buffer(slot.max_buf, 0)
+    sp_dispatch(s, enc, .CoarseMax, size)
+
+    enc.texture(exposure_coarse, 0)
+    enc.texture(slot.hb.tex, 2)
+    enc.value(SpPrepUniforms { vignette: p.vignette / 100.0, aspect: size[0].to_f32() / size[1].to_f32(), boost: p.highlight_boost.clamp(0.0, 8.0) }, 0)
+    enc.buffer(slot.max_buf, 1)
+    sp_dispatch(s, enc, .CoarsePrep, size)
+
+    let hopt = sp_coarse_filter(s, enc, mut slot, sizes, p)
+    if slot.field.amount != [0.0; 3] {
+        sp_coarse_halation(mut s, enc, mut slot, hopt, stock, p, halation, aura)
+    } else {
+        slot.field.halation = mtl.Texture.none()
+        sp_free(mut slot.halation)
+        sp_free(mut slot.hal_part)
+        sp_free_aura(mut slot)
+    }
+    enc.end()
+    s.slots[at] = slot
+    slot.field
+}
+
+/// The wide components of the diffusion filter. Gives the halation input: the exposure
+/// through the filter (the boosted one alone without a filter).
+priv fn sp_coarse_filter(s: Spatial, enc: mtl.ComputeEncoder, mut slot: SpSlot, sizes: [[u64; 2]; 8], p: core.FilmParams) -> mtl.Texture needs { mtl.Gpu } {
+    let c = FilterComponents.new(p, slot.field.um_per_px)
+    if c.wide_n == 0 { return slot.hb.tex }
+    let u = SpOpticsUniforms { count: c.wide_n.to_u32() }
+    // The pyramid of hb has the levels 0..=top.
+    let top: u64 = 0
+    let pyr: [mtl.Texture; 8] = [slot.hb.tex; 8]
+    // Each component is blurred at the level where sigma is 1-2 px (band-limited taps are
+    // exact there; pyramid and bilinear add 1/4 px²).
+    for i in 0..c.wide_n {
+        let px = c.wide[i].sigma_um / slot.field.um_per_px
+        let level = std.num.min(sp_log2(px.max(1.0)).floor().to_u64(), 7)
+        while top < level {
+            top += 1
+            sp_ensure(mut slot.pyr[top], sizes[top], .RGBA32Float, 0)
+            pyr[top] = slot.pyr[top].tex
+            enc.texture(pyr[top - 1], 0)
+            enc.texture(pyr[top], 1)
+            sp_dispatch(s, enc, .Down2, sizes[top])
+        }
+        sp_ensure(mut slot.comp[i], sizes[level], .RGBA32Float, 0)
+        let x = px / (1u64 << level).to_f32()
+        if level > 0 { x = (x * x - 0.25).max(0.09).sqrt() }
+        sp_encode_gauss(s, enc, pyr[level], slot.tmp[level].tex, slot.comp[i].tex, sizes[level], [x; 3], true)
+        u.w[i] = [c.wide[i].weight; 4]
+        u.removed += c.wide[i].weight
+    }
+    sp_ensure(mut slot.optics, sizes[0], .RGBA32Float, 0)
+    sp_ensure(mut slot.hopt[0], sizes[0], .RGBA32Float, 0)
+    slot.field.optics = slot.optics.tex
+    enc.texture(slot.hb.tex, 0)
+    enc.texture(slot.optics.tex, 1)
+    enc.texture(slot.hopt[0].tex, 2)
+    for i in 0..8 { enc.texture(if i < c.wide_n { slot.comp[i].tex } else { s.dummy }, 3 + i) }
+    sp_sampler(s, enc)
+    enc.value(u, 0)
+    sp_dispatch(s, enc, .Optics, sizes[0])
+    slot.hopt[0].tex
+}
+
+/// The grid of a kernel: the smallest cells (in px of the field, at least sc) where its
+/// radius fits HAL_RADIUS_MAX, from cells of a quarter of the inner ring radius (finer only
+/// costs time).
+priv fn hal_grid(b: HalBase, profile: core.HalationProfile, um_per_px: f64, sc: f64) -> f64 {
+    let c = (b.ring_radius().to_f64() / (4.0 * um_per_px)).max(sc)
+    let reach = hal_reach(b, profile)
+    while um_per_px * c * HAL_RADIUS_MAX.to_f64() < reach && c < 128.0 { c *= 2.0 }
+    c
+}
+
+priv fn hal_grid_size(size: [u64; 2], c: f64) -> [u64; 2] { [std.num.max((size[0].to_f64() / c).round().to_u64(), 1), std.num.max((size[1].to_f64() / c).round().to_u64(), 1)] }
+
+/// Halation and aura of the light in hopt (the size of the field).
+priv fn sp_coarse_halation(mut s: Spatial, enc: mtl.ComputeEncoder, mut slot: SpSlot, hopt: mtl.Texture, stock: Stock, p: core.FilmParams, halation: [f32; 3], aura: [f32; 3]) needs { mtl.Gpu } {
+    let size = slot.field.size
+    let um = slot.field.um_per_px
+    let b = HalBase.new(stock, p)
+    let c = hal_grid(b, p.halation_profile, um.to_f64(), 1.0)
+    let z = hal_grid_size(size, c)
+    let input = hopt
+    if z != size {
+        sp_ensure(mut slot.hopt[1], z, .RGBA32Float, 0)
+        input = slot.hopt[1].tex
+        sp_box_down(s, enc, hopt, input, z)
+    }
+    // Aura and saturation act on the sum, so the halation goes to its own texture first.
+    let has_aura = aura != [0.0; 3]
+    let mix = has_aura || p.halation_saturation != 1.0
+    sp_ensure(mut slot.halation, z, .RGBA32Float, 0)
+    slot.field.halation = slot.halation.tex
+    if mix { sp_ensure(mut slot.hal_part, z, .RGBA32Float, 0) } else { sp_free(mut slot.hal_part) }
+    let out = if mix { slot.hal_part.tex } else { slot.halation.tex }
+    let k = sp_hal_kernel(mut s, b, p.halation_profile, um * size[0].to_f32() / z[0].to_f32())
+    sp_ensure(mut slot.hal_tmp, z, .RGBA16Float, HAL_RANK_MAX)
+    sp_encode_halation(s, enc, k, input, slot.hal_tmp.tex, out, z, halation)
+
+    // Aura: the same kernel on the base with its thickness scaled up. Wider than the
+    // halation, so it runs on a coarser grid (never finer than the input).
+    if has_aura {
+        let ab = HalBase.aura(stock, p)
+        let az = hal_grid_size(size, hal_grid(ab, p.halation_profile, um.to_f64(), c))
+        let ain = input
+        if az != z {
+            sp_ensure(mut slot.hopt[2], az, .RGBA32Float, 0)
+            ain = slot.hopt[2].tex
+            sp_box_down(s, enc, input, ain, az)
+        } else {
+            sp_free(mut slot.hopt[2])
+        }
+        let ak = sp_hal_kernel(mut s, ab, p.halation_profile, um * size[0].to_f32() / az[0].to_f32())
+        sp_ensure(mut slot.aura_tmp, az, .RGBA16Float, HAL_RANK_MAX)
+        sp_ensure(mut slot.aura, az, .RGBA32Float, 0)
+        sp_encode_halation(s, enc, ak, ain, slot.aura_tmp.tex, slot.aura.tex, az, aura)
+    } else {
+        sp_free_aura(mut slot)
+    }
+
+    if mix {
+        // Halation plus aura on the halation grid; saturation scales the colour about its mean.
+        enc.texture(slot.hal_part.tex, 0)
+        enc.texture(if has_aura { slot.aura.tex } else { s.dummy }, 1)
+        enc.texture(slot.halation.tex, 2)
+        sp_sampler(s, enc)
+        enc.value(SpHalMixUniforms { sat: p.halation_saturation, aura: if has_aura { 1 } else { 0 } }, 0)
+        sp_dispatch(s, enc, .HalMix, z)
+    }
+}
+
+priv fn sp_free_aura(mut slot: SpSlot) needs { mtl.Gpu } {
+    sp_free(mut slot.aura)
+    sp_free(mut slot.aura_tmp)
+    sp_free(mut slot.hopt[2])
+}
+
+/// Area average of src into dst, of the size z.
+priv fn sp_box_down(s: Spatial, enc: mtl.ComputeEncoder, src: mtl.Texture, dst: mtl.Texture, z: [u64; 2]) needs { mtl.Gpu } {
+    enc.texture(src, 0)
+    enc.texture(dst, 1)
+    sp_dispatch(s, enc, .BoxDown, z)
+}
+
+/// The two passes of the kernel k (index in s.kernels) with the fractions a per layer.
+priv fn sp_encode_halation(s: Spatial, enc: mtl.ComputeEncoder, k: u64, src: mtl.Texture, tmp: mtl.Texture, dst: mtl.Texture, z: [u64; 2], a: [f32; 3]) needs { mtl.Gpu } {
+    let u = SpHalUniforms { radius: s.kernels.vals[k].radius.to_i32(), rank: s.kernels.vals[k].rank.to_u32(), amount: [a[0], a[1], a[2], 0.0] }
+    enc.texture(src, 0)
+    enc.texture(tmp, 1)
+    enc.value(u, 0)
+    enc.bytes(mtl.raw_slice(s.kernels.vals[k].v), 1)
+    sp_dispatch(s, enc, .HalH, z)
+    enc.texture(tmp, 0)
+    enc.texture(dst, 1)
+    enc.bytes(mtl.raw_slice(s.kernels.vals[k].lv), 1)
+    sp_dispatch(s, enc, .HalV, z)
+}
+
+/// A separable part of the fine PSF, per layer.
+@derive(Copy)
+priv struct SpSlice {
+    /// µm
+    sigma: [f32; 3] = [0.0; 3]
+    weight: [f32; 3] = [0.0; 3]
+}
+
+/// The parts of the fine PSF: the first n are separable kernels at working resolution, the
+/// wide ones go through the pyramid.
+@derive(Copy)
+priv struct SpSlices {
+    s: [SpSlice; 7] = [SpSlice {}; 7]
+    n: u64 = 0
+    wide: [SpSlice; 2] = [SpSlice {}; 2]
+    wide_n: u64 = 0
+}
+
+/// The largest tap radius of the separable parts.
+priv fn slices_radius(p: SpSlices, um_per_px: f32) -> u64 {
+    let r: u64 = 0
+    for k in 0..p.n { for c in 0..3 { r = std.num.max(r, taps_radius(p.s[k].sigma[c] / um_per_px)) } }
+    r
+}
+
+/// Parts wider than the tile go through the pyramid (at most two; a further one joins the
+/// second).
+priv fn split_wide(mut p: SpSlices, um_per_px: f32) {
+    let k: u64 = 0
+    while k < p.n {
+        if sp_max3(p.s[k].sigma) / um_per_px <= SPATIAL_WIDE_PX {
+            k += 1
+            continue
+        }
+        if p.wide_n < 2 {
+            p.wide[p.wide_n] = p.s[k]
+            p.wide_n += 1
+        } else {
+            for c in 0..3 { p.wide[1].weight[c] += p.s[k].weight[c] }
+        }
+        p.n -= 1
+        p.s[k] = p.s[p.n]
+    }
+}
+
+/// In place on the linear layer exposure h (B, G, R in xyz): lens vignette, diffusion filter,
+/// in-emulsion irradiation, halation (from the coarse field) with energy renormalization
+/// 1 / (1 + a).
+pub fn Spatial.exposure(mut s: Spatial, cmd: mtl.CommandBuffer, h: mtl.Texture, coarse: CoarseField, stock: Stock, p: core.FilmParams, g: FilmGeometry) needs { mtl.Gpu } { s.exposure_into(cmd, h, h, coarse, stock, p, g) }
+
+/// Stage 2 and 4 from src into dst (same size). src may be dst; distinct textures save a copy.
+pub fn Spatial.exposure_into(mut s: Spatial, cmd: mtl.CommandBuffer, src: mtl.Texture, dst: mtl.Texture, coarse: CoarseField, stock: Stock, p: core.FilmParams, g: FilmGeometry) needs { mtl.Gpu } {
+    let info = dst.info()
+    let size = sp_size(info)
+    let um = g.um_per_px
+    let m = s.mtf_model(stock, p)
+    let filter = FilterComponents.new(p, if coarse.um_per_px > 0.0 { coarse.um_per_px } else { 30.0 })
+    let removed: f32 = 0.0
+    for i in 0..filter.wide_n { removed += filter.wide[i].weight }
+    let fine: f32 = 0.0
+    for i in 0..filter.fine_n { fine += filter.fine[i].weight }
+    let direct = 1.0 - removed - fine
+
+    // The core, two tail Gaussians, up to two fine filter parts.
+    let parts = SpSlices { n: 3 }
+    for c in 0..3 {
+        parts.s[0].sigma[c] = m.core_sigma[c]
+        parts.s[0].weight[c] = m.core_weight[c] * direct
+        for j in 0..2 {
+            parts.s[1 + j].sigma[c] = m.tail_sigma[c][j]
+            parts.s[1 + j].weight[c] = m.tail_weight[c][j] * direct
+        }
+    }
+    for i in 0..filter.fine_n {
+        if parts.n < SCATTER_SLICES_MAX {
+            parts.s[parts.n] = SpSlice { sigma: [filter.fine[i].sigma_um; 3], weight: [filter.fine[i].weight; 3] }
+            parts.n += 1
+        } else {
+            for c in 0..3 { parts.s[parts.n - 1].weight[c] += filter.fine[i].weight }
+        }
+    }
+    let visible = false
+    for k in 0..parts.n { for c in 0..3 { if parts.s[k].sigma[c] / um > 0.15 && parts.s[k].weight[c] > 1.0e-5 { visible = true } } }
+
+    let u = SpExposureUniforms {
+        origin: g.origin_px
+        scale: g.scale
+        vignette: p.vignette / 100.0
+        frame_px: g.frame_px
+        aspect: g.frame_px[0] / g.frame_px[1].max(1.0)
+        direct
+    }
+    for i in 0..3 { u.norm[i] = 1.0 / (1.0 + coarse.amount[i]) }
+    let optics = if coarse.optics.is_none() { s.dummy } else { coarse.optics }
+    let halation = if coarse.halation.is_none() { s.dummy } else { coarse.halation }
+
+    if !visible {
+        // Windows (cs_5_0): sp_exposure cannot read its RGBA16F/32F UAV, so in place it reads
+        // a copy.
+        let input = if src == dst { sp_readable(mut s, cmd, dst, size, info.format, SP_COPY_EXPOSURE) } else { src }
+        let enc = cmd.compute()
+        sp_encode_exposure(s, enc, input, s.dummy_array, dst, optics, halation, mut u, [[0.0; 4]], size)
+        enc.end()
+        return
+    }
+
+    if !s.options.no_tiles { split_wide(mut parts, um) }
+    let r = slices_radius(parts, um)
+    let taps = ScatterTaps.new(parts, r, um)
+    if (r > SPATIAL_TILE_RADIUS || taps.rank > 3) && parts.wide_n > 0 {
+        // Two-pass path: the wide parts go back into the separable sum.
+        for k in 0..parts.wide_n { parts.s[parts.n + k] = parts.wide[k] }
+        parts.n += parts.wide_n
+        parts.wide_n = 0
+        r = slices_radius(parts, um)
+        taps = ScatterTaps.new(parts, r, um)
+    }
+    u.radius = r.to_i32()
+    u.slices = taps.rank.to_u32()
+
+    if r <= SPATIAL_TILE_RADIUS && taps.rank <= 3 && !s.options.no_tiles {
+        // The tile reads neighbours, so in place it writes a scratch copy.
+        let out = if src == dst { sp_scratch(mut s, cmd, size, info.format, 0, 0) } else { dst }
+        let enc = cmd.compute()
+        let lows = [s.dummy, s.dummy]
+        for k in 0..parts.wide_n {
+            let w = parts.wide[k]
+            let low = sp_lowres_blur(mut s, cmd, enc, src, size, [w.sigma[0] / um, w.sigma[1] / um, w.sigma[2] / um], g.origin_px, 1 + k)
+            lows[k] = low.tex
+            u.wide_w[k] = [w.weight[0], w.weight[1], w.weight[2], 0.0]
+            u.wide_low[k] = [low.eps[0], low.eps[1], low.scale, 0.0]
+        }
+        u.wide = parts.wide_n.to_u32()
+        enc.texture(src, 0)
+        enc.texture(out, 1)
+        enc.texture(optics, 3)
+        enc.texture(halation, 4)
+        enc.texture(lows[0], 5)
+        enc.texture(lows[1], 6)
+        sp_sampler(s, enc)
+        enc.value(u, 0)
+        enc.bytes(mtl.raw_slice(taps.h), 1)
+        enc.bytes(mtl.raw_slice(taps.v), 2)
+        enc.group_memory(sp_tile_bytes(r, taps.rank), 0)
+        sp_dispatch(s, enc, .ExposureTile, size)
+        enc.end()
+        if src == dst { sp_copy(cmd, out, dst) }
+        return
+    }
+
+    let input = if src == dst { sp_readable(mut s, cmd, dst, size, info.format, SP_COPY_EXPOSURE) } else { src }
+    let tmp = sp_scratch(mut s, cmd, size, .RGBA16Float, taps.rank, 0)
+    let enc = cmd.compute()
+    enc.texture(input, 0)
+    enc.texture(tmp, 1)
+    enc.value(SpScatterUniforms { radius: r.to_i32(), slices: taps.rank.to_u32() }, 0)
+    enc.bytes(mtl.raw_slice(taps.h), 1)
+    sp_dispatch(s, enc, .ScatterH, size)
+    sp_encode_exposure(s, enc, input, tmp, dst, optics, halation, mut u, taps.v, size)
+    enc.end()
+}
+
+/// The last pass of the two-pass path. src: the unblurred image, dst when it is in place.
+priv fn sp_encode_exposure(s: Spatial, enc: mtl.ComputeEncoder, src: mtl.Texture, slices: mtl.Texture, dst: mtl.Texture, optics: mtl.Texture, halation: mtl.Texture, mut u: SpExposureUniforms, taps: [[f32; 4]], size: [u64; 2]) needs { mtl.Gpu } {
+    u.use_src = if src == dst { 0 } else { 1 }
+    enc.texture(if src == dst { s.dummy } else { src }, 0)
+    enc.texture(slices, 1)
+    enc.texture(dst, 2)
+    enc.texture(optics, 3)
+    enc.texture(halation, 4)
+    sp_sampler(s, enc)
+    enc.value(u, 0)
+    enc.bytes(mtl.raw_slice(taps), 1)
+    sp_dispatch(s, enc, .Exposure, size)
+}
+
+/// What a kernel reads when it works in place on t: t itself, and on Windows a copy (cs_5_0
+/// has no typed loads from RGBA16F/32F UAVs).
+priv fn sp_readable(mut s: Spatial, cmd: mtl.CommandBuffer, t: mtl.Texture, size: [u64; 2], format: mtl.PixelFormat, slot: u64) -> mtl.Texture needs { mtl.Gpu } {
+    if std.os.target() is .Windows {
+        let c = sp_scratch(mut s, cmd, size, format, 0, slot)
+        sp_copy(cmd, t, c)
+        return c
+    }
+    t
+}
+
+/// The fine PSF of each layer as a sum of rank separable terms. The 2D PSF is
+/// sum_k w_k g_k g_k^T; its eigen form comes from the small Gram matrix of the components.
+/// One or two terms usually hold all of it.
+priv struct ScatterTaps {
+    /// Horizontal taps v_k, rank x (radius + 1).
+    h: Vec<[f32; 4]> = []
+    /// Vertical taps lambda_k v_k.
+    v: Vec<[f32; 4]> = []
+    rank: u64 = 1
+}
+
+priv fn ScatterTaps.new(p: SpSlices, r: u64, um_per_px: f32) -> ScatterTaps {
+    let ns = p.n
+    let n = r + 1
+    let vh: [[[f32; 4]; 49]; 7] = [[[0.0; 4]; 49]; 7]
+    let vv = vh
+    let rank: u64 = 1
+    for c in 0..3 {
+        let g: [[f32; 49]; 7] = [[0.0; 49]; 7]
+        for k in 0..ns { g[k] = gauss_taps(p.s[k].sigma[c] / um_per_px, r) }
+        let gram: Vec<f64> = Vec.with_capacity(ns * ns)
+        for i in 0..ns {
+            for j in 0..ns {
+                let d = g[i][0].to_f64() * g[j][0].to_f64()
+                for t in 1..n { d += 2.0 * g[i][t].to_f64() * g[j][t].to_f64() }
+                gram.push((p.s[i].weight[c].to_f64() * p.s[j].weight[c].to_f64()).max(0.0).sqrt() * d)
+            }
+        }
+        let (vals, vecs) = jacobi_eigen(gram, ns)
+        // Largest first.
+        let order: [u64; 7] = [0, 1, 2, 3, 4, 5, 6]
+        for i in 1..ns {
+            let j = i
+            while j > 0 && vals[order[j]] > vals[order[j - 1]] {
+                let x = order[j]
+                order[j] = order[j - 1]
+                order[j - 1] = x
+                j -= 1
+            }
+        }
+        let total: f64 = 0.0
+        for x in vals { total += x * x }
+        let kept: f64 = 0.0
+        let terms: u64 = 0
+        while terms < ns {
+            let l = vals[order[terms]]
+            kept += l * l
+            terms += 1
+            if total - kept <= 1.0e-4 * total { break }
+        }
+        rank = std.num.max(rank, terms)
+        for q in 0..ns {
+            let l = vals[order[q]]
+            if l <= 1.0e-12 { continue }
+            for t in 0..n {
+                let x: f64 = 0.0
+                for i in 0..ns { x += p.s[i].weight[c].to_f64().max(0.0).sqrt() * vecs[order[q] * ns + i] * g[i][t].to_f64() }
+                x /= l.sqrt()
+                vh[q][t][c] = x.to_f32()
+                vv[q][t][c] = (x * l).to_f32()
+            }
+        }
+    }
+    let out = ScatterTaps { rank }
+    for q in 0..rank {
+        for t in 0..n {
+            out.h.push(vh[q][t])
+            out.v.push(vv[q][t])
+        }
+    }
+    out
+}

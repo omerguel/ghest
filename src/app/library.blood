@@ -1,0 +1,377 @@
+/// The Library module: the panel with folders, collections and other lists, and what shows in the
+/// center (library_grid, library_survey or loupe).
+namespace app
+
+/// The list row whose context menu is open.
+@derive(Copy)
+priv enum RowMenu {
+    None
+    Source(u64)
+    Collection(u64)
+    Smart(u64)
+}
+
+/// Its popup.
+priv fn RowMenu.name(m: RowMenu) -> str {
+    match m {
+        .None => ""
+        .Source(_) => "source menu"
+        .Collection(_) => "collection menu"
+        .Smart(_) => "smart menu"
+    }
+}
+
+pub struct Library {
+    priv menu: RowMenu = RowMenu.None
+    /// The menu opens after the lists, where no row is on the id stack.
+    priv menu_opens: bool = false
+    pub menu_photo: catalog.PhotoId = catalog.NO_PHOTO
+    pub loupe: LoupeEdit = LoupeEdit {}
+    priv counts: [u64; 5] = [0; 5]
+    priv smart_counts: Vec<u64> = []
+    priv cameras: Vec<catalog.GroupCount> = []
+    priv lenses: Vec<catalog.GroupCount> = []
+    /// Index into TYPE_NAMES.
+    pub type_index: u64 = 0
+    /// A duplicate check found photos.
+    pub dup_shown: bool = false
+    pub words: KeywordCache = KeywordCache {}
+    pub info: InfoPanel = InfoPanel {}
+    pub smart: SmartEdit = SmartEdit {}
+    pub capture: CaptureEdit = CaptureEdit {}
+    /// Auto-stack time gap, seconds.
+    pub gap_text: str = ""
+    /// Photos per stack, by top photo.
+    pub stack_sizes: Map<catalog.PhotoId, u64> = Map.new()
+    /// Catalog.generation of stack_sizes.
+    pub stacks_gen: Option<u64> = .None
+    /// Thumbnail that is dragged to a new place in a collection.
+    pub drag_id: catalog.PhotoId = catalog.NO_PHOTO
+    /// N: the survey of survey_ids replaces the grid.
+    pub survey: bool = false
+    pub survey_ids: Vec<catalog.PhotoId> = []
+    /// C: two photos side by side.
+    pub compare: bool = false
+    pub pair: ComparePair = ComparePair {}
+    /// Rename folder dialog.
+    pub folder_name: str = ""
+    /// What the open folder or file dialog is for.
+    pub dialog: LibraryDialog = LibraryDialog.None
+    pub dialog_id: catalog.PhotoId = catalog.NO_PHOTO
+    /// Folder of the dialog.
+    pub dialog_path: str = ""
+}
+
+// Left panel
+
+/// Counts of the lists; after a catalog change at most every 30 frames.
+priv fn App.update_counts(mut a: App) {
+    let gen = a.cat.generation
+    if a.counts_frame != 0 && (gen == a.counts_gen || a.frame - a.counts_frame < 30) { return }
+    a.counts_frame = a.frame
+    a.counts_gen = gen
+    let sources: Vec<u64> = Vec.filled(a.cat.sources.len(), 0)
+    let counts: [u64; 5] = [0; 5]
+    for p in a.cat.photos {
+        if p.missing { continue }
+        if p.source >= 0 && p.source.to_u64() < sources.len() { sources[p.source.to_u64()] += 1 }
+        counts[catalog.SmartCollection.All.index()] += 1
+        if p.has_edits { counts[catalog.SmartCollection.Edited.index()] += 1 }
+        if p.flag == .Pick { counts[catalog.SmartCollection.Picks.index()] += 1 }
+        if p.dup { counts[catalog.SmartCollection.Duplicates.index()] += 1 }
+    }
+    counts[catalog.SmartCollection.LastImport.index()] = a.cat.count(catalog.Filter { collection: .Builtin(.LastImport) })
+    a.source_counts = move sources
+    a.lib.counts = counts
+    a.lib.smart_counts = [a.cat.count(catalog.Filter { collection: .Smart(i) }) for i in 0..a.cat.smart.len()]
+    let groups = a.cat.group_counts()
+    a.lib.cameras = move groups.cameras
+    a.lib.lenses = move groups.lenses
+}
+
+/// A row with a label and a dim count. Gives the interaction and the rect.
+pub fn App.list_row(mut a: App, label: str, count: u64, selected: bool, indent: f32 = 0.0) -> (ui.Interaction, core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let r = a.ui.next_rect(th.row_h)
+    let full = core.rect(r.x - 6.0, r.y, r.w + 12.0, r.h)
+    let id = a.ui.id(label)
+    let ia = a.ui.interact(id, full)
+    let h = a.ui.hover_fade(id, ia.hovered)
+    if selected {
+        a.ui.draw_rect(full, th.raised, radius: th.radius_sm)
+        a.ui.draw_rect(core.rect(full.x, full.y + 6.0, 2.0, (full.h - 12.0).max(0.0)), th.accent, radius: 1.0)
+    } else if h > 0.0 {
+        a.ui.draw_rect(full, th.raised.fade(h), radius: th.radius_sm)
+    }
+    let count_text = "$count"
+    let cw = a.ui.measure(count_text, size: th.font_size_small).x + 12.0
+    let c = if selected { th.text } else { th.text_dim.lerp(th.text, h) }
+    let font: core.FontId = if selected { .Medium } else { .Regular }
+    a.ui.draw_text_rect(ui.display_text(label), core.rect(r.x + indent, r.y, (r.w - cw - indent).max(0.0), r.h), c, font: font)
+    let dim = if selected { th.text_dim } else { th.text_faint }
+    a.ui.draw_text_rect(count_text, core.rect(r.x + r.w - cw, r.y, cw, r.h), dim, align: .Right, size: th.font_size_small)
+    (ia, full)
+}
+
+priv fn App.open_row_menu(mut a: App, m: RowMenu) {
+    a.lib.menu = m
+    a.lib.menu_opens = true
+}
+
+/// The grid shows a collection.
+pub fn App.show_collection(mut a: App, c: catalog.CollectionRef) {
+    a.filter.collection = c
+    a.source_filter = .None
+    a.query_dirty = true
+}
+
+priv fn App.shows_collection(a: App, c: catalog.CollectionRef) -> bool { a.source_filter.is_none() && a.filter.collection == c }
+
+pub fn App.library_left(mut a: App, r: core.Rect) needs { AppSys } {
+    a.update_counts()
+    a.panel_bg(r, true)
+    a.ui.scroll_begin("library left", r)
+    a.folders_section()
+    a.collections_section()
+    a.cameras_section()
+    a.lenses_section()
+    a.people_section()
+    a.keyword_list_section()
+    a.ui.scroll_end()
+    a.people_menu()
+    a.new_collection_menu()
+    a.row_menus()
+}
+
+priv fn App.folders_section(mut a: App) needs { AppSys } {
+    let open = a.ui.section_begin("Folders", plus: true)
+    let add = a.ui.section_hit.plus
+    if open {
+        for i in 0..a.cat.sources.len() {
+            a.ui.push_id(i)
+            let path = a.cat.sources[i].path.clone()
+            let count = if i < a.source_counts.len() { a.source_counts[i] } else { 0 }
+            let shown = a.source_filter == .Some(i)
+            let (ia, row) = a.list_row("${shown_name(path)}##src", count, shown)
+            if ia.clicked {
+                a.source_filter = if shown { .None } else { .Some(i) }
+                a.query_dirty = true
+            }
+            if a.ui.right_clicked(row) { a.open_row_menu(.Source(i)) }
+            a.ui.tooltip(path)
+            a.ui.pop_id()
+        }
+        a.ui.section_end()
+    }
+    if add { a.open_folder_dialog() }
+}
+
+priv fn builtin_name(c: catalog.SmartCollection) -> str {
+    match c {
+        .All => "All Photographs"
+        .Edited => "Edited"
+        .Picks => "Picks"
+        .LastImport => "Last Import"
+        .Duplicates => "Duplicates"
+    }
+}
+
+priv fn App.collections_section(mut a: App) needs { AppSys } {
+    let open = a.ui.section_begin("Collections", plus: true)
+    let add = a.ui.section_hit.plus
+    if open {
+        for c in catalog.SmartCollection.values() {
+            if c == .Duplicates && !a.lib.dup_shown { continue }
+            let (ia, _) = a.list_row(builtin_name(c), a.lib.counts[c.index()], a.shows_collection(.Builtin(c)))
+            if ia.clicked { a.show_collection(.Builtin(c)) }
+        }
+        for i in 0..a.cat.collections.len() {
+            a.ui.push_id(i)
+            let count = a.cat.collections[i].ids.len()
+            let (ia, row) = a.list_row("${a.cat.collections[i].name}##coll", count, a.shows_collection(.User(i)))
+            if ia.clicked { a.show_collection(.User(i)) }
+            if a.ui.right_clicked(row) { a.open_row_menu(.Collection(i)) }
+            a.ui.pop_id()
+        }
+        for i in 0..a.cat.smart.len() {
+            a.ui.push_id(i)
+            let count = if i < a.lib.smart_counts.len() { a.lib.smart_counts[i] } else { a.cat.count(catalog.Filter { collection: .Smart(i) }) }
+            let (ia, row) = a.list_row("${a.cat.smart[i].name}##smart", count, a.shows_collection(.Smart(i)))
+            if ia.clicked { a.show_collection(.Smart(i)) }
+            if a.ui.right_clicked(row) { a.open_row_menu(.Smart(i)) }
+            a.ui.pop_id()
+        }
+        a.ui.section_end()
+    }
+    if add {
+        let at = a.ui.input.mouse_pos
+        a.ui.popup_open("new collection menu", at)
+    }
+}
+
+/// Names that filter the grid; a click on the shown one clears it. Gives the new filter after a
+/// click.
+priv fn App.group_section(mut a: App, title: str, groups: [catalog.GroupCount], shown: str) -> Option<str> needs { AppSys } {
+    if groups.is_empty() || !a.ui.section_begin(title) { return .None }
+    let out: Option<str> = .None
+    for i in 0..groups.len() {
+        a.ui.push_id(i)
+        let name = groups[i].name.clone()
+        let on = shown == name
+        let (ia, _) = a.list_row("$name##group", groups[i].count, on)
+        if ia.clicked { out = .Some(if on { "" } else { name.clone() }) }
+        a.ui.tooltip(name)
+        a.ui.pop_id()
+    }
+    a.ui.section_end()
+    out
+}
+
+priv fn App.cameras_section(mut a: App) needs { AppSys } {
+    let groups = std.mem.replace(mut a.lib.cameras, [])
+    let shown = a.filter.camera.clone()
+    if a.group_section("Cameras", groups, shown) is .Some(name) {
+        a.filter.camera = name
+        a.query_dirty = true
+    }
+    a.lib.cameras = move groups
+}
+
+priv fn App.lenses_section(mut a: App) needs { AppSys } {
+    let groups = std.mem.replace(mut a.lib.lenses, [])
+    let shown = a.filter.lens.clone()
+    if a.group_section("Lenses", groups, shown) is .Some(name) {
+        a.filter.lens = name
+        a.query_dirty = true
+    }
+    a.lib.lenses = move groups
+}
+
+priv fn App.keyword_list_section(mut a: App) needs { AppSys } {
+    if a.lib.words.all.is_empty() { return }
+    // Scoped: the right panel has a section of the same name.
+    a.ui.push_id("keyword list")
+    if a.ui.section_begin("Keywords") {
+        for i in 0..a.lib.words.all.len() {
+            a.ui.push_id(i)
+            let word = a.lib.words.all[i].name.clone()
+            let leaf = if (try std.text.rsplit_once(word, "|")) is .Ok(p) { p.after } else { word.clone() }
+            let on = a.filter.keyword == word
+            let depth = a.lib.words.all[i].depth.to_f32()
+            let (ia, _) = a.list_row("$leaf##kw", a.lib.words.all[i].count, on, depth * 10.0)
+            if ia.clicked {
+                a.filter.keyword = if on { "" } else { move word }
+                a.query_dirty = true
+            }
+            a.ui.pop_id()
+        }
+        a.ui.section_end()
+    }
+    a.ui.pop_id()
+}
+
+// Menus of the left panel
+
+priv fn App.new_collection_menu(mut a: App) needs { AppSys } {
+    if !a.ui.popup_begin("new collection menu") { return }
+    if a.ui.menu_item("New Collection") {
+        a.rename_index = .None
+        a.name_buf = ""
+        a.request_modal(MODAL_NAME)
+    }
+    if a.ui.menu_item("New Smart Collection") { a.smart_open(.None) }
+    if a.ui.menu_item("Find Duplicates") { a.find_duplicates_command() }
+    a.ui.popup_end()
+}
+
+priv fn App.row_menus(mut a: App) needs { AppSys } {
+    let name = a.lib.menu.name()
+    if a.lib.menu_opens {
+        a.lib.menu_opens = false
+        let at = a.ui.input.mouse_pos
+        a.ui.popup_open(name, at)
+    }
+    if name == "" || !a.ui.popup_begin(name) { return }
+    match a.lib.menu {
+        .None => {}
+        .Source(i) => a.source_menu(i)
+        .Collection(i) => a.collection_menu(i)
+        .Smart(i) => a.smart_menu(i)
+    }
+    a.ui.popup_end()
+}
+
+priv fn App.source_menu(mut a: App, i: u64) needs { AppSys } {
+    if a.ui.menu_item("Rescan") { a.cat.rescan(i) }
+    if a.ui.menu_item("Rename…") { a.rename_folder_open(i) }
+    if a.ui.menu_item("Move to…") { a.move_folder_command(i) }
+    if a.ui.menu_item("Find Missing Photos…") { a.find_missing_folder(i) }
+    if a.ui.menu_item("Remove") {
+        a.cat.remove_source(i)
+        a.source_filter = .None
+        a.query_dirty = true
+    }
+}
+
+priv fn App.collection_menu(mut a: App, i: u64) needs { AppSys } {
+    if a.ui.menu_item("Add Selected") {
+        let ids = a.target_ids()
+        a.cat.collection_add(i, ids)
+    }
+    if a.ui.menu_item("Remove Selected") {
+        let ids = a.target_ids()
+        a.cat.collection_remove(i, ids)
+        a.query_dirty = true
+    }
+    a.ui.menu_separator()
+    if a.ui.menu_item("Rename") {
+        a.rename_index = .Some(i)
+        a.name_buf = if a.cat.collections.get_view(i) is .Some(c) { c.name.clone() } else { "" }
+        a.request_modal(MODAL_NAME)
+    }
+    if a.ui.menu_item("Delete") {
+        a.cat.remove_collection(i)
+        a.collection_gone(i, .User(i))
+        a.query_dirty = true
+    }
+}
+
+priv fn App.smart_menu(mut a: App, i: u64) needs { AppSys } {
+    if a.ui.menu_item("Edit") { a.smart_open(.Some(i)) }
+    if a.ui.menu_item("Delete") {
+        a.cat.smart_remove(i)
+        a.collection_gone(i, .Smart(i))
+        a.query_dirty = true
+    }
+}
+
+/// The filter after the collection gone (at index i of its list) was deleted.
+priv fn App.collection_gone(mut a: App, i: u64, gone: catalog.CollectionRef) {
+    if a.filter.collection == gone {
+        a.filter.collection = .Builtin(.All)
+        return
+    }
+    let moved: Option<catalog.CollectionRef> = match (a.filter.collection, gone) {
+        (.Smart(k), .Smart(_)) if k > i => .Some(.Smart(k - 1))
+        (.User(k), .User(_)) if k > i => .Some(.User(k - 1))
+        _ => .None
+    }
+    if moved is .Some(c) { a.filter.collection = c }
+}
+
+// Center
+
+pub fn App.library_center(mut a: App, r: core.Rect) needs { AppSys } {
+    if a.loupe { a.loupe_view(r) } else if a.lib.survey { a.survey_view(r) } else if a.lib.compare { a.lib_compare_view(r) } else { a.grid_view(r) }
+}
+
+pub fn App.confirm_remove(mut a: App) needs { AppSys } {
+    a.confirm_ids = a.target_ids()
+    if a.confirm_ids.is_empty() { return }
+    if a.ask_remove {
+        a.request_modal(MODAL_CONFIRM)
+        return
+    }
+    let ids = std.mem.replace(mut a.confirm_ids, [])
+    a.remove_from_catalog(ids)
+}

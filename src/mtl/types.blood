@@ -1,0 +1,203 @@
+namespace mtl
+
+/// Handles of GPU objects. The value none() is "no object"; a call on it does
+/// nothing. What a `new_` function makes has one reference that the caller
+/// gives back with release().
+@derive(Copy, Eq, Hash)
+@repr(transparent)
+pub struct Texture { priv raw: u64 = 0 }
+
+@derive(Copy, Eq, Hash)
+@repr(transparent)
+pub struct Buffer { priv raw: u64 = 0 }
+
+@derive(Copy, Eq, Hash)
+@repr(transparent)
+pub struct Library { priv raw: u64 = 0 }
+
+@derive(Copy, Eq, Hash)
+@repr(transparent)
+pub struct Pipeline { priv raw: u64 = 0 }
+
+@derive(Copy, Eq, Hash)
+@repr(transparent)
+pub struct RenderPipeline { priv raw: u64 = 0 }
+
+@derive(Copy, Eq, Hash)
+@repr(transparent)
+pub struct Sampler { priv raw: u64 = 0 }
+
+@derive(Copy, Eq, Hash)
+@repr(transparent)
+pub struct Queue { priv raw: u64 = 0 }
+
+@derive(Copy, Eq, Hash)
+@repr(transparent)
+pub struct CommandBuffer { priv raw: u64 = 0 }
+
+/// Encoders belong to their command buffer: end() them, do not release them.
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct ComputeEncoder { priv raw: u64 = 0 }
+
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct BlitEncoder { priv raw: u64 = 0 }
+
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct RenderEncoder { priv raw: u64 = 0 }
+
+/// The presentation layer of a window.
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct Surface { priv raw: u64 = 0 }
+
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct Drawable { priv raw: u64 = 0 }
+
+pub fn Texture.none() -> Texture { Texture { raw: 0 } }
+pub fn Buffer.none() -> Buffer { Buffer { raw: 0 } }
+pub fn Pipeline.none() -> Pipeline { Pipeline { raw: 0 } }
+pub fn CommandBuffer.none() -> CommandBuffer { CommandBuffer { raw: 0 } }
+@inline pub fn Texture.is_none(t: Texture) -> bool { t.raw == 0 }
+@inline pub fn Buffer.is_none(b: Buffer) -> bool { b.raw == 0 }
+@inline pub fn Library.is_none(l: Library) -> bool { l.raw == 0 }
+@inline pub fn Pipeline.is_none(p: Pipeline) -> bool { p.raw == 0 }
+@inline pub fn RenderPipeline.is_none(p: RenderPipeline) -> bool { p.raw == 0 }
+@inline pub fn Sampler.is_none(s: Sampler) -> bool { s.raw == 0 }
+@inline pub fn Queue.is_none(q: Queue) -> bool { q.raw == 0 }
+@inline pub fn CommandBuffer.is_none(c: CommandBuffer) -> bool { c.raw == 0 }
+@inline pub fn Surface.is_none(s: Surface) -> bool { s.raw == 0 }
+@inline pub fn Drawable.is_none(d: Drawable) -> bool { d.raw == 0 }
+
+/// Identity of an object, for cache keys.
+@inline pub fn Texture.key(t: Texture) -> u64 { t.raw }
+@inline pub fn Buffer.key(b: Buffer) -> u64 { b.raw }
+@inline pub fn Queue.key(q: Queue) -> u64 { q.raw }
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum PixelFormat {
+    R8Unorm
+    R16Unorm
+    R16Float
+    R32Uint
+    R32Float
+    RG16Float
+    RG32Float
+    /// Cannot be a shader write target on Windows.
+    RG11B10Float
+    RGBA8Unorm
+    RGBA8Srgb
+    BGRA8Unorm
+    BGRA8Srgb
+    RGBA16Unorm
+    RGBA16Float
+    RGBA32Float
+}
+
+/// Bytes of one pixel.
+pub fn PixelFormat.size(f: PixelFormat) -> u64 {
+    match f {
+        .R8Unorm => 1
+        .R16Unorm | .R16Float => 2
+        .R32Uint | .R32Float | .RG16Float | .RG11B10Float | .RGBA8Unorm | .RGBA8Srgb | .BGRA8Unorm | .BGRA8Srgb => 4
+        .RG32Float | .RGBA16Unorm | .RGBA16Float => 8
+        .RGBA32Float => 16
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TextureKind { D2, D2Array, D3 }
+
+@derive(Copy, Eq, Hash)
+pub enum Storage {
+    /// The CPU can read and write it.
+    Shared
+    /// GPU only.
+    Private
+}
+
+@derive(Copy, Eq)
+pub struct TextureDesc {
+    pub format: PixelFormat
+    pub width: u64
+    pub height: u64
+    pub depth: u64 = 1
+    pub layers: u64 = 1
+    pub levels: u64 = 1
+    pub kind: TextureKind = TextureKind.D2
+    pub storage: Storage = Storage.Private
+    /// Shaders can write it.
+    pub write: bool = false
+    /// A render pass can draw into it.
+    pub target: bool = false
+}
+
+/// Levels of a full mip chain of a w x h texture.
+pub fn full_levels(w: u64, h: u64) -> u64 {
+    let n: u64 = 1
+    let m = std.num.max(w, h)
+    while m > 1 { m /= 2; n += 1 }
+    n
+}
+
+@derive(Copy, Eq)
+pub struct TextureInfo {
+    pub format: PixelFormat
+    pub width: u64
+    pub height: u64
+    pub depth: u64
+    pub layers: u64
+    pub levels: u64
+    pub kind: TextureKind
+}
+
+@derive(Copy, Eq)
+pub enum Filter { Nearest, Linear }
+
+@derive(Copy, Eq)
+pub enum AddressMode { ClampToEdge, Repeat, ClampToZero }
+
+@derive(Copy, Eq)
+pub struct SamplerDesc {
+    pub filter: Filter = Filter.Linear
+    /// Filter between mip levels; None = level 0 only.
+    pub mips: Option<Filter> = .None
+    pub address: AddressMode = AddressMode.ClampToEdge
+}
+
+/// A box of texels.
+@derive(Copy, Eq)
+pub struct Region {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub z: u64 = 0
+    pub w: u64
+    pub h: u64
+    pub d: u64 = 1
+}
+
+/// The state of a command buffer.
+@derive(Copy, Eq)
+pub enum Status { Open, Committed, Done, Failed }
+
+/// How a render pass starts.
+@derive(Copy, Eq)
+pub enum Load { DontCare, Load, Clear { r: f64, g: f64, b: f64, a: f64 } }
+
+@derive(Copy, Eq)
+pub enum Blend {
+    /// Replace.
+    Off
+    /// Source over, premultiplied alpha.
+    Over
+}
+
+@derive(Copy, Eq)
+pub enum Shape { Triangle, TriangleStrip }
+
+/// The shader or pipeline that failed, and why.
+@derive(Eq, Show)
+pub struct GpuError { pub what: str }

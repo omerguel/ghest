@@ -1,0 +1,5 @@
+/// ICC and DCP color profiles: the parsers and the evaluation on the CPU. Pure code.
+Package {
+    name: "profile"
+    test_caps: [.Fs]
+}

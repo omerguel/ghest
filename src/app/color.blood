@@ -1,0 +1,63 @@
+/// Color conversion on the CPU for thumbnails, eyedropper and white balance samples.
+namespace app
+
+/// The sRGB curve in tables. A thread that needs it makes its own once.
+pub struct ColorTables {
+    /// Encoded u16 -> linear.
+    priv srgb: Vec<f32>
+    /// Smallest linear value of each 8-bit code, and one more for the search.
+    priv steps: Vec<f32>
+    /// 8-bit code at the start of each 1/4096 of 0..1.
+    priv first: Vec<u8>
+}
+
+priv fn srgb_to_linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) } }
+
+pub fn ColorTables.new() -> ColorTables {
+    let t = ColorTables { srgb: Vec.with_capacity(65536), steps: Vec.with_capacity(257), first: Vec.with_capacity(4097) }
+    for i in 0..65536u64 { t.srgb.push(srgb_to_linear(i.to_f32() / 65535.0)) }
+    t.steps.push(0.0)
+    for i in 1..256u64 { t.steps.push(srgb_to_linear((i.to_f32() - 0.5) / 255.0)) }
+    t.steps.push(2.0)
+    let c: u64 = 0
+    for i in 0..4097u64 {
+        while i.to_f32() / 4096.0 >= t.steps[c + 1] { c += 1 }
+        t.first.push(c.to_u8())
+    }
+    t
+}
+
+/// Linear -> 8 bit with the sRGB curve, rounded.
+@inline
+pub fn ColorTables.encode8(t: ColorTables, v: f32) -> u8 {
+    // NaN gives 0, like a cast.
+    let x = if v > 0.0 { if v < 1.0 { v } else { 1.0 } } else { 0.0 }
+    let c = t.first[(x * 4096.0).to_u64()].to_u64()
+    while x >= t.steps[c + 1] { c += 1 }
+    c.to_u8()
+}
+
+/// Linear value of one encoded channel.
+@inline
+pub fn ColorTables.linearize(t: ColorTables, v: u16, transfer: core.Transfer, primaries: core.Primaries) -> f32 {
+    if transfer is .Linear { return v.to_f32() / 65535.0 }
+    if transfer is .SRGB {
+        if primaries is .AdobeRGB { return std.f32.pow(v.to_f32() / 65535.0, 563.0 / 256.0) }
+        if primaries is .ProPhoto { return std.f32.pow(v.to_f32() / 65535.0, 1.8) }
+    }
+    t.srgb[v.to_u64()]
+}
+
+test "encode8 is the rounded sRGB curve" {
+    let t = ColorTables.new()
+    for i in 0..256u64 { assert t.encode8(srgb_to_linear(i.to_f32() / 255.0)).to_u64() == i }
+    for i in 0..20000u64 {
+        let v = i.to_f32() / 19999.0
+        let e = if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 }
+        let want = (e * 255.0 + 0.5).to_i64()
+        let got = t.encode8(v).to_i64()
+        // The two curves differ in the last bit of a float.
+        assert got == want || (((e * 255.0 + 0.5) - (e * 255.0 + 0.5).round()).abs() < 0.001 && (got - want).abs() == 1)
+    }
+    assert t.encode8(-1.0) == 0 && t.encode8(9.0) == 255
+}

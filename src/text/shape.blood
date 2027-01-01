@@ -1,0 +1,157 @@
+/// Shaping of a line, and the cache of shaped lines.
+namespace text
+
+/// A shaping setup: one primary face plus the shared fallback faces.
+@derive(Copy)
+priv struct Style {
+    /// 0: no font has this style.
+    shaper: u64 = 0
+    /// Index of the face.
+    primary: u64 = 0
+}
+
+/// One glyph in visual order. Positions are in em, y up, relative to the start of the line.
+@derive(Copy)
+priv struct ShapedGlyph {
+    /// Pen position.
+    x: f32
+    // GPOS offset
+    ox: f32
+    oy: f32
+    advance: f32
+    /// Byte index of the first character in the source text.
+    cluster: u64
+    /// Index of the face.
+    face: u16
+    id: u16
+}
+
+priv struct Shaped {
+    text: str = ""
+    glyphs: Vec<ShapedGlyph> = []
+    /// em
+    advance: f32 = 0.0
+    key: u64 = 0
+    // Slots of the lines that were used next after and last before this one.
+    newer: u64 = 0
+    older: u64 = 0
+}
+
+const SHAPE_CACHE_CAPACITY: u64 = 4096
+
+/// The last used lines. Slot 0 closes the ring: older is the newest line, newer is the oldest.
+priv struct ShapeCache {
+    lookup: Map<u64, u64> = Map.new()
+    slots: Vec<Shaped> = []
+}
+
+priv fn clear_cache(mut c: ShapeCache) {
+    c.lookup.clear()
+    c.slots.clear()
+}
+
+priv fn ShapeCache.unlink(mut c: ShapeCache, i: u64) {
+    let newer = c.slots[i].newer
+    let older = c.slots[i].older
+    c.slots[newer].older = older
+    c.slots[older].newer = newer
+}
+
+priv fn ShapeCache.push_front(mut c: ShapeCache, i: u64) {
+    let last = c.slots[0].older
+    c.slots[i].newer = 0
+    c.slots[i].older = last
+    c.slots[last].newer = i
+    c.slots[0].older = i
+}
+
+/// The slot for a new line with this key. It is not in the ring.
+priv fn ShapeCache.take_slot(mut c: ShapeCache, key: u64) -> u64 {
+    if c.lookup.lookup(key) is .Some(i) {
+        // Another text with the same hash.
+        c.unlink(i)
+        return i
+    }
+    if c.slots.is_empty() { c.slots.push(Shaped {}) }
+    if c.slots.len() <= SHAPE_CACHE_CAPACITY {
+        c.slots.push(Shaped {})
+        return c.slots.len() - 1
+    }
+    let i = c.slots[0].newer
+    c.unlink(i)
+    let _ = c.lookup.remove(c.slots[i].key)
+    i
+}
+
+/// The slot of a shaped line, from the cache when possible.
+priv fn shape(mut t: Text, style: u64, text: view str) -> u64 needs { Native } {
+    let key = std.hash.wyhash(text, style)
+    if t.cache.lookup.lookup(key) is .Some(i) && t.cache.slots[i].text == text {
+        t.cache.unlink(i)
+        t.cache.push_front(i)
+        return i
+    }
+    t.counts.shaped += 1
+    let i = t.cache.take_slot(key)
+    let (glyphs, advance) = shape_line(t.faces, t.styles[style], t.tabular[style / 2], text)
+    t.cache.slots[i] = Shaped { text: text.to_owned(), glyphs: move glyphs, advance, key }
+    t.cache.lookup.insert(key, i)
+    t.cache.push_front(i)
+    i
+}
+
+priv struct PendingRun { glyphs: Vec<ShapedGlyph>, rtl: bool }
+
+/// The glyphs of a line and its advance.
+priv fn shape_line(faces: Vec<Face>, style: Style, tabular: bool, text: view str) -> (Vec<ShapedGlyph>, f32) needs { Native } {
+    // Runs come in logical order; glyphs inside a run are already in visual order.
+    let runs: Vec<PendingRun> = []
+    let paragraph_rtl = false
+    Native.shape(style.shaper, text, if tabular { 1 } else { 0 })
+    let run = NativeRun {}
+    while Native.next_run(style.shaper, mut run) != 0 {
+        let face = style.primary
+        for i in 0..faces.len() { if faces[i].handle == run.face { face = i } }
+        let scale = 1.0 / faces[face].upem
+        paragraph_rtl = run.paragraph_rtl != 0
+        let glyphs: Vec<ShapedGlyph> = []
+        let pen: f32 = 0.0
+        let g = NativeGlyph {}
+        while Native.next_glyph(style.shaper, mut g) != 0 {
+            let advance = g.advance.to_f32() * scale
+            glyphs.push(ShapedGlyph {
+                x: pen, ox: g.dx.to_f32() * scale, oy: g.dy.to_f32() * scale, advance,
+                cluster: g.cluster.to_u64(), face: face.to_u16(), id: g.id.to_u16(),
+            })
+            pen += advance
+        }
+        runs.push(PendingRun { glyphs: move glyphs, rtl: run.rtl != 0 })
+    }
+    let out: Vec<ShapedGlyph> = Vec.with_capacity(text.len())
+    let pen: f32 = 0.0
+    for i in visual_run_order([r.rtl for r in runs], paragraph_rtl) {
+        let start = pen
+        for g in runs[i].glyphs {
+            let placed = g
+            placed.x += start
+            pen += g.advance
+            out.push(placed)
+        }
+    }
+    (move out, pen)
+}
+
+/// Simplified bidi reordering (UAX #9 L2 with two levels): sequences of runs that differ from the
+/// paragraph direction are reversed. rtl: the direction of each run.
+priv fn visual_run_order(rtl: Vec<bool>, paragraph_rtl: bool) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < rtl.len() {
+        let end = i + 1
+        if rtl[i] != paragraph_rtl { while end < rtl.len() && rtl[end] != paragraph_rtl { end += 1 } }
+        for back in 0..end - i { order.push(end - 1 - back) }
+        i = end
+    }
+    if paragraph_rtl { order.reverse() }
+    order
+}

@@ -1,0 +1,72 @@
+/// Stacks of photos: group, ungroup, collapse, top photo and auto-stack.
+namespace app
+
+pub const MODAL_STACK: str = "auto stack"
+
+/// One stack of the selection, the current photo on top.
+pub fn App.stack_group_command(mut a: App) {
+    let ids = a.target_ids()
+    if ids.len() < 2 { return }
+    a.cat.stack_photos(ids, if a.is_selected(a.current) { a.current } else { ids[0] })
+    a.query_dirty = true
+    a.redraw()
+}
+
+/// Breaks up the stacks of the selection.
+pub fn App.stack_ungroup_command(mut a: App) {
+    let ids = a.target_ids()
+    if ids.is_empty() { return }
+    a.cat.unstack_photos(ids)
+    a.query_dirty = true
+    a.redraw()
+}
+
+/// S: collapses or expands the stack of the current photo. A collapsed stack leaves its top photo
+/// selected.
+pub fn App.stack_collapse_command(mut a: App) needs { AppSys } {
+    let top = a.cat.stack_top(a.current)
+    if top.is_none() { return }
+    a.cat.stack_toggle_collapsed(a.current)
+    a.query_dirty = true
+    let collapsed = a.cat.photo(top) is .Some(p) && p.stack_collapsed
+    if collapsed {
+        a.select_only(top)
+        a.set_current(top)
+        a.anchor_id = top
+    }
+    a.redraw()
+}
+
+/// Makes the current photo the top of its stack.
+pub fn App.stack_set_top_command(mut a: App) {
+    if a.cat.stack_top(a.current).is_none() { return }
+    a.cat.stack_set_top(a.current)
+    a.query_dirty = true
+    a.redraw()
+}
+
+/// Auto-stack by capture time: the selection (two or more), else the whole view.
+pub fn App.auto_stack_open(mut a: App) {
+    a.lib.gap_text = "2"
+    a.request_modal(MODAL_STACK)
+}
+
+pub fn App.stack_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_STACK, core.v2(300.0, 0.0)) { return }
+    if a.focus_field {
+        a.ui.set_focus("gap##stack")
+        a.focus_field = false
+    }
+    let res = a.ui.text_field("gap##stack", mut a.lib.gap_text, "Seconds")
+    let hit = a.dialog_buttons("Stack")
+    if hit == .Cancel || res.cancelled { a.ui.modal_close() }
+    let done = hit == .Ok || (res.submitted && a.ui.key_pressed(.Enter))
+    let gap = numbers(a.lib.gap_text, ":")
+    if done && gap.len() == 1 && gap[0] >= 0 {
+        let ids = if a.selected.len() >= 2 { a.target_ids() } else { a.ids.clone() }
+        let _ = a.cat.stack_by_time(ids, gap[0])
+        a.query_dirty = true
+        a.ui.modal_close()
+    }
+    a.ui.modal_end()
+}

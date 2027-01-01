@@ -1,0 +1,198 @@
+/// PNG files. Threads filter and compress bands of rows; each band is one IDAT chunk.
+namespace catalog
+
+/// Bands in memory at a time.
+priv const PNG_BANDS: u64 = 32
+
+/// A band of rows on its way to the file.
+priv struct PngBand {
+    deflater: Deflater = Deflater {}
+    /// The IDAT chunk.
+    chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Of the bytes before compression.
+    adler: u32 = 1
+    size: u64 = 0
+}
+
+/// PNG, RGB without alpha, 8 or 16 bits per channel. sRGB files get an sRGB chunk, the other
+/// spaces an iCCP chunk (Display P3 also cICP). ppi > 0 adds a pHYs chunk.
+pub fn write_png(path: str, buf: core.PixelBuffer, bits: u64, cs: ExportColorSpace, ppi: i64) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Ok(f) = try std.sys.Fs.open(path, .Truncate) else { return false }
+    let head = png_head(buf.width, buf.height, bits, cs, ppi)
+    let ok = (try std.sys.Fs.write_all(f, head)).is_ok() && write_png_rows(f, buf, bits)
+    (try std.sys.Fs.close(move f)).is_ok() && ok
+}
+
+/// All chunks before the pixels.
+priv fn png_head(w: u64, h: u64, bits: u64, cs: ExportColorSpace, ppi: i64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.with_capacity(4096)
+    head.push_bytes(b"\x89PNG\r\n\x1A\n")
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(w.to_u32())
+    ihdr.push_u32_be(h.to_u32())
+    ihdr.push_byte(bits.to_u8())
+    // Truecolor; deflate, filters by row, not interlaced.
+    ihdr.push_bytes(b"\x02\x00\x00\x00")
+    png_chunk(mut head, "IHDR", ihdr)
+    if cs == .SRGB {
+        png_chunk(mut head, "sRGB", b"\x00")
+    } else {
+        // P3-D65 primaries, sRGB transfer, full range.
+        if cs == .DisplayP3 { png_chunk(mut head, "cICP", b"\x0C\x0D\x00\x01") }
+        if icc_profile(cs) is .Some(icc) && icc.len() > 0 {
+            let body = std.bytes.Bytes.with_capacity(icc.len() + 64)
+            body.push_str(export_profile_name(cs))
+            body.push_bytes(b"\x00\x00")
+            body.push_bytes(std.compress.deflate.deflate_zlib_level(icc, 9))
+            png_chunk(mut head, "iCCP", body)
+        }
+    }
+    if ppi > 0 {
+        // Pixels per meter, from dots per inch.
+        let ppm = (ppi.to_f64() / 0.0254 + 0.5).to_u32()
+        let phys = std.bytes.Bytes.with_capacity(9)
+        phys.push_u32_be(ppm)
+        phys.push_u32_be(ppm)
+        phys.push_byte(1)
+        png_chunk(mut head, "pHYs", phys)
+    }
+    head
+}
+
+priv fn png_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let at = out.len()
+    out.push_str(kind)
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32(out.view_of()[at..]))
+}
+
+/// The IDAT chunks and the end of the file.
+priv fn write_png_rows(f: std.os.Fd, buf: core.PixelBuffer, bits: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let w = buf.width
+    let h = buf.height
+    // The filter and the row.
+    let line = w * (bits / 8 * 3) + 1
+    let rows = band_rows(line)
+    let group = std.num.min(rows * PNG_BANDS, h)
+    // The rows after the filter, and before them the end of the rows of the last group.
+    let data: Vec<u8> = Vec.zeroed_u8(DEFLATE_WINDOW + group * line)
+    let bands: Vec<PngBand> = []
+    for _ in 0..parts_of(group, rows) { bands.push(PngBand {}) }
+    let px = buf.pixels.view_of()
+    let adler: u32 = 1
+    let y0: u64 = 0
+    while y0 < h {
+        let n = std.num.min(group, h - y0)
+        let end = DEFLATE_WINDOW + n * line
+        std.tasks.par_for_chunks_mut(mut data.items.slice_mut(DEFLATE_WINDOW, end), rows * line) { i, mut band =>
+            png_filter_band(px, w, y0 + i * rows, bits, mut band)
+        }
+        let first = y0 == 0
+        let last = y0 + n == h
+        let used = parts_of(n, rows)
+        let input = data.view_of()[if first { DEFLATE_WINDOW } else { 0 }..end]
+        std.tasks.par_for_chunks_mut(mut bands.items.slice_mut(0, used), 1) { i, mut band =>
+            let from = i * rows * line + (if first { 0 } else { DEFLATE_WINDOW })
+            let to = std.num.min(from + rows * line, input.len())
+            band[0].compress(input, from, to, first && i == 0, last && i + 1 == used)
+        }
+        for i in 0..used {
+            if (try std.sys.Fs.write_all(f, bands[i].chunk)).is_err() { return false }
+            adler = adler_join(adler, bands[i].adler, bands[i].size)
+        }
+        if !last { data.copy_within(0, end - DEFLATE_WINDOW, DEFLATE_WINDOW) }
+        y0 += n
+    }
+    let tail = std.bytes.Bytes.with_capacity(32)
+    let sum = std.bytes.Bytes.with_capacity(4)
+    sum.push_u32_be(adler)
+    png_chunk(mut tail, "IDAT", sum)
+    png_chunk(mut tail, "IEND", [])
+    (try std.sys.Fs.write_all(f, tail)).is_ok()
+}
+
+/// Makes the IDAT chunk of data[from..to].
+priv fn PngBand.compress(mut b: PngBand, data: [u8], from: u64, to: u64, first: bool, last: bool) {
+    b.adler = std.compress.deflate.adler32(data[from..to])
+    b.size = to - from
+    b.chunk.clear()
+    // Room for the size; the head of a zlib stream of level 6.
+    b.chunk.push_bytes(b"\x00\x00\x00\x00IDAT")
+    if first { b.chunk.push_bytes(b"\x78\x9C") }
+    deflate_part(mut b.deflater, data, from, to, last, mut b.chunk)
+    b.chunk.put_u32_be(0, (b.chunk.len() - 8).to_u32())
+    b.chunk.push_u32_be(std.hash.crc32(b.chunk.view_of()[4..]))
+}
+
+/// Rows from y on, each with its filter byte in front.
+priv fn png_filter_band(px: [u16], w: u64, y: u64, bits: u64, mut out: [u8]) {
+    let bpp = bits / 8 * 3
+    let stride = w * bpp
+    // Zeros stand for the pixel to the left of the first one.
+    let prev: Vec<u8> = Vec.zeroed_u8(bpp + stride)
+    let cur: Vec<u8> = Vec.zeroed_u8(bpp + stride)
+    let trial: Vec<u8> = Vec.zeroed_u8(stride)
+    let best: Vec<u8> = Vec.zeroed_u8(stride)
+    if y > 0 { png_row(px[(y - 1) * w * 4..y * w * 4], bits, mut prev.items.slice_mut(bpp, bpp + stride)) }
+    for r in 0..out.len() / (stride + 1) {
+        png_row(px[(y + r) * w * 4..(y + r + 1) * w * 4], bits, mut cur.items.slice_mut(bpp, bpp + stride))
+        // The filter with the smallest sum of absolute values (libpng heuristic).
+        let best_filter: u64 = 0
+        let best_score = std.u64.MAX
+        for filter in 0..5 {
+            let score = png_filter_row(filter, cur, prev, bpp, mut trial.items.slice_mut(0, stride))
+            if score < best_score {
+                best_score = score
+                best_filter = filter
+                std.mem.swap(mut best, mut trial)
+            }
+        }
+        out[r * (stride + 1)] = best_filter.to_u8()
+        std.slice.copy_from(mut out[r * (stride + 1) + 1..(r + 1) * (stride + 1)], best)
+        std.mem.swap(mut prev, mut cur)
+    }
+}
+
+/// A row as the file has it before the filter.
+priv fn png_row(src: [u16], bits: u64, mut out: [u8]) { if bits == 16 { row_rgb16_be(src, mut out) } else { row_rgb8(src, mut out) } }
+
+/// Filters a row and returns the sum of its absolute values. cur and prev start with bpp zeros.
+priv fn png_filter_row(filter: u64, cur: [u8], prev: [u8], bpp: u64, mut out: [u8]) -> u64 {
+    match filter {
+        0 => png_filter_with(cur, prev, bpp, mut out) { a, b, c => 0 }
+        1 => png_filter_with(cur, prev, bpp, mut out) { a, b, c => a }
+        2 => png_filter_with(cur, prev, bpp, mut out) { a, b, c => b }
+        3 => png_filter_with(cur, prev, bpp, mut out) { a, b, c => (a & b).wrapping_add((a ^ b) >> 1) }
+        _ => png_filter_with(cur, prev, bpp, mut out) { a, b, c => paeth(a, b, c) }
+    }
+}
+
+/// predict gets the bytes to the left, above, and above to the left.
+@inline
+@overflow(wrap)
+priv fn png_filter_with(cur: [u8], prev: [u8], bpp: u64, mut out: [u8], predict: (u8, u8, u8) -> u8) -> u64 {
+    let n = out.len()
+    if cur.len() != n + bpp || prev.len() != n + bpp { return 0 }
+    let row = cur[bpp..]
+    let above = prev[bpp..]
+    let sum: u32 = 0
+    for i in 0..n {
+        let v = row[i] - predict(cur[i], above[i], prev[i])
+        out[i] = v
+        sum += std.num.min(v, 0 - v).to_u32()
+    }
+    sum.to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let x = a.to_i16()
+    let y = b.to_i16()
+    let z = c.to_i16()
+    let pa = (y - z).abs()
+    let pb = (x - z).abs()
+    let pc = (x + y - 2 * z).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}

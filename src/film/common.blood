@@ -1,0 +1,60 @@
+/// Shared spectral data: observer, illuminants, densitometers, filters. File
+/// film/common.json, schema in data/film/README.md. Same grid as the stocks.
+namespace film
+
+pub struct Illuminant {
+    /// "D50", "D55", "D65", "A", "3200K", "3400K", "xenon", "enlarger".
+    pub id: str = ""
+    pub name: str = ""
+    /// Relative, 100 at 560 nm.
+    pub spd: [f32; 81] = [0.0; 81]
+    pub notes: str = ""
+}
+
+pub struct Densitometer {
+    /// "status_a", "status_m", "visual".
+    pub id: str = ""
+    pub name: str = ""
+    /// Linear spectral products B, G, R, peak 1.
+    pub response: [[f32; 81]; 3] = [[0.0; 81]; 3]
+}
+
+pub struct Filter {
+    /// "kg3_2mm", "dichroic_yellow", "dichroic_magenta", "dichroic_cyan", "wratten_8", ...
+    pub id: str = ""
+    pub name: str = ""
+    pub transmittance: [f32; 81] = [0.0; 81]
+}
+
+pub struct Common {
+    /// CIE 1931 2 degree x, y, z.
+    pub cmf_xyz: [[f32; 81]; 3] = [[0.0; 81]; 3]
+    pub illuminants: Vec<Illuminant> = []
+    pub densitometers: Vec<Densitometer> = []
+    pub filters: Vec<Filter> = []
+    /// Method the engine uses for RGB -> spectrum.
+    pub upsampling: str = ""
+    pub provenance: Provenance = Provenance {}
+}
+
+pub fn Common.illuminant(c: Common, id: str) -> Option<view Illuminant> {
+    for i in 0..c.illuminants.len() { if c.illuminants[i].id == id { return c.illuminants.get_view(i) } }
+    .None
+}
+
+pub fn Common.densitometer(c: Common, d: Densitometry) -> Option<view Densitometer> {
+    let id = match d {
+        .StatusA => "status_a"
+        .StatusM => "status_m"
+        .Visual => "visual"
+        // APD needs a print stock sensitivity, not a fixed table.
+        .APD => return .None
+    }
+    for i in 0..c.densitometers.len() { if c.densitometers[i].id == id { return c.densitometers.get_view(i) } }
+    .None
+}
+
+pub fn Common.filter(c: Common, id: str) -> Option<view Filter> {
+    for i in 0..c.filters.len() { if c.filters[i].id == id { return c.filters.get_view(i) } }
+    .None
+}

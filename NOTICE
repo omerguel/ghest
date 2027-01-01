@@ -1,0 +1,49 @@
+Ghest: licences and notices
+
+Code
+----
+Copyright (c) 2026-2027 Ömer Faruk Gül. MIT License, see LICENSE.
+Files with their own terms:
+- src/develop/shaders/raw.metal: CDDL 1.0, see LICENSES/CDDL-1.0.txt.
+  The AHD demosaic and the highlight blend are ported from LibRaw 0.22.2
+  (https://github.com/LibRaw/LibRaw), Copyright 2008-2025 LibRaw LLC.
+  LibRaw uses code from dcraw.c, Copyright 1997-2018 Dave Coffin.
+  LibRaw is dual licensed LGPL 2.1 / CDDL 1.0; this file uses CDDL 1.0.
+  The AHD algorithm is from K. Hirakawa, T. W. Parks and P. Lee,
+  "Adaptive Homogeneity-Directed Demosaicing Algorithm" (2005).
+- src/text/stb_truetype.h: public domain or MIT, see the file header.
+- src/text/kb_text_shape.h: zlib license, see src/text/KB_TEXT_SHAPE_LICENSE.
+  It is an altered copy of kb_text_shape 2.21 by Jimmy Lefevre; changes are
+  marked "Ghest:".
+- src/ai/onnxruntime_c_api.h and src/ai/ONNXRUNTIME_LICENSE: MIT, from ONNX Runtime.
+
+Film data
+---------
+data/film: CC BY-SA 4.0 where the stock file says so. Derived from spektrafilm
+by Andrea Volpato (CC BY-SA 4.0) and from public Kodak, Fujifilm and Ilford
+datasheets. See data/film/NOTICE, data/film/LICENSE-CC-BY-SA-4.0.md,
+data/film/SPEKTRAFILM_LICENSE.txt and data/film/CHANGELOG.txt.
+
+Lens data
+---------
+data/lensfun: lensfun database XML, CC BY-SA 3.0. See data/lensfun/README.md
+and data/lensfun/LICENSE-CC-BY-SA-3.0.md.
+
+Libraries (linked, not stored in this repository)
+-------------------------------------------------
+LibRaw (LGPL 2.1 / CDDL 1.0), libjpeg-turbo (BSD-3-Clause / IJG),
+SDL3 (zlib license), ONNX Runtime (MIT), and the libraries that they need.
+The Mac app has the license texts in Contents/Resources/licenses. LibRaw is
+used under CDDL 1.0; its source is at https://github.com/LibRaw/LibRaw. The Windows package notices are in
+tools/build/notices.txt.
+
+Models
+------
+Downloaded on first use. The source, licence and hash of each are in
+data/ai_models.json.
+
+Trademarks
+----------
+Kodak, Fujifilm, Ilford, CineStill and other film, camera and lens names are
+trademarks of their owners. Ghest names film stocks for identification only
+and has no connection to, or endorsement by, these companies.

@@ -1,0 +1,494 @@
+/// The state of the app, the photos that the grid and the filmstrip show, and the selection.
+///
+/// The main thread owns the App. Work that must not stop a frame runs on worker threads behind
+/// the services decode.Pool, Io and Jobs; the frame polls their results.
+namespace app
+
+pub enum Module { Library, Develop }
+
+@derive(Copy, Eq, std.Enum)
+pub enum GridMode {
+    Squares
+    /// Justified rows of equal height.
+    Rows
+}
+
+pub struct App {
+    pub win: platform.Platform
+    pub gpu: gpu.Renderer
+    pub dev: develop.Develop
+    pub cat: catalog.Catalog
+    /// The interface. It has the input and the draw list of the frame.
+    pub ui: ui.Ui = ui.Ui.new()
+    pub opts: Options
+    pub build: BuildInfo = BuildInfo {}
+    pub colors: ColorTables
+    /// Command buffer of the frame, for all GPU work of the main thread. Valid while the frame
+    /// builds.
+    pub cmd: mtl.CommandBuffer = mtl.CommandBuffer.none()
+    /// Uploads for thumbnail and export renders.
+    pub aux_queue: mtl.Queue
+    pub frame: u64 = 0
+    pub headless: bool = false
+    /// --script input in the real window (GHEST_LIVE=1).
+    pub live: bool = false
+    /// Display wait of this frame (Renderer.wait_for_display).
+    pub pace_ms: f32 = 0.0
+
+    pub module: Module = Module.Library
+    pub loupe: bool = false
+    /// Tab.
+    pub hide_sides: bool = false
+    /// Shift+Tab.
+    pub hide_all: bool = false
+    /// F: image only.
+    pub fullscreen: bool = false
+    /// Panel visibility animations, 1 = shown.
+    pub left_t: f32 = 1.0
+    pub right_t: f32 = 0.0
+    pub film_t: f32 = 0.0
+    pub top_t: f32 = 1.0
+    /// Panel widths, the user can change them.
+    pub left_w: f32 = LEFT_W
+    pub right_w: f32 = RIGHT_W
+    /// The bit of the open part of each band, 0 = none.
+    pub open_parts: [u32; 8] = [0; 8]
+    /// The open bands came from the prefs or a click.
+    pub develop_open_set: bool = false
+    /// B&W button: the look to return to.
+    pub bw_prev_look: core.ProfileLook = core.ProfileLook.Standard
+    pub bw_prev_id: u64 = 0
+    pub ui_rev: u64 = 0
+    /// Develop presets and history panel.
+    pub develop_left: bool = true
+    /// User interface scale, 1 = 100 %.
+    pub ui_scale: f32 = 1.0
+    /// Widgets in the title row: they do not drag the window.
+    pub title_claims: Vec<core.Rect> = []
+    /// The window buttons.
+    pub buttons_shown: bool = true
+
+    // Query of the grid and the filmstrip.
+    pub filter: catalog.Filter = catalog.Filter {}
+    pub search: str = ""
+    pub sort: catalog.Sort = catalog.Sort {}
+    /// The photos shown, in order.
+    pub ids: Vec<catalog.PhotoId> = []
+    /// Place of each photo in ids.
+    pub index_of: Map<catalog.PhotoId, u64> = Map.new()
+    pub query_dirty: bool = true
+    /// Photos of the catalog at the last query.
+    pub seen_count: u64 = 0
+    pub seen_sources: u64 = 0
+    /// Catalog.user_gen at the last query.
+    pub user_gen: u64 = 0
+    /// Index of the source shown, None = all.
+    pub source_filter: Option<u64> = .None
+    /// Counts refresh_query calls.
+    pub query_gen: u64 = 0
+
+    // Selection.
+    pub selected: Set<catalog.PhotoId> = Set.new()
+    pub current: catalog.PhotoId = catalog.NO_PHOTO
+    /// Start of Shift ranges.
+    pub anchor_id: catalog.PhotoId = catalog.NO_PHOTO
+    pub scroll_to_current: bool = false
+
+    /// Width of a grid cell in points.
+    pub thumb_size: f32 = CELL_DEFAULT
+    pub grid_mode: GridMode = GridMode.Rows
+    /// Index into THUMB_CACHE_MAX.
+    pub thumb_cache: u64 = 1
+    /// Confirm before photos leave the catalog.
+    pub ask_remove: bool = true
+    /// Slideshow: seconds per photo.
+    pub show_seconds: f32 = 4.0
+    /// Slideshow: cross-fade between photos.
+    pub show_fade: bool = true
+    /// Catalog backup on quit.
+    pub backup_every: catalog.BackupEvery = catalog.BackupEvery.Weekly
+    pub prefs_dirty: bool = false
+    pub session: Session = Session {}
+    /// Heal and brush settings as last saved.
+    pub tool_prefs_saved: ToolPrefs = ToolPrefs {}
+
+    /// Input time of the next timed frame.
+    pub wake_at: Option<f64> = .None
+    /// See redraw().
+    pub redraw_asked: bool = false
+    /// File name of the current photo, for the window title.
+    pub title: str = ""
+    /// Path to open once the scan has found it.
+    pub pending_open: str = ""
+    /// Catalog.luts_dirty_gen that Folders has.
+    pub luts_gen: u64 = 0xffff_ffff_ffff_ffff
+
+    // Rename and new collection dialog.
+    pub name_buf: str = ""
+    /// None = a new collection.
+    pub rename_index: Option<u64> = .None
+    pub confirm_ids: Vec<catalog.PhotoId> = []
+    pub copy_groups: std.Flags<catalog.EditGroup> = catalog.copy_groups_default()
+    pub preset_name: str = ""
+
+    /// Photos of each source.
+    pub source_counts: Vec<u64> = []
+    pub counts_frame: u64 = 0
+    /// Catalog.generation of the counts.
+    pub counts_gen: u64 = 0
+    /// The dialog to open in this frame.
+    pub modal_request: str = ""
+    /// Focus the name field of a dialog that just opened.
+    pub focus_field: bool = false
+    /// J.
+    pub show_clipping: bool = false
+    pub false_color: bool = false
+    /// Mid gray around the photo in Develop, not the dark panel.
+    pub gray_surround: bool = false
+    /// S: soft proofing of the Develop preview.
+    pub proof: ProofState = ProofState {}
+    /// Camera profiles of the profiles folder.
+    pub dcp: DcpState = DcpState {}
+    /// Shift+K: grid of the image's pixels at high zoom.
+    pub pixel_grid: bool = false
+    /// Zoom where the nearest-neighbor filter starts and is full.
+    pub pixel_smooth: [f32; 2] = PIXEL_SMOOTH_DEFAULT
+    /// Zoom where the pixel grid starts and is full.
+    pub pixel_zoom: [f32; 2] = PIXEL_ZOOM_DEFAULT
+    pub grid_cols: u64 = 0
+    /// Lens blur: show the depth map (not saved).
+    pub lens_depth: bool = false
+    pub blur: BlurState = BlurState {}
+    pub space_pan: bool = false
+    /// The cursor that the frame asks for.
+    pub cursor: platform.Cursor = platform.Cursor.Arrow
+
+    // The state of each feature, in its own file.
+    pub viewer: Viewer = Viewer {}
+    pub detail: DetailView = DetailView {}
+    pub srcs: Sources = Sources {}
+    pub thumbs: Thumbs = Thumbs {}
+    pub cold: ColdLoad = ColdLoad {}
+    pub sw: SwitchTiming = SwitchTiming {}
+    pub lib: Library = Library {}
+    pub grid: GridLayout = GridLayout {}
+    pub lib_cells: Map<catalog.PhotoId, GroupCell> = Map.new()
+    pub film: Filmstrip = Filmstrip {}
+    pub slideshow: Slideshow = Slideshow {}
+    pub settings: SettingsState = SettingsState {}
+    pub script: Script = Script {}
+    pub dock: DockState = DockState {}
+    pub scopes: ScopesState = ScopesState {}
+    pub rows: RowsState = RowsState {}
+    pub rfilter: RowFilter = RowFilter {}
+    pub side: SideState = SideState {}
+    pub lb: LutBand = LutBand {}
+    pub fp: FilmPreviews = FilmPreviews {}
+    pub nodes: Nodes = Nodes {}
+    pub lens_pick: LensPick = LensPick {}
+    pub masks: MasksState = MasksState {}
+    pub ai: AiState = AiState {}
+    pub edit: Edit = Edit {}
+    pub crop: CropState = CropState {}
+    pub upright: UprightState = UprightState {}
+    pub retouch: RetouchState = RetouchState {}
+    pub picker: ColorPicker = ColorPicker {}
+    pub compare: CompareState = CompareState {}
+    pub zoom_anim: ZoomAnim = ZoomAnim {}
+    pub export: ExportState = ExportState {}
+    pub editor: EditorState = EditorState {}
+    pub importing: ImportState = ImportState {}
+    pub auto: AutoImportState = AutoImportState {}
+    pub merge: MergeState = MergeState {}
+    pub enhance: EnhanceState = EnhanceState {}
+    pub faces: FacesState = FacesState {}
+    pub perf: Perf = Perf {}
+    pub gprof: GprofLog = GprofLog {}
+    pub pw: PerfWindow = PerfWindow {}
+    pub control: ControlState = ControlState {}
+    pub luts: LutLoads = LutLoads {}
+    pub run: RunStats = RunStats {}
+    pub debug: DebugState = DebugState {}
+}
+
+/// Asks for a frame after seconds.
+pub fn App.wake_in(mut a: App, seconds: f64) {
+    let t = a.ui.input.time + seconds.max(0.0)
+    if a.wake_at is .Some(at) && at <= t { return }
+    a.wake_at = .Some(t)
+}
+
+/// Asks for another frame after this one.
+pub fn App.redraw(mut a: App) { a.redraw_asked = true }
+
+// Query
+
+pub fn App.refresh_query(mut a: App) needs { AppSys } {
+    let f = a.filter.clone()
+    f.text = a.search.trim()
+    if a.source_filter is .Some(i) && i < a.cat.sources.len() { f.folder = a.cat.sources[i].path.clone() }
+    // Shown with a "?" badge.
+    f.include_missing = true
+    a.ids = a.cat.query(f, a.sort)
+    a.index_of.clear()
+    for i in 0..a.ids.len() { a.index_of.insert(a.ids[i], i) }
+    a.query_dirty = false
+    a.query_gen += 1
+    a.seen_count = a.cat.photos.len()
+
+    // Drop selected photos that left the query.
+    let gone = [id for id in a.selected.items_view() if !a.index_of.contains(id)]
+    for id in gone { let _ = a.selected.remove(id) }
+    if !a.current.is_none() && !a.index_of.contains(a.current) { a.current = catalog.NO_PHOTO }
+    if a.current.is_none() && !a.ids.is_empty() && a.module is .Develop { a.set_current(a.ids[0]) }
+}
+
+pub fn App.update_query(mut a: App) needs { AppSys } {
+    if a.cat.photos.len() != a.seen_count || a.cat.sources.len() != a.seen_sources {
+        a.seen_sources = a.cat.sources.len()
+        a.query_dirty = true
+    }
+    if a.cat.user_gen != a.user_gen {
+        a.user_gen = a.cat.user_gen
+        a.query_dirty = true
+    }
+    // Keyword lists read the cache in both panels, so it is not throttled like the counts.
+    a.keyword_cache_update()
+    if a.query_dirty { a.refresh_query() }
+    a.try_pending_open()
+    a.editor_update()
+    a.auto_import_update()
+}
+
+pub fn App.anchor_index(a: App) -> Option<u64> { a.index_of.lookup(a.anchor_id) }
+
+/// Place of the current photo in ids.
+pub fn App.current_index(a: App) -> Option<u64> { a.index_of.lookup(a.current) }
+
+/// The saved edit of a photo, or the defaults.
+pub fn App.photo_params(mut a: App, id: catalog.PhotoId) -> core.EditParams needs { AppSys } {
+    let edited = a.cat.photo(id) is .Some(p) && p.has_edits
+    if edited { a.cat.load_edit(id).0 } else { a.cat.photo_defaults(id) }
+}
+
+// Selection
+
+pub fn App.is_selected(a: App, id: catalog.PhotoId) -> bool { a.selected.contains(id) }
+
+pub fn App.select_only(mut a: App, id: catalog.PhotoId) {
+    a.selected.clear()
+    if !id.is_none() { let _ = a.selected.insert(id) }
+}
+
+/// Click on a cell: plain, Cmd (toggle) or Shift (range from the anchor).
+pub fn App.click_photo(mut a: App, index: u64, mods: std.Flags<core.Modifier>) needs { AppSys } {
+    if index >= a.ids.len() { return }
+    let id = a.ids[index]
+    let anchor = a.anchor_index()
+    if mods.contains(.Shift) && anchor is .Some(from) {
+        if !mods.contains(.Cmd) { a.selected.clear() }
+        for i in std.num.min(from, index)..std.num.max(from, index) + 1 { let _ = a.selected.insert(a.ids[i]) }
+        a.set_current(id)
+    } else if mods.contains(.Cmd) {
+        if a.is_selected(id) {
+            let _ = a.selected.remove(id)
+            // Keep a selected photo current.
+            if a.current == id && a.selected.len() > 0 {
+                let other = a.selected.items_view()[0]
+                a.set_current(other)
+            }
+        } else {
+            let _ = a.selected.insert(id)
+            a.set_current(id)
+        }
+        a.anchor_id = id
+    } else {
+        a.select_only(id)
+        a.set_current(id)
+        a.anchor_id = id
+    }
+}
+
+/// Clears the selection; the grid then has no current photo.
+pub fn App.select_none(mut a: App) {
+    a.selected.clear()
+    if a.module is .Library && !a.loupe {
+        a.current = catalog.NO_PHOTO
+    } else if !a.current.is_none() {
+        let _ = a.selected.insert(a.current)
+    }
+}
+
+/// Photos an action applies to: the selection in grid order, else the current photo.
+pub fn App.target_ids(a: App) -> Vec<catalog.PhotoId> {
+    let out = [id for id in a.ids if a.is_selected(id)]
+    if out.is_empty() && !a.current.is_none() { out.push(a.current) }
+    out
+}
+
+pub fn App.set_current(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    if a.current == id { return }
+    // Inline numbers belong to the previous photo. Discard text that was not submitted.
+    a.ui.focus = ui.NO_ID
+    a.ui.edit.id = ui.NO_ID
+    a.current = id
+    a.scroll_to_current = true
+    if !id.is_none() && a.selected.len() <= 1 { a.select_only(id) }
+    if a.cat.photo(id) is .Some(p) { a.title = catalog.photo_name(p) }
+    if a.module is .Develop || a.loupe { a.viewer_open(id) }
+    if a.module is .Develop { a.edit_open(id) }
+}
+
+/// Arrow keys. extend (Shift) grows the selection from the anchor.
+pub fn App.step_current(mut a: App, delta: i64, extend: bool = false) needs { AppSys } {
+    if a.ids.is_empty() { return }
+    let last = a.ids.len().to_i64() - 1
+    let n = if a.current_index() is .Some(i) { std.num.clamp(i.to_i64() + delta, 0, last).to_u64() } else { 0 }
+    let id = a.ids[n]
+    if extend && a.anchor_index() is .Some(from) {
+        a.selected.clear()
+        for k in std.num.min(from, n)..std.num.max(from, n) + 1 { let _ = a.selected.insert(a.ids[k]) }
+        a.set_current(id)
+        return
+    }
+    a.select_only(id)
+    a.set_current(id)
+    a.anchor_id = id
+}
+
+pub fn App.set_module(mut a: App, m: Module) needs { AppSys } {
+    if m is .Develop {
+        if a.current.is_none() {
+            let ids = a.target_ids()
+            if !ids.is_empty() { a.set_current(ids[0]) } else if !a.ids.is_empty() { a.set_current(a.ids[0]) }
+        }
+        if a.current.is_none() { return }
+        if a.module is .Library {
+            a.module = .Develop
+            a.loupe = false
+            let id = a.current
+            a.viewer_open(id)
+            a.edit_open(id)
+        }
+    } else {
+        if a.module is .Develop {
+            a.crop_cancel()
+            a.edit_flush()
+        }
+        a.module = .Library
+    }
+    a.scroll_to_current = true
+}
+
+// Paths from the command line and drops
+
+/// Folders become sources. A file adds its folder (not recursive) and opens once the scan has
+/// found it.
+pub fn App.open_path(mut a: App, path: str) needs { AppSys } {
+    let abs = catalog.absolute_path(path) ?? path.clone()
+    // A folder that is added again brings back photos removed from it.
+    a.cat.clear_exclusions(abs)
+    if is_dir(abs) {
+        let _ = a.cat.add_source(abs, true)
+        a.show_all()
+        a.query_dirty = true
+        return
+    }
+    if !catalog.is_supported(abs) { return }
+    a.cat.scan_folder_of(abs)
+    a.pending_open = move abs
+    a.query_dirty = true
+}
+
+/// The grid shows the whole catalog again; the other filters stay.
+pub fn App.show_all(mut a: App) {
+    a.source_filter = .None
+    a.filter.collection = .Builtin(.All)
+}
+
+pub fn App.try_pending_open(mut a: App) needs { AppSys } {
+    if a.pending_open == "" { return }
+    let id = catalog.photo_id_from_path(a.pending_open)
+    if a.cat.at(id).is_none() { return }
+    if !a.index_of.contains(id) {
+        // Show everything so the opened photo is in the grid.
+        a.filter = catalog.Filter {}
+        a.search = ""
+        a.source_filter = .None
+        a.refresh_query()
+    }
+    a.pending_open = ""
+    a.select_only(id)
+    a.set_current(id)
+    a.anchor_id = id
+    if a.opts.module is .Some(.Develop) { a.set_module(.Develop) }
+}
+
+// Ratings, flags, labels
+
+pub fn App.set_rating_selected(mut a: App, rating: i64) {
+    for id in a.target_ids() { a.cat.set_rating(id, rating) }
+    a.redraw()
+}
+
+pub fn App.set_flag_selected(mut a: App, flag: catalog.Flag) {
+    for id in a.target_ids() { a.cat.set_flag(id, flag) }
+    a.redraw()
+}
+
+pub fn App.toggle_label_selected(mut a: App, label: catalog.ColorLabel) {
+    let ids = a.target_ids()
+    if ids.is_empty() { return }
+    let same = a.cat.photo(ids[0]) is .Some(p) && p.label == label
+    for id in ids { a.cat.set_label(id, if same { .None } else { label }) }
+    a.redraw()
+}
+
+pub fn App.remove_from_catalog(mut a: App, ids: [catalog.PhotoId]) needs { AppSys } {
+    if ids.is_empty() { return }
+    if a.module is .Develop { a.edit_flush() }
+    for id in ids {
+        a.thumb_forget(id)
+        if id == a.viewer.photo { a.viewer_close() }
+        a.sources_forget(id)
+        let _ = a.selected.remove(id)
+    }
+    let cur = a.current_index() ?? 0
+    a.cat.remove_photos(ids)
+    a.current = catalog.NO_PHOTO
+    a.refresh_query()
+    if !a.ids.is_empty() {
+        let id = a.ids[std.num.min(cur, a.ids.len() - 1)]
+        a.select_only(id)
+        a.set_current(id)
+    } else if a.module is .Develop {
+        a.module = .Library
+    }
+    a.query_dirty = true
+}
+
+pub fn label_color(l: catalog.ColorLabel) -> core.Color {
+    match l {
+        .None => core.CLEAR
+        .Red => core.rgba(0.86, 0.33, 0.31, 1.0)
+        .Yellow => core.rgba(0.90, 0.78, 0.32, 1.0)
+        .Green => core.rgba(0.40, 0.72, 0.42, 1.0)
+        .Blue => core.rgba(0.36, 0.56, 0.90, 1.0)
+        .Purple => core.rgba(0.66, 0.44, 0.84, 1.0)
+    }
+}
+
+/// Fast start, slow end.
+pub fn ease(t: f32) -> f32 {
+    let k = 1.0 - t.clamp(0.0, 1.0)
+    1.0 - k * k * k
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    st is .Ok(s) && s.kind == .Dir
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("HOME") ?? "" }

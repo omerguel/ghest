@@ -1,0 +1,433 @@
+/// The library of the user. Catalog is plain state that the main thread owns. Files are
+/// written by one background worker (Writer) and folders are read by another (Scanner), so
+/// the main thread never waits for the disk. Photos of the user are read, never written.
+namespace catalog
+
+/// Hash of the absolute path (photo_id_from_path). 0 = no photo.
+@derive(Copy, Eq, Hash, Default)
+@repr(transparent)
+pub struct PhotoId { pub raw: u64 = 0 }
+
+pub const NO_PHOTO: PhotoId = PhotoId {}
+
+@inline
+pub fn PhotoId.is_none(id: PhotoId) -> bool { id.raw == 0 }
+
+@derive(Copy, Eq, Hash, std.Enum, std.BitFlags)
+pub enum Flag { None, Pick, Reject }
+
+@derive(Copy, Eq, Hash, std.Enum, std.BitFlags)
+pub enum ColorLabel { None, Red, Yellow, Green, Blue, Purple }
+
+@derive(Copy, Eq, Hash, std.Enum, std.BitFlags)
+pub enum FileType { JPEG, PNG, TIFF, HEIF, WebP, DNG, ARW, CR2, CR3, NEF, RAF, RW2, ORF }
+
+@inline
+pub fn FileType.is_raw(t: FileType) -> bool { t.index() >= FileType.DNG.index() }
+
+pub struct PhotoInfo {
+    pub title: str = ""
+    pub caption: str = ""
+    pub copyright: str = ""
+    pub creator: str = ""
+    /// Paths such as "Places|Rome", in the order they were added.
+    pub keywords: Vec<str> = []
+}
+
+pub struct Photo {
+    pub id: PhotoId = PhotoId {}
+    /// Absolute.
+    pub path: str = ""
+    pub size: i64 = 0
+    /// Unix nanoseconds.
+    pub mtime: i64 = 0
+    pub kind: FileType = FileType.JPEG
+    /// Index into Catalog.sources, -1 when the source was removed.
+    pub source: i64 = -1
+    /// Scan batch that added the photo.
+    pub import_seq: u32 = 0
+    /// Valid when has_meta.
+    pub meta: core.PhotoMetadata = core.PhotoMetadata {}
+    pub has_meta: bool = false
+    /// 0..5.
+    pub rating: u8 = 0
+    pub flag: Flag = Flag.None
+    pub label: ColorLabel = ColorLabel.None
+    pub has_edits: bool = false
+    /// Not found by the last scan.
+    pub missing: bool = false
+    /// Hash of the edit sidecar, 0 = no edits.
+    pub edit_hash: u64 = 0
+    /// Key of the cached thumbnail, 0 = none.
+    pub thumb_key: u64 = 0
+    /// Default raw look: scene meter exposure added to the source, not an edit.
+    pub look_ev: f32 = 0.0
+    pub has_look: bool = false
+    /// Scene points of the first develop source (develop source_scene).
+    pub scene_pts: [f32; 3] = [0.0; 3]
+    pub has_scene: bool = false
+    pub info: PhotoInfo = PhotoInfo {}
+    /// Has a duplicate, from find_duplicates (not saved).
+    pub dup: bool = false
+    /// Virtual copy: id of the photo whose file it shows, none = a file.
+    pub master: PhotoId = PhotoId {}
+    /// Virtual copy number, 1..
+    pub copy_no: u32 = 0
+    /// Capture time set in the catalog (unix seconds), 0 = from the file.
+    pub capture_set: i64 = 0
+    /// Latitude, longitude.
+    pub gps: [f64; 2] = [0.0; 2]
+    pub has_gps: bool = false
+    /// Id of the top photo of its stack, none = not stacked.
+    pub stack: PhotoId = PhotoId {}
+    /// On the top photo: the other photos of the stack are hidden.
+    pub stack_collapsed: bool = false
+    /// The XMP of the file was read for the info (first metadata read only).
+    pub xmp_read: bool = false
+}
+
+/// The file name.
+pub fn Photo.name(p: Photo) -> view str { p.path[split_path(p.path).1..] }
+
+/// The directory, without the separator at its end ("/" and "C:\\" keep it).
+pub fn Photo.folder(p: Photo) -> view str { p.path[..split_path(p.path).0] }
+
+pub struct Source {
+    /// Absolute folder.
+    pub path: str
+    pub recursive: bool = true
+    /// Unix nanoseconds.
+    pub last_scan: i64 = 0
+    /// Folder -> mtime at the last scan, for cheap change checks.
+    pub folders: Map<str, i64> = Map.new()
+}
+
+pub struct Collection { pub name: str, pub ids: Vec<PhotoId> = [] }
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum SmartField {
+    /// At least value stars.
+    Rating
+    /// value is the index of a Flag.
+    Flag
+    /// value is the index of a ColorLabel.
+    Label
+    /// text is part of a keyword.
+    Keyword
+    /// One of types.
+    FileType
+    /// text is part of the make or model.
+    Camera
+    /// text is part of the lens.
+    Lens
+    /// lo..hi, 0 = open end.
+    ISO
+    /// Capture date, lo..hi in unix seconds, 0 = open end.
+    Date
+    /// value 1 = edited, 0 = not edited.
+    Edited
+    /// text is part of the file name.
+    FileName
+}
+
+pub struct SmartRule {
+    pub field: SmartField = SmartField.Rating
+    pub value: i64 = 0
+    pub types: std.Flags<FileType> = std.Flags.empty()
+    pub text: str = ""
+    pub lo: f64 = 0.0
+    pub hi: f64 = 0.0
+}
+
+/// A saved smart collection: rules that all or any photo must match.
+pub struct SmartDef {
+    pub name: str = ""
+    /// A photo matches when any rule matches, not all.
+    pub any: bool = false
+    pub rules: Vec<SmartRule> = []
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum SortKey {
+    /// Falls back to the file mtime.
+    CaptureTime
+    FileName
+    Rating
+    FileSize
+    Import
+    /// Collections: the order of the collection, changed by drag; other views sort by capture time.
+    Custom
+}
+
+@derive(Copy, Eq)
+pub struct Sort { pub key: SortKey = SortKey.CaptureTime, pub descending: bool = false }
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum SmartCollection {
+    All
+    Edited
+    Picks
+    LastImport
+    /// Marked by find_duplicates.
+    Duplicates
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CollectionRef {
+    Builtin(SmartCollection)
+    /// Index into Catalog.collections.
+    User(u64)
+    /// Index into Catalog.smart.
+    Smart(u64)
+}
+
+/// Empty sets and "" = any.
+pub struct Filter {
+    pub collection: CollectionRef = CollectionRef.Builtin(SmartCollection.All)
+    pub min_rating: u8 = 0
+    pub flags: std.Flags<Flag> = std.Flags.empty()
+    pub labels: std.Flags<ColorLabel> = std.Flags.empty()
+    pub types: std.Flags<FileType> = std.Flags.empty()
+    /// Ignores case; in file name, camera, lens, tags, title, caption and keywords.
+    pub text: str = ""
+    /// camera_name.
+    pub camera: str = ""
+    /// lens_name.
+    pub lens: str = ""
+    pub tag: str = ""
+    /// Keyword path, with its children.
+    pub keyword: str = ""
+    /// Only photos in this folder and below.
+    pub folder: str = ""
+    /// Only photos with a face of this person; 0 = any.
+    pub person: u32 = 0
+    pub include_missing: bool = false
+}
+
+/// A name with the number of photos that have it.
+pub struct GroupCount { pub name: str, pub count: u64 }
+
+pub struct EditState {
+    pub name: str
+    pub params: core.EditParams
+    /// params as a sidecar text, for the history file; "" until the first save.
+    text: str = ""
+}
+
+/// Undo and redo of one photo. steps[0] is the state at the first open.
+pub struct History {
+    pub steps: Vec<EditState> = []
+    /// Current step.
+    pub cursor: u64 = 0
+    pub snapshots: Vec<EditState> = []
+    /// Nanoseconds (core.now) of the last push.
+    pub last_push: i64 = 0
+    /// Between begin_change and end_change.
+    pub in_change: bool = false
+    /// Step created by the open change.
+    pub change_step: Option<u64> = .None
+    /// The top step must not merge with the next push.
+    pub sealed: bool = false
+    /// Changed since the last history_save.
+    pub unsaved: bool = false
+    /// Catalog.history_tick when last opened.
+    pub used: u64 = 0
+}
+
+/// Setting groups for presets, copy and paste.
+@derive(Copy, Eq, Hash, std.Enum, std.BitFlags)
+pub enum EditGroup {
+    WhiteBalance, Tone, Presence, Curve
+    @std.Name(text: "hsl") HSL
+    Grading, Calibration, Detail, Effects, Geometry, Film, Lens, Transform, Masks, Retouch, Lut, Nodes
+}
+
+/// A preset sets the groups it touches; other settings stay as they are. Within a group,
+/// values that are not in the file are the defaults.
+pub struct Preset {
+    pub name: str
+    pub groups: std.Flags<EditGroup> = std.Flags.empty()
+    /// Only the fields of groups matter.
+    pub params: core.EditParams = core.EditParams {}
+    pub builtin: bool = false
+    /// "" or a group in the presets list ("Film").
+    pub category: str = ""
+    /// The masks join those of the photo (Lightroom presets), they do not replace them.
+    pub append_masks: bool = false
+}
+
+pub struct LutEntry {
+    pub id: u64
+    pub name: str
+    /// The file it was imported from.
+    pub source: str = ""
+    /// Unix seconds.
+    pub added: i64 = 0
+    pub space: core.LutSpace = core.LutSpace.SRGB
+    pub favorite: bool = false
+    /// Nodes of the 1D and 3D table, 0 = none.
+    pub n1: u64 = 0
+    pub n3: u64 = 0
+    /// The .cube file is gone (not saved).
+    pub missing: bool = false
+}
+
+/// What the catalog needs to know of a loaded film stock, see set_film_stocks.
+pub struct FilmStock { pub id: str, pub ref: core.StockRef, pub data_hash: u32 }
+
+/// Name of a deleted LUT, for an edit that still names it.
+pub struct LutGone { pub id: u64, pub name: str }
+
+@derive(Copy)
+pub struct FaceEntry {
+    /// Normalized x0 y0 x1 y1 in the photo.
+    pub box: [f32; 4]
+    /// Unit length (SFace).
+    pub emb: [f32; 128]
+    /// 0 = none.
+    pub person: u32 = 0
+    /// Removed by the user: never grouped again.
+    pub removed: bool = false
+}
+
+/// Faces of one photo. The photo is scanned again when its size or mtime changes.
+pub struct FacePhoto { pub size: i64, pub mtime: i64, pub faces: Vec<FaceEntry> = [] }
+
+/// name "" = unnamed.
+pub struct Person { pub id: u32, pub name: str = "" }
+
+/// Kept in <support>/faces.json, apart from the catalog, so it can be deleted on its own.
+pub struct FaceStore {
+    /// By photo path.
+    pub photos: Map<str, FacePhoto> = Map.new()
+    pub persons: Vec<Person> = []
+    pub next_person: u32 = 0
+    pub dirty: bool = false
+}
+
+/// Folders of the app. Made once by Catalog.open, then read by all threads.
+pub struct Dirs {
+    /// ~/Library/Application Support/Ghest, or <root>/support.
+    pub support: str = ""
+    /// cache in the support folder, or <root>/cache. Not in ~/Library/Caches: cleaner apps empty
+    /// that folder, and to make the files again from a slow photo disk takes minutes.
+    pub cache: str = ""
+    pub thumbs: str = ""
+    pub previews: str = ""
+    /// Full resolution files (decode.write_full).
+    pub full: str = ""
+    /// The place of the cache before, "" = none.
+    pub old_cache: str = ""
+    /// AI mask cache.
+    pub ai: str = ""
+    pub edits: str = ""
+    /// Undo histories (history_file.blood).
+    pub history: str = ""
+    pub presets: str = ""
+    /// manifest.json and <id>.cube.
+    pub luts: str = ""
+    /// <id>.bin, safe to delete.
+    pub luts_cache: str = ""
+    /// Default export folder.
+    pub export: str = ""
+}
+
+pub struct Catalog {
+    pub dirs: Dirs = Dirs {}
+    /// The --root argument, used again by restore_latest_backup.
+    pub root_override: str = ""
+    /// catalog.bin could not be read at open (moved aside).
+    pub damaged: bool = false
+
+    pub photos: Vec<Photo> = []
+    pub index: Map<PhotoId, u64> = Map.new()
+    pub sources: Vec<Source> = []
+    pub collections: Vec<Collection> = []
+    pub smart: Vec<SmartDef> = []
+    pub recent_keywords: Vec<str> = []
+    /// Removed photos (path) that scans skip.
+    pub excluded: Map<PhotoId, str> = Map.new()
+    pub tags: Map<PhotoId, Vec<str>> = Map.new()
+    /// Latest import batch.
+    pub import_seq: u32 = 0
+    /// Rank of each photo by name, see ensure_name_rank.
+    pub name_rank: Vec<u32> = []
+    pub name_rank_valid: bool = false
+
+    /// Changes on every catalog change (photos, ratings, tags, sources, collections).
+    pub generation: u64 = 0
+    /// Changes on ratings, flags, labels, info, rules and duplicate marks: edits that can
+    /// change which photos a query returns.
+    pub user_gen: u64 = 0
+    pub dirty: bool = false
+    /// Nanoseconds (core.now).
+    pub dirty_since: i64 = 0
+    /// Of the last merged scan.
+    pub last_scan_ns: i64 = 0
+    pub last_scan_count: u64 = 0
+
+    pub luts: Vec<LutEntry> = []
+    pub luts_gone: Vec<LutGone> = []
+    pub luts_dirty_gen: u64 = 0
+    pub presets: Vec<Preset> = []
+    pub histories: Map<PhotoId, History> = Map.new()
+    pub history_tick: u64 = 0
+    /// Photos whose file moved to another folder (old id, new id), for the app to follow.
+    pub moved: Vec<(PhotoId, PhotoId)> = []
+    /// Brush strokes of the photos that are open.
+    pub brushes: Map<PhotoId, core.BrushStore> = Map.new()
+    /// The stocks of the film system, set by the app at the start.
+    pub film_stocks: Vec<FilmStock> = []
+    /// Ids (file names) of the film stocks that edits and presets name.
+    pub stock_ids: Map<core.StockRef, str> = Map.new()
+    pub faces: FaceStore = FaceStore {}
+    /// New photos start with the lens profile on (Settings).
+    pub lens_profile_new: bool = true
+}
+
+/// The photo with id; None when the catalog does not have it.
+pub fn Catalog.photo(c: Catalog, id: PhotoId) -> Option<view Photo> {
+    let .Some(i) = c.index.lookup(id) else { return .None }
+    c.photos.get_view(i)
+}
+
+/// Index of a photo in photos, to change it: `if a.cat.at(id) is .Some(i) { a.cat.photos[i].rating = 3 }`.
+@inline
+pub fn Catalog.at(c: Catalog, id: PhotoId) -> Option<u64> { c.index.lookup(id) }
+
+/// The catalog changed: it is saved after SAVE_DELAY.
+pub fn Catalog.mark_dirty(mut c: Catalog) {
+    c.generation += 1
+    if !c.dirty {
+        c.dirty = true
+        c.dirty_since = core.now()
+    }
+}
+
+/// A change that can change the result of a query.
+pub fn Catalog.mark_user(mut c: Catalog) {
+    c.user_gen += 1
+    c.mark_dirty()
+}
+
+/// What a path will hold when the queued writes are done.
+pub enum Pending { None, Data(Vec<u8>), Removed }
+
+/// Background writer for edit sidecars, the catalog file and other small files. It writes in
+/// order; a newer write of the same path replaces a queued one.
+pub shareable service Writer {
+    /// Queues an atomic write (temporary file, then rename).
+    fn write(path: str, data: [u8])
+    fn remove(path: str)
+    /// Queued content of path. Waits when the path is being written now.
+    fn pending(path: str) -> Pending
+    /// Waits until every queued write is on disk.
+    fn wait()
+    /// Ends writer_worker after the queued writes.
+    fn stop()
+    priv fn next() -> Option<WriteJob>
+    priv fn done()
+}
+
+/// data None = remove the file.
+pub struct WriteJob { priv path: str, priv data: Option<Vec<u8>> }

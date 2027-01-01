@@ -1,0 +1,77 @@
+{
+  "stock_id": "fujifilm_provia_100f",
+  "name": "Fujichrome Provia 100F Professional [RDP III]",
+  "maker": "Fujifilm",
+  "documents": [
+    {
+      "title": "AF3-036E",
+      "url": "https://asset.fujifilm.com/www/uk/files/2019-09/4ca5dfc19ecbea6b26c635b5079d6ff3/films_provia-100f_datasheet_01.pdf",
+      "revision": "2002-09 (PDF date; Ref. AF3-036E, EIGI-00.10)",
+      "pages": [
+        1,
+        2,
+        5,
+        6
+      ]
+    }
+  ],
+  "method": "spectral sensitivity: vector paths (text labels, axis from grid lines); characteristic curves, MTF and dye plots: raster images rendered at 400 dpi and traced (curves and dyes by line colour) (tools/filmdata/digitize_color.py)",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": null,
+  "facts": {
+    "iso": 100,
+    "iso_filtered": [
+      {
+        "light": "tungsten 3200 K",
+        "filter": "Wratten 80A (or LBB-12)",
+        "iso": 32
+      }
+    ],
+    "base_type": "cellulose triacetate",
+    "base_thickness_um": {
+      "135": 127,
+      "120": 104,
+      "220": 104,
+      "sheet": 205
+    },
+    "antihalation": null,
+    "process": "E-6 / CR-56",
+    "densitometry": "Status A (Fuji FAD-30S)",
+    "rms_granularity": 8,
+    "rms48_at_1": 8,
+    "rms_note": "diffuse RMS granularity 8, 48 um aperture, density 1.0 above D-min",
+    "resolving_power_lpmm": {
+      "1.6:1": 60,
+      "1000:1": 140
+    },
+    "reciprocity": [
+      {
+        "t_s": 0.00025,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 128,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 240,
+        "stops": 0.333,
+        "filter": "CC2.5G"
+      },
+      {
+        "t_s": 480,
+        "stops": null,
+        "filter": "not recommended"
+      }
+    ],
+    "push_pull": "sheet lists 'Push-/Pull-processing' as a feature; no push curves or times printed",
+    "pgi": null,
+    "gray_card_density": null
+  },
+  "rms_x": null,
+  "mtf_note": "mtf.csv has ONE curve (column S): Fujifilm prints a single MTF curve without layer/colour labels",
+  "sensitivity_note": "log10 sensitivity on the printed scale (-1.0 .. 1.0); 1/(J/cm^2) for density 1.0 above D-min",
+  "notes": "p1: ISO, RMS 8, base; p2/p3: reciprocity (1/4000-128 s none; 4 min CC2.5G +1/3 stop incl. filter factor; 8 min not recommended); p5: RMS; p6: plots, resolving power 60/140 lines/mm. curves.csv: daylight 1/50 s, E-6/CR-56, Status A; reversal curves (density falls with log H). G and B are dashed and merge into the solid red curve below D~2.0 (G) and D~3.0 (B); there B and G cells are empty (on the sheet they coincide with R within line width). sensitivity.csv: density 1.0 above D-min; this plot HAS a printed scale (-1.0, 0.0, 1.0 log), unlike the Fuji negative sheets, so values are as printed (not relative). dye.csv: isolated Y, M, C dyes (peak-normalized to 1.0, 'Separated Light' exposure); no neutral or D-min curve on this sheet. No antihalation information in the sheet text. science.md says Provia reciprocity 'no compensation up to about 2 minutes': the sheet gives 1/4000-128 s."
+}

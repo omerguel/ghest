@@ -1,0 +1,62 @@
+/// The icons of the mask kinds in the create list and the mask list.
+namespace app
+
+/// Width of the lines, points.
+priv const MASK_ICON_LINE: f32 = 1.2
+
+/// Draws in r on a 16 x 16 grid. The lines are not snapped to device pixels.
+@derive(Copy)
+priv struct MaskPen { r: core.Rect, k: f32, color: core.Color }
+
+priv fn MaskPen.at(p: MaskPen, x: f32, y: f32) -> core.Vec2 { core.v2(p.r.x + x * p.k, p.r.y + y * p.k) }
+
+priv fn MaskPen.line(p: MaskPen, mut u: ui.Ui, x0: f32, y0: f32, x1: f32, y1: f32) { u.draw_line(p.at(x0, y0), p.at(x1, y1), MASK_ICON_LINE, p.color) }
+
+priv fn MaskPen.poly(p: MaskPen, mut u: ui.Ui, pts: [(f32, f32)]) { u.draw_polyline([p.at(q.0, q.1) for q in pts], MASK_ICON_LINE, p.color) }
+
+priv fn MaskPen.ring(p: MaskPen, mut u: ui.Ui, x: f32, y: f32, radius: f32) { u.draw_circle(p.at(x, y), radius * p.k, core.CLEAR, border: MASK_ICON_LINE, border_color: p.color) }
+
+priv fn MaskPen.dot(p: MaskPen, mut u: ui.Ui, x: f32, y: f32, radius: f32) { u.draw_circle(p.at(x, y), radius * p.k, p.color) }
+
+priv fn MaskPen.frame(p: MaskPen, mut u: ui.Ui, x: f32, y: f32, size: f32) {
+    let at = p.at(x, y)
+    u.draw_rect(core.rect(at.x, at.y, size * p.k, size * p.k), core.CLEAR, border: MASK_ICON_LINE, border_color: p.color)
+}
+
+fn draw_mask_icon(mut u: ui.Ui, kind: core.MaskKind, r: core.Rect, color: core.Color) {
+    let p = MaskPen { r, k: r.w.min(r.h) / 16.0, color }
+    match kind {
+        .LinearGradient => { for x in [3.0f32, 8.0, 13.0] { p.line(mut u, x, 2.0, x, 14.0) } }
+        .RadialGradient => p.ring(mut u, 8.0, 8.0, 6.0)
+        .Brush => p.poly(mut u, [(2.0, 12.0), (5.0, 5.0), (8.0, 10.0), (11.0, 4.0), (14.0, 8.0)])
+        .ColorRange => {
+            p.ring(mut u, 8.0, 8.0, 6.0)
+            p.dot(mut u, 8.0, 8.0, 2.5)
+        }
+        .LuminanceRange => {
+            p.ring(mut u, 8.0, 8.0, 6.0)
+            p.line(mut u, 8.0, 2.0, 8.0, 14.0)
+        }
+        .Subject => {
+            p.ring(mut u, 8.0, 5.0, 2.8)
+            p.poly(mut u, [(3.0, 14.0), (4.0, 10.0), (6.0, 8.5), (10.0, 8.5), (12.0, 10.0), (13.0, 14.0)])
+        }
+        .Background => {
+            p.frame(mut u, 2.0, 2.0, 12.0)
+            p.dot(mut u, 8.0, 8.0, 2.0)
+        }
+        .People => {
+            p.ring(mut u, 5.0, 6.0, 2.2)
+            p.ring(mut u, 11.0, 6.0, 2.2)
+            p.line(mut u, 2.0, 14.0, 14.0, 14.0)
+        }
+        .Sky => {
+            p.poly(mut u, [(1.0, 13.0), (5.0, 7.0), (8.0, 10.0), (10.0, 8.0), (15.0, 13.0)])
+            p.ring(mut u, 12.0, 4.0, 1.5)
+        }
+        .Objects => {
+            p.frame(mut u, 2.0, 5.0, 7.0)
+            p.frame(mut u, 7.0, 2.0, 7.0)
+        }
+    }
+}

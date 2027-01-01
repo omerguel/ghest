@@ -1,0 +1,212 @@
+/// The Direct3D 11 layer of Gpu for Windows.
+///
+/// Encoders record; commit plays the record on the immediate context, so the GPU gets
+/// all work in commit order. A handle is an id in the tables of DxState (d3d11_state).
+/// Ops take the lock of the state once and copy memory outside of it. HLSL.md has the
+/// register rules for shaders.
+///
+/// GHEST_GPU=<part of a name> picks the adapter, GHEST_D3D_DEBUG=1 turns on the debug
+/// layer of Direct3D and prints its messages.
+namespace mtl
+
+/// What the Direct3D 11 layer needs from the system.
+pub bundle D3d11Sys = { Dx }
+
+pub layer Gpu.D3d11: Gpu needs { Dx, core.Assets, std.sys.Fs, std.sys.Stdio } {
+    let state: std.sync.Mutex<Vec<DxState>> = dx_open()
+    defer dx_close(move state)
+
+    fn problem() -> str { state.with { v => v[0].problem.clone() } }
+    fn device_name() -> str { state.with { v => v[0].name.clone() } }
+    fn allocated_bytes() -> u64 { state.with { v => v[0].allocated } }
+    fn pool_push() -> u64 { 0 }
+    fn pool_pop(pool: u64) {}
+    fn clock() -> f64 { dx_now() }
+
+    fn new_queue() -> Queue { Queue { raw: state.with { mut v => if v[0].dev == 0 { 0 } else { dx_put(mut v[0].queues, true) } } } }
+    fn new_buffer(size: u64, storage: Storage) -> Buffer { Buffer { raw: state.with { mut v => dx_new_buffer(mut v[0], size, storage == .Shared) } } }
+    /// Direct3D 11 has no buffers over the memory of the program.
+    fn buffer_over_u16(xs: [u16]) -> Buffer { Buffer.none() }
+    fn new_texture(d: TextureDesc) -> Texture { Texture { raw: state.with { mut v => dx_new_texture(mut v[0], d) } } }
+    fn new_texture_view(t: Texture, format: PixelFormat, kind: TextureKind, level: u64, levels: u64, slice: u64, slices: u64) -> Texture {
+        Texture { raw: state.with { mut v => dx_new_view(mut v[0], t.raw, format, kind, level, levels, slice, slices) } }
+    }
+    fn new_sampler(d: SamplerDesc) -> Sampler { Sampler { raw: state.with { mut v => dx_new_sampler(mut v[0], d) } } }
+    fn new_library(name: str) -> Library fails { GpuError } {
+        let source = core.Assets.read("shaders/$name.hlsl") catch { e => fail GpuError { what: "shaders/$name.hlsl: $e" } }
+        Library { raw: state.with { mut v => dx_put(mut v[0].libraries, DxLibrary { name: name.clone(), source }) } }
+    }
+    fn new_pipeline(l: Library, entry: str) -> Pipeline fails { GpuError } {
+        let b = state.with({ v => dx_builder(v[0], l.raw) })
+        if b.dev == 0 { fail GpuError { what: "no shader library or device for $entry" } }
+        let k = dx_build(b.dev, b.cache, b.library, entry, "cs_5_0", DX_CREATE_CS)?
+        Pipeline { raw: state.with { mut v => dx_put(mut v[0].kernels, k.shader) } }
+    }
+    fn new_render_pipeline(l: Library, vertex: str, fragment: str, format: PixelFormat, blend: Blend) -> RenderPipeline fails { GpuError } {
+        let b = state.with({ v => dx_builder(v[0], l.raw) })
+        if b.dev == 0 { fail GpuError { what: "no shader library or device for $vertex, $fragment" } }
+        let p = dx_build_pipeline(b.dev, b.cache, b.library, vertex, fragment, blend)?
+        RenderPipeline { raw: state.with { mut v => dx_put(mut v[0].pipelines, p) } }
+    }
+
+    fn retain(object: u64) { if object != 0 { let _ = state.with { mut v => dx_retain(mut v[0], object) } } }
+    fn release(object: u64) { if object != 0 { state.with { mut v => dx_release(mut v[0], object) } } }
+    fn release_large(object: u64) { if object != 0 { state.with { mut v => dx_release(mut v[0], object) } } }
+
+    fn buffer_size(b: Buffer) -> u64 { state.with { v => dx_buffer_size(v[0], b.raw) } }
+    fn buffer_write(b: Buffer, at: u64, bytes_: [u8]) {
+        let p = dx_writing(state, b.raw, at, bytes_.len())
+        if p.at == 0 { return }
+        let _ = Dx.put_u8(p.at, bytes_, dx_size(bytes_.len()))
+        state.with { mut v => dx_write_end(mut v[0], b.raw, at, bytes_.len(), p) }
+    }
+    fn buffer_write_u16(b: Buffer, at: u64, xs: [u16]) {
+        let p = dx_writing(state, b.raw, at, xs.len() * 2)
+        if p.at == 0 { return }
+        let _ = Dx.put_u16(p.at, xs, dx_size(xs.len() * 2))
+        state.with { mut v => dx_write_end(mut v[0], b.raw, at, xs.len() * 2, p) }
+    }
+    fn buffer_write_u32(b: Buffer, at: u64, xs: [u32]) {
+        let p = dx_writing(state, b.raw, at, xs.len() * 4)
+        if p.at == 0 { return }
+        let _ = Dx.put_u32(p.at, xs, dx_size(xs.len() * 4))
+        state.with { mut v => dx_write_end(mut v[0], b.raw, at, xs.len() * 4, p) }
+    }
+    fn buffer_write_f32(b: Buffer, at: u64, xs: [f32]) {
+        let p = dx_writing(state, b.raw, at, xs.len() * 4)
+        if p.at == 0 { return }
+        let _ = Dx.put_f32(p.at, xs, dx_size(xs.len() * 4))
+        state.with { mut v => dx_write_end(mut v[0], b.raw, at, xs.len() * 4, p) }
+    }
+    fn buffer_read(b: Buffer, at: u64, mut out: [u8]) {
+        let p = dx_reading(state, b.raw, at, out.len())
+        if p.at == 0 { return }
+        let _ = Dx.get_u8(mut out, p.at, dx_size(out.len()))
+        state.with { mut v => dx_read_end(mut v[0], b.raw, p) }
+    }
+    fn buffer_read_u16(b: Buffer, at: u64, mut out: [u16]) {
+        let p = dx_reading(state, b.raw, at, out.len() * 2)
+        if p.at == 0 { return }
+        let _ = Dx.get_u16(mut out, p.at, dx_size(out.len() * 2))
+        state.with { mut v => dx_read_end(mut v[0], b.raw, p) }
+    }
+    fn buffer_read_u32(b: Buffer, at: u64, mut out: [u32]) {
+        let p = dx_reading(state, b.raw, at, out.len() * 4)
+        if p.at == 0 { return }
+        let _ = Dx.get_u32(mut out, p.at, dx_size(out.len() * 4))
+        state.with { mut v => dx_read_end(mut v[0], b.raw, p) }
+    }
+    fn buffer_read_f32(b: Buffer, at: u64, mut out: [f32]) {
+        let p = dx_reading(state, b.raw, at, out.len() * 4)
+        if p.at == 0 { return }
+        let _ = Dx.get_f32(mut out, p.at, dx_size(out.len() * 4))
+        state.with { mut v => dx_read_end(mut v[0], b.raw, p) }
+    }
+    fn buffer_deferred(b: Buffer) { state.with { mut v => dx_defer(mut v[0], b.raw) } }
+    fn buffer_fetch(c: CommandBuffer, b: Buffer) { state.with { mut v => dx_fetch(mut v[0], c.raw, b.raw) } }
+
+    fn texture_info(t: Texture) -> TextureInfo { state.with { v => dx_texture_info(v[0], t.raw) } }
+    fn texture_id(t: Texture) -> u64 { 0 }
+    fn texture_write(t: Texture, r: Region, level: u64, slice: u64, bytes_: [u8], row: u64) {
+        let b = state.with { mut v => dx_bands(mut v[0], t.raw, r, level, slice, row, bytes_.len()) }
+        for k in 0..b.n {
+            let (box, at) = dx_band(b, k)
+            state.with { mut v =>
+                Dx.update_u8(dx_fn(v[0].ctx, DX_UPDATE), v[0].ctx, b.res, b.sub, box, bytes_[at..], b.row.to_u32(), b.image.to_u32())
+                if k + 1 == b.n { dx_release(mut v[0], t.raw) }
+            }
+        }
+    }
+    fn texture_write_u16(t: Texture, r: Region, level: u64, slice: u64, xs: [u16], row: u64) {
+        let b = state.with { mut v => dx_bands(mut v[0], t.raw, r, level, slice, row, xs.len() * 2) }
+        for k in 0..b.n {
+            let (box, at) = dx_band(b, k)
+            state.with { mut v =>
+                Dx.update_u16(dx_fn(v[0].ctx, DX_UPDATE), v[0].ctx, b.res, b.sub, box, xs[at / 2..], b.row.to_u32(), b.image.to_u32())
+                if k + 1 == b.n { dx_release(mut v[0], t.raw) }
+            }
+        }
+    }
+    fn texture_write_f32(t: Texture, r: Region, level: u64, slice: u64, xs: [f32], row: u64) {
+        let b = state.with { mut v => dx_bands(mut v[0], t.raw, r, level, slice, row, xs.len() * 4) }
+        for k in 0..b.n {
+            let (box, at) = dx_band(b, k)
+            state.with { mut v =>
+                Dx.update_f32(dx_fn(v[0].ctx, DX_UPDATE), v[0].ctx, b.res, b.sub, box, xs[at / 4..], b.row.to_u32(), b.image.to_u32())
+                if k + 1 == b.n { dx_release(mut v[0], t.raw) }
+            }
+        }
+    }
+
+    fn max_group(p: Pipeline) -> u64 { state.with { v => dx_max_group(v[0], p.raw) } }
+    fn simd_width(p: Pipeline) -> u64 { 32 }
+
+    fn new_commands(q: Queue) -> CommandBuffer { CommandBuffer { raw: state.with { mut v => dx_new_commands(mut v[0], q.raw) } } }
+    fn commit(c: CommandBuffer) { state.with { mut v => dx_commit(mut v[0], c.raw) } }
+    fn wait(c: CommandBuffer) { dx_wait(state, c.raw) }
+    fn status(c: CommandBuffer) -> Status { state.with { mut v => dx_check(mut v[0], c.raw) } }
+    fn error_text(c: CommandBuffer) -> str { state.with { v => dx_error(v[0], c.raw) } }
+    fn gpu_start(c: CommandBuffer) -> f64 { state.with({ v => dx_times(v[0], c.raw) })[0] }
+    fn gpu_end(c: CommandBuffer) -> f64 { state.with({ v => dx_times(v[0], c.raw) })[1] }
+    fn queue_of(c: CommandBuffer) -> Queue { Queue { raw: state.with { v => dx_queue_of(v[0], c.raw) } } }
+
+    fn compute(c: CommandBuffer) -> ComputeEncoder { ComputeEncoder { raw: state.with { mut v => dx_encode(mut v[0], c.raw) } } }
+    fn blit(c: CommandBuffer) -> BlitEncoder { BlitEncoder { raw: state.with { mut v => dx_encode(mut v[0], c.raw) } } }
+    fn render(c: CommandBuffer, target: Texture, load: Load) -> RenderEncoder { RenderEncoder { raw: state.with { mut v => dx_render(mut v[0], c.raw, target.raw, load) } } }
+
+    fn compute_pipeline(e: ComputeEncoder, p: Pipeline) { state.with { mut v => dx_set_pipe(mut v[0], e.raw, p.raw) } }
+    fn compute_buffer(e: ComputeEncoder, b: Buffer, offset: u64, i: u64) { state.with { mut v => dx_set_buffer(mut v[0], e.raw, i, b.raw, offset) } }
+    fn compute_bytes(e: ComputeEncoder, bytes_: [u8], i: u64) { state.with { mut v => dx_set_bytes(mut v[0], e.raw, i, bytes_) } }
+    fn compute_texture(e: ComputeEncoder, t: Texture, i: u64) { state.with { mut v => dx_set_texture(mut v[0], e.raw, i, t.raw) } }
+    fn compute_sampler(e: ComputeEncoder, s: Sampler, i: u64) { state.with { mut v => dx_set_sampler(mut v[0], e.raw, i, s.raw) } }
+    fn compute_group_memory(e: ComputeEncoder, size: u64, i: u64) {}
+    fn compute_use(e: ComputeEncoder, ts: [Texture]) {}
+    fn compute_threads(e: ComputeEncoder, grid: [u64; 3], group: [u64; 3]) { state.with { mut v => dx_dispatch(mut v[0], e.raw, grid, true) } }
+    fn compute_groups(e: ComputeEncoder, groups: [u64; 3], group: [u64; 3]) { state.with { mut v => dx_dispatch(mut v[0], e.raw, groups, false) } }
+    fn compute_indirect(e: ComputeEncoder, b: Buffer, offset: u64, group: [u64; 3]) { state.with { mut v => dx_dispatch_indirect(mut v[0], e.raw, b.raw, offset) } }
+    fn compute_end(e: ComputeEncoder) {}
+
+    fn blit_copy(e: BlitEncoder, src: Texture, dst: Texture) { state.with { mut v => dx_step(mut v[0], e.raw, src.raw, dst.raw, DxOp.CopyAll { src: src.raw, dst: dst.raw }) } }
+    fn blit_copy_region(e: BlitEncoder, src: Texture, src_level: u64, r: Region, dst: Texture, dst_level: u64, x: u64, y: u64, z: u64) {
+        state.with { mut v => dx_step(mut v[0], e.raw, src.raw, dst.raw, DxOp.CopyRegion { src: src.raw, src_level, r, dst: dst.raw, dst_level, to: [x, y, z] }) }
+    }
+    fn blit_to_buffer(e: BlitEncoder, src: Texture, level: u64, r: Region, dst: Buffer, offset: u64, row: u64) {
+        state.with { mut v => dx_step(mut v[0], e.raw, src.raw, dst.raw, DxOp.ToBuffer { src: src.raw, level, r, dst: dst.raw, at: offset, row }) }
+    }
+    fn blit_from_buffer(e: BlitEncoder, src: Buffer, offset: u64, row: u64, dst: Texture, level: u64, r: Region) {
+        state.with { mut v => dx_step(mut v[0], e.raw, src.raw, dst.raw, DxOp.FromBuffer { src: src.raw, at: offset, row, dst: dst.raw, level, r }) }
+    }
+    fn blit_buffer(e: BlitEncoder, src: Buffer, src_at: u64, dst: Buffer, dst_at: u64, size: u64) {
+        state.with { mut v => dx_step(mut v[0], e.raw, src.raw, dst.raw, DxOp.CopyBuffer { src: src.raw, src_at, dst: dst.raw, dst_at, n: size }) }
+    }
+    fn blit_fill(e: BlitEncoder, b: Buffer, at: u64, size: u64, value: u8) { state.with { mut v => dx_step(mut v[0], e.raw, b.raw, 0, DxOp.Fill { dst: b.raw, at, n: size, value }) } }
+    fn blit_mips(e: BlitEncoder, t: Texture) { state.with { mut v => dx_step(mut v[0], e.raw, t.raw, 0, DxOp.Mips(t.raw)) } }
+    fn blit_end(e: BlitEncoder) {}
+
+    fn render_pipeline(e: RenderEncoder, p: RenderPipeline) { state.with { mut v => dx_set_pipe(mut v[0], e.raw, p.raw) } }
+    fn render_vertex_buffer(e: RenderEncoder, b: Buffer, offset: u64, i: u64) { state.with { mut v => dx_set_buffer(mut v[0], e.raw, i, b.raw, offset) } }
+    fn render_vertex_bytes(e: RenderEncoder, bytes_: [u8], i: u64) { state.with { mut v => dx_set_bytes(mut v[0], e.raw, i, bytes_) } }
+    fn render_fragment_buffer(e: RenderEncoder, b: Buffer, offset: u64, i: u64) { state.with { mut v => dx_set_buffer(mut v[0], e.raw, DX_FRAGMENT + i, b.raw, offset) } }
+    fn render_fragment_bytes(e: RenderEncoder, bytes_: [u8], i: u64) { state.with { mut v => dx_set_bytes(mut v[0], e.raw, DX_FRAGMENT + i, bytes_) } }
+    fn render_fragment_texture(e: RenderEncoder, t: Texture, i: u64) { state.with { mut v => dx_set_texture(mut v[0], e.raw, i, t.raw) } }
+    fn render_use(e: RenderEncoder, ts: [Texture]) {}
+    fn render_scissor(e: RenderEncoder, x: u64, y: u64, w: u64, h: u64) { state.with { mut v => dx_set_scissor(mut v[0], e.raw, [x, y, w, h]) } }
+    fn render_draw(e: RenderEncoder, shape: Shape, first: u64, count: u64, instances: u64, base_instance: u64) {
+        state.with { mut v => dx_draw(mut v[0], e.raw, shape, first, count, instances, base_instance) }
+    }
+    fn render_end(e: RenderEncoder) { state.with { mut v => dx_step(mut v[0], e.raw, 0, 0, DxOp.PassEnd) } }
+
+    fn new_surface(native: u64, readable: bool) -> Surface { Surface { raw: state.with { mut v => dx_new_surface(mut v[0], native, readable) } } }
+    fn surface_size(s: Surface) -> [u64; 2] { state.with { v => dx_surface_size(v[0], s.raw) } }
+    fn surface_resize(s: Surface, w: u64, h: u64) { state.with { mut v => dx_resize(mut v[0], s.raw, w, h) } }
+    fn surface_release(s: Surface) { if s.raw != 0 { state.with { mut v => dx_release(mut v[0], s.raw) } } }
+    fn surface_edr(s: Surface, on: bool) {}
+    fn surface_ready(s: Surface, timeout_ms: u64) -> bool {
+        let h = state.with { mut v => dx_waitable(mut v[0], s.raw) }
+        h == 0 || Dx.wait_one(h, std.num.min(timeout_ms, 0xfffffffe).to_u32(), 0) == 0
+    }
+    fn next_drawable(s: Surface) -> Drawable { Drawable { raw: state.with { mut v => dx_next(mut v[0], s.raw) } } }
+    fn drawable_texture(d: Drawable) -> Texture { Texture { raw: state.with { v => dx_drawable_texture(v[0], d.raw) } } }
+    fn drawable_present(c: CommandBuffer, d: Drawable) { state.with { mut v => dx_present(mut v[0], c.raw, d.raw) } }
+    fn presented_time(d: Drawable) -> f64 { 0.0 }
+}

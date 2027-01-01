@@ -1,0 +1,121 @@
+/// ONNX Runtime through ort.c. The library is loaded at first use, so the app starts
+/// without it: then every AI action is disabled (Models.available() is false).
+namespace ai
+
+/// The functions of ort.c. A handle is an address, 0 is none.
+pub shareable extern service Ort {
+    priv fn new() -> u64 = "ghest_ort_new"
+    priv fn free(rt: u64) = "ghest_ort_free"
+    priv fn open(rt: u64, path: std.ffi.CStr) -> i32 = "ghest_ort_open"
+    priv fn error(rt: u64) -> std.ffi.CStr = "ghest_ort_error"
+    priv fn version(rt: u64) -> std.ffi.CStr = "ghest_ort_version"
+    priv fn session(rt: u64, model: [u8]) -> u64 = "ghest_ort_session"
+    priv fn session_free(s: u64) = "ghest_ort_session_free"
+    priv fn output_name(s: u64, i: u64) -> Option<std.ffi.CStr> = "ghest_ort_output_name"
+    priv fn run(s: u64) -> u64 = "ghest_ort_run"
+    priv fn run_free(r: u64) = "ghest_ort_run_free"
+    priv fn run_input(r: u64, data: [f32], shape: [i64]) -> i32 = "ghest_ort_run_input"
+    priv fn run_start(r: u64, outputs: u64) -> i32 = "ghest_ort_run_start"
+    priv fn run_size(r: u64, i: u64) -> i64 = "ghest_ort_run_size"
+    priv fn run_read(r: u64, i: u64, mut out: [f32]) -> i32 = "ghest_ort_run_read"
+}
+
+/// A float tensor for a network: the values, row-major, and the size of each axis.
+@derive(Copy)
+pub struct Input { pub data: [f32], pub shape: [i64] }
+
+/// An output of a network with its name in the model.
+pub struct Output { pub name: str, pub data: Vec<f32> }
+
+/// Why an AI step gave no result.
+@derive(Copy, Eq, Show)
+pub enum AiError {
+    /// ONNX Runtime is not on this computer.
+    NoRuntime
+    /// The model is not in place or does not load.
+    NoModel
+    /// The sizes do not fit together, or the model does not do this step.
+    BadInput
+    /// The network did not run, or its output has another size.
+    Failed
+    /// Stopped by the user.
+    Canceled
+}
+
+/// Library names in the order they are tried. The Windows DLL is beside the exe, macOS
+/// uses the library of the app bundle, else the one of Homebrew.
+priv fn library_paths() -> Vec<str> {
+    if std.os.target() is .Windows { return ["onnxruntime.dll"] }
+    ["../Frameworks/libonnxruntime.dylib", "/opt/homebrew/lib/libonnxruntime.dylib", "/usr/local/lib/libonnxruntime.dylib"]
+}
+
+/// Loads the library and sets up the runtime; 0 when there is none. only: see
+/// ModelOptions.library.
+priv fn load_runtime(only: str) -> u64 needs { Ort, std.sys.Process, std.sys.Stdio } {
+    if only == "none" { return 0 }
+    let paths: Vec<str> = []
+    if only.is_empty() {
+        let dir = core.parent_path(std.sys.Process.self_path() ?? "")
+        for name in library_paths() {
+            if !name.starts_with("/") && !dir.is_empty() { paths.push(core.join_path(dir, name)) }
+            paths.push(name.clone())
+        }
+    } else {
+        paths.push(only.clone())
+    }
+    let rt = Ort.new()
+    if rt == 0 { return 0 }
+    for path in paths {
+        let opened = provide { std.mem.Arena } { Ort.open(rt, std.ffi.CStr.from_str(path) ?? c"") != 0 }
+        if opened { return rt }
+        report(rt)
+    }
+    Ort.free(rt)
+    0
+}
+
+/// Writes the reason of a failed call to stderr.
+priv fn report(rt: u64) needs { Ort, std.sys.Stdio } {
+    let why = Ort.error(rt).to_str() ?? ""
+    if !why.is_empty() { std.sys.Stdio.eprintln(why) }
+}
+
+/// Runs an open model on its inputs, in model order, for its first outputs (at most max).
+priv fn run_session(rt: u64, session: u64, inputs: [Input], max: u64) -> Vec<Output> needs { Ort, std.sys.Stdio } fails { AiError } {
+    let run = Ort.run(session)
+    if run == 0 {
+        report(rt)
+        fail .Failed
+    }
+    defer Ort.run_free(run)
+    for t in inputs {
+        if Ort.run_input(run, t.data, t.shape) == 0 {
+            report(rt)
+            fail .Failed
+        }
+    }
+    if Ort.run_start(run, max) == 0 {
+        report(rt)
+        fail .Failed
+    }
+    let out: Vec<Output> = []
+    while out.len() < max {
+        let i = out.len()
+        let .Some(name) = Ort.output_name(session, i) else { break }
+        let size = Ort.run_size(run, i)
+        let data: Vec<f32> = std.Vec.filled(std.num.max(size, 0).to_u64(), 0.0)
+        if size < 0 || Ort.run_read(run, i, mut data) == 0 {
+            report(rt)
+            fail .Failed
+        }
+        out.push(Output { name: name.to_str() ?? "", data: move data })
+    }
+    out
+}
+
+/// The first output of an open model.
+priv fn run_first(rt: u64, session: u64, inputs: [Input]) -> Vec<f32> needs { Ort, std.sys.Stdio } fails { AiError } {
+    let outs = run_session(rt, session, inputs, 1)?
+    for o in move outs { return o.data }
+    fail .Failed
+}

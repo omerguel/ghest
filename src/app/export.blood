@@ -1,0 +1,563 @@
+/// The Export dialog, quick export (Cmd+E) and the export run: a full decode, a render on the aux
+/// queue, then a worker waits for the GPU and writes the file. The settings of the last export are
+/// in <support>/export.prefs, the named presets in <support>/export_presets.prefs.
+namespace app
+
+struct ExportPreset {
+    name: str
+    /// Settings lines, see ExportState.lines.
+    text: str = ""
+}
+
+pub struct ExportState {
+    /// Index into EXPORT_FORMATS.
+    priv format: u64 = 0
+    /// Index into EXPORT_SPACES.
+    priv space: u64 = 0
+    /// Index into EXPORT_SIZES.
+    priv size: u64 = 0
+    priv quality: f32 = 100.0
+    priv progressive: bool = false
+    priv dont_enlarge: bool = true
+    /// Index into EXPORT_METADATA.
+    priv metadata: u64 = 0
+    /// Index into EXPORT_SHARPEN.
+    priv sharpen: u64 = 0
+    /// Low, Standard, High.
+    priv sharpen_amount: u64 = 1
+    /// 3 x 3 grid, top left first.
+    priv wm_pos: u64 = 8
+    priv wm_size: f32 = 4.0
+    priv wm_opacity: f32 = 50.0
+    priv wm_inset: f32 = 2.0
+    /// 0 = custom, else presets[preset - 1].
+    priv preset: u64 = 0
+    // Text fields. The numbers are parsed when an export starts.
+    priv size_value: str = "2048"
+    priv size_height: str = ""
+    priv ppi: str = ""
+    /// KB, "" = off.
+    priv jpeg_limit: str = ""
+    priv watermark: str = ""
+    priv seq_start: str = "1"
+    pub folder: str = ""
+    priv template: str = "{name}"
+    priv preset_name: str = ""
+    /// The field for the name of a new preset shows.
+    priv naming: bool = false
+    priv presets: Vec<ExportPreset> = []
+    /// The open dialog is for the export folder.
+    pub pick_folder: bool = false
+
+    pub running: bool = false
+    priv settings: catalog.ExportSettings = catalog.ExportSettings {}
+    pub ids: Vec<catalog.PhotoId> = []
+    /// Files that the last run wrote.
+    priv paths: Vec<str> = []
+    priv next: u64 = 0
+    pub done: u64 = 0
+    priv failed: u64 = 0
+    priv writing: u64 = 0
+    priv job: decode.JobId = NO_DECODE
+    priv job_photo: catalog.PhotoId = catalog.NO_PHOTO
+    /// Time of the start.
+    priv start: i64 = 0
+}
+
+priv const EXPORT_FORMATS: [str; 5] = ["JPEG", "PNG 8-bit", "PNG 16-bit", "TIFF 8-bit", "TIFF 16-bit"]
+priv const EXPORT_FORMAT_OF: [catalog.ExportFormat; 5] = [
+    catalog.ExportFormat.JPEG, catalog.ExportFormat.PNG8, catalog.ExportFormat.PNG16, catalog.ExportFormat.TIFF8, catalog.ExportFormat.TIFF16,
+]
+priv const EXPORT_SPACES: [str; 4] = ["sRGB", "Display P3", "Adobe RGB", "ProPhoto RGB"]
+priv const EXPORT_SIZES: [str; 6] = ["Original", "Long Edge", "Short Edge", "Width & Height", "Megapixels", "Percent"]
+priv const EXPORT_SIZE_UNITS: [str; 6] = ["px", "px", "px", "px", "MP", "%"]
+priv const EXPORT_METADATA: [str; 4] = ["All", "Copyright Only", "All Except Camera & GPS", "None"]
+priv const EXPORT_SHARPEN: [str; 4] = ["Off", "Screen", "Matte Paper", "Glossy Paper"]
+priv const EXPORT_SHARPEN_AMOUNT: [str; 3] = ["Low", "Standard", "High"]
+priv const EXPORT_WM_POS: [str; 9] = ["Top Left", "Top", "Top Right", "Left", "Center", "Right", "Bottom Left", "Bottom", "Bottom Right"]
+/// Files that are written at the same time.
+priv const MAX_WRITES: u64 = 2
+/// Tag of the toast at the end; a click shows the files in Finder.
+priv const EXPORT_TOAST: u64 = 0xE5
+/// Lowest JPEG quality of the quick export.
+priv const QUICK_MIN_QUALITY: i64 = 90
+/// Width of the label column of the dialog.
+priv const EXPORT_LABEL_W: f32 = 84.0
+
+pub fn App.export_init(mut a: App) needs { AppSys } {
+    a.export.folder = a.cat.dirs.export.clone()
+    for line in file_lines(a.export_prefs_path()) { a.export.apply_line(line) }
+    a.export.presets = read_export_presets(a.export_presets_path())
+}
+
+pub fn App.export_open(mut a: App) needs { AppSys } {
+    if a.target_ids().is_empty() { return }
+    a.request_modal(MODAL_EXPORT)
+}
+
+/// Exports the current or selected photos at once as full-size JPEGs with the last used folder,
+/// color space and quality (at least QUICK_MIN_QUALITY). Cmd+E and the File menu.
+pub fn App.export_quick(mut a: App) needs { AppSys } {
+    let ids = a.target_ids()
+    if ids.is_empty() { return }
+    a.edit_flush()
+    let s = a.export.to_settings(true)
+    if !a.export.running {
+        a.export_run(move s, move ids)
+    } else if same_export(a.export.settings, s) {
+        for id in ids { a.export.ids.push(id) }
+    } else {
+        a.ui.toast("Export running")
+    }
+}
+
+/// A row with a label. One control follows.
+priv fn export_row(mut u: ui.Ui, label: str) needs { ui.Font } {
+    u.row(u.theme.button_h, [.Fixed(EXPORT_LABEL_W), .Fill])
+    u.label(label, dim: true)
+}
+
+/// A label, a slider and its value.
+priv fn export_slider(mut u: ui.Ui, label: str, id: str, mut value: f32, lo: f32, hi: f32, default: f32) needs { ui.Host } {
+    u.row(u.theme.row_h, [.Fixed(EXPORT_LABEL_W), .Fill, .Fixed(30.0)])
+    u.label(label, dim: true)
+    let _ = u.slider(id, mut value, lo, hi, default: default, bare: true)
+    u.label("${value.to_i64()}", dim: true, align: .Right)
+}
+
+pub fn App.export_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_EXPORT, core.v2(380.0, 0.0)) { return }
+    let h = a.ui.theme.button_h
+    let n = a.target_ids().len()
+    a.ui.label(if n == 1 { "Export" } else { "Export $n" }, font: .Medium, size: 13.0)
+    a.ui.space(4.0)
+
+    // Presets: "Custom" first, then the saved names.
+    let names: Vec<str> = ["Custom"]
+    for p in a.export.presets { names.push(p.name.clone()) }
+    a.ui.row(h, [.Fixed(EXPORT_LABEL_W), .Fill, .Fixed(h), .Fixed(h)])
+    a.ui.label("Preset", dim: true)
+    if a.ui.dropdown("preset", names, mut a.export.preset) && a.export.preset > 0 {
+        let text = a.export.presets[a.export.preset - 1].text.clone()
+        for line in text.split("\n") { a.export.apply_line(line) }
+    }
+    if icon_button(mut a.ui, "new preset", .Plus, a.export.naming) {
+        a.export.naming = !a.export.naming
+        a.export.preset_name = if a.export.preset > 0 { a.export.presets[a.export.preset - 1].name.clone() } else { "" }
+        if a.export.naming { a.ui.set_focus("preset name") }
+    }
+    a.ui.tooltip("Save preset")
+    if a.export.preset > 0 {
+        if icon_button(mut a.ui, "delete preset", .Close, false) { a.export_preset_delete() }
+        a.ui.tooltip("Delete preset")
+    } else {
+        let _ = a.ui.next_rect()
+    }
+    if a.export.naming {
+        a.ui.row(h, [.Fixed(EXPORT_LABEL_W), .Fill, .Fixed(64.0)])
+        let _ = a.ui.next_rect()
+        let name = a.ui.text_field("preset name", mut a.export.preset_name, "Name")
+        if a.ui.button("Save") || (name.submitted && a.ui.key_pressed(.Enter)) {
+            a.export_preset_save()
+            a.export.naming = false
+        }
+    }
+    a.ui.space(6.0)
+
+    export_row(mut a.ui, "Format")
+    let _ = a.ui.dropdown("format", EXPORT_FORMATS, mut a.export.format)
+    if EXPORT_FORMAT_OF[a.export.format] == .JPEG {
+        export_slider(mut a.ui, "Quality", "##quality", mut a.export.quality, 1.0, 100.0, 100.0)
+        export_row(mut a.ui, "Max size")
+        let _ = a.ui.text_field("jpeg limit", mut a.export.jpeg_limit, "KB")
+        let _ = a.ui.checkbox("Progressive", mut a.export.progressive)
+    }
+    export_row(mut a.ui, "Color")
+    let _ = a.ui.dropdown("space", EXPORT_SPACES, mut a.export.space)
+    a.ui.row(h, [.Fixed(EXPORT_LABEL_W), .Fill, .Fixed(96.0)])
+    a.ui.label("Size", dim: true)
+    let _ = a.ui.dropdown("size", EXPORT_SIZES, mut a.export.size)
+    // Original has no number.
+    if a.export.size == 0 { let _ = a.ui.next_rect() } else { let _ = a.ui.text_field("size value", mut a.export.size_value, EXPORT_SIZE_UNITS[a.export.size]) }
+    if a.export.size == catalog.ExportSizeMode.WidthHeight.index() {
+        a.ui.row(h, [.Fixed(EXPORT_LABEL_W), .Fill, .Fixed(96.0)])
+        a.ui.label("Height", dim: true)
+        // The column of the list stays empty.
+        let _ = a.ui.next_rect()
+        let _ = a.ui.text_field("size height", mut a.export.size_height, "px")
+    }
+    let _ = a.ui.checkbox("Don't Enlarge", mut a.export.dont_enlarge)
+    export_row(mut a.ui, "Resolution")
+    let _ = a.ui.text_field("ppi", mut a.export.ppi, "ppi")
+    export_row(mut a.ui, "Metadata")
+    let _ = a.ui.dropdown("metadata", EXPORT_METADATA, mut a.export.metadata)
+    a.ui.row(h, [.Fixed(EXPORT_LABEL_W), .Fill, .Fill])
+    a.ui.label("Sharpen", dim: true)
+    let _ = a.ui.dropdown("sharpen", EXPORT_SHARPEN, mut a.export.sharpen)
+    if a.export.sharpen == 0 { let _ = a.ui.next_rect() } else { let _ = a.ui.dropdown("sharpen amount", EXPORT_SHARPEN_AMOUNT, mut a.export.sharpen_amount) }
+    export_row(mut a.ui, "Watermark")
+    let _ = a.ui.text_field("watermark", mut a.export.watermark, "text")
+    if a.export.watermark.trim() != "" {
+        export_slider(mut a.ui, "Size", "##wm_size", mut a.export.wm_size, 1.0, 20.0, 4.0)
+        export_slider(mut a.ui, "Opacity", "##wm_opacity", mut a.export.wm_opacity, 0.0, 100.0, 50.0)
+        export_slider(mut a.ui, "Inset", "##wm_inset", mut a.export.wm_inset, 0.0, 20.0, 2.0)
+        export_row(mut a.ui, "Position")
+        let _ = a.ui.dropdown("wm position", EXPORT_WM_POS, mut a.export.wm_pos)
+    }
+    a.ui.row(h, [.Fixed(EXPORT_LABEL_W), .Fill, .Fixed(h)])
+    a.ui.label("Folder", dim: true)
+    let _ = a.ui.text_field("folder", mut a.export.folder)
+    // Not the dialog of Add Folder: the result goes to the field.
+    if icon_button(mut a.ui, "choose folder", .Folder, false) { a.export.pick_folder = a.win.open_folder_dialog(home_dir()) }
+    export_row(mut a.ui, "Name")
+    let _ = a.ui.text_field("template", mut a.export.template, "{name}")
+    export_row(mut a.ui, "Start at")
+    let _ = a.ui.text_field("seq start", mut a.export.seq_start, "1")
+
+    a.ui.space(8.0)
+    a.ui.row(h, [.Fill, .Fixed(84.0), .Fixed(84.0)])
+    let _ = a.ui.next_rect()
+    if a.ui.button("Cancel") || a.ui.key_pressed(.Escape) { a.ui.modal_close() }
+    if a.ui.button("Export", primary: true) && !a.export.running {
+        a.export_start()
+        a.ui.modal_close()
+    }
+    a.ui.modal_end()
+}
+
+priv fn App.export_start(mut a: App) needs { AppSys } {
+    a.edit_flush()
+    let _ = try std.sys.Fs.write_atomic(a.export_prefs_path(), std.bytes.of_str(a.export.lines(false)))
+    a.export_run(a.export.to_settings(false), a.target_ids())
+}
+
+/// A whole number with an optional sign and prefix (0x 0o 0b 0d 0z); "_" between digits is
+/// allowed. None when it is something else.
+priv fn whole_number(text: str) -> Option<i64> {
+    let s = std.bytes.of_str(text)
+    let n = s.len()
+    if n == 0 { return .None }
+    let minus = n > 1 && s[0] == '-'
+    let i: u64 = if n > 1 && (minus || s[0] == '+') { 1 } else { 0 }
+    let base: i64 = 10
+    if n - i > 2 && s[i] == '0' {
+        let b: i64 = match s[i + 1] { 'b' => 2, 'o' => 8, 'd' => 10, 'z' => 12, 'x' => 16, _ => 0 }
+        if b > 0 {
+            base = b
+            i += 2
+        }
+    }
+    let value: i64 = 0
+    while i < n {
+        let c = s[i]
+        i += 1
+        if c == '_' { continue }
+        let digit: i64 = if c >= '0' && c <= '9' { (c - '0').to_i64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_i64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_i64() + 10 } else { 16 }
+        if digit >= base { return .None }
+        value = value.wrapping_mul(base).wrapping_add(digit)
+    }
+    .Some(if minus { value.wrapping_neg() } else { value })
+}
+
+/// Settings from the fields of the dialog. quick: a full-size JPEG of at least QUICK_MIN_QUALITY.
+fn ExportState.to_settings(ex: ExportState, quick: bool) -> catalog.ExportSettings {
+    let s = catalog.ExportSettings {
+        format: EXPORT_FORMAT_OF[ex.format]
+        jpeg_quality: ex.quality.to_i64()
+        jpeg_limit_kb: whole_number(ex.jpeg_limit.trim()) ?? 0
+        color_space: catalog.ExportColorSpace.at(ex.space) ?? .SRGB
+        size: catalog.ExportSizeMode.at(ex.size) ?? .Original
+        size_value: std.num.parse_f32(ex.size_value.trim().replace("_", "")) ?? 0.0
+        size_height: whole_number(ex.size_height.trim()) ?? 0
+        dont_enlarge: ex.dont_enlarge
+        ppi: whole_number(ex.ppi.trim()) ?? 0
+        metadata: catalog.ExportMetadata.at(ex.metadata) ?? .All
+        sharpen_media: catalog.ExportSharpenMedia.at(ex.sharpen) ?? .Off
+        sharpen_amount: catalog.ExportSharpenAmount.at(ex.sharpen_amount) ?? .Low
+        watermark: ex.watermark.trim()
+        watermark_size: ex.wm_size.to_i64()
+        watermark_opacity: ex.wm_opacity.to_i64()
+        watermark_pos: ex.wm_pos.to_i64()
+        watermark_inset: ex.wm_inset.to_i64()
+        output_dir: ex.folder.trim()
+        template: ex.template.trim()
+        seq_start: whole_number(ex.seq_start.trim()) ?? 1
+        progressive: ex.progressive
+    }
+    if quick {
+        s.format = .JPEG
+        s.jpeg_quality = std.num.max(s.jpeg_quality, QUICK_MIN_QUALITY)
+        s.jpeg_limit_kb = 0
+        s.size = .Original
+    }
+    s
+}
+
+/// Photos with settings x and y can go into one run.
+priv fn same_export(x: catalog.ExportSettings, y: catalog.ExportSettings) -> bool {
+    x.format == y.format && x.jpeg_quality == y.jpeg_quality && x.jpeg_limit_kb == y.jpeg_limit_kb && x.color_space == y.color_space
+        && x.size == y.size && x.size_value == y.size_value && x.size_height == y.size_height && x.dont_enlarge == y.dont_enlarge
+        && x.ppi == y.ppi && x.metadata == y.metadata && x.sharpen_media == y.sharpen_media && x.sharpen_amount == y.sharpen_amount
+        && x.watermark == y.watermark && x.watermark_size == y.watermark_size && x.watermark_opacity == y.watermark_opacity
+        && x.watermark_pos == y.watermark_pos && x.watermark_inset == y.watermark_inset && x.output_dir == y.output_dir
+        && x.template == y.template && x.seq_start == y.seq_start && x.overwrite == y.overwrite && x.progressive == y.progressive
+        && x.edit_in == y.edit_in && x.device == y.device
+}
+
+/// Starts an export of the photos.
+pub fn App.export_run(mut a: App, move s: catalog.ExportSettings, move ids: Vec<catalog.PhotoId>) needs { AppSys } {
+    a.export.settings = move s
+    a.export.paths = []
+    a.export.next = 0
+    a.export.done = 0
+    a.export.failed = 0
+    a.export.writing = 0
+    a.export.running = !ids.is_empty()
+    a.export.ids = move ids
+    a.export.start = core.now()
+    a.redraw()
+}
+
+/// Script command `export SPACE [FOLDER] [png8|png16]`: full-size JPEG at quality 100 (or PNG 8 /
+/// 16-bit) of the photo in the viewer, in SPACE (srgb, p3, adobe, prophoto), to FOLDER (else the
+/// folder field). For tests.
+pub fn App.export_script(mut a: App, args: [str]) needs { AppSys } {
+    a.export.space = if args.len() == 0 { 0 } else { match args[0] { "p3" => 1, "adobe" => 2, "prophoto" => 3, _ => 0 } }
+    if args.len() > 1 { a.export.folder = args[1].clone() }
+    a.export.format = if args.len() < 3 { 0 } else { match args[2] { "png8" => 1, "png16" => 2, _ => 0 } }
+    a.export.quality = 100.0
+    a.export.size = 0
+    a.edit_flush()
+    a.export_run(a.export.to_settings(false), a.target_ids())
+}
+
+/// Starts the next decode and ends the run. Called once per frame.
+pub fn App.export_update(mut a: App) needs { AppSys } {
+    if a.ui.toast_clicked() == EXPORT_TOAST && !a.export.paths.is_empty() {
+        let paths = a.export.paths.clone()
+        a.reveal_in_finder(paths)
+    }
+    if !a.export.running { return }
+    if is_no_decode(a.export.job) && a.export.next < a.export.ids.len() && a.export.writing < MAX_WRITES {
+        let id = a.export.ids[a.export.next]
+        a.export.next += 1
+        if a.cat.photo(id) is .Some(p) {
+            a.export.job = decode.Pool.request(p.path, .Full, 0, 50, .{})
+            a.export.job_photo = id
+        } else {
+            a.export_failed()
+        }
+    }
+    if a.export.done < a.export.ids.len() || a.export.writing > 0 || !is_no_decode(a.export.job) { return }
+    a.export.running = false
+    let done = a.export.done
+    let failed = a.export.failed
+    let ok = done - failed
+    let count = a.export.paths.len()
+    let msg = if failed > 0 { "Exported $ok, $failed failed" } else if ok == 1 && count == 1 { core.file_name(a.export.paths[0]) } else { "Exported $ok" }
+    a.ui.toast(msg, duration: 5.0, tag: if count > 0 { EXPORT_TOAST } else { 0 })
+    if a.export.settings.edit_in {
+        let paths = a.export.paths.clone()
+        a.editor_finish(paths)
+    }
+    if a.timing_prints() { std.sys.Stdio.eprintln("export: $done files, $failed failed, ${decimal(ms_since(a.export.start).to_f32(), 0)} ms") }
+}
+
+priv fn App.export_failed(mut a: App) {
+    a.export.failed += 1
+    a.export.done += 1
+}
+
+/// Uploads the decoded photo and starts its render on the aux queue. A worker waits for the GPU
+/// and writes the file.
+pub fn App.export_on_decode(mut a: App, move r: decode.Decoded) -> Option<decode.Decoded> needs { AppSys } {
+    if is_no_decode(r.id) || r.id != a.export.job { return .Some(move r) }
+    a.export.job = NO_DECODE
+    let id = a.export.job_photo
+    if r.error.is_some() {
+        a.export_failed()
+        return .None
+    }
+    let (params, _) = a.cat.load_edit(id)
+    if id == a.edit.photo { params = a.edit.params }
+
+    let upload = a.aux_queue.commands()
+    let src = a.dev.set_source(upload, r.image, r.metadata, .{ queue: .Some(a.aux_queue), brush_colors: false })
+    a.dcp_attach(src, r.path)
+    upload.commit()
+    let _ = a.apply_look(src, id)
+    let pending = develop.PendingExport.none()
+    // The strokes of a photo that was not open yet are only in its sidecar.
+    let _ = a.cat.brush_ensure(id)
+    if a.ai_attach_masks(src, id, params, false) {
+        a.ai_export_depth(src, id, params, r.image)
+        a.ai_export_remove(src, id, params)
+        let (w, h) = a.export_box(src, params)
+        // Film renders with the spectral kernels per pixel, not the tables of the view.
+        pending = a.dev.export_async(src, params, a.cat.brush(id), .{ width: w, height: h, space: export_primaries(a.export.settings.color_space), film_reference: true, queue: .Some(a.aux_queue) })
+    }
+    a.dev.release_source(src)
+    let path: Option<str> = if pending.is_none() { .None } else { a.cat.export_path(a.export.settings, id, a.export.settings.seq_start + a.export.next.to_i64() - 1) }
+    let .Some(out) = path else {
+        // Rare: wait here, so that the GPU is done with the pixels of the photo.
+        upload.wait()
+        upload.release()
+        if !pending.is_none() { pending.drop() }
+        a.export_failed()
+        return .None
+    }
+    upload.release()
+    let source = catalog.ExportSource { path: r.path.clone(), meta: r.metadata.clone() }
+    if a.cat.photo(id) is .Some(p) {
+        source.rating = p.rating
+        source.capture = p.capture_time()
+        source.gps = p.gps
+        source.has_gps = p.has_gps
+    }
+    a.export.writing += 1
+    Io.submit(.ExportWrite(ExportWrite { id, path: move out, pixels: pending, photo: move r, settings: a.export.settings.clone(), source: move source }))
+    .None
+}
+
+/// Box that the export fits into, (0, 0) when it is the full frame.
+priv fn App.export_box(a: App, src: develop.SourceId, params: core.EditParams) -> (u64, u64) needs { AppSys } {
+    if src.is_none() { return (0, 0) }
+    let frame = a.view_image_rect(src, params, develop.View { size: [1, 1], zoom: 1.0 })
+    let full = ((frame.w + 0.5).to_u64(), (frame.h + 0.5).to_u64())
+    let (w, h) = catalog.export_size(a.export.settings, full.0, full.1)
+    if w == full.0 && h == full.1 { (0, 0) } else { (w, h) }
+}
+
+/// The primaries of the pixels of a color space.
+priv fn export_primaries(s: catalog.ExportColorSpace) -> core.Primaries {
+    match s {
+        .SRGB => .SRGB
+        .DisplayP3 => .DisplayP3
+        .AdobeRGB => .AdobeRGB
+        .ProPhoto => .ProPhoto
+    }
+}
+
+pub fn App.export_on_io(mut a: App, id: catalog.PhotoId, path: Option<str>) needs { AppSys } {
+    if a.export.writing > 0 { a.export.writing -= 1 }
+    let .Some(file) = path else {
+        a.export_failed()
+        return
+    }
+    a.export.done += 1
+    if a.timing_prints() { std.sys.Stdio.eprintln("export: $file at ${decimal(ms_since(a.export.start).to_f32(), 0)} ms") }
+    if a.export.settings.edit_in { a.editor_written(id, file) }
+    a.export.paths.push(file.clone())
+}
+
+/// The settings as "key value" lines, for the prefs file and the presets. A preset has no folder.
+fn ExportState.lines(ex: ExportState, preset: bool) -> str {
+    let b = ""
+    b.push("format ${ex.format}\nspace ${ex.space}\nsize ${ex.size}\n")
+    b.push("size_value ${one_line(ex.size_value)}\nsize_height ${one_line(ex.size_height)}\n")
+    b.push("dont_enlarge ${flag_digit(ex.dont_enlarge)}\nppi ${one_line(ex.ppi)}\n")
+    b.push("quality ${ex.quality.to_i64()}\nprogressive ${flag_digit(ex.progressive)}\njpeg_limit ${one_line(ex.jpeg_limit)}\n")
+    b.push("metadata ${ex.metadata}\nsharpen ${ex.sharpen}\nsharpen_amount ${ex.sharpen_amount}\n")
+    b.push("watermark ${one_line(ex.watermark)}\nwm_size ${ex.wm_size.to_i64()}\nwm_opacity ${ex.wm_opacity.to_i64()}\n")
+    b.push("wm_inset ${ex.wm_inset.to_i64()}\nwm_pos ${ex.wm_pos}\n")
+    b.push("seq_start ${one_line(ex.seq_start)}\ntemplate ${one_line(ex.template)}\n")
+    if !preset { b.push("folder ${one_line(ex.folder)}\n") }
+    b
+}
+
+priv fn one_line(s: str) -> str { std.text.replace(s.trim(), "\n", " ") }
+
+/// Applies one "key value" line. Unknown keys and numbers out of range change nothing.
+fn ExportState.apply_line(mut ex: ExportState, line: str) {
+    let (key, value) = key_value(line)
+    let n = whole_number(value) ?? -1
+    match key {
+        "format" => set_index(mut ex.format, n, EXPORT_FORMATS.len())
+        "space" => set_index(mut ex.space, n, EXPORT_SPACES.len())
+        "size" => set_index(mut ex.size, n, EXPORT_SIZES.len())
+        "size_value" => { ex.size_value = value }
+        "size_height" => { ex.size_height = value }
+        "dont_enlarge" => { ex.dont_enlarge = n == 1 }
+        "ppi" => { ex.ppi = value }
+        "quality" => set_percent(mut ex.quality, n, 1, 100)
+        "progressive" => { ex.progressive = n == 1 }
+        "jpeg_limit" => { ex.jpeg_limit = value }
+        "metadata" => set_index(mut ex.metadata, n, EXPORT_METADATA.len())
+        "sharpen" => set_index(mut ex.sharpen, n, EXPORT_SHARPEN.len())
+        "sharpen_amount" => set_index(mut ex.sharpen_amount, n, EXPORT_SHARPEN_AMOUNT.len())
+        "watermark" => { ex.watermark = value }
+        "wm_size" => set_percent(mut ex.wm_size, n, 1, 20)
+        "wm_opacity" => set_percent(mut ex.wm_opacity, n, 0, 100)
+        "wm_inset" => set_percent(mut ex.wm_inset, n, 0, 20)
+        "wm_pos" => set_index(mut ex.wm_pos, n, EXPORT_WM_POS.len())
+        "seq_start" => { ex.seq_start = value }
+        "folder" => { if value != "" { ex.folder = value } }
+        "template" => { if value != "" { ex.template = value } }
+        _ => {}
+    }
+}
+
+priv fn set_index(mut v: u64, n: i64, count: u64) { if n >= 0 && n < count.to_i64() { v = n.to_u64() } }
+
+priv fn set_percent(mut v: f32, n: i64, lo: i64, hi: i64) { if n >= lo && n <= hi { v = n.to_f32() } }
+
+/// The lines of a text file, empty when it cannot be read.
+priv fn file_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let data = (try std.sys.Fs.read(path)).unwrap_or([])
+    if data.is_empty() { return [] }
+    [if line.ends_with("\r") { line[..line.len() - 1].clone() } else { line.clone() } for line in std.text.from_utf8_lossy(data).split("\n")]
+}
+
+/// A line in two parts, at its first space. The value can have spaces or be empty.
+priv fn key_value(line: str) -> (str, str) {
+    let at = std.bytes.find_byte_opt(line, ' ') ?? return (line.clone(), "")
+    (line[..at].clone(), line[at + 1..].clone())
+}
+
+priv fn App.export_prefs_path(a: App) -> str { core.join_path(a.cat.dirs.support, "export.prefs") }
+
+priv fn App.export_presets_path(a: App) -> str { core.join_path(a.cat.dirs.support, "export_presets.prefs") }
+
+/// Presets file: a "preset <name>" line, then the settings lines of that preset.
+priv fn read_export_presets(path: str) -> Vec<ExportPreset> needs { std.sys.Fs } {
+    let out: Vec<ExportPreset> = []
+    for line in file_lines(path) {
+        if line.starts_with("preset ") {
+            out.push(ExportPreset { name: line["preset ".len()..].clone() })
+        } else if line != "" && !out.is_empty() {
+            out[out.len() - 1].text.push("$line\n")
+        }
+    }
+    out
+}
+
+priv fn App.export_presets_save(a: App) needs { AppSys } {
+    let b = ""
+    for p in a.export.presets { b.push("preset ${p.name}\n${p.text}") }
+    let _ = try std.sys.Fs.write_atomic(a.export_presets_path(), std.bytes.of_str(b))
+}
+
+/// Saves the fields as a preset under the typed name (or "Preset N"). A preset with the same name
+/// is replaced.
+priv fn App.export_preset_save(mut a: App) needs { AppSys } {
+    let name = a.export.preset_name.trim()
+    if name == "" { name = "Preset ${a.export.presets.len() + 1}" }
+    let text = a.export.lines(true)
+    let same: Option<u64> = .None
+    for i in 0..a.export.presets.len() { if a.export.presets[i].name == name { same = .Some(i) } }
+    let at = if same is .Some(i) {
+        a.export.presets[i].text = move text
+        i
+    } else {
+        a.export.presets.push(ExportPreset { name: move name, text: move text })
+        a.export.presets.len() - 1
+    }
+    a.export.preset = at + 1
+    a.export_presets_save()
+}
+
+priv fn App.export_preset_delete(mut a: App) needs { AppSys } {
+    if a.export.presets.try_remove(a.export.preset - 1) is .None { return }
+    a.export.preset = 0
+    a.export_presets_save()
+}

@@ -1,0 +1,8 @@
+/// What the film node outputs (docs/film/engine.md); see shaders/mode.h. Zero leaves the
+/// stage as identity.
+namespace film
+
+priv fn mode_uniforms(t: Tables, mut u: Uniforms, p: core.FilmParams) {
+    // A reversal stock has no negative to isolate: the mode stays off.
+    if p.mode == .NegativeOnly && !t.neg.reversal { u.mode[0] = 1.0 }
+}

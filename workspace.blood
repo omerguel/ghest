@@ -1,0 +1,4 @@
+/// Ghest, one workspace for macOS and Windows. The build tool is tools/build.
+Workspace {
+    members: ["src/*", "tools/*"]
+}

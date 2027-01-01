@@ -1,0 +1,72 @@
+/// Names of the screen-size preview files, and the disk budget of a cache folder.
+namespace catalog
+
+/// Disk budget of the screen-size preview files.
+pub const PREVIEW_CACHE_BYTES: u64 = 5 << 30
+
+/// Bump when preview files come from other pixels or another rendering.
+pub const PREVIEW_VERSION: u64 = 3
+
+/// Path of the screen-size preview file of a photo (decode.write_preview). The name changes
+/// with the size and mtime of the file, so an old preview is never read; prune_previews removes
+/// it later.
+pub fn Catalog.preview_path(c: Catalog, p: Photo) -> str {
+    let k = hash_u64s([p.id.raw, p.size.to_u64(), p.mtime.to_u64(), PREVIEW_VERSION])
+    "${c.dirs.previews}/${std.text.fmt_hex_u64(k, 16)}.gpv"
+}
+
+/// Path of the full resolution file of a photo (decode.write_full). Virtual copies share it. An
+/// empty file: the photo has no use for one.
+pub fn Catalog.full_path(c: Catalog, p: Photo) -> str {
+    let id = if p.master.is_none() { p.id } else { p.master }
+    let k = hash_u64s([id.raw, p.size.to_u64(), p.mtime.to_u64(), FULL_VERSION])
+    "${c.dirs.full}/${std.text.fmt_hex_u64(k, 16)}.gfl"
+}
+
+/// Bump when full resolution files change.
+priv const FULL_VERSION: u64 = 1
+
+/// Disk budget of the full resolution files: a quarter of the space that they could have. used:
+/// their bytes now, free: what the disk has left.
+pub fn full_cache_budget(used: u64, free: u64) -> u64 { std.num.min((used + free) / 4, 24 << 30) }
+
+/// Bytes of the files in a folder. Any thread.
+pub fn folder_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if (try std.sys.Fs.stat(core.join_path(dir, e.name))) is .Ok(st) { total += st.len }
+    }
+    total
+}
+
+/// Hash of the values as little-endian bytes.
+priv fn hash_u64s(values: [u64]) -> u64 {
+    let b: Vec<u8> = []
+    for v in values { b.push_u64_le(v) }
+    std.hash.fnv1a(b)
+}
+
+/// Deletes the least recently used files of a cache folder (by mtime; reads touch it) until the
+/// folder fits in budget bytes. Returns the number removed. Any thread.
+pub fn prune_previews(dir: str, budget: u64) -> u64 needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return 0 }
+    let files: Vec<(i64, u64, str)> = Vec.with_capacity(entries.len())
+    let total: u64 = 0
+    for e in entries {
+        let path = core.join_path(dir, e.name)
+        let .Ok(st) = try std.sys.Fs.stat(path) else { continue }
+        total += st.len
+        files.push((st.modified.ns, st.len, move path))
+    }
+    if total <= budget { return 0 }
+    files.sort_by { a, b => a.0.cmp(b.0) }
+    let removed: u64 = 0
+    for f in files {
+        if total <= budget * 9 / 10 { break }
+        if (try std.sys.Fs.remove(f.2)).is_ok() {
+            total -= f.1
+            removed += 1
+        }
+    }
+    removed
+}

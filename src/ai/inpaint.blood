@@ -1,0 +1,32 @@
+/// Generative remove: LaMa (big-lama, the ONNX export lama_fp32.onnx by Carve,
+/// Apache-2.0). The network takes a fixed 512 x 512 crop: the image (RGB 0..1) and the
+/// hole mask (1 = fill). Its output is 0..255. The caller picks the crop and blends the
+/// result (app).
+namespace ai
+
+pub const LAMA_SIZE: u64 = 512
+
+/// Fills the holes of an RGB crop (w x h, floats 0..1, 3 per px, row-major) where the hole
+/// (w x h, 1 = fill) is set. Returns the filled crop at (w, h), RGB 0..1. At the model's
+/// own size the result is the crop itself outside the hole. Any thread.
+pub fn inpaint(rgb: [f32], hole: [f32], w: u64, h: u64) -> Vec<f32> needs { Models } fails { AiError } {
+    if !Models.available() { fail .NoRuntime }
+    if w < 2 || h < 2 || rgb.len() != w * h * 3 || hole.len() != w * h { fail .BadInput }
+    Models.load(.Inpaint)?
+    let n = LAMA_SIZE
+    let side = n.to_i64()
+    let image = planes(resample(rgb, w, h, 3, n, n), 3) { v, _ => v }
+    // The model needs a hard mask. The soft edge of a resampled mask shows it a dark rim
+    // around the hole (the image times one minus the mask), and the fill then comes out
+    // dark.
+    let hard = resample(hole, w, h, 1, n, n)
+    for v in mut hard { v = if v > 0.0 { 1.0 } else { 0.0 } }
+    let res = Models.run(.Inpaint, [
+        Input { data: image, shape: [1, 3, side, side] },
+        Input { data: hard, shape: [1, 1, side, side] },
+    ])?
+    if res.len() < 3 * n * n { fail .Failed }
+    let filled: Vec<f32> = std.Vec.filled(3 * n * n, 0.0)
+    for c in 0..3u64 { for i in 0..n * n { filled[i * 3 + c] = unit(res[c * n * n + i] / 255.0) } }
+    resample(filled, n, n, 3, w, h)
+}

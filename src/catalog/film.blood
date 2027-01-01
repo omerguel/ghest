@@ -1,0 +1,145 @@
+/// The film settings in edit JSON: a "film" object with the values that differ from the defaults.
+/// Stocks are written as stock ids and enums as names. An id that is not known keeps its ref, so an
+/// edit that names a stock that this build does not have survives a load and a save.
+namespace catalog
+
+/// Gives the catalog the ids and data hashes of the loaded stocks. Call it when the film system
+/// is loaded, before the first save or patch.
+pub fn Catalog.set_film_stocks(mut c: Catalog, sys: film.System) {
+    c.film_stocks = [FilmStock { id: s.id.clone(), ref: s.ref, data_hash: s.data_hash } for s in sys.stocks]
+}
+
+priv fn Catalog.film_stock(c: Catalog, r: core.StockRef) -> Option<view FilmStock> {
+    if r.is_none() { return .None }
+    for i in 0..c.film_stocks.len() { if c.film_stocks[i].ref == r { return c.film_stocks.get_view(i) } }
+    .None
+}
+
+/// Data hash of a stock file, 0 when the stock is not loaded.
+priv fn Catalog.stock_data_hash(c: Catalog, r: core.StockRef) -> u32 { if c.film_stock(r) is .Some(s) { s.data_hash } else { 0 } }
+
+/// Remembers the id of a stock that is maybe not loaded (ids read from edits and presets).
+pub fn Catalog.register_stock_id(mut c: Catalog, id: str) -> core.StockRef {
+    if id.is_empty() { return core.NO_STOCK }
+    let r = core.stock_ref(id)
+    if !c.stock_ids.contains(r) { c.stock_ids.insert(r, id.clone()) }
+    r
+}
+
+/// The id of a stock for JSON. A ref that nobody named is "#xxxxxxxx".
+pub fn Catalog.stock_id(c: Catalog, r: core.StockRef) -> str {
+    if r.is_none() { return "" }
+    if c.film_stock(r) is .Some(s) { return s.id.clone() }
+    c.stock_ids.lookup(r) ?? "#${std.text.fmt_hex_u64(r.id.to_u64(), 8)}"
+}
+
+/// The ref of a "#xxxxxxxx" id, NO_STOCK when it is not hex. None for other ids.
+priv fn parse_stock_hex(id: str) -> Option<core.StockRef> {
+    if !id.starts_with("#") { return .None }
+    .Some(core.StockRef { id: ((parse_hex(id[1..]) ?? 0) & 0xffff_ffff).to_u32() })
+}
+
+/// True when a and b differ in more than bookkeeping: a change of the pipeline or of the stock
+/// data alone is no edit.
+pub fn film_edited(a: core.FilmParams, b: core.FilmParams) -> bool {
+    a != core.FilmParams { pipeline_version: a.pipeline_version, stock_data_hash: a.stock_data_hash, ..b }
+}
+
+/// True when the edit was made with stock data that has changed since: it has a hash, and the
+/// loaded file has another one.
+pub fn Catalog.film_data_changed(c: Catalog, f: core.FilmParams) -> bool {
+    let h = c.stock_data_hash(f.stock)
+    h != 0 && f.stock_data_hash != 0 && f.stock_data_hash != h
+}
+
+/// full: every field, also at its default (the state for agents).
+priv fn write_film(mut b: str, c: Catalog, film: core.FilmParams, full: bool) {
+    let f = film
+    // The pipeline that this edit renders with, film on or off: a missing version reads as
+    // before v2, and an edit from before v2 keeps its version. Stock data only with film on.
+    if f.pipeline_version == 0 { f.pipeline_version = core.FILM_PIPELINE_VERSION }
+    f.stock_data_hash = if f.enabled { c.stock_data_hash(f.stock) } else { 0 }
+    let d = core.FilmParams {}
+    b.push("{")
+    for (fld, _, _) in FILM_FIELDS {
+        let v = fld.get(f)
+        if !full && v == fld.get(d) { continue }
+        push_member(mut b, fld.name())
+        match v {
+            .Num(x) => write_num(mut b, x)
+            .Triple(xs) => write_nums(mut b, xs)
+            .Flag(x) => b.push("$x")
+            .Count(x) => b.push("$x")
+            .Stock(r) => json_write_string(mut b, c.stock_id(r))
+            .Choice(i) => json_write_string(mut b, fld.choice(i) ?? "")
+        }
+    }
+    b.push("}")
+}
+
+priv fn read_film(mut c: Catalog, mut f: core.FilmParams, obj: std.json.Value) {
+    let version = get_num(obj, "pipeline_version", 0.0)
+    // Written before pipeline v2: the defaults of that time for keys that it left out.
+    if obj.get_view("pipeline_version").is_none() {
+        f.pipeline_version = core.FILM_PIPELINE_LEGACY
+        if obj.get_view("print_style").is_none() { f.print_style = .Full }
+        if obj.get_view("grain").is_none() { f.grain = 1.0 }
+    }
+    // Before v3 dodge and flare were 1 by default.
+    if version < 3.0 {
+        if obj.get_view("dodge").is_none() { f.dodge = 1.0 }
+        if obj.get_view("flare").is_none() { f.flare = 1.0 }
+    }
+    // Before v4 there was no stock character.
+    if version < 4.0 && obj.get_view("character").is_none() { f.character = 0.0 }
+    for (fld, _, _) in FILM_FIELDS {
+        let .Some(v) = obj.get_view(fld.name()) else { continue }
+        let value = match fld.get(f) {
+            .Num(x) => FilmValue.Num(num(v) ?? x)
+            .Triple(xs) => FilmValue.Triple(read_triple(v, xs))
+            .Flag(x) => FilmValue.Flag(v.as_bool() ?? x)
+            .Count(x) => FilmValue.Count(read_count(v, x))
+            .Stock(r) => FilmValue.Stock(if v is .Str { value: id } { parse_stock_hex(id) ?? c.register_stock_id(id.clone()) } else { r })
+            .Choice(i) => FilmValue.Choice(if v is .Str { value: name } { find_choice(fld, name, !(fld is .Format)) ?? i } else { i })
+        }
+        fld.set(mut f, value)
+    }
+}
+
+/// An item that is not a number keeps its old value.
+priv fn read_triple(v: std.json.Value, old: [f32; 3]) -> [f32; 3] {
+    let .Some(items) = as_list(v) else { return old }
+    if items.len() != 3 { return old }
+    [num(items[0]) ?? old[0], num(items[1]) ?? old[1], num(items[2]) ?? old[2]]
+}
+
+/// From the f64: an f32 drops the low bits of a large seed.
+priv fn read_count(v: std.json.Value, old: u32) -> u32 {
+    let .Number { value } = v else { return old }
+    let x = json_number(value.text)
+    if x < 4294967295.0 { x.max(0.0).to_u32() } else { 0xffff_ffff }
+}
+
+/// The index of the choice with that name.
+priv fn find_choice(f: FilmField, name: str, ignore_case: bool) -> Option<u64> {
+    let i: u64 = 0
+    while f.choice(i) is .Some(s) {
+        if s == name || (ignore_case && s.eq_ignore_ascii_case(name)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// History name of a film change: the label when one field changed, else "Film". A change of
+/// the stock also sets the print: still "Stock".
+priv fn film_change_name(a: core.FilmParams, b: core.FilmParams) -> str {
+    if a.enabled != b.enabled { return "Film" }
+    if a.stock != b.stock { return "Stock" }
+    let name: str = ""
+    for (fld, label, _) in FILM_FIELDS {
+        if label.is_empty() || fld.get(a) == fld.get(b) { continue }
+        if !name.is_empty() && name != label { return "Film" }
+        name = label.clone()
+    }
+    name
+}

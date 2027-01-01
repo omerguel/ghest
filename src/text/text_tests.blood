@@ -1,0 +1,400 @@
+/// A panel of text, the measures and the glyph atlas.
+namespace text
+
+priv const SAMPLE: str = "Exposure +0.35 EV   Highlights −42   ƒ/1.78 · ISO 64 · 1/120 s"
+priv const LONG_NAME: str = "IMG_20240812_183344_Phase_One_IQ3_100MP_final_export.IIQ"
+
+priv struct Line { font: core.FontId, size: f32, text: str, y: f32 }
+
+/// The lines of the panel. y is the top of the text box.
+priv fn panel_lines(t: Text) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let y: f32 = 16.0
+    let sizes: [f32; 4] = [10.0, 11.0, 12.0, 13.0]
+    for size in sizes {
+        for font in core.FontId.values() {
+            out.push(Line { font, size, text: "${size.to_i32()} ${font.name()}  $SAMPLE", y })
+            y += t.line_height(font, size) + 2.0
+        }
+        y += 4.0
+    }
+    let more: [(core.FontId, f32, str); 10] = [
+        (.Regular, 13.0, "Ölçüm Ğğ İı Şş Çç Öö Üü — Türkçe ölçüm değerleri"),
+        (.Regular, 13.0, "▸ Basic  ✓ Auto  ⌘Z Undo  ⇧⌘E Export  ← → ↑ ↓  ⌥ ⌃"),
+        (.Regular, 13.0, "العربية: تصحيح الألوان ١٢٣  · Hebrew: שלום  · Emoji: 📷 🎞️ 👍🏽"),
+        (.Medium, 11.0, "LIBRARY   DEVELOP   MAP   PRINT"),
+        (.Mono, 12.0, "0123456789  11111  88888  -0.35  +1.00  1/8000"),
+        (.Regular, 12.0, "0123456789  11111  88888  -0.35  +1.00  1/8000  (tabular)"),
+        (.Regular, 16.0, "Tone  Presence  Color Grading  Detail  Effects"),
+        (.Medium, 16.0, "Tone  Presence  Color Grading  Detail  Effects"),
+        (.Regular, 24.0, "Develop  Basic  Tone Curve"),
+        (.Medium, 48.0, "Exposure +0.35 EV"),
+    ]
+    for (font, size, s) in more {
+        y += 4.0
+        out.push(Line { font, size, text: s.clone(), y })
+        y += t.line_height(font, size)
+    }
+    out
+}
+
+priv fn draw_lines(mut t: Text, lines: Vec<Line>) -> Vec<core.GlyphQuad> needs { Native } {
+    let out: Vec<core.GlyphQuad> = []
+    for l in lines {
+        let start = out.len()
+        t.layout(l.font, l.size, l.text, core.v2(16.0, l.y), mut out)
+        assert out.len() > start
+        // The ink stays near the text box.
+        let right = 16.0 + t.measure(l.font, l.size, l.text).x
+        for i in start..out.len() {
+            let r = out[i].rect
+            assert r.x > 14.0 && r.x + r.w < right + 2.0
+            assert r.y > l.y - l.size * 0.5 && r.y + r.h < l.y + l.size * 2.0
+        }
+    }
+    out
+}
+
+/// Flushes and reads the atlas back.
+priv fn rasterize(mut t: Text, q: mtl.Queue) -> Vec<u8> needs { mtl.Gpu } {
+    let out = mtl.Gpu.new_buffer(ATLAS_SIZE * ATLAS_SIZE, .Shared)
+    let c = q.commands()
+    t.flush(c)
+    let e = c.blit()
+    e.to_buffer(t.atlas_texture(), mtl.Region { w: ATLAS_SIZE, h: ATLAS_SIZE }, out, 0, ATLAS_SIZE)
+    e.end()
+    c.commit()
+    c.wait()
+    assert c.status() == .Done
+    let px = out.to_u8(0, ATLAS_SIZE * ATLAS_SIZE)
+    c.release()
+    out.release()
+    px
+}
+
+/// Pixels that the outline of a job covers.
+priv fn outline_area(curves: Vec<f32>, job: RasterJob) -> f32 {
+    let sum: f32 = 0.0
+    for i in job.curve_start.to_u64()..(job.curve_start + job.curve_count).to_u64() {
+        let c = curves[i * 6..i * 6 + 6]
+        sum += (2.0 * (c[0] * c[3] - c[2] * c[1]) + 2.0 * (c[2] * c[5] - c[4] * c[3]) + c[0] * c[5] - c[4] * c[1]) / 6.0
+    }
+    sum.abs()
+}
+
+priv fn check_panel() needs { std.sys.Env, Native, mtl.Gpu } fails { NoFont, mtl.GpuError } {
+    let pool = mtl.Gpu.pool_push()
+    defer mtl.Gpu.pool_pop(pool)
+    let t = Text.new()?
+    t.set_dpi_scale(2.0)
+    let lines = panel_lines(t)
+    let quads = draw_lines(mut t, lines)
+    let cold = t.counts
+    assert cold.shaped == lines.len() && cold.flushes == 0
+    assert cold.rasterized > 200 && cold.rasterized < quads.len()
+
+    // The same lines again come from the cache.
+    assert draw_lines(mut t, lines) == quads
+    assert t.counts == cold
+
+    let jobs = t.atlas.jobs.clone()
+    let curves = t.atlas.curves.clone()
+    assert jobs.len() == cold.rasterized
+    let q = mtl.Gpu.new_queue()
+    let px = rasterize(mut t, q)
+    assert t.counts.flushes == 1 && t.atlas.jobs.is_empty()
+    for j in jobs {
+        let sum: u64 = 0
+        for y in j.origin[1].to_u64()..(j.origin[1] + j.size[1]).to_u64() {
+            for x in j.origin[0].to_u64()..(j.origin[0] + j.size[0]).to_u64() {
+                sum += px[y * ATLAS_SIZE + x].to_u64()
+                // No other cell has this pixel.
+                px[y * ATLAS_SIZE + x] = 0
+            }
+        }
+        let area = outline_area(curves, j)
+        let covered = sum.to_f32() / 255.0
+        // The shader samples 16 rows of a pixel. Parts of a glyph that overlap count once.
+        let error = 0.1 + j.size[0].to_f32() / 16.0
+        assert area > 0.5 && covered < area + error && covered > area * 0.93 - error
+    }
+    assert !px.any({ v => v != 0 })
+
+    // Nothing new: the flush has no work.
+    let _ = rasterize(mut t, q)
+    assert t.counts.flushes == 1
+    q.release()
+    t.release()
+}
+
+@target(os: "macos")
+test "the panel: layout, caches and the coverage of the glyphs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Native } { check_panel()? }
+}
+
+priv fn check_measures() needs { std.sys.Env, Native, mtl.Gpu } fails { NoFont, mtl.GpuError } {
+    let t = Text.new()?
+    t.set_dpi_scale(2.0)
+    let s = "Ölçüm fi"
+    let m = t.measure(.Regular, 13.0, s)
+    assert m.x > 40.0 && m.x < 60.0 && m.y == t.line_height(.Regular, 13.0)
+    assert t.measure(.Regular, 13.0, "") == core.v2(0.0, m.y)
+    let ascent = t.ascent(.Regular, 13.0)
+    assert ascent * 2.0 == (ascent * 2.0).round() && m.y * 2.0 == (m.y * 2.0).round()
+    assert t.cap_height(.Regular, 13.0) < ascent && t.descent(.Regular, 13.0) > 0.0
+
+    // Kerning.
+    assert t.measure(.Regular, 40.0, "AV").x < t.measure(.Regular, 40.0, "A").x + t.measure(.Regular, 40.0, "V").x
+
+    // The carets stand between the graphemes, and a hit beside one finds it.
+    let at: u64 = 0
+    let stops: Vec<u64> = [0]
+    while at < s.len() {
+        let next = grapheme_next(s, at)
+        let x = t.caret_x(.Regular, 13.0, s, at)
+        let next_x = t.caret_x(.Regular, 13.0, s, next)
+        assert next_x > x + 2.0
+        assert t.hit_test(.Regular, 13.0, s, x + 0.1) == at && t.hit_test(.Regular, 13.0, s, next_x - 0.1) == next
+        assert grapheme_prev(s, next) == at
+        at = next
+        stops.push(at)
+    }
+    assert stops == [0, 2, 3, 5, 7, 8, 9, 10, 11]
+    assert t.caret_x(.Regular, 13.0, s, s.len()) == m.x
+    assert t.hit_test(.Regular, 13.0, s, -1.0) == 0 && t.hit_test(.Regular, 13.0, s, 1000.0) == s.len()
+    assert t.hit_test(.Regular, 13.0, "", 5.0) == 0 && t.caret_x(.Regular, 13.0, "", 3) == 0.0
+    t.release()
+}
+
+@target(os: "macos")
+test "measures, carets and hits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Native } { check_measures()? }
+}
+
+test "grapheme boundaries" {
+    let combining = "e\u{301}x"
+    assert grapheme_next(combining, 0) == 3 && grapheme_prev(combining, combining.len()) == 3
+    let family = "a👨‍👩‍👧‍👦🇹🇷"
+    assert grapheme_next(family, 0) == 1 && grapheme_next(family, 1) == family.len() - 8
+    assert grapheme_prev(family, family.len()) == family.len() - 8 && grapheme_prev(family, family.len() - 8) == 1
+    assert grapheme_next(family, family.len()) == family.len() && grapheme_next("", 0) == 0
+    assert grapheme_prev(family, 0) == 0 && grapheme_prev("ab", 99) == 1
+}
+
+priv fn check_ellipsis() needs { std.sys.Env, Native, mtl.Gpu } fails { NoFont, mtl.GpuError } {
+    let t = Text.new()?
+    t.set_dpi_scale(2.0)
+    let pos = core.v2(16.0, 100.0)
+    let full: Vec<core.GlyphQuad> = []
+    t.layout(.Regular, 12.0, LONG_NAME, pos, mut full)
+    let dots: Vec<core.GlyphQuad> = []
+    t.layout(.Regular, 12.0, "…", pos, mut dots)
+    let count: u64 = 0
+    let widths: [f32; 3] = [120.0, 200.0, 320.0]
+    for w in widths {
+        let q: Vec<core.GlyphQuad> = []
+        assert t.layout_ellipsis(.Regular, 12.0, LONG_NAME, pos, w, mut q)
+        let last = q[q.len() - 1].rect
+        assert last.x + last.w <= pos.x + w + 1.0 && last.x + last.w > pos.x + w - 15.0
+        assert last.y == dots[0].rect.y && last.h == dots[0].rect.h
+        // The start of the name does not move.
+        for i in 0..q.len() - 1 { assert q[i] == full[i] }
+        assert q.len() > count
+        count = q.len()
+    }
+    let q: Vec<core.GlyphQuad> = []
+    assert !t.layout_ellipsis(.Regular, 12.0, LONG_NAME, pos, t.measure(.Regular, 12.0, LONG_NAME).x, mut q)
+    assert q == full
+
+    // No space before the dots.
+    let spaced = "ab      cd"
+    q.clear()
+    assert t.layout_ellipsis(.Regular, 12.0, spaced, pos, t.measure(.Regular, 12.0, "ab    …").x, mut q)
+    let tight: Vec<core.GlyphQuad> = []
+    t.layout(.Regular, 12.0, "ab", pos, mut tight)
+    let gap = q[2].rect.x - (tight[1].rect.x + tight[1].rect.w)
+    assert q.len() == 3 && gap < 3.0
+    // Nothing fits: only the dots are left.
+    q.clear()
+    assert t.layout_ellipsis(.Regular, 12.0, spaced, pos, 1.0, mut q) && q.len() == 1
+    t.release()
+}
+
+@target(os: "macos")
+test "a long line ends with dots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Native } { check_ellipsis()? }
+}
+
+test "runs of the other direction are reversed" {
+    assert visual_run_order([], false).is_empty()
+    assert visual_run_order([false, false, false], false) == [0, 1, 2]
+    assert visual_run_order([false, true, false], false) == [0, 1, 2]
+    assert visual_run_order([false, true, true, false, true], false) == [0, 2, 1, 3, 4]
+    assert visual_run_order([true, true, true], true) == [2, 1, 0]
+    assert visual_run_order([true, false, false, true], true) == [3, 1, 2, 0]
+}
+
+priv fn check_lines() needs { std.sys.Env, Native, mtl.Gpu } fails { NoFont, mtl.GpuError } {
+    let t = Text.new()?
+    // Digits have one width, so that a value does not move while it changes.
+    for font in core.FontId.values() { assert t.measure(font, 12.0, "11111").x == t.measure(font, 12.0, "88888").x }
+    let shaped = t.counts.shaped
+    t.set_tabular_numbers(.Mono, true)
+    let _ = t.measure(.Regular, 12.0, "11111")
+    assert t.counts.shaped == shaped
+    t.set_tabular_numbers(.Regular, false)
+    assert t.measure(.Regular, 12.0, "11111").x <= t.measure(.Regular, 12.0, "88888").x
+    assert t.counts.shaped == shaped + 2
+
+    // Hebrew inside of a left to right line: its first letter is the last one of the word.
+    let i = shape(mut t, 0, "ab שלום cd")
+    let clusters: Vec<u64> = [g.cluster for g in t.cache.slots[i].glyphs]
+    assert clusters == [0, 1, 2, 9, 7, 5, 3, 11, 12, 13]
+    let pen: f32 = 0.0
+    for g in t.cache.slots[i].glyphs {
+        assert (g.x - pen).abs() < 0.0001
+        pen += g.advance
+    }
+    // Control characters have no glyph, a character that no font has gets the empty one.
+    let tabs = shape(mut t, 0, "a\tb")
+    assert t.cache.slots[tabs].glyphs.len() == 2
+    let missing = shape(mut t, 0, "\u{10ffff}")
+    assert t.cache.slots[missing].glyphs[0].id == 0
+
+    // The cache keeps the lines that were used last.
+    let first = t.counts.shaped
+    for n in 0..SHAPE_CACHE_CAPACITY + 50 {
+        let _ = t.measure(.Regular, 12.0, "line $n")
+        let _ = t.measure(.Regular, 12.0, "line 0")
+    }
+    assert t.counts.shaped == first + SHAPE_CACHE_CAPACITY + 50
+    assert t.cache.slots.len() == SHAPE_CACHE_CAPACITY + 1 && t.cache.lookup.len() == SHAPE_CACHE_CAPACITY
+    let _ = t.measure(.Regular, 12.0, "line 60")
+    assert t.counts.shaped == first + SHAPE_CACHE_CAPACITY + 50
+    let _ = t.measure(.Regular, 12.0, "line 1")
+    assert t.counts.shaped == first + SHAPE_CACHE_CAPACITY + 51
+    t.release()
+}
+
+@target(os: "macos")
+test "shaped lines and their cache" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Native } { check_lines()? }
+}
+
+/// Text that the unpatched kb_text_shape did not finish (Burmese with a space or a sign) or read
+/// out of bounds for (variation selectors, a run that starts without a font).
+priv fn check_hard_text() needs { std.sys.Env, Native, mtl.Gpu } fails { NoFont, mtl.GpuError } {
+    let t = Text.new()?
+    let lines: [str; 8] = [
+        "IMG မြန်မာ.jpg", "မြန်မာ စာ", "ရန်ကုန်၏", "\u{a93}\u{fe0f}", "\u{200c}\u{fe0f}\u{b9c}", "\u{17a0}\u{fe0f}\u{17b6}", "\r\u{ba1}\u{bb9}",
+        "\u{ad}\u{7}\r\u{feff}\u{ad}\r\u{feff}\u{200b}\t\u{2028}\u{200b}\r",
+    ]
+    for _ in 0..3 {
+        for s in lines {
+            for font in core.FontId.values() { let _ = t.measure(font, 12.0, s) }
+        }
+    }
+    assert t.counts.shaped == 24
+    t.release()
+}
+
+@target(os: "macos")
+test "hard scripts end" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Native } { check_hard_text()? }
+}
+
+priv fn check_atlas() needs { std.sys.Env, Native, mtl.Gpu } fails { NoFont, mtl.GpuError } {
+    let pool = mtl.Gpu.pool_push()
+    defer mtl.Gpu.pool_pop(pool)
+    let t = Text.new()?
+    let q = mtl.Gpu.new_queue()
+    let texture = t.atlas_texture()
+    let start = t.atlas_generation()
+    t.set_dpi_scale(1.0)
+    t.set_dpi_scale(0.0)
+    assert t.atlas_generation() == start && t.dpi_scale() == 1.0
+    let small: Vec<core.GlyphQuad> = []
+    t.layout(.Regular, 12.0, "Exposure", core.v2(10.0, 10.0), mut small)
+    t.set_dpi_scale(2.0)
+    assert t.atlas_generation() == start + 1
+    let sharp: Vec<core.GlyphQuad> = []
+    t.layout(.Regular, 12.0, "Exposure", core.v2(10.0, 10.0), mut sharp)
+    // The same place in points, more pixels.
+    assert small.len() == 8 && sharp.len() == 8
+    for i in 0..8 {
+        assert (small[i].rect.x - sharp[i].rect.x).abs() < 1.6 && (small[i].rect.y - sharp[i].rect.y).abs() < 1.6
+        assert sharp[i].uv.w > small[i].uv.w
+    }
+
+    // The first letters fill the atlas, the others are missing in this frame.
+    let big = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let quads: Vec<core.GlyphQuad> = []
+    t.layout(.Medium, 400.0, big, core.v2(0.0, 0.0), mut quads)
+    let fit = quads.len()
+    assert fit > 3 && fit < big.len() && t.atlas_generation() == start + 1
+    let px = rasterize(mut t, q)
+    for g in quads {
+        // The row through the middle of a letter meets ink.
+        let x = (g.uv.x * ATLAS_SIZE.to_f32()).to_u64()
+        let y = ((g.uv.y + g.uv.h * 0.5) * ATLAS_SIZE.to_f32()).to_u64()
+        let row = px[y * ATLAS_SIZE + x..y * ATLAS_SIZE + x + (g.uv.w * ATLAS_SIZE.to_f32()).to_u64()]
+        assert row.any({ v => v == 255 })
+    }
+    // The next request after the flush starts an empty atlas.
+    assert t.atlas_generation() == start + 1
+    quads.clear()
+    t.layout(.Medium, 400.0, "XYZ", core.v2(0.0, 0.0), mut quads)
+    assert quads.len() == 3 && t.atlas_generation() == start + 2
+    assert t.atlas_texture() == texture
+
+    // Buffers wait for the GPU, then they are released.
+    for _ in 0..5 { let _ = rasterize(mut t, q) }
+    assert t.atlas.retired.is_empty()
+    q.release()
+    t.release()
+    assert t.atlas_texture().is_none()
+}
+
+@target(os: "macos")
+test "the atlas: scale, full atlas and reset" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Native } { check_atlas()? }
+}
+
+/// The same ops as ui.Font.
+priv service Font {
+    fn measure(font: core.FontId, size: f32, text: view str) -> core.Vec2
+    fn layout(font: core.FontId, size: f32, text: view str, pos: core.Vec2, mut out: Vec<core.GlyphQuad>)
+    fn generation() -> u64
+}
+
+priv layer Font.Live(move t: Shared<Mutex<Text>>): Font needs { Native } {
+    fn measure(font: core.FontId, size: f32, text: view str) -> core.Vec2 { t.with_mutex({ mut t => t.measure(font, size, text) }) }
+    fn layout(font: core.FontId, size: f32, text: view str, pos: core.Vec2, mut out: Vec<core.GlyphQuad>) {
+        t.with_mutex({ mut t => t.layout(font, size, text, pos, mut out) })
+    }
+    fn generation() -> u64 { t.with_mutex({ mut t => t.atlas_generation() }) }
+}
+
+priv fn draw_label(mut out: Vec<core.GlyphQuad>) -> f32 needs { Font } {
+    Font.layout(.Regular, 12.0, "Exposure", core.v2(10.0, 10.0), mut out)
+    Font.measure(.Regular, 12.0, "Exposure").x
+}
+
+/// How the app gives the engine to the widgets.
+@target(os: "macos")
+test "a layer over the engine serves the widgets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Native } {
+        let t = Text.new()?
+        let want = t.measure(.Regular, 12.0, "Exposure").x
+        let shared: Shared<Mutex<Text>> = Shared.new_mutex(move t)
+        let quads: Vec<core.GlyphQuad> = []
+        provide { Font.Live(Shared.share(shared)) } {
+            assert draw_label(mut quads) == want && quads.len() == 8
+            // The app works with the same engine.
+            shared.with_mutex({ mut t => t.set_dpi_scale(2.0) })
+            assert Font.generation() == 1
+        }
+        shared.with_mutex({ mut t => t.release() })
+        Shared.release_mutex(move shared)
+    }
+}

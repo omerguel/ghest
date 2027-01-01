@@ -1,0 +1,247 @@
+/// Auto tone for the Auto button. The sliders are relative to the default look
+/// (fill_develop adds the look's exposure and local tone), so the result is the
+/// look plus these values. The model follows the develop pass for each
+/// luminance bin of the sample: gain, local shadows and highlights (develop.metal
+/// scene_edits, the pixel's own level as local base), the tone shoulder
+/// (tone_params), blacks and contrast in gamma 2.2 space (tone), and the sRGB
+/// encoding of the display. The values are solved on that model: the median on
+/// a key-based middle gray, highlights and whites pulled in only near clip,
+/// shadows and blacks lifted only near black, contrast raised only for flat images.
+namespace develop
+
+@derive(Copy, Eq)
+pub struct AutoTone {
+    /// EV on top of the default look.
+    pub exposure: f32 = 0.0
+    pub contrast: f32 = 0.0
+    pub highlights: f32 = 0.0
+    pub shadows: f32 = 0.0
+    pub whites: f32 = 0.0
+    pub blacks: f32 = 0.0
+}
+
+priv const AUTO_BINS: u64 = 512
+/// Bins cover 2^-12 .. 2^2 of scene linear luminance.
+priv const AUTO_LOG_LO: f32 = -12.0
+priv const AUTO_LOG_SPAN: f32 = 14.0
+/// Display value of a middle gray.
+priv const AUTO_MID: f32 = 0.45
+/// Share of the scene's own key kept in the median target.
+priv const AUTO_KEY: f32 = 0.5
+priv const AUTO_TARGET_MIN: f32 = 0.30
+priv const AUTO_TARGET_MAX: f32 = 0.62
+/// Lowest median when highlights force the exposure down.
+priv const AUTO_FLOOR: f32 = 0.40
+/// Display value from which a pixel counts as near clip.
+priv const AUTO_CLIP: f32 = 0.92
+/// Target for the 99 % point.
+priv const AUTO_TOP: f32 = 0.95
+/// Display value under which a pixel counts as near black.
+priv const AUTO_BLACK: f32 = 0.12
+/// Target for the 1 % point.
+priv const AUTO_FOOT: f32 = 0.03
+/// Contrast pivot: 0.18 ^ (1 / 2.2).
+priv const AUTO_PIVOT: f32 = 0.4586
+priv const AUTO_HIGHLIGHTS_MAX: f32 = 60.0
+priv const AUTO_SHADOWS_MAX: f32 = 40.0
+priv const AUTO_WHITES_MIN: f32 = -30.0
+/// A lift of the black point is weak in the sRGB toe, so it may go far.
+priv const AUTO_BLACKS_MAX: f32 = 60.0
+
+/// The sample as luminance bins, and what the develop pass makes of them.
+priv struct AutoModel {
+    /// BaselineExposure of a raw plus the default look's exposure.
+    base_ev: f32
+    /// The default look's shadows and highlights.
+    look_s: f32
+    look_h: f32
+    peak: f32
+    is_raw: bool
+    /// Scene linear luminance of each bin's center.
+    y: Vec<f32> = []
+    /// Share of the sample in each bin.
+    weight: Vec<f32> = []
+    /// Luminance of the bins with the 1 %, 50 % and 99 % points of the sample.
+    low: f32 = 0.0
+    median: f32 = 0.0
+    high: f32 = 0.0
+    /// The develop pass under the current values.
+    curve: AutoCurve = AutoCurve {}
+}
+
+/// The develop pass for one set of values.
+@derive(Copy)
+priv struct AutoCurve {
+    gain: f32 = 1.0
+    tn: Tone = Tone {}
+    /// Stops, times the local weight.
+    shadows: f32 = 0.0
+    highlights: f32 = 0.0
+    blacks: f32 = 0.0
+    /// Contrast.
+    gamma: f32 = 1.0
+}
+
+/// Auto values for the source and its sample (RGBA, encoded by transfer). .None for an
+/// empty sample.
+pub fn Source.auto_tone(s: Source, pixels: [u16], transfer: core.Transfer, primaries: core.Primaries, is_raw: bool) -> Option<AutoTone> {
+    if pixels.len() < 4 { return .None }
+    let m = AutoModel { base_ev: s.baseline_ev + s.look.exposure, look_s: s.look.shadows, look_h: s.look.highlights, peak: transfer_peak(transfer), is_raw }
+    m.sample(pixels, transfer, primaries)
+
+    // Key: the median of the default look, pulled toward a middle gray.
+    let a = AutoTone {}
+    m.set(a)
+    let target = (AUTO_MID + AUTO_KEY * (m.curve.display(m.median) - AUTO_MID)).clamp(AUTO_TARGET_MIN, AUTO_TARGET_MAX)
+    for _ in 0..2 {
+        m.solve_exposure(mut a, target)
+        a.highlights = -((m.share_above(AUTO_CLIP) - 0.02) * 300.0).clamp(0.0, AUTO_HIGHLIGHTS_MAX)
+        a.shadows = ((m.share_below(AUTO_BLACK) - 0.05) * 150.0).clamp(0.0, AUTO_SHADOWS_MAX)
+        m.set(a)
+        while a.whites > AUTO_WHITES_MIN && m.curve.display(m.high) > AUTO_TOP {
+            a.whites -= 2.0
+            m.set(a)
+        }
+        while a.blacks < AUTO_BLACKS_MAX && m.curve.display(m.low) < AUTO_FOOT {
+            a.blacks += 2.0
+            m.set(a)
+        }
+    }
+    // The shoulder cannot pull a top in when its pixels sit far above the knee:
+    // the median goes down toward AUTO_FLOOR while the 99 % point is above target.
+    let goal = target
+    while m.curve.display(m.high) > AUTO_TOP && goal > AUTO_FLOOR {
+        goal = (goal - 0.01).max(AUTO_FLOOR)
+        m.solve_exposure(mut a, goal)
+    }
+
+    // Contrast: only for a flat image, from the spread of the 1 % and 99 % points.
+    a.contrast = ((0.6 - (m.curve.display(m.high) - m.curve.display(m.low))) * 40.0).clamp(0.0, 15.0)
+    m.solve_exposure(mut a, goal)
+
+    .Some(AutoTone {
+        exposure: ((a.exposure * 100.0).round() / 100.0).clamp(-5.0, 5.0)
+        contrast: a.contrast.round()
+        highlights: a.highlights.round()
+        shadows: a.shadows.round()
+        whites: a.whites.round()
+        blacks: a.blacks.round()
+    })
+}
+
+/// Bisects the exposure so that the median display value is target. Leaves m
+/// at the result.
+priv fn AutoModel.solve_exposure(mut m: AutoModel, mut a: AutoTone, target: f32) {
+    let lo: f32 = -3.0
+    let hi: f32 = 3.0
+    for _ in 0..24 {
+        a.exposure = (lo + hi) / 2.0
+        m.set(a)
+        if m.curve.display(m.median) < target { lo = a.exposure } else { hi = a.exposure }
+    }
+    a.exposure = (lo + hi) / 2.0
+    m.set(a)
+}
+
+/// Luminance histogram of the sample: Rec.2020 Y of the linear values, log2 bins.
+/// Reads at most about 200k pixels.
+priv fn AutoModel.sample(mut m: AutoModel, pixels: [u16], transfer: core.Transfer, primaries: core.Primaries) {
+    let curve = code_curve(transfer, primaries)
+    let wy = rec2020_luma_from(primaries)
+    let n = pixels.len() / 4
+    let step = std.num.max(1, n / 200_000)
+    let counts: Vec<u32> = Vec.filled(AUTO_BINS, 0)
+    let count: u32 = 0
+    let i: u64 = 0
+    while i < n {
+        let px = pixels[i * 4..i * 4 + 3]
+        let y = wy[0] * code_linear(mut curve, px[0]) + wy[1] * code_linear(mut curve, px[1]) + wy[2] * code_linear(mut curve, px[2])
+        counts[log2_bin(y.max(1.0e-6), AUTO_LOG_LO, AUTO_LOG_SPAN, AUTO_BINS.to_f32(), AUTO_BINS)] += 1
+        count += 1
+        i += step
+    }
+    m.y = [2.0f32.pow((b.to_f32() + 0.5) / AUTO_BINS.to_f32() * AUTO_LOG_SPAN + AUTO_LOG_LO) for b in 0..AUTO_BINS]
+    m.weight = [c.to_f32() / count.to_f32() for c in counts]
+    m.low = m.quantile(0.01)
+    m.median = m.quantile(0.5)
+    m.high = m.quantile(0.99)
+}
+
+/// Luminance of the bin at the q-quantile of the sample.
+priv fn AutoModel.quantile(m: AutoModel, q: f32) -> f32 {
+    let acc: f32 = 0.0
+    for i in 0..AUTO_BINS {
+        acc += m.weight[i]
+        if acc >= q { return m.y[i] }
+    }
+    m.y[AUTO_BINS - 1]
+}
+
+/// Puts the develop pass at the values a.
+priv fn AutoModel.set(mut m: AutoModel, a: AutoTone) {
+    let gain = 2.0f32.pow(a.exposure + m.base_ev)
+    // Input white: the gain's content, moved by Whites (fill_develop).
+    let w = m.peak * gain.max(1.0) * 2.0f32.pow(-a.whites / 100.0 * (if a.whites > 0.0 { 0.6 } else { 1.5 }))
+    if m.is_raw { w *= 1.15 }
+    let shadows = (a.shadows + m.look_s).clamp(-100.0, 100.0)
+    let highlights = (a.highlights + m.look_h).clamp(-100.0, 100.0)
+    let contrast = a.contrast + (if m.is_raw { 10.0 } else { 0.0 })
+    m.curve = AutoCurve {
+        gain
+        tn: tone_params(w.to_f64(), 1.0, m.is_raw)
+        shadows: shadows / 100.0 * 1.4
+        highlights: highlights / 100.0 * (if highlights > 0.0 { 0.45 } else { 0.7 })
+        blacks: a.blacks / 100.0 * 0.09
+        gamma: 1.0 + contrast / 100.0 * (if contrast > 0.0 { 0.6 } else { 0.45 })
+    }
+}
+
+/// Display value (sRGB encoded) of a scene luminance, as develop_t does it: local
+/// tone, shoulder, then blacks and contrast in gamma 2.2 space.
+priv fn AutoCurve.display(c: AutoCurve, y: f32) -> f32 {
+    let x = y * c.gain
+    let v = c.shoulder(x).clamp(0.0, 1.0).pow(1.0 / 2.2)
+    let ws = (1.0 - std.f32.smoothstep(0.05, 0.7, v)) * (std.f32.smoothstep(0.0, 0.06, v) * 0.6 + 0.4)
+    let dv = (v - 0.8) / 0.22
+    let wh = if v < 0.8 { (-dv * dv).exp() } else { 1.0 - 0.55 * (dv * dv * 1.21).clamp(0.0, 1.0) }
+    x *= (c.shadows * ws + c.highlights * wh).exp2()
+    x = c.shoulder(x.max(0.0))
+    let out = x
+    if c.blacks != 0.0 || c.gamma != 1.0 {
+        v = x.pow(1.0 / 2.2)
+        if c.blacks != 0.0 {
+            let w = (1.0 - v / 0.45).clamp(0.0, 1.0)
+            v = (v + c.blacks * w * w).max(0.0)
+        }
+        if c.gamma != 1.0 && v < 1.0 {
+            let p = AUTO_PIVOT
+            v = if v < p { p * (v / p).pow(c.gamma) } else { 1.0 - (1.0 - p) * ((1.0 - v) / (1.0 - p)).pow(c.gamma) }
+        }
+        out = v.pow(2.2)
+    }
+    let e = out.clamp(0.0, 1.0)
+    if e <= 0.0031308 { e * 12.92 } else { 1.055 * e.pow(1.0 / 2.4) - 0.055 }
+}
+
+/// Tone shoulder of develop.metal (shoulder), on the CPU.
+priv fn AutoCurve.shoulder(c: AutoCurve, x: f32) -> f32 {
+    let tn = c.tn
+    if tn.mode == 0 || x <= tn.k { return x }
+    let u = (x - tn.k) / (tn.w - tn.k)
+    if u >= 1.0 { return tn.t }
+    let h = if tn.mode == 1 { 1.0 - (1.0 - u).pow(tn.p) } else { u * tn.p + (1.0 - tn.p) * u * u }
+    tn.k + (tn.t - tn.k) * h
+}
+
+/// Share of the sample with a display value above v.
+priv fn AutoModel.share_above(m: AutoModel, v: f32) -> f32 {
+    let s: f32 = 0.0
+    for i in 0..AUTO_BINS { if m.curve.display(m.y[i]) > v { s += m.weight[i] } }
+    s
+}
+
+priv fn AutoModel.share_below(m: AutoModel, v: f32) -> f32 {
+    let s: f32 = 0.0
+    for i in 0..AUTO_BINS { if m.curve.display(m.y[i]) < v { s += m.weight[i] } }
+    s
+}

@@ -1,0 +1,56 @@
+namespace build
+
+/// The Info.plist of the app.
+priv fn info_plist(v: Version, min_os: str) -> str {
+    let strings: Vec<(str, str)> = [
+        ("CFBundleIdentifier", APP_ID),
+        ("CFBundleName", "Ghest"),
+        ("CFBundleDisplayName", "Ghest"),
+        ("CFBundleExecutable", "Ghest"),
+        ("CFBundleIconFile", "AppIcon"),
+        ("CFBundleIconName", "AppIcon"),
+        ("CFBundlePackageType", "APPL"),
+        ("CFBundleInfoDictionaryVersion", "6.0"),
+        ("CFBundleShortVersionString", v.date.clone()),
+        ("CFBundleVersion", v.number.clone()),
+        ("GhestRevision", v.revision.clone()),
+        ("LSMinimumSystemVersion", min_os.clone()),
+        ("LSApplicationCategoryType", "public.app-category.photography"),
+        ("NSHumanReadableCopyright", "Ghest"),
+    ]
+    for folder in ["Desktop", "Documents", "Downloads", "RemovableVolumes", "NetworkVolumes"] {
+        let key = if folder.ends_with("Volumes") { "NS${folder}UsageDescription" } else { "NS${folder}FolderUsageDescription" }
+        strings.push((key, "Ghest shows and edits your photos."))
+    }
+    let keys = ""
+    for (key, value) in strings { keys.push("\t<key>$key</key><string>$value</string>\n") }
+    let documents = "${document("Image", [
+        "public.jpeg", "public.png", "public.tiff", "public.heic", "public.heif", "org.webmproject.webp",
+    ])}${document("Camera Raw", [
+        "com.adobe.raw-image", "com.sony.arw-raw-image", "com.canon.cr2-raw-image", "com.canon.cr3-raw-image",
+        "com.nikon.raw-image", "com.nikon.nrw-raw-image", "com.fuji.raw-image", "com.panasonic.rw2-raw-image",
+        "com.olympus.raw-image", "com.olympus.or-raw-image", "public.camera-raw-image",
+    ])}${document("Folder", ["public.folder"])}"
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+    $keys	<key>NSHighResolutionCapable</key><true/>
+    	<key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    	<!-- Freed photo buffers go back to the system at once; malloc would keep gigabytes of them. -->
+    	<key>LSEnvironment</key><dict><key>MallocLargeCache</key><string>0</string></dict>
+    	<key>CFBundleDocumentTypes</key>
+    	<array>
+    $documents	</array>
+    </dict>
+    </plist>
+    """
+}
+
+/// One kind of file that the app can open.
+priv fn document(name: str, types: [str]) -> str {
+    let list = ""
+    for t in types { list.push("<string>$t</string>") }
+    "\t\t<dict>\n\t\t\t<key>CFBundleTypeName</key><string>$name</string>\n\t\t\t<key>CFBundleTypeRole</key><string>Viewer</string>\n\t\t\t<key>LSHandlerRank</key><string>Alternate</string>\n\t\t\t<key>LSItemContentTypes</key><array>$list</array>\n\t\t</dict>\n"
+}

@@ -1,0 +1,65 @@
+{
+  "stock_id": "fujifilm_eterna_cp_3513di",
+  "name": "Fujifilm Fujicolor Positive Film ETERNA-CP 3513DI / 3613DI",
+  "maker": "Fujifilm",
+  "documents": [
+    {
+      "title": "FUJIFILM Motion Picture Film Manual, Ref. No. KB-0707E (third-party host)",
+      "url": "https://www.theodoropoulos.info/attachments/076_fujifilm_motion_picture_film_manual.pdf",
+      "revision": "PDF dated 2008-08",
+      "pages": [
+        27,
+        28
+      ]
+    },
+    {
+      "title": "FUJICOLOR POSITIVE FILM ETERNA-CP 3513DI / 3613DI brochure, Ref. No. KB-505E",
+      "url": "https://raw.githubusercontent.com/JanLohse/spectral_film_lut/4639d121253324a91b64daac5ccda5b4f825d945/datasheets/Fuji_3513DI.pdf",
+      "revision": "(c) 2005, printed 2007-07",
+      "pages": [
+        1
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF (coloured curves B blue, G green, R red); y from tick labels snapped to grid lines; x from the vertical grid lines (one division = 0.5 log H as marked by the arrows)",
+  "log_h_axis": "RELATIVE log H (lux-s): no absolute values printed; 0.0 = left frame line, 0.5 per grid division. The sheet says 'Curves G and B are shifted 1.0 Log H to avoid overlapping'; values here are as drawn (not unshifted). As drawn, at D=2.0 G sits 1.1 and B 2.0 log H left of R, so the shift appears to be 1.0 for G and 2.0 for B relative to R (1.0 between neighbours).",
+  "log_h_ref": null,
+  "densitometry": "Status A (three color diffusion densities)",
+  "facts": {
+    "process": "ECP-2B (prebath and rem-jet removal steps may be omitted)",
+    "base": "polyester (PET) safety base; thickness not printed",
+    "aim_print_density_status_a": {
+      "R": 1.1,
+      "G": 1.05,
+      "B": 1.05
+    },
+    "curves_exposure": "2854 K tungsten, 1/100 s, Fuji SC-41 UV filter plus CC-90Y and CC-60M print colour correction filters",
+    "printer_settings_bell_howell_c": {
+      "light_source": "1000 W, DC 70 V",
+      "filters": "Fuji SC41 + heat absorbing No. 2043",
+      "speed_m_per_min": 55,
+      "trimmer": {
+        "R": 13,
+        "G": 13,
+        "B": 13
+      },
+      "tape": {
+        "R": 25,
+        "G": 25,
+        "B": 25
+      },
+      "nd_filter": {
+        "R": 0.5,
+        "G": 0.55,
+        "B": 0.9
+      }
+    },
+    "soundtrack_density_800nm": [
+      1.1,
+      1.6
+    ],
+    "other": "Aim print density: gray card (18%) exposed on the negative, printed so the positive reads R 1.10 G 1.05 B 1.05 Status A (aim based on xenon projection). Storage of processed film: 15 C 30-40% RH for about 100 years."
+  },
+  "sensitivity_density_ref": 1.0,
+  "notes": "KB-505E (2005) p1 adds spectral sensitivity (relative log, 1.0 above minimum density, 'arbitrary three color densities') and spectral density (Y, M, C and a gray neutral, no D-min), vector, as dye.csv (midscale = the gray) and sensitivity.csv; its axes are read from frames and grid lines because the labels are outlined glyphs (y of the sensitivity plot from the label glyph centres, +/-0.05). Its characteristic curves are the same plot as the manual's. Only characteristic curves are published for 3513DI in the manual (pages 27-28 of the PDF, printed pages 51-53): no spectral sensitivity, dye density, MTF or RMS data there. Searched: fujifilm.com cine archive pages (only ETERNA-RDS has a datasheet online), web search for an ETERNA-CP 3513DI data sheet (none found). Fujifilm motion picture film is discontinued. Curves: D 0..4.0 Status A; curves start at the left (Dmin) as drawn; B and G shoulders reach 3.93 and 4.0 (G is cut by the top frame at 4.0)."
+}

@@ -1,0 +1,218 @@
+/// The icons of the app, drawn as lines.
+namespace app
+
+@derive(Copy, Eq, std.Enum)
+pub enum AppIcon {
+    Flag, Reject, Plus, Crop, Mask, Retouch, Split, RotateCW, RotateCCW, Flip, Eyedropper, ArrowUp, ArrowDown, Close, Lock, Unlock, Swap, Folder, Grid,
+    Rows, Dice, CompareOff, CompareSideLR, CompareSplitLR, CompareSideTB, CompareSplitTB
+    /// Virtual copy.
+    PageCurl
+    Stack, Search, Changed, Before, Proof, Clip, Bandage, Export, Crosshair, Eye
+}
+
+/// Draws on a 16 x 16 grid, like Ui.draw_icon.
+@derive(Copy)
+priv struct IconPen {
+    o: core.Vec2
+    k: f32
+    w: f32
+    color: core.Color
+}
+
+priv fn IconPen.at(p: IconPen, x: f32, y: f32) -> core.Vec2 { core.v2(p.o.x + x * p.k, p.o.y + y * p.k) }
+
+priv fn IconPen.line(p: IconPen, mut u: ui.Ui, x0: f32, y0: f32, x1: f32, y1: f32, wide: f32 = 1.0) {
+    u.draw_line(p.at(x0, y0), p.at(x1, y1), p.w * wide, p.color)
+}
+
+priv fn IconPen.poly(p: IconPen, mut u: ui.Ui, pts: [(f32, f32)]) { u.draw_polyline([p.at(q.0, q.1) for q in pts], p.w, p.color) }
+
+priv fn IconPen.fill(p: IconPen, mut u: ui.Ui, pts: [(f32, f32)]) { u.fill_polygon([p.at(q.0, q.1) for q in pts], p.color) }
+
+/// A rounded frame. fill: the color inside.
+priv fn IconPen.frame(p: IconPen, mut u: ui.Ui, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: core.Color = core.CLEAR) {
+    u.draw_rect(core.rect(p.o.x + x * p.k, p.o.y + y * p.k, w * p.k, h * p.k), fill, radius: radius * p.k, border: p.w, border_color: p.color)
+}
+
+/// A filled rounded box in a color.
+priv fn IconPen.box(p: IconPen, mut u: ui.Ui, x: f32, y: f32, w: f32, h: f32, radius: f32, color: core.Color) {
+    u.draw_rect(core.rect(p.o.x + x * p.k, p.o.y + y * p.k, w * p.k, h * p.k), color, radius: radius * p.k)
+}
+
+priv fn IconPen.ring(p: IconPen, mut u: ui.Ui, x: f32, y: f32, radius: f32) { u.draw_circle(p.at(x, y), radius * p.k, core.CLEAR, border: p.w, border_color: p.color) }
+
+priv fn IconPen.dot(p: IconPen, mut u: ui.Ui, x: f32, y: f32, radius: f32) { u.draw_circle(p.at(x, y), radius * p.k, p.color) }
+
+/// From angle a0 to a1. Gives the last point on the grid.
+priv fn IconPen.arc(p: IconPen, mut u: ui.Ui, cx: f32, cy: f32, radius: f32, a0: f32, a1: f32) -> (f32, f32) {
+    let pts = [((cx + (a0 + (a1 - a0) * i.to_f32() / 18.0).cos() * radius), (cy + (a0 + (a1 - a0) * i.to_f32() / 18.0).sin() * radius)) for i in 0..19u64]
+    p.poly(mut u, pts)
+    pts[18]
+}
+
+pub fn draw_app_icon(mut u: ui.Ui, icon: AppIcon, r: core.Rect, color: core.Color) {
+    let pi = std.f32.PI
+    let s = r.w.min(r.h)
+    let sq = ui.center_square(r, s)
+    let p = IconPen { o: core.v2(u.snap(sq.x), u.snap(sq.y)), k: s / 16.0, w: (u.theme.icon_stroke * u.scale).round().max(1.0) / u.scale, color }
+    let panel = u.theme.panel
+    let soft = color.fade(0.45)
+    match icon {
+        .Flag => u.draw_icon(.Flag, r, color)
+        .Reject => u.draw_icon(.Reject, r, color)
+        .Plus => u.draw_icon(.Plus, r, color)
+        .Crop => u.draw_icon(.Crop, r, color)
+        .Split => u.draw_icon(.Split, r, color)
+        .Close => u.draw_icon(.Close, r, color)
+        .Folder => u.draw_icon(.Folder, r, color)
+        .Search => u.draw_icon(.Zoom, r, color)
+        .Eye => u.draw_icon(.Eye, r, color)
+        .Mask => {
+            // A circle, half filled.
+            p.ring(mut u, 8.0, 8.0, 5.75)
+            let half = [((8.0 + (pi * (0.5 + i.to_f32() / 14.0)).cos() * 5.75), (8.0 + (pi * (0.5 + i.to_f32() / 14.0)).sin() * 5.75)) for i in 0..15u64]
+            p.fill(mut u, half)
+        }
+        .Retouch => {
+            p.ring(mut u, 8.0, 8.0, 5.0)
+            p.dot(mut u, 8.0, 8.0, 1.6)
+        }
+        .RotateCW => {
+            let _ = p.arc(mut u, 8.0, 8.5, 5.2, pi * 1.1, pi * 2.05)
+            p.poly(mut u, [(13.2 - 2.4, 8.5 - 2.2), (13.2, 8.5), (13.2 + 2.0, 8.5 - 2.6)])
+        }
+        .RotateCCW => {
+            let _ = p.arc(mut u, 8.0, 8.5, 5.2, -pi * 0.1, -pi * 1.05)
+            p.poly(mut u, [(2.8 + 2.4, 8.5 - 2.2), (2.8, 8.5), (2.8 - 2.0, 8.5 - 2.6)])
+        }
+        .Flip => {
+            p.line(mut u, 8.0, 1.5, 8.0, 14.5)
+            p.poly(mut u, [(6.0, 4.0), (1.5, 12.0), (6.0, 12.0), (6.0, 4.0)])
+            p.fill(mut u, [(10.0, 4.0), (14.5, 12.0), (10.0, 12.0)])
+        }
+        .Eyedropper => {
+            p.poly(mut u, [(2.5, 13.5), (3.5, 10.5), (9.5, 4.5), (11.5, 6.5), (5.5, 12.5), (2.5, 13.5)])
+            p.line(mut u, 10.5, 5.5, 13.0, 3.0, 1.6)
+            p.line(mut u, 8.5, 3.5, 12.5, 7.5)
+        }
+        .ArrowUp => {
+            p.line(mut u, 8.0, 3.0, 8.0, 13.0)
+            p.poly(mut u, [(4.5, 6.5), (8.0, 3.0), (11.5, 6.5)])
+        }
+        .ArrowDown => {
+            p.line(mut u, 8.0, 3.0, 8.0, 13.0)
+            p.poly(mut u, [(4.5, 9.5), (8.0, 13.0), (11.5, 9.5)])
+        }
+        .Lock | .Unlock => {
+            p.frame(mut u, 3.5, 7.5, 9.0, 7.0, 1.5)
+            let _ = p.arc(mut u, if icon == .Lock { 8.0 } else { 11.0 }, 7.5, 3.0, pi, 2.0 * pi)
+        }
+        .Grid => { for y in [2.5f32, 9.0] { for x in [2.5f32, 9.0] { p.frame(mut u, x, y, 4.5, 4.5, 0.8) } } }
+        .Rows => {
+            p.frame(mut u, 2.0, 3.0, 5.0, 4.5, 0.8)
+            p.frame(mut u, 8.5, 3.0, 5.5, 4.5, 0.8)
+            p.frame(mut u, 2.0, 9.0, 7.5, 4.5, 0.8)
+            p.frame(mut u, 11.0, 9.0, 3.0, 4.5, 0.8)
+        }
+        .Dice => {
+            p.frame(mut u, 2.5, 2.5, 11.0, 11.0, 2.2)
+            for d in [5.5f32, 8.0, 10.5] { p.dot(mut u, d, d, 0.95) }
+        }
+        .Swap => {
+            p.poly(mut u, [(3.0, 5.5), (12.5, 5.5)])
+            p.poly(mut u, [(10.0, 3.0), (12.5, 5.5), (10.0, 8.0)])
+            p.poly(mut u, [(13.0, 10.5), (3.5, 10.5)])
+            p.poly(mut u, [(6.0, 8.0), (3.5, 10.5), (6.0, 13.0)])
+        }
+        .CompareOff => p.frame(mut u, 2.5, 2.5, 11.0, 11.0, 1.5)
+        .CompareSideLR => {
+            p.box(mut u, 2.0, 2.5, 5.5, 11.0, 1.0, soft)
+            p.frame(mut u, 2.0, 2.5, 5.5, 11.0, 1.0)
+            p.frame(mut u, 8.5, 2.5, 5.5, 11.0, 1.0)
+        }
+        .CompareSplitLR => {
+            p.box(mut u, 2.5, 2.5, 5.5, 11.0, 1.5, soft)
+            p.frame(mut u, 2.5, 2.5, 11.0, 11.0, 1.5)
+            p.line(mut u, 8.0, 2.5, 8.0, 13.5)
+        }
+        .CompareSideTB => {
+            p.box(mut u, 2.5, 2.0, 11.0, 5.5, 1.0, soft)
+            p.frame(mut u, 2.5, 2.0, 11.0, 5.5, 1.0)
+            p.frame(mut u, 2.5, 8.5, 11.0, 5.5, 1.0)
+        }
+        .CompareSplitTB => {
+            p.box(mut u, 2.5, 2.5, 11.0, 5.5, 1.5, soft)
+            p.frame(mut u, 2.5, 2.5, 11.0, 11.0, 1.5)
+            p.line(mut u, 2.5, 8.0, 13.5, 8.0)
+        }
+        .PageCurl => {
+            p.poly(mut u, [(3.5, 2.0), (9.0, 2.0), (13.0, 6.0), (13.0, 14.0), (3.5, 14.0), (3.5, 2.0)])
+            p.poly(mut u, [(9.0, 2.0), (9.0, 6.0), (13.0, 6.0)])
+        }
+        .Changed => {
+            p.poly(mut u, [(6.5, 3.5), (2.0, 8.0), (6.5, 12.5)])
+            p.poly(mut u, [(9.5, 3.5), (14.0, 8.0), (9.5, 12.5)])
+        }
+        .Before => {
+            // A frame, its upper left half filled.
+            p.frame(mut u, 2.5, 2.5, 11.0, 11.0, 1.5)
+            p.fill(mut u, [(2.5, 2.5), (13.5, 2.5), (2.5, 13.5)])
+        }
+        .Proof => {
+            // A sheet with an image and a text line.
+            p.frame(mut u, 3.5, 1.5, 9.0, 13.0, 1.0)
+            p.box(mut u, 5.5, 3.5, 5.0, 5.0, 0.0, color)
+            p.line(mut u, 5.5, 11.5, 10.5, 11.5)
+        }
+        .Clip => {
+            p.fill(mut u, [(1.5, 3.0), (7.0, 3.0), (1.5, 8.5)])
+            p.fill(mut u, [(14.5, 3.0), (9.0, 3.0), (14.5, 8.5)])
+            p.line(mut u, 1.5, 13.0, 14.5, 13.0)
+        }
+        .Bandage => {
+            // A capsule at 45 degrees with the four holes of its pad.
+            let c0 = p.arc(mut u, 11.0, 5.0, 3.0, -pi * 0.75, pi * 0.25)
+            let c1 = p.arc(mut u, 5.0, 11.0, 3.0, pi * 0.25, pi * 1.25)
+            p.poly(mut u, [(11.0 - 2.12, 5.0 - 2.12), c1])
+            p.poly(mut u, [c0, (5.0 + 2.12, 11.0 + 2.12)])
+            for (x, y) in [(8.0f32, 6.7f32), (9.3, 8.0), (8.0, 9.3), (6.7, 8.0)] { p.dot(mut u, x, y, 0.6) }
+        }
+        .Export => {
+            p.line(mut u, 8.0, 2.0, 8.0, 10.0)
+            p.poly(mut u, [(4.75, 5.25), (8.0, 2.0), (11.25, 5.25)])
+            p.poly(mut u, [(2.5, 9.5), (2.5, 13.5), (13.5, 13.5), (13.5, 9.5)])
+        }
+        .Crosshair => {
+            p.ring(mut u, 8.0, 8.0, 4.25)
+            p.line(mut u, 8.0, 1.5, 8.0, 5.5)
+            p.line(mut u, 8.0, 10.5, 8.0, 14.5)
+            p.line(mut u, 1.5, 8.0, 5.5, 8.0)
+            p.line(mut u, 10.5, 8.0, 14.5, 8.0)
+        }
+        .Stack => {
+            p.frame(mut u, 5.0, 2.0, 8.0, 6.0, 1.0)
+            p.frame(mut u, 3.5, 4.5, 8.0, 6.0, 1.0, panel)
+            p.frame(mut u, 2.0, 7.0, 8.0, 6.0, 1.0, panel)
+        }
+    }
+}
+
+/// Square icon button in the next layout cell.
+pub fn icon_button(mut u: ui.Ui, label: str, icon: AppIcon, selected: bool) -> bool {
+    let id = u.id(label)
+    let cell = u.next_rect(u.theme.button_h)
+    let r = ui.center_square(cell, cell.w.min(cell.h))
+    let ia = u.interact(id, r)
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    if selected {
+        u.draw_rect(r, u.theme.raised_active, radius: u.theme.radius)
+    } else if h > 0.0 {
+        u.draw_rect(r, u.theme.raised_hover.fade(h), radius: u.theme.radius)
+    }
+    let c = if selected { u.theme.text } else { u.theme.text_dim.lerp(u.theme.text, h) }
+    draw_app_icon(mut u, icon, ui.center_square(r, (r.w - 8.0).min(15.0)), c)
+    ia.clicked
+}
+
+/// The cursor of this frame.
+pub fn App.platform_cursor(mut a: App, c: platform.Cursor) { a.cursor = c }

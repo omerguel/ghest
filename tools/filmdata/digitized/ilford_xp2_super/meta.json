@@ -1,0 +1,134 @@
+{
+  "stock_id": "ilford_xp2_super",
+  "name": "Ilford XP2 Super",
+  "maker": "Harman technology (Ilford Photo)",
+  "documents": [
+    {
+      "title": "XP2 Super technical information",
+      "revision": "2018-11",
+      "url": "https://www.ilfordphoto.com/amfile/file/download/file/1909/product/703",
+      "retrieved_from": "https://web.archive.org/web/2024id_/https://www.ilfordphoto.com/amfile/file/download/file/1909/product/703",
+      "pages": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "title": "ILFORD XP2 SUPER technical information (2001)",
+      "url": "https://www.125px.com/docs/film/ilford/XP2_Super-200101.pdf",
+      "revision": "2001",
+      "pages": [
+        2
+      ]
+    }
+  ],
+  "method": "raster trace of embedded bitmaps (column scan of dark runs), axes from grid lines and tick marks",
+  "log_h_axis": "relative log exposure (no absolute exposure printed)",
+  "log_h_ref": null,
+  "densitometry": "not printed (density); dye image",
+  "facts": {
+    "iso": 400,
+    "ei_range": [
+      50,
+      800
+    ],
+    "ei_guide": {
+      "best overall": 400,
+      "finer grain": 200,
+      "finest grain (denser negatives)": 50,
+      "max": 800
+    },
+    "process": "C-41 standard; replenish as an ISO 200 colour negative film",
+    "push": "not recommended (no practical speed gain); EI 800 with standard processing",
+    "base_thickness_um": {
+      "135": 125,
+      "120": 110
+    },
+    "base": {
+      "135": "acetate",
+      "120": "clear acetate"
+    },
+    "antihalation": {
+      "135": "not stated",
+      "120": "anti-halation backing, clears in development"
+    },
+    "rms48_at_1": null,
+    "pgi": null,
+    "gray_card_density": null,
+    "reciprocity_formula": "Ta = Tm^1.31 for exposures longer than 1 s; none from 1 to 1/10000 s",
+    "reciprocity": [
+      {
+        "t_s": 1,
+        "adjusted_t_s": 1.0,
+        "stops": 0.0,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 2,
+        "adjusted_t_s": 2.5,
+        "stops": 0.31,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 4,
+        "adjusted_t_s": 6.1,
+        "stops": 0.62,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 8,
+        "adjusted_t_s": 15.2,
+        "stops": 0.93,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 15,
+        "adjusted_t_s": 34.7,
+        "stops": 1.21,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 30,
+        "adjusted_t_s": 86.1,
+        "stops": 1.52,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 60,
+        "adjusted_t_s": 213.5,
+        "stops": 1.83,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      },
+      {
+        "t_s": 120,
+        "adjusted_t_s": 529.3,
+        "stops": 2.14,
+        "dev_change_pct": 0,
+        "filter": "",
+        "source": "computed from printed formula Ta = Tm^1.31"
+      }
+    ],
+    "other": "Chromogenic dye image; negatives pink / red-brown; contrast nearly the same with condenser and diffuser enlargers. Digital ICE usable. The sheet has no spectral dye density, no MTF and no granularity data."
+  },
+  "notes": "Official sheet from ilfordphoto.com (direct download returns HTTP 403 to scripts); the copy used is the Internet Archive capture of the same official URL. p3: one characteristic curve, standard C-41, 35 mm and roll film (curves.csv). The bitmap is small (292 x 210 px, about 54 px per log E unit), so read accuracy is about +-0.02 in both axes. x = relative log exposure (0..4.5), arbitrary zero. p2: wedge spectrogram to tungsten 2856 K; the bitmap is byte-identical to the HP5 Plus spectrogram (which the HP5 sheet labels 2850 K), so sensitivity.csv equals the HP5 Plus file; relative 'Sensitivity' units, ticks 0.5 and 1.0 only. Spectral dye / silver density: not printed. Reciprocity rows computed from the printed formula.",
+  "calibration": [
+    "p3 curves: bitmap (292, 210), grid cols [8.0, 35.0, 63.0, 90.0, 117.0, 145.0, 172.0, 199.0, 227.0, 253.0], rows [5.0, 33.0, 60.0, 87.0, 114.0, 141.0, 168.0]; axis fit max resid x 0.0130, y 0.0098; points [208]",
+    "p2 sensitivity: bitmap (515, 264), grid cols [13.0, 418.0], rows [11.0, 186.0]; axis fit max resid x 0.3408, y 0.0000; points [347]"
+  ],
+  "sensitivity_source": "sensitivity.csv: vector trace of the 'Wedge spectrogram to tungsten light (2850K)' in ILFORD XP2 SUPER technical information (2001) p2 (x from the 400-650 nm tick marks, fit resid 0.09 nm; y in the printed units of the HP5 Plus 2004 sheet (same frame size; no y ticks printed)). Still relative units and still including the 2850 K source spectrum; the 2018 raster trace is kept as sensitivity_raster2018.csv for comparison"
+}

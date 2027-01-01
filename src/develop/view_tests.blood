@@ -1,0 +1,1427 @@
+/// The view half on a real GPU: creative LUTs, the zoomed view and its cache, the color probe, soft proofing, raw frames,
+/// the depth map and the control renders. The pictures are small, because a test build is slow.
+namespace develop
+
+/// The layers of these tests. Metal and the assets come on top.
+priv bundle ViewTest = {
+    std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemProcess,
+    std.tasks.PoolTasks, core.Trace.Live, NoLenses, film.Films.Live, CubeFiles.Off, StageHook.Off,
+}
+
+/// An empty lens database: no test here has a lens, and the real one takes seconds in a test build.
+priv layer NoLenses: lens.Profiles { fn share() -> std.sync.Shared<lens.Database> { std.sync.Shared.new(lens.Database {}) } }
+
+/// The assets with only the film stocks of these tests: a test build needs seconds for all 35.
+priv layer FilmAssets: core.Assets needs { std.sys.Fs } {
+    fn path(name: str) -> str { "build/assets/$name" }
+    fn read(name: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read("build/assets/$name")? }
+    fn list(dir: str) -> Vec<str> fails { std.sys.IoError } {
+        ["${s}.json" for s in ["cinestill_800t", "kodak_ektachrome_e100", "kodak_endura_premier", "kodak_portra_400", "kodak_tri_x_400"]]
+    }
+}
+
+priv const LUT_W: u64 = 2100
+priv const LUT_H: u64 = 420
+/// One half float step of the canvas near white, in 16 bit codes after the curve.
+priv const HALF_STEP: i64 = 24
+
+// Pictures.
+
+/// w x h pixels of f(x, y), 0..1, as 16 bit codes.
+priv fn picture(w: u64, h: u64, f: (u64, u64) -> [f32; 3]) -> Vec<u16> {
+    let px: Vec<u16> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            for c in f(x, y) { px.push((c.clamp(0.0, 1.0) * 65535.0 + 0.5).to_u16()) }
+            px.push(65535)
+        }
+    }
+    px
+}
+
+/// Place of x in 0..n - 1 as 0..1.
+priv fn part(x: u64, n: u64) -> f32 { x.to_f32() / (n - 1).to_f32() }
+
+priv fn gradient(u: f32, v: f32) -> [f32; 3] { [u, v, 1.0 - u * 0.5 - v * 0.5] }
+
+/// Saturated patches, a gray ramp and gradients in sRGB, not raw.
+priv fn display_picture(w: u64, h: u64) -> core.PixelBuffer {
+    let patches: [[f32; 3]; 10] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.9, 0.2, 0.1]]
+    let pixels = picture(w, h) { x, y =>
+        let u = part(x, w)
+        if y * 7 < h { patches[x * 10 / w] } else if y * 21 < h * 5 { [u; 3] } else { gradient(u, part(y, h)) }
+    }
+    core.PixelBuffer { width: w, height: h, pixels: move pixels, transfer: .SRGB, primaries: .SRGB }
+}
+
+/// Linear Rec.2020, raw: colors outside Rec.709, and values over 1 after the exposure.
+priv fn scene_picture(w: u64, h: u64) -> core.PixelBuffer {
+    let patches: [[f32; 3]; 7] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.8, 0.02, 0.01], [0.02, 0.7, 0.02], [0.01, 0.02, 0.7], [0.5, 0.5, 0.5]]
+    let pixels = picture(w, h) { x, y =>
+        let (u, v) = (part(x, w), part(y, h))
+        if y * 21 < h * 4 { patches[x * 7 / w] } else { [u * u, v * v, (1.0 - u) * v] }
+    }
+    core.PixelBuffer { width: w, height: h, pixels: move pixels, transfer: .Linear, primaries: .Rec2020, is_raw: true }
+}
+
+/// Stripes, waves and noise over 6 stops, linear Rec.2020, raw.
+priv fn detail_picture(w: u64, h: u64) -> core.PixelBuffer {
+    // Per column and per row: the sines are slow in a test build.
+    let across: Vec<f32> = [(2.0f32).pow(6.0 * x.to_f32() / w.to_f32() - 5.0) / 4.0 for x in 0..w]
+    let stripes: Vec<f32> = [0.5 + 0.5 * (0.01 * i.to_f32()).sin() for i in 0..629]
+    let waves: Vec<f32> = [0.5 + 0.2 * (7.0 * y.to_f32() / h.to_f32()).cos() for y in 0..h]
+    let pixels = picture(w, h) { x, y =>
+        let n = ((x * 73856093) ^ (y * 19349663)).to_u32()
+        n = (n ^ (n >> 13)).wrapping_mul(0x5bd1e995)
+        let noise = 0.1 * ((n & 1023).to_f32() / 1023.0 - 0.5)
+        let stripe = stripes[(31 * x + 17 * y) % 629]
+        let e = across[x]
+        [e * (0.4 + 0.3 * stripe + noise), e * (waves[y] + noise), e * (0.3 + 0.4 * (1.0 - stripe))]
+    }
+    core.PixelBuffer { width: w, height: h, pixels: move pixels, transfer: .Linear, primaries: .Rec2020, is_raw: true }
+}
+
+// Renders.
+
+/// The photo as a source, without the colors of the auto brush (they take 2 s in a test build).
+priv fn upload(mut d: Develop, img: core.PixelBuffer, orientation: core.Orientation = .Normal) -> SourceId needs { Host } {
+    let cmd = d.queue.commands()
+    let id = d.set_source(cmd, img, core.PhotoMetadata { orientation }, SourceOptions { brush_colors: false })
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    assert !id.is_none()
+    id
+}
+
+/// The photo at full size, 16 bit codes.
+priv fn full_export(mut d: Develop, id: SourceId, p: core.EditParams, space: core.Primaries) -> Vec<u16> needs { Host } {
+    let img = d.export(id, p, .None, ExportOptions { space })
+    move img.pixels
+}
+
+/// Develop.render, with a wait for the GPU.
+priv fn plain_render(mut d: Develop, id: SourceId, p: core.EditParams, v: View) -> mtl.Texture needs { Host } {
+    let cmd = d.queue.commands()
+    let tex = d.render(mut cmd, id, p, .None, v)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    tex
+}
+
+/// The half floats of the px lo .. hi of a RGBA16Float texture, as bits.
+priv fn texels_in(d: Develop, t: mtl.Texture, lo: [i64; 2], hi: [i64; 2]) -> Vec<u16> needs { mtl.Gpu } {
+    let (w, h) = ((hi[0] - lo[0]).to_u64(), (hi[1] - lo[1]).to_u64())
+    let row = (w * 8 + 255) / 256 * 256
+    let buf = mtl.Gpu.new_buffer(row * h, .Shared)
+    let cmd = d.queue.commands()
+    let blit = cmd.blit()
+    blit.to_buffer(t, mtl.Region { x: lo[0].to_u64(), y: lo[1].to_u64(), w, h }, buf, 0, row)
+    blit.end()
+    cmd.fetch(buf)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    let out: Vec<u16> = Vec.with_capacity(w * h * 4)
+    if row == w * 8 { out = buf.to_u16(0, w * h * 4) } else { for y in 0..h { out.append_copy(buf.to_u16(y * row, w * 4)) } }
+    buf.release_large()
+    out
+}
+
+priv fn texels(d: Develop, t: mtl.Texture) -> Vec<u16> needs { mtl.Gpu } { texels_in(d, t, [0, 0], [t.width().to_i64(), t.height().to_i64()]) }
+
+/// A linear texture as 16 bit codes of the sRGB curve.
+priv fn codes(d: Develop, t: mtl.Texture) -> Vec<u16> needs { mtl.Gpu } {
+    let curve: Vec<u16> = [(cubelut.encode(std.f16.from_bits(i).to_f32().max(0.0).min(1.0), .SRGB) * 65535.0 + 0.5).to_u16() for i in 0..=65535u16]
+    let px = texels(d, t)
+    for i in 0..px.len() { px[i] = if i % 4 == 3 { 65535 } else { curve[px[i].to_u64()] } }
+    px
+}
+
+/// The largest difference of a color channel, in codes.
+priv fn worst_code(a: [u16], b: [u16]) -> i64 {
+    assert a.len() == b.len()
+    if a == b { return 0 }
+    let worst: i64 = 0
+    for i in 0..a.len() { if i % 4 != 3 && a[i] != b[i] { worst = std.num.max(worst, (a[i].to_i64() - b[i].to_i64()).abs()) } }
+    worst
+}
+
+// Creative LUTs.
+
+priv const IDENTITY_IDS: [u64; 5] = [0x1002, 0x1011, 0x1021, 0x1041, 0x1042]
+priv const INVERT: u64 = 0x2001
+priv const SWAP: u64 = 0x2002
+priv const LOOK: u64 = 0x2003
+priv const GRAY: u64 = 0x2004
+priv const SQUARE_1D: u64 = 0x2005
+priv const SHAPER: u64 = 0x2006
+
+/// n1 entries of x^2 in front of n3^3 entries of f.
+priv fn table_of(n1: u64, n3: u64, f: [f32; 3] -> [f32; 3]) -> cubelut.Table {
+    let data: Vec<f32> = Vec.with_capacity(3 * (n1 + n3 * n3 * n3))
+    for i in 0..n1 { for _ in 0..3 { data.push(part(i, n1) * part(i, n1)) } }
+    for z in 0..n3 { for y in 0..n3 { for x in 0..n3 { for c in f([part(x, n3), part(y, n3), part(z, n3)]) { data.push(c) } } } }
+    cubelut.Table { n1, n3, data: move data }
+}
+
+priv fn same(c: [f32; 3]) -> [f32; 3] { c }
+
+priv fn invert(c: [f32; 3]) -> [f32; 3] { [1.0 - c[0], 1.0 - c[1], 1.0 - c[2]] }
+
+priv fn swap(c: [f32; 3]) -> [f32; 3] { [c[2], c[1], c[0]] }
+
+priv fn gray(c: [f32; 3]) -> [f32; 3] { [0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; 3] }
+
+priv fn film_look(c: [f32; 3]) -> [f32; 3] {
+    let y = 0.3 * c[0] + 0.6 * c[1] + 0.1 * c[2]
+    [(c[0] * 0.9 + 0.05 + 0.1 * c[1] * c[2]).clamp(0.0, 1.0), (0.2 * y + c[1] * 0.75 + 0.02).clamp(0.0, 1.0), (c[2] * c[2] * 0.6 + 0.25 * c[0] + 0.1).clamp(0.0, 1.0)]
+}
+
+priv fn lut(id: u64, amount: f32) -> core.EditParams {
+    let p = core.EditParams.defaults(false)
+    p.lut = core.LutRef { id, amount, space: .SRGB }
+    p
+}
+
+/// The worst difference in codes between got and f of the codes of base (a render without a LUT): inside the cube and
+/// at its edges. The output stage moves colors at the edge of the gamut (a half float step over 1 compresses the whole
+/// color, develop.metal "Output space and gamut"), with or without a LUT. Every seventh pixel.
+priv fn map_error(base: [u16], got: [u16], f: [f32; 3] -> [f32; 3]) -> (f32, f32) {
+    assert base.len() == got.len()
+    let (inside, edge) = (0.0f32, 0.0f32)
+    let i: u64 = 0
+    while i + 3 < base.len() {
+        let code: [f32; 3] = [base[i].to_f32() / 65535.0, base[i + 1].to_f32() / 65535.0, base[i + 2].to_f32() / 65535.0]
+        let want = f(code)
+        let (lo, hi, off) = (1.0f32, 0.0f32, 0.0f32)
+        for k in 0..3 {
+            lo = lo.min(code[k]).min(want[k])
+            hi = hi.max(code[k]).max(want[k])
+            off = off.max((want[k].clamp(0.0, 1.0) * 65535.0 - got[i + k].to_f32()).abs())
+        }
+        if lo > 0.02 && hi < 0.98 { inside = inside.max(off) } else { edge = edge.max(off) }
+        i += 28
+    }
+    (inside, edge)
+}
+
+@target(os: "macos")
+test "an identity LUT changes nothing" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let sizes: [u64; 4] = [2, 17, 33, 65]
+        for i in 0..4 { assert d.cube_put(IDENTITY_IDS[i], table_of(0, sizes[i], same)) }
+        // As read from a file with 6 decimals.
+        let text: Vec<u8> = []
+        text.push_str("LUT_3D_SIZE 33\n")
+        let steps: Vec<str> = [std.text.fmt_f32_fixed(part(i, 33), 6) for i in 0..33]
+        for z in steps { for y in steps { for x in steps { text.push_str("$x $y $z\n") } } }
+        assert d.cube_put(IDENTITY_IDS[4], cubelut.parse(text)?)
+        for raw in [false, true] {
+            let id = upload(mut d, if raw { scene_picture(420, 168) } else { display_picture(420, 168) })
+            for out in core.Primaries.values() {
+                let p = core.EditParams.defaults(false)
+                // Values over 1.
+                if raw { p.exposure = 1.0 }
+                let base = full_export(mut d, id, p, out)
+                for table in IDENTITY_IDS {
+                    for space in [core.LutSpace.SRGB, core.LutSpace.Rec709G24, core.LutSpace.DisplayP3, core.LutSpace.Rec2020] {
+                        p.lut = core.LutRef { id: table, amount: 100.0, space }
+                        assert worst_code(base, full_export(mut d, id, p, out)) <= 1
+                    }
+                }
+            }
+        }
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a LUT maps the code values of the photo" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let look = table_of(0, 33, film_look)
+        let square = table_of(1024, 0, same)
+        let shaper = table_of(1024, 33, film_look)
+        assert d.cube_put(INVERT, table_of(0, 2, invert)) && d.cube_put(SWAP, table_of(0, 2, swap)) && d.cube_put(LOOK, look)
+        assert d.cube_put(SQUARE_1D, square) && d.cube_put(SHAPER, shaper)
+        let id = upload(mut d, display_picture(LUT_W, LUT_H))
+        let base = full_export(mut d, id, core.EditParams.defaults(false), .SRGB)
+
+        // Without a LUT the export is the file.
+        let off: f32 = 0.0
+        for y in LUT_H * 5 / 21 + 1..LUT_H {
+            for x in 0..LUT_W {
+                let c = gradient(part(x, LUT_W), part(y, LUT_H))
+                // Not the gamut step of the output.
+                if c[0].max(c[1]).max(c[2]) > 0.9 || c[0].min(c[1]).min(c[2]) < 0.1 { continue }
+                for k in 0..3 { off = off.max((c[k] * 65535.0 - base[(y * LUT_W + x) * 4 + k].to_f32()).abs()) }
+            }
+        }
+        assert off <= 200.0
+
+        let step = HALF_STEP.to_f32()
+        let (inside, edge) = map_error(base, full_export(mut d, id, lut(INVERT, 100.0), .SRGB), invert)
+        assert inside <= step && edge <= 6000.0
+        let (inside, edge) = map_error(base, full_export(mut d, id, lut(SWAP, 100.0), .SRGB), swap)
+        assert inside <= step && edge <= 6000.0
+        let (inside, edge) = map_error(base, full_export(mut d, id, lut(LOOK, 100.0), .SRGB)) { c => look.eval(c) }
+        assert inside <= step && edge <= 6000.0
+        // The slope of 2 carries the rounding of base.
+        let (inside, edge) = map_error(base, full_export(mut d, id, lut(SQUARE_1D, 100.0), .SRGB)) { c => square.eval(c) }
+        assert inside <= step + 8.0 && edge <= 6000.0
+        let (inside, edge) = map_error(base, full_export(mut d, id, lut(SHAPER, 100.0), .SRGB)) { c => shaper.eval(c) }
+        assert inside <= step + 8.0 && edge <= 6000.0
+
+        // Amount mixes code values.
+        assert worst_code(base, full_export(mut d, id, lut(LOOK, 0.0), .SRGB)) <= 1
+        let (inside, edge) = map_error(base, full_export(mut d, id, lut(LOOK, 50.0), .SRGB)) { c =>
+            let o = look.eval(c)
+            [(c[0] + o[0]) * 0.5, (c[1] + o[1]) * 0.5, (c[2] + o[2]) * 0.5]
+        }
+        assert inside <= step && edge <= 6000.0
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a LUT keeps colors outside its gamut" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        assert d.cube_put(GRAY, table_of(0, 33, gray)) && d.cube_put(SWAP, table_of(0, 2, swap))
+        let id = upload(mut d, scene_picture(LUT_W, LUT_H))
+        // A gray cube on saturated Rec.2020: equal channels, also outside Rec.709.
+        let got = full_export(mut d, id, lut(GRAY, 100.0), .SRGB)
+        let worst: i64 = 0
+        for i in 0..got.len() / 4 {
+            let g = got[4 * i + 1].to_i64()
+            worst = std.num.max(worst, std.num.max((got[4 * i].to_i64() - g).abs(), (got[4 * i + 2].to_i64() - g).abs()))
+        }
+        // One half float step near white, as all stages: the float gray rounds per channel.
+        assert worst <= HALF_STEP
+        // The part of Rec.2020 red outside Rec.709 lands in blue.
+        let swapped = full_export(mut d, id, lut(SWAP, 100.0), .Rec2020)
+        let plain = full_export(mut d, id, core.EditParams.defaults(false), .Rec2020)
+        let red = (LUT_H * 2 / 21 * LUT_W + LUT_W / 14) * 4
+        assert plain[red] > 40000 && plain[red + 2] < 3000
+        assert swapped[red + 2] > 40000 && swapped[red + 2].to_u64() > swapped[red].to_u64() * 2
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a view and a thumbnail with a LUT equal the export" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        assert d.cube_put(LOOK, table_of(0, 33, film_look))
+        // Wider or higher than an export tile.
+        for size in [[2100u64, 84], [84, 2100]] {
+            let id = upload(mut d, display_picture(size[0], size[1]))
+            for more in [false, true] {
+                let p = lut(LOOK, 100.0)
+                if more {
+                    p.curve_rgb.count = 3
+                    p.curve_rgb.points[1] = core.v2(0.5, 0.6)
+                    p.curve_rgb.points[2] = core.v2(1.0, 1.0)
+                    p.hsl[core.HslBand.Green.index()].hue = 40.0
+                    p.hsl[core.HslBand.Blue.index()].saturation = -30.0
+                }
+                let view = codes(d, plain_render(mut d, id, p, View { size, hdr_headroom: 1.0 }))
+                // 1/65535 plus half rounding.
+                assert worst_code(view, full_export(mut d, id, p, .DisplayP3)) <= 2
+            }
+        }
+        // A box with the shape of the photo: both have the same scale.
+        let id = upload(mut d, display_picture(900, 630))
+        let p = lut(LOOK, 100.0)
+        let thumbs = ThumbRenderer {}
+        let tex = mtl.Texture.none()
+        let cmd = d.queue.commands()
+        assert d.render_thumb(mut cmd, mut thumbs, id, p, .None, [300, 210], mut tex)
+        cmd.commit()
+        cmd.wait()
+        cmd.release()
+        assert tex.width() == 300 && tex.height() == 210
+        let small = d.export(id, p, .None, ExportOptions { width: 300, height: 210, space: .DisplayP3 })
+        assert worst_code(codes(d, tex), small.pixels) <= 2
+        thumbs.release()
+        tex.release()
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a camera LUT reads the scene" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        // Nine stops of gray. An identity table gives the code value of the input curve.
+        let (w, h) = (1024u64, 64u64)
+        let img = core.PixelBuffer { width: w, height: h, transfer: .Linear, primaries: .Rec2020, is_raw: true }
+        img.pixels = picture(w, h) { x, _y => [(2.0f32).pow(-9.0 + 9.0 * part(x, w)); 3] }
+        let id = upload(mut d, img)
+        let one: u64 = 0x3001
+        assert d.cube_put(one, cubelut.Table { n1: 4096, data: [part(i / 3, 4096) for i in 0..12288u64] })
+        let base = full_export(mut d, id, core.EditParams.defaults(false), .SRGB)
+        let row = h / 2 * w
+        for (space, curve) in [(core.LutSpace.LogC3, cubelut.InputCurve.LogC3), (.SLog3, .SLog3), (.VLog, .VLog), (.CLog3, .CLog3), (.FLog, .FLog), (.Rec709Scene, .Rec709Scene)] {
+            let p = lut(one, 100.0)
+            p.lut.space = space
+            let out = full_export(mut d, id, p, .SRGB)
+            let worst: i64 = 0
+            for x in 8..w - 8 {
+                let want = cubelut.input_encode(img.pixels[(row + x) * 4].to_f32() / 65535.0, curve) * 65535.0
+                for k in 0..3 { worst = std.num.max(worst, (out[(row + x) * 4 + k].to_f32() - want).abs().to_i64()) }
+            }
+            assert worst <= 2 * HALF_STEP
+            // Contrast is a scene gain.
+            p.contrast = 40.0
+            assert worst_code(out, full_export(mut d, id, p, .SRGB)) > 0
+            p.contrast = 0.0
+            // Amount 0 is no LUT. Amount 50 mixes code values with the tone without the base contrast.
+            p.lut.amount = 0.0
+            assert full_export(mut d, id, p, .SRGB) == base
+            p.lut.amount = 50.0
+            let half = full_export(mut d, id, p, .SRGB)
+            let i = (row + w / 2) * 4
+            let (a, b) = (base[i].to_i64(), out[i].to_i64())
+            assert half[i].to_i64() >= std.num.min(a, b) - 2000 && half[i].to_i64() <= std.num.max(a, b) + 2000
+        }
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "the curve histogram has the LUT and no curves" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        assert d.cube_put(LOOK, table_of(0, 33, film_look)) && d.cube_put(INVERT, table_of(0, 2, invert))
+        let id = upload(mut d, scene_picture(840, 560))
+        let v = View { size: [800, 560], hdr_headroom: 1.0, curve_histogram: true }
+        let p = lut(LOOK, 100.0)
+        let _ = plain_render(mut d, id, p, v)
+        let first = d.curve_histogram()
+        p.curve_rgb.count = 3
+        p.curve_rgb.points[1] = core.v2(0.5, 0.7)
+        p.curve_rgb.points[2] = core.v2(1.0, 1.0)
+        let _ = plain_render(mut d, id, p, v)
+        assert d.curve_histogram() == first
+        p.lut.id = INVERT
+        let _ = plain_render(mut d, id, p, v)
+        assert d.curve_histogram() != first
+        assert first != [[0; 256]; 4]
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a LUT can be missing, come and go" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, display_picture(840, 560))
+        let gone: u64 = 0xdead
+        let p = lut(gone, 70.0)
+        p.lut.space = .DisplayP3
+        assert !d.cube_loaded(gone)
+        assert full_export(mut d, id, p, .SRGB) == full_export(mut d, id, core.EditParams.defaults(false), .SRGB)
+        assert d.cube_is_missing(gone) && p.lut == core.LutRef { id: gone, amount: 70.0, space: .DisplayP3 }
+
+        // The same view renders again when the table comes.
+        let v = View { size: [800, 560], hdr_headroom: 1.0 }
+        let without = codes(d, plain_render(mut d, id, p, v))
+        let gen = d.cube_generation()
+        assert d.cube_put(gone, table_of(0, 17, invert))
+        assert d.cube_generation() != gen && d.cube_loaded(gone) && !d.cube_is_missing(gone)
+        assert worst_code(without, codes(d, plain_render(mut d, id, p, v))) > 1000
+        d.cube_changed(gone)
+        assert !d.cube_loaded(gone)
+        assert codes(d, plain_render(mut d, id, p, v)) == without
+        // An id that no render asked for changes nothing.
+        gen = d.cube_generation()
+        d.cube_changed(0xbeef)
+        d.cube_set_missing(0)
+        assert d.cube_generation() == gen && !d.cube_is_missing(0)
+
+        // The budget: the oldest table goes, never the new one, and a use keeps a table. A number stands for the tables
+        // that fill the budget up to the last eight.
+        assert CUBE_BUDGET >= 201 << 20
+        let t = table_of(0, 17, same)
+        d.passes.cubes.bytes = CUBE_BUDGET - 8 * 4 * t.data.len()
+        for i in 0..9 { assert d.cube_put(0x4000 + i, t) }
+        assert !d.cube_loaded(0x4000) && d.cube_loaded(0x4001) && d.cube_loaded(0x4008)
+        let _ = plain_render(mut d, id, lut(0x4001, 100.0), v)
+        assert d.cube_put(0x4009, t)
+        assert d.cube_loaded(0x4001) && !d.cube_loaded(0x4002) && d.cube_loaded(0x4009)
+        assert !d.cube_put(0x5000, cubelut.Table {})
+        d.release()
+    }
+}
+
+/// A LUT table on disk: exists says so before the first load.
+priv layer OneFile: CubeFiles {
+    fn exists(id: u64) -> bool { id == LOOK }
+    fn load(id: u64) -> Option<cubelut.Table> { if id == LOOK { .Some(table_of(0, 9, film_look)) } else { .None } }
+}
+
+@target(os: "macos")
+test "a LUT loads from its file at the first use" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        provide { OneFile } {
+            let d = Develop.new()?
+            let id = upload(mut d, display_picture(320, 240))
+            let plain = full_export(mut d, id, core.EditParams.defaults(false), .SRGB)
+            // Amount 0 reads no table.
+            assert full_export(mut d, id, lut(LOOK, 0.0), .SRGB) == plain && !d.cube_loaded(LOOK)
+            assert worst_code(plain, full_export(mut d, id, lut(LOOK, 100.0), .SRGB)) > 1000 && d.cube_loaded(LOOK)
+            // The file goes: renders that asked for it run again.
+            let gen = d.cube_generation()
+            d.cube_changed(LOOK)
+            assert d.cube_generation() == gen + 1 && !d.cube_loaded(LOOK)
+            assert full_export(mut d, id, lut(LOOK, 0.0), .SRGB) == plain
+            d.cube_set_missing(LOOK)
+            assert d.cube_generation() == gen + 2 && d.cube_is_missing(LOOK)
+            assert full_export(mut d, id, lut(LOOK, 100.0), .SRGB) == plain
+            d.release()
+        }
+    }
+}
+
+// Film.
+
+priv fn film_edit(stock: view str, print: view str) -> core.EditParams {
+    let p = core.EditParams.defaults(true)
+    p.film.enabled = true
+    p.film.stock = core.stock_ref(stock)
+    if print != "" { p.film.print = core.stock_ref(print) }
+    p
+}
+
+@target(os: "macos")
+test "film and LUTs" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, FilmAssets } {
+        let d = Develop.new()?
+        d.passes.film = film.Engine.new()?
+        assert d.cube_put(IDENTITY_IDS[2], table_of(0, 33, same)) && d.cube_put(LOOK, table_of(0, 33, film_look))
+        let id = upload(mut d, scene_picture(840, 560))
+        let p = core.EditParams.defaults(false)
+        p.film = film_edit("kodak_portra_400", "kodak_endura_premier").film
+        p.film.grain = 0.0
+        assert d.film_active(p, true)
+        // The identity runs on the output of the film.
+        let base = full_export(mut d, id, p, .SRGB)
+        let q = p
+        q.lut = core.LutRef { id: IDENTITY_IDS[2], amount: 100.0, space: .SRGB }
+        assert worst_code(base, full_export(mut d, id, q, .SRGB)) <= 1
+        // Film with a LUT at Amount 0 is the LUT without film.
+        q.lut.id = LOOK
+        let on = full_export(mut d, id, q, .SRGB)
+        q.film.amount = 0.0
+        let zero = full_export(mut d, id, q, .SRGB)
+        let off = full_export(mut d, id, lut(LOOK, 100.0), .SRGB)
+        assert worst_code(zero, off) <= 2 && worst_code(on, off) > 100
+        // The film is the tone map: a camera LUT does nothing, also with a part of the film.
+        for amount in [1.0f32, 0.4] {
+            let a = p
+            a.film.amount = amount
+            let b = a
+            b.lut = core.LutRef { id: LOOK, amount: 100.0, space: .SLog3 }
+            assert full_export(mut d, id, a, .SRGB) == full_export(mut d, id, b, .SRGB)
+        }
+        d.release()
+    }
+}
+
+// The zoomed view.
+
+priv const ZOOM_VIEW: [u64; 2] = [700, 450]
+
+/// The photo id in the view v.
+priv fn placed_of(d: Develop, id: SourceId, p: core.EditParams, v: View) -> Placed needs { lens.Profiles } { d.sources.values_view()[d.sources.index_of_opt(id) ?? 0].placed(p, v) }
+
+/// Two zoomed renders with other pans are equal where they overlap.
+priv fn overlap_equal(mut d: Develop, id: SourceId, p: core.EditParams, zoom: f32) -> bool needs { Host } {
+    let v = View { size: ZOOM_VIEW, zoom, pan: [0.45, 0.47], hdr_headroom: 1.0 }
+    let next = View { pan: [0.52, 0.55], ..v }
+    let (from, to) = (placed_of(d, id, p, v).l.origin, placed_of(d, id, p, next).l.origin)
+    let off = [to[0] - from[0], to[1] - from[1]]
+    let lo = [std.num.max(-off[0], 0), std.num.max(-off[1], 0)]
+    let hi = [std.num.min(v.size[0].to_i64() - off[0], v.size[0].to_i64()), std.num.min(v.size[1].to_i64() - off[1], v.size[1].to_i64())]
+    assert hi[0] > lo[0] && hi[1] > lo[1]
+    let first = texels_in(d, plain_render(mut d, id, p, v), lo, hi)
+    first == texels_in(d, plain_render(mut d, id, p, next), [lo[0] + off[0], lo[1] + off[1]], [hi[0] + off[0], hi[1] + off[1]])
+}
+
+/// One step of the app's view and its idle frames (cells ahead). True when the shown px equal a plain render.
+priv fn step_equal(mut d: Develop, id: SourceId, p: core.EditParams, v: View, idle: u64) -> bool needs { Host } {
+    let r = ViewResult {}
+    let (calls, waits) = (0u64, 0u64)
+    while calls <= idle || !r.done {
+        let cmd = d.queue.commands()
+        r = d.render_view(mut cmd, id, p, .None, v, true)
+        cmd.commit()
+        cmd.wait()
+        cmd.release()
+        calls += 1
+        // Split as in the app: a new zoom or value takes up to 6 calls.
+        if !r.done { waits += 1 }
+        assert waits <= 6
+        if r.done && !r.more { break }
+    }
+    let l = placed_of(d, id, p, v).l
+    let lo = [l.origin[0] + l.visible[0][0], l.origin[1] + l.visible[0][1]]
+    let hi = [l.origin[0] + l.visible[1][0], l.origin[1] + l.visible[1][1]]
+    let shown = texels_in(d, r.tex, [lo[0] + r.offset[0], lo[1] + r.offset[1]], [hi[0] + r.offset[0], hi[1] + r.offset[1]])
+    shown == texels_in(d, plain_render(mut d, id, p, v), lo, hi)
+}
+
+/// Every rendered cell of the cache, not only the shown ones, against plain renders of zoomed views that tile it.
+priv fn cells_equal(mut d: Develop, id: SourceId, p: core.EditParams, v: View) -> bool needs { Host } {
+    let (origin, rects) = d.target.pan.rendered()
+    let tex = d.target.pan.tex[d.target.pan.cur]
+    let width = tex.width()
+    let end = [origin[0] + width.to_i64(), origin[1] + tex.height().to_i64()]
+    let cache = texels(d, tex)
+    let frame = placed_of(d, id, p, v).l.size
+    let size = [v.size[0].to_i64(), v.size[1].to_i64()]
+    let covered: Vec<i64> = Vec.filled(rects.len(), 0)
+    let y = std.num.max(origin[1], 0)
+    while y < std.num.min(end[1], frame[1]) {
+        let x = std.num.max(origin[0], 0)
+        while x < std.num.min(end[0], frame[0]) {
+            let tile = View { pan: [(x + size[0] / 2).to_f32() / frame[0].to_f32(), (y + size[1] / 2).to_f32() / frame[1].to_f32()], ..v }
+            let plain = texels(d, plain_render(mut d, id, p, tile))
+            // View px of frame px 0.
+            let at = placed_of(d, id, p, tile).l.origin
+            for i in 0..rects.len() {
+                let r = rects[i]
+                let lo = [std.num.max(r[0][0] + at[0], 0), std.num.max(r[0][1] + at[1], 0)]
+                let hi = [std.num.min(r[1][0] + at[0], size[0]), std.num.min(r[1][1] + at[1], size[1])]
+                if hi[0] <= lo[0] || hi[1] <= lo[1] { continue }
+                let n = (hi[0] - lo[0]).to_u64() * 4
+                for row in lo[1]..hi[1] {
+                    let a = (row.to_u64() * v.size[0] + lo[0].to_u64()) * 4
+                    let b = ((row - at[1] - origin[1]).to_u64() * width + (lo[0] - at[0] - origin[0]).to_u64()) * 4
+                    if plain[a..a + n] != cache[b..b + n] { return false }
+                }
+                covered[i] += (hi[0] - lo[0]) * (hi[1] - lo[1])
+            }
+            // The tiles overlap: a pan rounds to a px.
+            x += size[0] - 2
+        }
+        y += size[1] - 2
+    }
+    for i in 0..rects.len() { assert covered[i] >= (rects[i][1][0] - rects[i][0][0]) * (rects[i][1][1] - rects[i][0][1]) }
+    true
+}
+
+/// A pan path in steps of 1 to 90 px with cells ahead and moves of the box, a zoom step and a new slider value. A move
+/// has at most `most` steps.
+priv fn check_pan(mut d: Develop, id: SourceId, p: core.EditParams, most: u64) needs { Host } {
+    for zoom in [1.0f32, 2.3, 0.77, 4.0] { assert overlap_equal(mut d, id, p, zoom) }
+    let p = p
+    let v = View { size: ZOOM_VIEW, zoom: 1.0, pan: [0.3, 0.35], hdr_headroom: 1.0 }
+    // Pan and count. The last moves: a slow and a fast diagonal (the box moves on both axes), then a way back without idle
+    // frames (cells now).
+    let moves: [[f32; 3]; 9] = [[0.008, 0.0, 4.0], [0.001, 0.0006, 4.0], [0.04, 0.03, 4.0], [-0.02, 0.004, 4.0], [0.0, -0.06, 4.0], [0.3, 0.2, 1.0], [-0.016, -0.016, 8.0], [-0.06, -0.04, 4.0], [0.05, 0.04, 4.0]]
+    for m in 0..9 {
+        let steps = std.num.min(moves[m][2].to_u64(), most)
+        for i in 0..steps {
+            v.pan = [(v.pan[0] + moves[m][0]).clamp(0.2, 0.8), (v.pan[1] + moves[m][1]).clamp(0.2, 0.8)]
+            assert step_equal(mut d, id, p, v, if m == 3 || m == 8 { 0 } else { 2 })
+            if (m == 2 || m == 6 || m == 8) && i + 1 == steps { assert cells_equal(mut d, id, p, v) }
+        }
+        if m == 2 { v.zoom = 1.37 }
+        if m == 4 { p.exposure += 0.3 }
+    }
+}
+
+@target(os: "macos")
+test "the zoomed view equals plain renders" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, detail_picture(1280, 800))
+        check_pan(mut d, id, core.EditParams.defaults(true), 8)
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "the zoomed view equals plain renders, texture, clarity and noise" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, detail_picture(1280, 800))
+        let p = core.EditParams.defaults(true)
+        p.texture = 60.0
+        p.clarity = 40.0
+        p.nr_luminance = 30.0
+        p.nr_color = 60.0
+        check_pan(mut d, id, p, 8)
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "the zoomed view equals plain renders, grain and a LUT" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        assert d.cube_put(LOOK, table_of(0, 33, film_look))
+        let id = upload(mut d, detail_picture(1280, 800))
+        let p = core.EditParams.defaults(true)
+        p.grain_amount = 50.0
+        p.lut = core.LutRef { id: LOOK, amount: 80.0, space: .SRGB }
+        check_pan(mut d, id, p, 8)
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "the zoomed view equals plain renders, film" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, FilmAssets } {
+        let d = Develop.new()?
+        d.passes.film = film.Engine.new()?
+        let id = upload(mut d, detail_picture(1280, 800))
+        let p = film_edit("kodak_portra_400", "kodak_endura_premier")
+        check_pan(mut d, id, p, 1)
+        d.release()
+    }
+}
+
+/// Zoomed renders of film edits agree, and the cache after a pan with cells ahead and after a jump.
+priv fn check_film_zooms(mut d: Develop, id: SourceId, edits: [core.EditParams]) needs { Host } {
+    for p in edits {
+        assert d.film_active(p, true) && overlap_equal(mut d, id, p, 1.0) && overlap_equal(mut d, id, p, 2.3)
+        let v = View { size: ZOOM_VIEW, zoom: 1.0, hdr_headroom: 1.0 }
+        for pan in [[0.4f32, 0.45], [0.42, 0.46], [0.6, 0.6]] {
+            v.pan = pan
+            assert step_equal(mut d, id, p, v, 2)
+        }
+        assert cells_equal(mut d, id, p, v)
+    }
+}
+
+@target(os: "macos")
+test "film is the same in all zoomed renders" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, FilmAssets } {
+        let d = Develop.new()?
+        d.passes.film = film.Engine.new()?
+        let id = upload(mut d, detail_picture(1280, 800))
+        let bloom = film_edit("kodak_portra_400", "kodak_endura_premier")
+        bloom.film.grain = 2.0
+        bloom.film.bloom_filter = .ProMist
+        bloom.film.bloom = 1.0
+        let texture = film_edit("cinestill_800t", "kodak_endura_premier")
+        texture.texture = 50.0
+        texture.clarity = 30.0
+        check_film_zooms(mut d, id, [bloom, texture])
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "slides and scans are the same in all zoomed renders" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, FilmAssets } {
+        let d = Develop.new()?
+        d.passes.film = film.Engine.new()?
+        let id = upload(mut d, detail_picture(1280, 800))
+        let slide = film_edit("kodak_ektachrome_e100", "")
+        slide.film.halation = 3.0
+        slide.film.inhibitor_radius = 4.0
+        slide.film.acutance_radius = 4.0
+        let scan = film_edit("kodak_tri_x_400", "")
+        scan.film.scanner = .Frontier
+        scan.sharpen_amount = 120.0
+        scan.sharpen_radius = 2.5
+        check_film_zooms(mut d, id, [slide, scan])
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a film border is the same in all zoomed renders" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, FilmAssets } {
+        let d = Develop.new()?
+        d.passes.film = film.Engine.new()?
+        let id = upload(mut d, detail_picture(1280, 800))
+        let border = film_edit("kodak_portra_400", "kodak_endura_premier")
+        border.film.border = .Rebate135
+        border.crop.rect = core.rect(0.0731, 0.0517, 0.83, 0.81)
+        check_film_zooms(mut d, id, [border])
+        d.release()
+    }
+}
+
+/// The coarse film field is the same whether a fit or a zoomed render built it.
+@target(os: "macos")
+test "a zoomed render builds the same coarse film field" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, FilmAssets } {
+        let d = Develop.new()?
+        d.passes.film = film.Engine.new()?
+        let id = upload(mut d, detail_picture(1280, 800))
+        let p = film_edit("kodak_portra_400", "kodak_endura_premier")
+        let v = View { size: ZOOM_VIEW, zoom: 1.0, pan: [0.4, 0.5], hdr_headroom: 1.0 }
+        let _ = plain_render(mut d, id, p, View { zoom: 0.0, ..v })
+        let first = texels(d, plain_render(mut d, id, p, v))
+        p.film.exposure = 0.3
+        let _ = plain_render(mut d, id, p, v)
+        p.film.exposure = 0.0
+        assert texels(d, plain_render(mut d, id, p, v)) == first
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "the zoom cache: jobs, reuse and the plain path" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, detail_picture(1280, 800))
+        let p = core.EditParams.defaults(true)
+        let v = View { size: [500, 350], zoom: 1.0, pan: [0.3, 0.35], hdr_headroom: 1.0 }
+        assert step_equal(mut d, id, p, v, 20)
+        // All of the box is rendered now: a small step has no more work, and the cache stays.
+        let gen = d.target.pan.key
+        v.pan[0] += 0.004
+        assert step_equal(mut d, id, p, v, 0)
+        assert d.target.pan.key == gen
+        // A new value makes the content new. The clipping view and the switch go without the cache.
+        p.exposure = 0.5
+        assert step_equal(mut d, id, p, v, 0)
+        assert d.target.pan.key != gen
+        v.show_clipping = true
+        assert step_equal(mut d, id, p, v, 0) && d.target.pan.tex[0].is_none() && d.target.pan.tex[1].is_none()
+        v.show_clipping = false
+        v.false_color = true
+        assert step_equal(mut d, id, p, v, 0) && d.target.pan.tex[0].is_none()
+        v.false_color = false
+        d.pan_off = true
+        assert step_equal(mut d, id, p, v, 0) && d.target.pan.tex[0].is_none() && d.target.pan.tex[1].is_none()
+        d.pan_off = false
+        // At fit there is no offset. No source: nothing to show, and nothing to wait for.
+        v.zoom = 0.0
+        let cmd = d.queue.commands()
+        let r = d.render_view(mut cmd, id, p, .None, v, true)
+        assert r.offset == [0, 0] && r.done && !r.more
+        let none = d.render_view(mut cmd, SourceId { n: 99 }, p, .None, v, true)
+        assert none.tex.is_none() && none.done
+        cmd.commit()
+        cmd.wait()
+        cmd.release()
+        d.release()
+    }
+}
+
+// The side view.
+
+/// Develop.render_side, with a wait for the GPU.
+priv fn side_render(mut d: Develop, mut s: SideView, id: SourceId, p: core.EditParams, v: View) -> mtl.Texture needs { Host } {
+    let cmd = d.queue.commands()
+    let tex = d.render_side(mut cmd, mut s, id, p, .None, v)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    tex
+}
+
+/// The side view has the px of a plain render at its place, and the main view at fit does not render again.
+priv fn check_side(mut d: Develop, mut s: SideView, id: SourceId, p: core.EditParams) needs { Host } {
+    let fit = View { size: [320, 200], hdr_headroom: 1.0 }
+    let near = View { size: [300, 180], zoom: 1.0, pan: [0.4, 0.45], hdr_headroom: 1.0 }
+    let main = plain_render(mut d, id, p, fit)
+    let before = texels(d, main)
+    let (key, renders, builds) = (d.target.output_key, d.hist.count, d.passes.film.coarse_builds)
+    let side = texels(d, side_render(mut d, mut s, id, p, near))
+    assert plain_render(mut d, id, p, fit) == main && texels(d, main) == before
+    assert d.target.output_key == key && d.hist.count == renders && d.passes.film.coarse_builds == builds
+    assert side == texels(d, plain_render(mut d, id, p, near))
+}
+
+@target(os: "macos")
+test "a side view equals the view at its zoom and leaves the main view alone" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let s = SideView {}
+        let id = upload(mut d, detail_picture(960, 600))
+        let p = core.EditParams.defaults(true)
+        p.sharpen_amount = 80.0
+        p.nr_luminance = 30.0
+        check_side(mut d, mut s, id, p)
+        // Another edit, then an edit with two nodes.
+        p.clarity = 40.0
+        check_side(mut d, mut s, id, p)
+        let k = add_grade(mut p, .Node(0))
+        p.graph.nodes[k].grade.exposure = 0.5
+        check_side(mut d, mut s, id, p)
+        // The same id gets another look: the stages in the side view are old.
+        let q = core.EditParams.defaults(true)
+        check_side(mut d, mut s, id, q)
+        d.set_look(id, SourceLook { exposure: 0.7 })
+        check_side(mut d, mut s, id, q)
+        // No photo: nothing to show.
+        assert side_render(mut d, mut s, SourceId { n: 99 }, q, View { size: [30, 20], zoom: 1.0 }).is_none()
+        assert !s.is_empty()
+        s.release()
+        assert s.is_empty()
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a side view of a film shares its tables and its coarse field" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, FilmAssets } {
+        let d = Develop.new()?
+        d.passes.film = film.Engine.new()?
+        let s = SideView {}
+        let id = upload(mut d, detail_picture(960, 600))
+        check_side(mut d, mut s, id, film_edit("kodak_portra_400", "kodak_endura_premier"))
+        s.release()
+        d.release()
+    }
+}
+
+// The color probe and the nearest filter.
+
+/// 64 x 48 px: red by x, green by y.
+priv fn small_picture() -> core.PixelBuffer {
+    let px: Vec<u16> = []
+    for y in 0..48u16 { for x in 0..64u16 { for c in [x * 900, y * 1200, 12000, 65535] { px.push(c) } } }
+    core.PixelBuffer { width: 64, height: 48, pixels: move px, transfer: .Linear, primaries: .Rec2020 }
+}
+
+@target(os: "macos")
+test "the probe finds the pixel of the photo under a point" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let img = small_picture()
+        let id = upload(mut d, img)
+        let p = core.EditParams.defaults(false)
+        let v = View { size: [640, 480], hdr_headroom: 1.0 }
+        assert d.view_source_pixel(id, p, v, core.v2(105.0, 205.0)) == .Some([10, 20])
+        // All eight EXIF transforms.
+        let want: [[u64; 2]; 8] = [[10, 20], [53, 20], [53, 27], [10, 27], [20, 10], [20, 37], [43, 37], [43, 10]]
+        for o in core.Orientation.values() {
+            let s = upload(mut d, img, o)
+            let turned = View { size: if o.index() >= core.Orientation.Transpose.index() { [480, 640] } else { [640, 480] }, ..v }
+            assert d.view_source_pixel(s, p, turned, core.v2(105.0, 205.0)) == .Some(want[o.index()])
+            d.release_source(s)
+        }
+        p.flip_h = true
+        assert d.view_source_pixel(id, p, v, core.v2(105.0, 205.0)) == .Some([53, 20])
+        p.flip_h = false
+        p.rotate_quarters = 1
+        assert d.view_source_pixel(id, p, View { size: [480, 640], ..v }, core.v2(105.0, 205.0)) == .Some([20, 37])
+        p.rotate_quarters = 0
+        p.crop.rect = core.rect(0.25, 0.25, 0.5, 0.5)
+        assert d.view_source_pixel(id, p, View { size: [320, 240], ..v }, core.v2(5.0, 5.0)) == .Some([16, 12])
+        p.crop.rect = core.UNIT_RECT
+        assert d.view_source_pixel(id, p, View { size: [20, 16], zoom: 1.0, pan: [0.75, 0.5], ..v }, core.v2(0.5, 0.5)) == .Some([38, 16])
+        assert d.view_source_pixel(id, p, v, core.v2(-1.0, 10.0)) is .None
+        assert d.view_source_pixel(SourceId {}, p, v, core.v2(105.0, 205.0)) is .None
+        // Straightened, with the whole image in the view: the inverse rotation around the center.
+        p.crop.angle_deg = 19.0
+        v.show_full_for_crop = true
+        for point in [core.v2(320.5, 240.5), core.v2(270.5, 220.5), core.v2(380.5, 270.5)] {
+            let q = placed_of(d, id, p, v).view_to_image(point)
+            let (x, y) = (q.x * 64.0 - 32.0, q.y * 48.0 - 24.0)
+            let (sin, cos) = ((19.0 * DEG).sin(), (19.0 * DEG).cos())
+            assert d.view_source_pixel(id, p, v, point) == .Some([(cos * x + sin * y + 32.0).to_u64(), (-sin * x + cos * y + 24.0).to_u64()])
+        }
+        d.release()
+    }
+}
+
+priv fn close(a: [f32], b: [f32; 3], limit: f32) -> bool { (a[0] - b[0]).abs() < limit && (a[1] - b[1]).abs() < limit && (a[2] - b[2]).abs() < limit }
+
+/// Photo color and edited color at a view px of the app's view.
+priv fn probe_at(mut d: Develop, mut probe: ColorProbe, id: SourceId, p: core.EditParams, v: View, px: [i64; 2]) -> ([u64; 2], ProbeColors) needs { Host } {
+    let cmd = d.queue.commands()
+    let r = d.render_view(mut cmd, id, p, .None, v, false)
+    let at = d.view_source_pixel(id, p, v, core.v2(px[0].to_f32() + 0.5, px[1].to_f32() + 0.5)) ?? [0, 0]
+    assert d.color_probe_begin(mut probe, cmd, id, at, r.tex, [px[0] + r.offset[0], px[1] + r.offset[1]])
+    // Busy, and not read before the commit.
+    assert !d.color_probe_begin(mut probe, cmd, id, at, r.tex, [0, 0]) && probe.poll() is .None
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    let c = probe.poll()
+    assert c is .Some(_)
+    (at, c ?? ProbeColors { source: [0.0; 4], edited: [0.0; 4] })
+}
+
+@target(os: "macos")
+test "the probe reads the photo and its render" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, small_picture())
+        let probe = ColorProbe {}
+        assert probe.poll() is .None
+        let p = core.EditParams.defaults(false)
+        let fit = View { size: [64, 48], hdr_headroom: 1.0 }
+        let (_, c) = probe_at(mut d, mut probe, id, p, fit, [20, 20])
+        assert close(c.source, [18000.0 / 65535.0, 24000.0 / 65535.0, 12000.0 / 65535.0], 0.002) && c.edited[3] == 1.0
+        p.exposure = 1.0
+        let (_, brighter) = probe_at(mut d, mut probe, id, p, fit, [20, 20])
+        assert brighter.source == c.source && !close(brighter.edited, [c.edited[0], c.edited[1], c.edited[2]], 0.01)
+        p.exposure = 0.0
+
+        // The output of a zoomed view is in the cache, at an offset. It equals the plain render.
+        let zoomed = View { size: [20, 16], zoom: 1.0, pan: [0.75, 0.5], hdr_headroom: 1.0 }
+        let (at, near) = probe_at(mut d, mut probe, id, p, zoomed, [0, 0])
+        assert at == [38, 16] && close(near.source, [34200.0 / 65535.0, 19200.0 / 65535.0, 12000.0 / 65535.0], 0.002)
+        let (_, plain) = probe_at(mut d, mut probe, id, p, fit, [38, 16])
+        assert close(near.edited, [plain.edited[0], plain.edited[1], plain.edited[2]], 0.002)
+
+        // Pixels outside.
+        let cmd = d.queue.commands()
+        let r = d.render_view(mut cmd, id, p, .None, fit, false)
+        assert !d.color_probe_begin(mut probe, cmd, id, [64, 0], r.tex, [0, 0]) && !d.color_probe_begin(mut probe, cmd, id, [0, 0], r.tex, [-1, 0])
+        assert !d.color_probe_begin(mut probe, cmd, id, [0, 0], r.tex, [0, 48]) && !d.color_probe_begin(mut probe, cmd, id, [0, 0], mtl.Texture.none(), [0, 0])
+        cmd.commit()
+        cmd.wait()
+        cmd.release()
+
+        // The edited color in sRGB, as the app shows it, is the one of the export.
+        let img = d.export(id, p, .None, ExportOptions {})
+        let rgb = from_rec2020(.SRGB).mul(to_rec2020(.DisplayP3)).apply([plain.edited[0].to_f64(), plain.edited[1].to_f64(), plain.edited[2].to_f64()])
+        for k in 0..3 { assert (cubelut.encode(rgb[k].to_f32(), .SRGB) - img.pixels[(16 * 64 + 38) * 4 + k].to_f32() / 65535.0).abs() < 0.002 }
+        probe.release()
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "the nearest filter shows texels as squares" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, small_picture())
+        let probe = ColorProbe {}
+        let p = core.EditParams.defaults(false)
+        let near = View { size: [64, 64], zoom: 8.0, pan: [0.5, 0.5], hdr_headroom: 1.0, nearest_zoom: [2.0, 4.0] }
+        let smooth = View { nearest_zoom: [0.0, 0.0], ..near }
+        let (a, corner) = probe_at(mut d, mut probe, id, p, near, [33, 33])
+        let (b, center) = probe_at(mut d, mut probe, id, p, near, [36, 36])
+        let (_, smooth_corner) = probe_at(mut d, mut probe, id, p, smooth, [33, 33])
+        let (_, smooth_center) = probe_at(mut d, mut probe, id, p, smooth, [36, 36])
+        assert a == b
+        let want = [center.edited[0], center.edited[1], center.edited[2]]
+        assert close(corner.edited, want, 0.001) && close(smooth_center.edited, want, 0.002) && !close(smooth_corner.edited, want, 0.001)
+        // Below the first zoom the view stays as it is.
+        let cmd = d.queue.commands()
+        let r = d.render_view(mut cmd, id, p, .None, View { zoom: 1.5, ..near }, false)
+        assert r.tex == d.target.pan.tex[d.target.pan.cur] || r.tex == d.target.output
+        cmd.commit()
+        cmd.wait()
+        cmd.release()
+        probe.release()
+        d.release()
+    }
+}
+
+priv fn near_px(a: core.Vec2, b: core.Vec2) -> bool { (a.x - b.x).abs() < 0.75 && (a.y - b.y).abs() < 0.75 }
+
+@target(os: "macos")
+test "the crop is where the view shows it" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, small_picture())
+        let p = core.EditParams.defaults(false)
+        p.crop.rect = core.rect(0.2, 0.1, 0.5, 0.6)
+        p.crop.angle_deg = 3.0
+        p.rotate_quarters = 1
+        let v = View { size: [1600, 1000] }
+        let at = placed_of(d, id, p, v)
+        let r = at.image_rect()
+        assert near_px(at.image_to_view(core.v2(0.2, 0.1)), core.v2(r.x, r.y)) && near_px(at.image_to_view(core.v2(0.7, 0.7)), core.v2(r.x + r.w, r.y + r.h))
+        v.show_full_for_crop = true
+        let full = placed_of(d, id, p, v)
+        assert near_px(full.image_to_view(full.view_to_image(core.v2(500.0, 400.0))), core.v2(500.0, 400.0))
+        d.release()
+    }
+}
+
+// Soft proofs.
+
+/// The table entry of the display P3 color (r, g, b) in table steps.
+priv fn proof_entry(t: [f32], r: u64, g: u64, b: u64) -> [f32; 4] {
+    let i = (r + PROOF_N * (g + PROOF_N * b)) * 4
+    [t[i], t[i + 1], t[i + 2], t[i + 3]]
+}
+
+test "tables of soft proofs" {
+    provide { std.sys.SystemFs } {
+        let last = PROOF_N - 1
+        // Display P3 is the display: the table is the identity, and nothing is out of gamut.
+        let same = bake_proof(Proof { mode: .Space, space: .DisplayP3, paper: true }, .None)
+        assert same.len() * 4 == PROOF_BYTES
+        for i in 0..PROOF_N {
+            let u = part(i, PROOF_N)
+            assert close(proof_entry(same, i, last - i, 7), [u * u, (1.0 - u) * (1.0 - u), 49.0 / 1024.0], 1.0e-6)
+        }
+        // The red of the display is outside of sRGB, its gray is not.
+        let srgb = bake_proof(Proof { mode: .Space, warn: true }, .None)
+        let red = proof_entry(srgb, last, 0, 0)
+        assert close(red, [0.82246, 0.03319, 0.01708], 1.0e-4) && red[3] == 1.0
+        assert close(proof_entry(srgb, 16, 16, 16), [0.25; 3], 1.0e-6) && proof_entry(srgb, 16, 16, 16)[3] == 0.0
+        assert proof_entry(bake_proof(Proof { mode: .Space }, .None), last, 0, 0)[3] == 0.0
+
+        // A matrix profile is its space.
+        let icc = profile.IccProfile.parse(std.sys.Fs.read("/System/Library/ColorSync/Profiles/AdobeRGB1998.icc")?)
+        assert icc is .Some(_)
+        let file = bake_proof(Proof { mode: .Icc, icc_id: 1, intent: .Relative }, icc)
+        let space = bake_proof(Proof { mode: .Space, space: .AdobeRGB }, .None)
+        let worst: f32 = 0.0
+        for i in 0..file.len() { worst = worst.max((file[i] - space[i]).abs()) }
+        assert worst < 0.004
+
+        // Ink on paper: with the paper on, black is not black, and white stays white.
+        let cmyk = profile.IccProfile.parse(std.sys.Fs.read("/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc")?)
+        assert cmyk is .Some(_)
+        let ink = bake_proof(Proof { mode: .Icc, icc_id: 1, intent: .Relative }, cmyk)
+        let paper = bake_proof(Proof { mode: .Icc, icc_id: 1, intent: .Relative, paper: true, warn: true }, cmyk)
+        assert proof_entry(paper, 0, 0, 0)[1] > proof_entry(ink, 0, 0, 0)[1] + 0.001
+        assert proof_entry(paper, last, last, last)[1] > 0.97
+    }
+}
+
+@target(os: "macos")
+test "the view shows a soft proof" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        // The left half has the red of the display, the right half is gray.
+        let (w, h) = (200u64, 60u64)
+        let img = core.PixelBuffer { width: w, height: h, transfer: .SRGB, primaries: .DisplayP3 }
+        img.pixels = picture(w, h) { x, _y => if x < 100 { [1.0, 0.0, 0.0] } else { [0.5, 0.5, 0.5] } }
+        let id = upload(mut d, img)
+        let p = core.EditParams.defaults(false)
+        let v = View { size: [w, h], hdr_headroom: 1.0 }
+        let plain = codes(d, plain_render(mut d, id, p, v))
+        v.proof = Proof { mode: .Space }
+        let proofed = codes(d, plain_render(mut d, id, p, v))
+        let (left, right) = ((30 * w + 40) * 4, (30 * w + 160) * 4)
+        assert plain[left] == 65535 && plain[left + 1] == 0 && proofed[left] < 61000 && proofed[left + 1] > 10000
+        assert (proofed[right].to_i64() - plain[right].to_i64()).abs() <= 2 * HALF_STEP
+
+        // The table is baked again only for another proof or another profile.
+        d.passes.proof.write_f32(0, [9.0f32; 4])
+        d.prepare_proof(v.proof)
+        assert d.passes.proof.to_f32(0, 1) == [9.0]
+        d.set_proof_icc(3, .None)
+        d.prepare_proof(v.proof)
+        assert d.passes.proof.to_f32(0, 1) == [0.0]
+        d.release()
+    }
+}
+
+// Raw frames.
+
+/// A Bayer frame of f(x, y). The matrix takes the camera as ProPhoto.
+priv fn bayer_frame(w: u64, h: u64, f: (u64, u64) -> u16) -> decode.RawGpu {
+    let px: Vec<u16> = Vec.with_capacity(w * h)
+    for y in 0..h { for x in 0..w { px.push(f(x, y)) } }
+    decode.RawGpu { bayer: move px, width: w, height: h, filters: 0x94949494, pre_mul: [1.0; 3], rgb_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }
+}
+
+/// A flat frame stays flat (the rows of the ProPhoto matrix of LibRaw have the sum 1).
+priv fn flat_frame_ok(w: u64, h: u64, v: u16) -> bool needs { decode.Demosaic } {
+    let raw = bayer_frame(w, h) { _x, _y => v }
+    let n = w * h * 4
+    let out: Vec<u16> = Vec.filled(n, 0)
+    if !decode.Demosaic.run(raw, mut out[..n]) { return false }
+    for i in 0..n { if i % 4 == 3 { if out[i] != 65535 { return false } } else if (out[i].to_i64() - v.to_i64()).abs() > 1 { return false } }
+    true
+}
+
+@target(os: "macos")
+test "decode workers demosaic on the GPU at the same time" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        provide { GpuDemosaic(true) } {
+            scope {
+                let a = fork { flat_frame_ok(320, 240, 10000) }
+                let b = fork { flat_frame_ok(300, 700, 20000) }
+                let c = fork { flat_frame_ok(64, 48, 30000) }
+                let e = fork { flat_frame_ok(320, 1040, 50000) }
+                assert std.tasks.Task.join_ok(move a)
+                assert std.tasks.Task.join_ok(move b)
+                assert std.tasks.Task.join_ok(move c)
+                assert std.tasks.Task.join_ok(move e)
+            }
+            assert decode.Demosaic.available()
+            // Too small an output, or no frame.
+            let small: Vec<u16> = Vec.filled(16, 0)
+            assert !decode.Demosaic.run(bayer_frame(16, 16) { _x, _y => 1 }, mut small[..16]) && !decode.Demosaic.run(decode.RawGpu {}, mut small[..16])
+        }
+    }
+}
+
+@target(os: "macos")
+test "a raw source on the GPU equals the demosaic of the workers" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        provide { GpuDemosaic(true) } {
+            // More rows than a band, with waves and edges.
+            let (w, h) = (320u64, 700u64)
+            let raw = bayer_frame(w, h) { x, y => (8000 + (x * 700) % 9000 + (y * 300) % 11000 + if x / 40 % 2 == y / 50 % 2 { 9000 } else { 0 }).to_u16() }
+            let n = w * h * 4
+            let out: Vec<u16> = Vec.filled(n, 0)
+            assert decode.Demosaic.run(raw, mut out[..n])
+            // An output that does not start on a page takes the way over a buffer.
+            let moved: Vec<u16> = Vec.filled(n + 4, 0)
+            assert decode.Demosaic.run(raw, mut moved[4..n + 4])
+            assert moved[4..n + 4] == out[..n]
+
+            let d = Develop.new()?
+            assert d.raw_gpu_available()
+            let cmd = d.queue.commands()
+            let id = d.set_raw_source(cmd, raw, 0.5, core.PhotoMetadata { full_width: 2 * w, full_height: 2 * h, baseline_exposure: 0.25 }, d.queue)
+            cmd.commit()
+            d.source_wait(id)
+            cmd.release()
+            assert d.source_ready(id) && !d.source_ready(SourceId {}) && d.texel_size(id) == [w, h] && !d.texels_are_pixels(id)
+            if d.source(id) is .Some(s) { assert s.is_raw && s.baseline_ev == 0.75 && s.unit == 2.0 && s.camera_wb }
+            let px = d.read_region(id, [0, 0], [w, h]) ?? []
+            assert px.len() == w * h * 3
+            let m = to_rec2020(.ProPhoto)
+            let worst: f64 = 0.0
+            for i in 0..w * h {
+                let c = m.apply([out[4 * i].to_f64() / 65535.0, out[4 * i + 1].to_f64() / 65535.0, out[4 * i + 2].to_f64() / 65535.0])
+                for k in 0..3 { worst = worst.max((px[3 * i + k].to_f64() - c[k]).abs()) }
+            }
+            // Half floats: 1/4096 below 0.5, and one code of the 16 bit output.
+            assert worst < 0.0003
+
+            // The analysis of the photo goes from one source to the other.
+            let other = upload(mut d, scene_picture(320, 700))
+            let cmd = d.queue.commands()
+            d.copy_source_analysis(id, other, cmd)
+            cmd.commit()
+            cmd.release()
+            assert d.source_scene(id) == d.source_scene(other) && d.source_scene(id) is .Some(_)
+            // No frame, no source.
+            let cmd = d.queue.commands()
+            assert d.set_raw_source(cmd, decode.RawGpu {}, 0.0, core.PhotoMetadata {}, d.queue).is_none()
+            cmd.release()
+            d.release()
+        }
+    }
+}
+
+// The depth map, remove patches and control renders.
+
+/// Sum of the steps between neighbors in the rows of an area (min x, min y, max x, max y) of the green channel.
+priv fn roughness(px: [u16], width: u64, area: [u64; 4]) -> i64 {
+    let sum: i64 = 0
+    for y in area[1]..area[3] { for x in area[0]..area[2] {
+        let i = (y * width + x) * 4 + 1
+        sum += (px[i + 4].to_i64() - px[i].to_i64()).abs()
+    } }
+    sum
+}
+
+@target(os: "macos")
+test "the lens blur keeps the subject sharp" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, detail_picture(1200, 800))
+        // The middle is near, the rest is far.
+        let (w, h) = (60u64, 40u64)
+        let map: Vec<u8> = [if i % w >= 15 && i % w < 45 && i / w >= 10 && i / w < 30 { 200 } else { 20 } for i in 0..w * h]
+        assert center_depth(map, w, h) == 200.0 / 255.0 && center_depth([], 0, 0) == 0.5
+        let p = core.EditParams.defaults(true)
+        let v = View { size: [1200, 800], hdr_headroom: 1.0 }
+        let plain = codes(d, plain_render(mut d, id, p, v))
+        p.lens_blur_amount = 50.0
+        // No map, no blur. A map of another size is no map.
+        d.set_depth(id, map, w, h + 1)
+        assert !d.has_depth(id) && codes(d, plain_render(mut d, id, p, v)) == plain
+        d.set_depth(id, map, w, h)
+        assert d.has_depth(id) && !d.has_depth(SourceId {})
+        let out = codes(d, plain_render(mut d, id, p, v))
+        let (middle, corner) = ([560u64, 370, 640, 430], [20u64, 20, 220, 120])
+        assert (roughness(out, 1200, middle) - roughness(plain, 1200, middle)).abs() * 50 < roughness(plain, 1200, middle)
+        assert roughness(out, 1200, corner) * 4 < roughness(plain, 1200, corner)
+        // The map itself: gray, near is bright.
+        v.lens_depth = true
+        let shown = codes(d, plain_render(mut d, id, p, v))
+        let (near, far) = ((400 * 1200 + 600) * 4u64, (60 * 1200 + 60) * 4u64)
+        assert shown[near] > shown[far] + 20000 && shown[near] == shown[near + 2]
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a round or band blur is in the view, the film and the export" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, detail_picture(1200, 800))
+        let v = View { size: [1200, 800], hdr_headroom: 1.0 }
+        let (middle, corner, side) = ([560u64, 370, 640, 430], [20u64, 20, 220, 120], [20u64, 370, 100, 430])
+        for film in [false, true] {
+            let p = core.EditParams.defaults(true)
+            p.film.enabled = film
+            p.film.grain = 0.0
+            let plain = codes(d, plain_render(mut d, id, p, v))
+            let file = d.export(id, p, .None, ExportOptions {})
+            p.lens_blur_amount = 50.0
+            p.lens_blur_feather = 20.0
+            for focus in [core.BlurFocus.Round, .Band] {
+                p.lens_blur_focus = focus.index().to_f32()
+                // No depth map: these need none.
+                let out = codes(d, plain_render(mut d, id, p, v))
+                assert roughness(out, 1200, middle) * 10 > roughness(plain, 1200, middle) * 9
+                assert roughness(out, 1200, corner) * 3 < roughness(plain, 1200, corner)
+                // The band goes to the side of the photo, the ellipse does not.
+                assert (roughness(out, 1200, side) * 2 > roughness(plain, 1200, side)) == (focus == .Band)
+                let saved = d.export(id, p, .None, ExportOptions {})
+                assert roughness(saved.pixels, saved.width, middle) * 10 > roughness(file.pixels, file.width, middle) * 9
+                assert roughness(saved.pixels, saved.width, corner) * 3 < roughness(file.pixels, file.width, corner)
+            }
+        }
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a retouch patch equals a new render" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, detail_picture(480, 320))
+        let p = core.EditParams.defaults(true)
+        p.spots[0] = core.RetouchSpot { kind: .Heal, center: [0.46, 0.5], radius: 0.06, feather: 50.0, opacity: 100.0, source: [0.12, 0.08] }
+        p.spots[1] = core.RetouchSpot { kind: .Clone, center: [0.3, 0.35], radius: 0.05, feather: 40.0, opacity: 80.0, source: [0.1, 0.05] }
+        p.spot_count = 2
+        let v = View { size: [360, 240], zoom: 0.0 }
+        assert step_equal(mut d, id, p, v, 0)
+        // Move the spot, its source, and change size, feather and opacity.
+        p.spots[0].center = [0.52, 0.46]
+        assert step_equal(mut d, id, p, v, 0)
+        p.spots[0].source = [-0.15, 0.04]
+        assert step_equal(mut d, id, p, v, 0)
+        p.spots[1].radius = 0.12
+        p.spots[1].feather = 80.0
+        p.spots[1].opacity = 60.0
+        assert step_equal(mut d, id, p, v, 0)
+        // A third spot, then a delete that moves the spots above it.
+        p.spots[2] = core.RetouchSpot { kind: .Heal, center: [0.7, 0.62], radius: 0.04, feather: 50.0, opacity: 100.0, source: [-0.1, -0.05] }
+        p.spot_count = 3
+        assert step_equal(mut d, id, p, v, 0)
+        p.spots[0] = p.spots[1]
+        p.spots[1] = p.spots[2]
+        p.spot_count = 2
+        assert step_equal(mut d, id, p, v, 0)
+        // A change of another value after a patch does a full render again.
+        p.exposure = 0.4
+        assert step_equal(mut d, id, p, v, 0)
+        // The Before view renders another edit into the same output, a graph too.
+        p.spots[0].center = [0.5, 0.44]
+        assert step_equal(mut d, id, p, v, 0)
+        let cmd = d.queue.commands()
+        let _ = d.render(mut cmd, id, core.EditParams.defaults(true), .None, v)
+        cmd.commit()
+        cmd.release()
+        assert step_equal(mut d, id, p, v, 0)
+        // Zoomed view: a small patch, and a spot larger than the view.
+        let z = View { size: [360, 240], zoom: 1.0, pan: [0.5, 0.5], hdr_headroom: 1.0 }
+        assert step_equal(mut d, id, p, z, 0)
+        p.spots[0].center = [0.55, 0.45]
+        assert step_equal(mut d, id, p, z, 0)
+        p.spots[0].radius = 0.6
+        p.spots[0].feather = 20.0
+        assert step_equal(mut d, id, p, z, 0)
+        p.spots[0].opacity = 40.0
+        assert step_equal(mut d, id, p, z, 0)
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a retouch patch with film equals a new render" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, FilmAssets } {
+        let d = Develop.new()?
+        d.passes.film = film.Engine.new()?
+        let id = upload(mut d, detail_picture(240, 160))
+        let p = film_edit("kodak_portra_400", "kodak_endura_premier")
+        p.spots[0] = core.RetouchSpot { kind: .Heal, center: [0.46, 0.5], radius: 0.08, feather: 50.0, opacity: 100.0, source: [0.15, 0.1] }
+        p.spot_count = 1
+        let v = View { size: [180, 120], zoom: 0.0 }
+        assert step_equal(mut d, id, p, v, 0)
+        p.spots[0].center = [0.55, 0.45]
+        assert step_equal(mut d, id, p, v, 0)
+        p.spots[0].radius = 0.12
+        p.spots[0].feather = 20.0
+        assert step_equal(mut d, id, p, v, 0)
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a remove patch fills its spot" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let (w, h) = (400u64, 300u64)
+        let id = upload(mut d, display_picture(w, h))
+        let p = core.EditParams.defaults(false)
+        let before = full_export(mut d, id, p, .SRGB)
+        let spot = core.RetouchSpot { kind: .Remove, center: [0.5, 0.5], radius: 0.1, opacity: 100.0 }
+        p.spots[0] = spot
+        p.spot_count = 1
+        let key = spot.remove_key()
+        assert !d.has_remove(id, key) && full_export(mut d, id, p, .SRGB) == before
+        let gray: Vec<f32> = Vec.filled(8 * 8 * 4, 0.25)
+        assert d.set_remove(id, key, RemovePatch { rect: [0.3, 0.2, 0.7, 0.8], w: 8, h: 8, pix: gray.clone() }) && d.has_remove(id, key)
+        assert !d.set_remove(SourceId { n: 99 }, key, RemovePatch { rect: [0.0, 0.0, 1.0, 1.0], w: 8, h: 8, pix: move gray })
+        let after = full_export(mut d, id, p, .SRGB)
+        // In the middle the gray of the patch, outside the spot the photo.
+        let at = (h / 2 * w + w / 2) * 4
+        let want = (cubelut.encode(0.25, .SRGB) * 65535.0).to_i64()
+        for k in 0..3 { assert (after[at + k].to_i64() - want).abs() <= 2 * HALF_STEP }
+        let outside: [u64; 3] = [(20 * w + 20) * 4, (h / 2 * w + 140) * 4, (290 * w + 200) * 4]
+        for i in outside { assert after[i..i + 4] == before[i..i + 4] }
+        d.release()
+    }
+}
+
+test "the window of a control render" {
+    let frame = core.v2(3000.0, 2000.0)
+    let whole = control_window(frame, 1000, .None) ?? ExportWindow {}
+    assert whole.size == [1000, 667] && whole.full_size == [1000, 667] && whole.origin == [0, 0]
+    // A small area has the full resolution, and the photo is never made larger.
+    let small = control_window(frame, 1000, .Some([0.25, 0.5, 0.1, 0.1])) ?? ExportWindow {}
+    assert small.scale == 1.0 && small.origin == [750, 1000] && small.size == [300, 200] && small.full_size == [3000, 2000]
+    // An area over the edge ends there. A large one gets smaller together with the frame.
+    let edge = control_window(frame, 1000, .Some([0.9, 0.9, 0.5, 0.5])) ?? ExportWindow {}
+    assert edge.origin == [2700, 1800] && edge.size == [300, 200]
+    let half = control_window(frame, 500, .Some([0.5, 0.0, 0.5, 1.0])) ?? ExportWindow {}
+    assert half.scale == 0.25 && half.origin == [375, 0] && half.size == [375, 500] && half.full_size == [750, 500]
+    assert control_window(frame, 1000, .Some([0.5, 0.5, 0.0, 0.2])) is .None && control_window(frame, 1000, .Some([1.0, 0.0, 0.5, 0.5])) is .None
+    let one = control_window(core.Vec2 {}, 0, .None) ?? ExportWindow {}
+    assert one.size == [1, 1]
+}
+
+@target(os: "macos")
+test "a control render is a part of the photo" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, display_picture(1000, 600))
+        let p = core.EditParams.defaults(false)
+        p.exposure = 0.3
+        p.clarity = 30.0
+        let whole = d.export_control(id, p, .None, 5000, ControlExport {})
+        assert whole.width == 1000 && whole.height == 600 && whole.pixels == full_export(mut d, id, p, .SRGB)
+        let piece = d.export_control(id, p, .None, 5000, ControlExport { area: .Some([0.4, 0.3, 0.2, 0.25]) })
+        assert piece.width == 200 && piece.height == 150
+        for y in 0..150u64 {
+            let (i, k) = (y * 200 * 4, ((y + 180) * 1000 + 400) * 4)
+            assert worst_code(piece.pixels[i..i + 800], whole.pixels[k..k + 800]) <= 2
+        }
+        let little = d.export_control(id, p, .None, 100, ControlExport {})
+        assert little.width == 100 && little.height == 60
+
+        // The clipping tint: white is red, black is blue.
+        p = core.EditParams.defaults(false)
+        let tint = d.export_control(id, p, .None, 5000, ControlExport { clip: true })
+        let (white, black, mid) = ((30 * 1000 + 650) * 4u64, (30 * 1000 + 750) * 4u64, (30 * 1000 + 850) * 4u64)
+        assert tint.pixels[white..white + 3] == [65535, 0, 0] && tint.pixels[black] == 0 && tint.pixels[black + 2] == 65535
+        assert (tint.pixels[mid].to_i64() - 32768).abs() <= HALF_STEP && tint.pixels[mid] == tint.pixels[mid + 2]
+        assert d.export_control(SourceId {}, p, .None, 100, ControlExport {}).pixels.is_empty()
+        assert d.export_control(id, p, .None, 100, ControlExport { area: .Some([0.2, 0.2, 0.0, 0.0]) }).pixels.is_empty()
+        d.release()
+    }
+}

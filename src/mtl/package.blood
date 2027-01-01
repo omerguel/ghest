@@ -1,0 +1,52 @@
+/// The GPU for all packages: the Gpu service, its Metal layer and its Direct3D 11 layer.
+Package {
+    name: "mtl"
+    deps: [Dep { name: "core" }]
+    test_caps: [.Fs]
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "CACurrentMediaTime", "CGColorSpaceCreateWithName", "CGColorSpaceRelease", "CloseHandle",
+            "CreateDXGIFactory1", "D3D11CreateDevice", "D3DCompile", "D3DReflect", "GPUEndTime", "GPUStartTime",
+            "GetClientRect", "GetEnvironmentVariableW", "MTLCreateSystemDefaultDevice", "MTLRenderPassDescriptor",
+            "MTLRenderPipelineDescriptor", "MTLSamplerDescriptor", "MTLTextureDescriptor", "NSString", "NSURL", "Sleep",
+            "SwitchToThread", "UTF8String", "WaitForSingleObjectEx", "alloc", "allocatedSize", "arrayLength",
+            "blitCommandEncoder", "calloc", "colorAttachments", "commandBuffer", "commandQueue", "commit",
+            "computeCommandEncoder", "contents",
+            "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+            "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+            "copyFromTexture:toTexture:", "currentAllocatedSize", "depth",
+            "dispatchThreadgroups:threadsPerThreadgroup:",
+            "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+            "dispatchThreads:threadsPerThreadgroup:", "dispatch_async_f", "dispatch_get_global_queue",
+            "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", "drawableSize", "endEncoding",
+            "error", "fileURLWithPath:", "fillBuffer:range:value:", "free", "generateMipmapsForTexture:", "getpagesize",
+            "gpuResourceID", "height", "init", "length", "localizedDescription", "malloc_size",
+            "maxTotalThreadsPerThreadgroup", "memcpy", "memset", "mipmapLevelCount", "name",
+            "newBufferWithBytesNoCopy:length:options:deallocator:", "newBufferWithLength:options:", "newCommandQueue",
+            "newComputePipelineStateWithFunction:error:", "newFunctionWithName:", "newLibraryWithURL:error:",
+            "newRenderPipelineStateWithDescriptor:error:", "newSamplerStateWithDescriptor:",
+            "newTextureViewWithPixelFormat:textureType:levels:slices:", "newTextureWithDescriptor:", "nextDrawable",
+            "objc_autoreleasePoolPop", "objc_autoreleasePoolPush", "objc_release", "objc_retain",
+            "objectAtIndexedSubscript:", "pixelFormat", "presentDrawable:", "presentedTime",
+            "renderCommandEncoderWithDescriptor:", "renderPassDescriptor",
+            "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:", "setArrayLength:",
+            "setBlendingEnabled:", "setBuffer:offset:atIndex:", "setBytes:length:atIndex:", "setClearColor:",
+            "setColorspace:", "setComputePipelineState:", "setDepth:", "setDestinationAlphaBlendFactor:",
+            "setDestinationRGBBlendFactor:", "setDevice:", "setDisplaySyncEnabled:", "setDrawableSize:",
+            "setFragmentBuffer:offset:atIndex:", "setFragmentBytes:length:atIndex:", "setFragmentFunction:",
+            "setFragmentTexture:atIndex:", "setFramebufferOnly:", "setHeight:", "setLoadAction:", "setMagFilter:",
+            "setMaximumDrawableCount:", "setMinFilter:", "setMipFilter:", "setMipmapLevelCount:", "setOpaque:",
+            "setPixelFormat:", "setRAddressMode:", "setRenderPipelineState:", "setSAddressMode:",
+            "setSamplerState:atIndex:", "setScissorRect:", "setSourceAlphaBlendFactor:", "setSourceRGBBlendFactor:",
+            "setStorageMode:", "setStoreAction:", "setTAddressMode:", "setTexture:", "setTexture:atIndex:",
+            "setTextureType:", "setThreadgroupMemoryLength:atIndex:", "setUsage:", "setVertexBuffer:offset:atIndex:",
+            "setVertexBytes:length:atIndex:", "setVertexFunction:", "setWantsExtendedDynamicRangeContent:", "setWidth:",
+            "status", "strlen", "stringWithUTF8String:", "texture", "textureType", "threadExecutionWidth",
+            "useResources:count:usage:", "useResources:count:usage:stages:", "waitUntilCompleted", "width",
+        ]
+        macos: Link { frameworks: ["Metal", "Foundation", "QuartzCore", "CoreGraphics"] }
+        windows: Link { libs: ["d3d11", "dxgi", "d3dcompiler", "user32"] }
+    }
+}

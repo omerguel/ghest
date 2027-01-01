@@ -1,0 +1,114 @@
+/// Tags of photos, kept beside the photo records, and the groups of the library panel.
+namespace catalog
+
+/// Tags of a photo in the order they were added, .None when it has none.
+pub fn Catalog.photo_tags(c: Catalog, id: PhotoId) -> Option<view Vec<str>> { c.tags.get_view(id) }
+
+pub fn Catalog.has_tag(c: Catalog, id: PhotoId, tag: str) -> bool {
+    c.photo_tags(id) is .Some(tags) && tags.any({ t => t.eq_fold(tag) })
+}
+
+/// The spelling of a tag that is in the catalog already.
+priv fn known_tag(c: Catalog, tag: str) -> Option<str> {
+    for tags in c.tags.values_view() { for t in tags { if t.eq_fold(tag) { return .Some(t.clone()) } } }
+    .None
+}
+
+/// Adds the tag to each photo that does not have it (ignores case).
+pub fn Catalog.add_tag(mut c: Catalog, ids: [PhotoId], tag: str) {
+    let word = trim_space(tag)
+    if word.is_empty() { return }
+    let name = known_tag(c, word) ?? word
+    let changed = false
+    for id in ids {
+        if c.at(id).is_none() || c.has_tag(id, name) { continue }
+        c.tags.push_entry(id, name.clone())
+        changed = true
+    }
+    if changed { c.mark_dirty() }
+}
+
+pub fn Catalog.remove_tag(mut c: Catalog, ids: [PhotoId], tag: str) {
+    let changed = false
+    for id in ids {
+        let i = c.tags.index_of_opt(id) ?? continue
+        let at = c.tags.values_view()[i].find_index({ t => t.eq_fold(tag) }) ?? continue
+        c.tags.with_value_mut(i) { mut tags => let _ = tags.try_remove(at) }
+        if c.tags.values_view()[i].is_empty() { c.tags.remove(id) }
+        changed = true
+    }
+    if changed { c.mark_dirty() }
+}
+
+/// Camera name for display and groups. iPhone ProRAW files have a model code ("iPhone15,2 back
+/// camera"); their lens names the phone.
+pub fn camera_name(m: core.PhotoMetadata) -> str {
+    let model: view str = m.camera_model.trim_view()
+    let make: view str = m.camera_make.trim_view()
+    if model.starts_with("iPhone") && model.contains(",") && m.lens.starts_with("iPhone") {
+        for side in [" back", " front"] {
+            let i = m.lens.find(side) ?? 0
+            if i > 0 {
+                model = m.lens[..i]
+                break
+            }
+        }
+    }
+    if make.is_empty() || std.text.lower(model).starts_with(std.text.lower(make)) { return model.to_owned() }
+    "$make $model"
+}
+
+/// Lens name for display and groups, "" when unknown.
+pub fn lens_name(m: core.PhotoMetadata) -> view str {
+    let l: view str = m.lens.trim_view()
+    if l.contains("--") { l[..0] } else { l }
+}
+
+/// Groups of the photos that are not missing, sorted by name.
+pub struct GroupCounts {
+    pub cameras: Vec<GroupCount> = []
+    pub lenses: Vec<GroupCount> = []
+    pub tags: Vec<GroupCount> = []
+}
+
+priv fn count_name(mut m: Map<str, u64>, name: view str) {
+    if name.is_empty() { return }
+    let _ = m.update_or_insert_str(name, { => 1 }, { mut n => n += 1 })
+}
+
+priv fn sorted_counts(m: Map<str, u64>) -> Vec<GroupCount> {
+    let out: Vec<GroupCount> = []
+    m.for_each { k, n => out.push(GroupCount { name: k.clone(), count: n }) }
+    out.sort_by { a, b => std.text.lower(a.name).cmp(std.text.lower(b.name)) }
+    out
+}
+
+/// Raw files say "Sony", JPEGs of the same camera "SONY": one group, with the name in mixed case.
+priv fn merge_case(move groups: Vec<GroupCount>) -> Vec<GroupCount> {
+    let out: Vec<GroupCount> = []
+    for g in groups {
+        let n = out.len()
+        if n > 0 && std.text.eq_ignore_ascii_case(out[n - 1].name, g.name) {
+            out[n - 1].count += g.count
+            if g.name > out[n - 1].name { out[n - 1].name = g.name.clone() }
+        } else {
+            out.push(GroupCount { name: g.name.clone(), count: g.count })
+        }
+    }
+    out
+}
+
+pub fn Catalog.group_counts(c: Catalog) -> GroupCounts {
+    let cameras: Map<str, u64> = Map.new()
+    let lenses: Map<str, u64> = Map.new()
+    let tags: Map<str, u64> = Map.new()
+    for p in c.photos {
+        if p.missing || !p.has_meta { continue }
+        count_name(mut cameras, camera_name(p.meta))
+        count_name(mut lenses, lens_name(p.meta))
+    }
+    c.tags.for_each { id, words =>
+        if c.photo(id) is .Some(p) && !p.missing { for t in words { count_name(mut tags, t) } }
+    }
+    GroupCounts { cameras: merge_case(sorted_counts(cameras)), lenses: sorted_counts(lenses), tags: sorted_counts(tags) }
+}

@@ -1,0 +1,243 @@
+/// The keys of the app.
+namespace app
+
+pub fn App.handle_shortcuts(mut a: App) needs { AppSys } {
+    let k = a.ui.input.keys_pressed
+    let mods = a.ui.input.modifiers
+    let cmd = mods.contains(.Cmd)
+    let alt = mods.contains(.Alt)
+    let shift = mods.contains(.Shift)
+    if k.contains(.P) && cmd && alt {
+        a.perf_window_toggle()
+        return
+    }
+    let develop = a.module is .Develop
+    a.space_pan = a.ui.input.keys_down.contains(.Space)
+    a.edit.film_off = develop && a.ui.input.keys_down.contains(.Backslash) && alt
+    if a.any_modal_open() || a.lut_modal_is_open() { return }
+    // The Search field lets undo through; all other fields keep their keys.
+    if !a.ui.focus.is_none() && (a.ui.focus != a.rfilter.field_id || !cmd || !k.contains(.Z)) { return }
+    if k.is_empty() || (k.contains(.Escape) && a.ui.popup_shown()) { return }
+    if a.slideshow.active {
+        a.slideshow_keys(k)
+        return
+    }
+    if cmd && alt {
+        if k.contains(.E) { a.edit_in_command() } else if k.contains(.I) { a.enhance_open() }
+        a.redraw()
+        return
+    }
+    if cmd {
+        a.command_keys(k, shift)
+        a.redraw()
+        return
+    }
+    let ctrl = mods.contains(.Ctrl)
+    if alt && !ctrl {
+        if develop && a.nodes_alt_keys(k, shift) {
+            a.redraw()
+            return
+        }
+        if k.contains(.Y) {
+            if develop { a.compare_alt_y() }
+            a.redraw()
+            return
+        }
+        if develop && digit_key(k) is .Some(n) && n > 0 {
+            a.dock_set_layout(n - 1)
+            a.redraw()
+        }
+    }
+    if ctrl || alt { return }
+    if develop && shift && k.contains(.S) {
+        a.node_add_before(a.edit.params.node)
+        a.redraw()
+        return
+    }
+    if develop && a.nodes_keys(k) { a.redraw(); return }
+    if !a.view_keys(k, shift) && !a.tool_keys(k, shift) && !a.photo_keys(k, shift) { a.escape_and_delete_keys(k) }
+    a.redraw()
+}
+
+/// The number key that was pressed.
+priv fn digit_key(k: core.KeySet) -> Option<u64> {
+    for n in 0..10u64 { if core.Key.at(core.Key.Num0.index() + n) is .Some(key) && k.contains(key) { return .Some(n) } }
+    .None
+}
+
+/// Keys with Cmd (Ctrl on Windows).
+priv fn App.command_keys(mut a: App, k: core.KeySet, shift: bool) needs { AppSys } {
+    let develop = a.module is .Develop
+    if develop && !shift && !a.develop_tool_active() && digit_key(k) is .Some(n) && n >= 1 && n <= 8 {
+        a.band_toggle(n - 1)
+        return
+    }
+    // Cmd+D is Deselect All: the node bypass is Shift+Cmd+D.
+    if develop && shift && k.contains(.D) {
+        a.node_toggle_off(a.edit.params.node)
+        return
+    }
+    if k.contains(.F) { if develop && !a.develop_tool_active() { a.filter_focus() } }
+    else if k.contains(.Z) { if develop { if shift { a.edit_redo() } else { a.edit_undo() } } }
+    else if k.contains(.A) { for id in a.ids { let _ = a.selected.insert(id) } }
+    else if k.contains(.D) { a.select_none() }
+    else if k.contains(.C) && shift { if !a.current.is_none() { a.request_modal(MODAL_COPY) } }
+    else if k.contains(.C) { a.edits_copy() }
+    else if k.contains(.V) { a.edit_paste() }
+    else if k.contains(.R) && shift { if develop { a.edit_reset() } }
+    else if k.contains(.E) && shift { a.export_open() }
+    else if k.contains(.B) && shift { a.cold_load_start() }
+    else if k.contains(.H) && shift { a.merge_open(.Hdr) }
+    else if k.contains(.M) && shift { a.merge_open(.Panorama) }
+    else if k.contains(.E) { a.export_quick() }
+    else if k.contains(.Comma) { a.request_modal(MODAL_SETTINGS) }
+    else if k.contains(.Enter) { if a.shows_grid() { a.slideshow_start() } }
+    else if k.contains(.Apostrophe) { a.virtual_copy_command() }
+    else if k.contains(.G) { if shift { a.stack_ungroup_command() } else { a.stack_group_command() } }
+    else if k.contains(.S) { if !develop { a.save_metadata_command() } }
+    else if k.contains(.Equals) && shift { a.step_interface_scale(1) }
+    else if k.contains(.Minus) && shift { a.step_interface_scale(-1) }
+    else if k.contains(.Num0) && shift { a.set_interface_scale(1.0) }
+    else if k.contains(.Equals) { let v = a.thumb_size * 1.2; a.set_thumb_size(v) }
+    else if k.contains(.Minus) { let v = a.thumb_size / 1.2; a.set_thumb_size(v) }
+    else if k.contains(.LeftBracket) { a.turn_photos(false) }
+    else if k.contains(.RightBracket) { a.turn_photos(true) }
+}
+
+/// The Library shows its grid, not one photo.
+pub fn App.shows_grid(a: App) -> bool { a.module is .Library && !a.loupe }
+
+/// Panels, modules and the way the photo shows. True = the key was one of these.
+priv fn App.view_keys(mut a: App, k: core.KeySet, shift: bool) -> bool needs { AppSys } {
+    let develop = a.module is .Develop
+    if k.contains(.Tab) { if shift { a.hide_all = !a.hide_all } else { a.hide_sides = !a.hide_sides } }
+    else if k.contains(.F) { a.fullscreen = !a.fullscreen }
+    else if k.contains(.G) {
+        a.set_module(.Library)
+        a.loupe = false
+    }
+    else if k.contains(.S) { if a.shows_grid() { a.stack_collapse_command() } else if develop { a.proof_toggle() } }
+    else if k.contains(.E) {
+        a.set_module(.Library)
+        a.open_loupe()
+    }
+    else if k.contains(.D) { a.set_module(.Develop) }
+    else { return false }
+    true
+}
+
+/// The tools of Develop and the overlays of the photo. True = the key was one of these.
+priv fn App.tool_keys(mut a: App, k: core.KeySet, shift: bool) -> bool needs { AppSys } {
+    let develop = a.module is .Develop
+    let photo = develop || a.loupe
+    let retouch = develop && a.retouch.active
+    if k.contains(.R) {
+        if !develop { a.set_module(.Develop) }
+        if a.module is .Develop { a.crop_toggle() }
+    }
+    else if k.contains(.Q) { if develop { a.retouch_toggle() } }
+    else if k.contains(.A) { if retouch { a.retouch_toggle_visualize() } }
+    else if k.contains(.Slash) { if retouch { a.retouch_next_source() } else if develop && !a.develop_tool_active() { a.filter_focus() } }
+    else if k.contains(.H) { if retouch { a.retouch.hidden = !a.retouch.hidden } }
+    else if k.contains(.W) && shift { if develop { a.masks_toggle() } }
+    else if k.contains(.I) { if photo { a.color_picker_toggle() } }
+    else if k.contains(.W) { if develop { a.edit.eyedropper = !a.edit.eyedropper } }
+    else if k.contains(.O) && a.masks.active && !a.crop.active { a.masks_toggle_overlay(shift) }
+    else if k.contains(.K) && shift {
+        if photo {
+            a.pixel_grid = !a.pixel_grid
+            a.prefs_dirty = true
+        }
+    }
+    else if k.contains(.K) { if develop { a.masks_brush_toggle() } }
+    else if k.contains(.LeftBracket) { a.size_key(shift, -1.0) }
+    else if k.contains(.RightBracket) { a.size_key(shift, 1.0) }
+    else if k.contains(.M) { if develop && !a.crop.active { a.masks_pending(if shift { .RadialGradient } else { .LinearGradient }, .Add, .None) } }
+    else if k.contains(.L) { if develop { a.dock_left_toggle() } }
+    else if k.contains(.J) && shift { a.false_color_toggle() }
+    else if k.contains(.J) { a.clip_toggle() }
+    else if k.contains(.Z) {
+        if photo {
+            let mouse = a.ui.input.mouse_pos
+            let anchor = if a.viewer.view_rect.contains(mouse) { mouse } else { a.viewer.image_rect.center() }
+            a.viewer_toggle_zoom(anchor)
+        }
+    }
+    else if k.contains(.Backslash) { if develop { a.edit.before = !a.edit.before } }
+    else if k.contains(.Y) { if develop { a.compare_cycle() } }
+    else { return false }
+    true
+}
+
+/// The size of the active tool; with Shift its feather.
+priv fn App.size_key(mut a: App, feather: bool, dir: f32) needs { AppSys } {
+    if !(a.module is .Develop) { return }
+    if a.retouch.active { a.retouch_nudge(feather, dir) } else { a.masks_brush_nudge(feather, dir) }
+}
+
+/// Flags, ratings, labels and steps between photos. True = the key was one of these.
+priv fn App.photo_keys(mut a: App, k: core.KeySet, shift: bool) -> bool needs { AppSys } {
+    let grid = a.shows_grid()
+    if k.contains(.X) { if a.crop.active { a.crop_swap_orientation() } else { a.set_flag_selected(.Reject) } }
+    else if k.contains(.P) { a.set_flag_selected(.Pick) }
+    else if k.contains(.U) { a.set_flag_selected(.None) }
+    else if digit_key(k) is .Some(n) {
+        match n {
+            6 => a.toggle_label_selected(.Red)
+            7 => a.toggle_label_selected(.Yellow)
+            8 => a.toggle_label_selected(.Green)
+            9 => a.toggle_label_selected(.Blue)
+            _ => a.set_rating_selected(n.to_i64())
+        }
+    }
+    else if k.contains(.Left) { a.step_photo(-1, shift) }
+    else if k.contains(.Right) { a.step_photo(1, shift) }
+    else if k.contains(.N) { if grid { a.survey_toggle_command() } }
+    else if k.contains(.C) {
+        if grid { a.lib_compare_toggle() }
+        if a.module is .Develop && !a.develop_tool_active() { a.filter_toggle_changed() }
+    }
+    else if k.contains(.Up) { if grid { let d = a.grid_row_step(-1); a.step_current(d, shift) } }
+    else if k.contains(.Down) { if grid { let d = a.grid_row_step(1); a.step_current(d, shift) } }
+    else if k.contains(.Space) { if grid { a.open_loupe() } else if a.module is .Library { a.close_loupe() } }
+    else if k.contains(.Enter) { if a.crop.active { a.crop_commit() } else if grid { a.open_loupe() } }
+    else { return false }
+    true
+}
+
+priv fn App.step_photo(mut a: App, d: i64, extend: bool) needs { AppSys } {
+    if a.lib.survey { a.survey_step(d) } else if a.lib.compare { a.lib_compare_step(d) } else if !a.crop.active { a.step_current(d, extend) }
+}
+
+priv fn App.close_loupe(mut a: App) {
+    a.loupe = false
+    a.scroll_to_current = true
+}
+
+priv fn App.escape_and_delete_keys(mut a: App, k: core.KeySet) needs { AppSys } {
+    let develop = a.module is .Develop
+    if k.contains(.Escape) {
+        if a.merge_running() { a.merge_cancel() }
+        else if a.enhance_running() { a.enhance_cancel() }
+        else if a.picker.latched { a.color_picker_toggle() }
+        else if a.crop.active { a.crop_cancel() }
+        else if a.upright.active { a.upright_guided_close() }
+        else if a.masks.active { a.masks_escape() }
+        else if develop && a.blur_shown() { a.blur.active = false; a.redraw() }
+        else if develop && a.rfilter.on && !a.retouch.active { a.filter_clear() }
+        else if a.lib.survey { a.survey_close() }
+        else if a.lib.compare { a.lib_compare_close() }
+        else if a.retouch.active { a.retouch_toggle() }
+        else if a.edit.eyedropper { a.edit.eyedropper = false }
+        else if a.fullscreen { a.fullscreen = false }
+        else if !develop { if a.loupe { a.close_loupe() } else { a.select_none() } }
+    } else if k.contains(.Delete) || k.contains(.Backspace) {
+        if !develop {
+            a.confirm_remove()
+            return
+        }
+        if a.masks.active { a.masks_delete_selected() }
+        if a.retouch.active { a.retouch_delete() }
+        if a.upright.active { a.upright_guided_delete() }
+    }
+}

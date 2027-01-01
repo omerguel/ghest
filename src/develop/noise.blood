@@ -1,0 +1,139 @@
+/// Sensor noise of a raw source.
+namespace develop
+
+/// Block size.
+priv const NOISE_BLOCK: u64 = 16
+/// Half stops from 2^-16.
+priv const NOISE_BINS: u64 = 32
+/// Visible noise only: under this share of the frame's median tone the film sees the canvas as it is.
+pub const NOISE_MIN: f64 = 0.04
+
+/// Sensor noise of a linear raw source: sigma^2 = a Y + b of the luminance
+/// (Rec.2020 Y of the linear buffer, 1 = buffer white, the canvas units), at
+/// the source's own pixel size. Film chroma reads it. Blocks of 16 px on a
+/// sparse grid; per block the noise of a high-pass (Immerkaer's 3x3 mask, taps
+/// 2 px apart: demosaicing correlates neighbours); per half stop of block mean
+/// the 10th percentile (flat blocks; texture only adds), then a least squares
+/// fit. Rendered files (JPEG, HEIC), sources without enough flat blocks and
+/// clean sources: 0, the film then sees the canvas as it is.
+pub fn noise_profile(img: core.PixelBuffer) -> [f32; 2] {
+    let none: [f32; 2] = [0.0; 2]
+    if !img.is_raw || img.transfer != .Linear { return none }
+    let w = img.width
+    let h = img.height
+    if w < 4 * NOISE_BLOCK || h < 4 * NOISE_BLOCK { return none }
+    let wy = rec2020_luma_from(img.primaries)
+    for j in 0..3 { wy[j] = wy[j] / 65535.0 }
+    let bx = w / NOISE_BLOCK
+    let by = h / NOISE_BLOCK
+    let step = std.num.max(1, ((bx * by).to_f64() / 12_000.0).sqrt().to_u64())
+
+    // The noise of each block, by the half stop of its mean.
+    let samples: Vec<Vec<f32>> = []
+    for _ in 0..NOISE_BINS { samples.push([]) }
+    let j: u64 = 0
+    while j < by {
+        let i = (j / step) % 2 * (step / 2)
+        while i < bx {
+            if block_noise(img.pixels, w, i * NOISE_BLOCK, j * NOISE_BLOCK, wy) is .Some(s) { samples[s.bin].push(s.sd) }
+            i += step
+        }
+        j += step
+    }
+
+    // sigma^2 against the mean, from the flat blocks of each bin. Texture only
+    // adds: bins far over the fit (a textured tone, foliage) drop out.
+    let xs: [f64; 32] = [0.0; 32]
+    let vs: [f64; 32] = [0.0; 32]
+    let ws: [f64; 32] = [0.0; 32]
+    let used: [bool; 32] = [false; 32]
+    let total: u64 = 0
+    for bin in 0..NOISE_BINS {
+        let n = samples[bin].len()
+        total += n
+        if n < 24 { continue }
+        std.slice.sort_f32(mut samples[bin])
+        // The 10th percentile of a block estimate reads about 10 % low.
+        let sd = samples[bin][n / 10].to_f64() * 1.1
+        xs[bin] = bin_mean(bin)
+        vs[bin] = sd * sd
+        ws[bin] = n.to_f64().sqrt()
+        used[bin] = true
+    }
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    for pass in 0..3 {
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let sxx: f64 = 0.0
+        let sxy: f64 = 0.0
+        let n: f64 = 0.0
+        for bin in 0..NOISE_BINS {
+            if !used[bin] { continue }
+            sx += ws[bin] * xs[bin]
+            sy += ws[bin] * vs[bin]
+            sxx += ws[bin] * xs[bin] * xs[bin]
+            sxy += ws[bin] * xs[bin] * vs[bin]
+            n += ws[bin]
+        }
+        if n == 0.0 { return none }
+        let d = n * sxx - sx * sx
+        a = if d > 0.0 { (n * sxy - sx * sy) / d } else { 0.0 }
+        b = (sy - a * sx) / n
+        if a < 0.0 {
+            a = 0.0
+            b = sy / n
+        } else if b < 0.0 {
+            a = sxy / sxx
+            b = 0.0
+        }
+        if pass == 2 { break }
+        for bin in 0..NOISE_BINS { if used[bin] && vs[bin] > 1.5 * (a * xs[bin] + b) { used[bin] = false } }
+    }
+
+    let acc: u64 = 0
+    let median: f64 = 0.0
+    for bin in 0..NOISE_BINS {
+        acc += samples[bin].len()
+        if acc * 2 >= total {
+            median = bin_mean(bin)
+            break
+        }
+    }
+    if median <= 0.0 || (a * median + b).sqrt() < NOISE_MIN * median { return none }
+    [a.to_f32(), b.to_f32()]
+}
+
+/// Luminance at the middle of a half stop bin.
+priv fn bin_mean(bin: u64) -> f64 { 2.0f64.pow(bin.to_f64() / 2.0 + 0.25 - 16.0) }
+
+@derive(Copy)
+priv struct BlockNoise { bin: u64, sd: f32 }
+
+/// The noise of the block at pixel x0, y0. .None for a clipped block, which has no noise.
+priv fn block_noise(pixels: [u16], w: u64, x0: u64, y0: u64, wy: [f32; 3]) -> Option<BlockNoise> {
+    let y: [f32; 256] = [0.0; 256]
+    let sum: f32 = 0.0
+    for v in 0..NOISE_BLOCK {
+        let at = ((y0 + v) * w + x0) * 4
+        let row = pixels[at..at + 64]
+        for u in 0..NOISE_BLOCK {
+            let l = wy[0] * row[u * 4].to_f32() + wy[1] * row[u * 4 + 1].to_f32() + wy[2] * row[u * 4 + 2].to_f32()
+            y[v * NOISE_BLOCK + u] = l
+            sum += l
+        }
+    }
+    let mean = sum / 256.0
+    if mean <= 0.0 || mean >= 0.9 { return .None }
+    let acc: f32 = 0.0
+    for v in 2..NOISE_BLOCK - 2 {
+        for u in 2..NOISE_BLOCK - 2 {
+            let c = v * NOISE_BLOCK + u
+            acc += (4.0 * y[c] - 2.0 * (y[c - 2] + y[c + 2] + y[c - 32] + y[c + 32]) + y[c - 34] + y[c - 30] + y[c + 30] + y[c + 34]).abs()
+        }
+    }
+    let sd = (std.f32.PI / 2.0).sqrt() / 6.0 * acc / 144.0
+    let bin = ((mean.log2() + 16.0) * 2.0).floor()
+    if bin < 0.0 || bin >= NOISE_BINS.to_f32() { return .None }
+    .Some(BlockNoise { bin: bin.to_u64(), sd })
+}

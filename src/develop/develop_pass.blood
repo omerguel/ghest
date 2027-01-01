@@ -1,0 +1,463 @@
+/// The develop pass: the uniforms of an edit for one output target, and the kernel that writes the target from the canvas
+/// (and from the film result).
+namespace develop
+
+/// What a develop kernel does with the film.
+@derive(Copy, Eq)
+pub enum FilmPass {
+    None
+    /// Scene edits only, basic tone as scene gains (input of the film).
+    Scene
+    /// Reads the film result; curves, color, grading, output.
+    Post
+}
+
+/// The output of a develop kernel.
+@derive(Copy)
+pub struct Target {
+    /// Output px of the frame origin.
+    pub image_origin: [i64; 2] = [0; 2]
+    pub image_size: [i64; 2] = [0; 2]
+    /// Output white (EDR headroom).
+    pub white: f32 = 0.0
+    pub space: core.Primaries = core.Primaries.SRGB
+    /// The result goes to a file.
+    pub exporting: bool = false
+    pub film: FilmPass = FilmPass.None
+    /// Post: brightest film output (EDR), 0 or 1 = SDR.
+    pub film_white: f32 = 0.0
+    /// False: without the tone curves.
+    pub curves: bool = true
+    /// See Overlay.uniform.
+    pub overlay: [f32; 4] = [0.0; 4]
+    /// Scene: the automatic film input of the edit.
+    pub input: FilmInput = FilmInput {}
+    /// Scene: the printer's dodge and burn; zero for the input of the frame analysis.
+    pub dodge: Dodge = Dodge {}
+    /// Graph node pass (F_NODE): key chain and mix in the kernel.
+    pub node: bool = false
+    /// Input pixel is the output of another node: a display-referred SDR source like a JPEG.
+    pub sdr_input: bool = false
+    /// Temperature and tint are the relative -100..100 of a JPEG also on a raw photo.
+    pub wb_jpeg: bool = false
+    /// Local adjustments and local curves of the node 0 groups act in this pass.
+    pub local_masks: bool = true
+    /// Node pass: key chain entries outer to inner.
+    pub node_keys: u32 = 0
+    pub node_key_mask: [u32; 12] = [0; 12]
+    pub node_key_inv: [u32; 12] = [0; 12]
+    pub node_amount: f32 = 100.0
+    /// 1 = mix with the input image, 2 = graded color and key in alpha.
+    pub node_mode: u32 = 0
+    /// 0 = color from the canvas, 1 = color from the input texture.
+    pub node_src: u32 = 0
+    /// False: intermediate image (no output transform, proof, overlay or clip flags).
+    pub node_last: bool = true
+}
+
+/// The uniforms of a develop kernel (buffer 0) and its mask records (buffer 3, empty = none).
+pub struct DevelopInput {
+    pub u: DevelopUniforms = DevelopUniforms {}
+    pub masks: MaskRecords = MaskRecords {}
+}
+
+/// The uniforms of p for region r of the frame of s and the target t. After Source.brush_prepare and Canvas.encode.
+/// cams: Develop.cams.
+pub fn Passes.fill_develop(mut x: Passes, cams: [CameraProfile], s: Source, p: core.EditParams, g: Geometry, c: Canvas, r: Region, t: Target) -> DevelopInput needs { mtl.Gpu, CubeFiles, film.Films } {
+    let u = DevelopUniforms {}
+    let raw = s.is_raw && !t.sdr_input
+    let peak = if t.sdr_input { 1.0 } else { s.peak }
+    // The film is exposed by the scene meter of the raw, without the default
+    // look's local tone (a digital operator in front of the film).
+    let look = if t.sdr_input { SourceLook {} } else if t.film == .Scene && s.has_meter { SourceLook { exposure: s.meter_ev + s.slide_protect(p) } } else { s.look }
+    if t.film == .Scene { look.exposure += t.input.ev }
+    let baseline = if t.sdr_input { 0.0 } else { s.baseline_ev }
+    let gain = 2.0f64.pow((p.exposure + baseline + look.exposure).to_f64())
+    let wb_raw = raw && !t.wb_jpeg
+    let wb = white_balance(p, wb_raw, s.as_shot_temp).mul(calibration_matrix(p)).mul(if t.sdr_input { Mat3 {} } else { s.camera_matrix(cams, p) })
+    if t.film == .Scene { wb = t.input.wb.mul(wb) }
+    u.wb = wb.mul(diagonal([gain; 3])).rows()
+    u.out_m = from_rec2020(t.space).rows()
+    u.out_luma = luma_of(t.space)
+    u.lms_from_rgb = OKLAB_M1.mul(from_rec2020(.SRGB)).rows()
+    u.rgb_from_lms = to_rec2020(.SRGB).mul(OKLAB_M1.inverse()).rows()
+    u.srgb_from_rgb = from_rec2020(.SRGB).rows()
+    u.rgb_from_srgb = to_rec2020(.SRGB).rows()
+
+    let (frame_from_canvas, anchor) = r.canvas_affine()
+    u.anchor = anchor
+    u.c2o = g.oriented_from_frame.mul(frame_from_canvas.to_proj()).rows()
+    // Proxy uv of an oriented px (after the lens model in the shader).
+    u.c2p = affine_scale(core.v2(1.0 / g.oriented.x, 1.0 / g.oriented.y), core.Vec2 {}).rows()
+    u.c2v = g.crop_from_frame.mul(frame_from_canvas).rows()
+    fill_lens(mut u, p, g, !t.sdr_input)
+    let masks = mask_records(p)
+    fill_masks(mut u, mut masks, s, p, t.local_masks)
+    u.node_keys = t.node_keys
+    u.node_key_mask = t.node_key_mask
+    u.node_key_inv = t.node_key_inv
+    u.node_amount = t.node_amount
+    u.node_mode = t.node_mode
+    u.node_src = t.node_src
+    u.node_last = if t.node_last { 1 } else { 0 }
+    if t.node { u.set(.Node, true) }
+
+    u.image_origin = [t.image_origin[0].to_i32(), t.image_origin[1].to_i32()]
+    u.image_size = [t.image_size[0].to_i32(), t.image_size[1].to_i32()]
+    u.canvas_origin = [r.origin[0].to_i32(), r.origin[1].to_i32()]
+    u.canvas_size = [r.size[0].to_i32(), r.size[1].to_i32()]
+    u.overlay = t.overlay
+
+    let white_y: f64 = 0.0
+    let max_row: f64 = 0.0
+    for i in 0..3 {
+        let row = wb.m[i][0] + wb.m[i][1] + wb.m[i][2]
+        max_row = max_row.max(row)
+        white_y += row * REC2020_LUMA[i]
+    }
+    u.log_gain = (gain * white_y).log2().to_f32()
+
+    // Local sharpness and noise: the textures exist when Canvas.encode made them.
+    if t.local_masks && !c.local_sharp.is_none() && local_any(p, .Sharpness) { u.set(.LocalSharp, true) }
+    if t.local_masks && !c.nr_full.is_none() && local_any(p, .Noise) { u.set(.LocalNoise, true) }
+
+    let texture_field = p.texture != 0.0 || (t.local_masks && local_any(p, .Texture))
+    if c.has_texture && texture_field {
+        u.set(.Texture, true)
+        u.texture = p.texture / 100.0 * 0.9
+        // Anchored: texel units (sample_bspline_px).
+        u.tex_uv = if r.anchored { [1.0 / c.texture_scale, 1.0 / c.texture_scale, 0.0, 0.0] } else { [1.0 / (c.ab_size[0].to_f32() * c.texture_scale), 1.0 / (c.ab_size[1].to_f32() * c.texture_scale), 0.0, 0.0] }
+    }
+    let local_clarity = t.local_masks && local_any(p, .Clarity)
+    let local_dehaze = t.local_masks && local_any(p, .Dehaze)
+    let local_tone = t.local_masks && (local_any(p, .Shadows) || local_any(p, .Highlights))
+    if p.clarity != 0.0 || local_clarity {
+        u.set(.Clarity, true)
+        u.clarity = p.clarity / 100.0 * 0.65
+    }
+    if p.dehaze != 0.0 || local_dehaze {
+        u.set(.Dehaze, true)
+        u.dehaze = p.dehaze / 100.0
+    }
+    let shadows = (p.shadows + look.shadows).clamp(-100.0, 100.0)
+    let highlights = (p.highlights + look.highlights).clamp(-100.0, 100.0)
+    if shadows != 0.0 || highlights != 0.0 || local_tone {
+        u.set(.ToneLocal, true)
+        u.shadows = shadows / 100.0 * 1.4
+        u.highlights = highlights / 100.0 * (if highlights > 0.0 { 0.45 } else { 0.7 })
+    }
+
+    // Input white: brighter than display white only when the source is HDR or
+    // exposure and WB push it there, so negative exposure darkens white instead
+    // of re-expanding it.
+    let content = peak.to_f64() * (gain * max_row).max(1.0)
+    let w = content * 2.0f64.pow(-p.whites.to_f64() / 100.0 * (if p.whites > 0.0 { 0.6 } else { 1.5 }))
+    if raw { w *= 1.15 }
+    // Output white: EDR headroom is used only by scene-referred or HDR sources.
+    let white: f64 = if raw || peak > 1.0 { content.clamp(1.0, t.white.max(1.0).to_f64()) } else { 1.0 }
+    u.tone = tone_params(w, white, raw)
+    let l = if t.sdr_input { LookDelta {} } else { profile_look_delta(p.profile_look, p.profile_amount) }
+    let contrast = (p.contrast + l.contrast).clamp(-100.0, 100.0) + (if raw { 10.0 } else { 0.0 })
+    u.contrast_gamma = 1.0 + contrast / 100.0 * (if contrast > 0.0 { 0.6 } else { 0.45 })
+    let stops = p.contrast_pivot.to_f64() / 100.0 * 3.0
+    u.pivot_stops = stops.to_f32()
+    if p.contrast_pivot == 0.0 {
+        u.contrast_pivot = (0.18 / white).pow(1.0 / 2.2).to_f32()
+    } else {
+        u.contrast_pivot = ((0.18 * 2.0f64.pow(stops) / white).pow(1.0 / 2.2)).clamp(0.001, 0.98).to_f32()
+    }
+    u.blacks = p.blacks / 100.0 * 0.09
+    match t.film {
+        .None => {}
+        .Scene => {
+            if !raw && peak <= 1.0 { u.set(.Expand, true) }
+            // Log-luminance slope around 0.18 and shadow / highlight gains in stops.
+            u.contrast_gamma = 1.0 + (p.contrast + l.contrast).clamp(-100.0, 100.0) / 100.0 * 0.5
+            u.blacks = p.blacks / 100.0 * 1.5
+            u.scene_whites = p.whites / 100.0
+            // Whites and Blacks act on the frame's own highlights and shadows.
+            if s.has_pts {
+                let off = (gain / 0.18).log2().to_f32()
+                u.scene_pts = [s.scene_pts[0] + off, s.scene_pts[1] + off, s.scene_pts[2] + off, 1.0]
+                u.dodge = t.dodge.dodge
+                u.burn = t.dodge.burn
+                u.print_mask = t.dodge.flat
+            }
+        }
+        .Post => {
+            u.tone = Tone { k: 1.0, w: 1.0, t: t.film_white.max(1.0), p: 1.0, mode: 0 }
+            u.contrast_gamma = 1.0
+            u.blacks = 0.0
+        }
+    }
+
+    if t.curves && !x.curves.identity { u.set(.Curves, true) }
+
+    let vibrance = (p.vibrance + l.vibrance).clamp(-100.0, 100.0)
+    let saturation = (p.saturation + l.saturation).clamp(-100.0, 100.0)
+    let color = vibrance != 0.0 || saturation != 0.0
+    u.hsl_center = x.hsl_hues
+    for i in 0..p.hsl.len() {
+        let h = p.hsl[i]
+        u.hsl_hue[i] = h.hue / 100.0 * 30.0 * DEG
+        u.hsl_sat[i] = h.saturation / 100.0
+        u.hsl_lum[i] = h.luminance / 100.0 * 1.2
+        if h != (core.HslAdjust {}) { color = true }
+    }
+    if color { u.set(.Color, true) }
+    u.vibrance = vibrance / 100.0
+    u.saturation = saturation / 100.0
+    if p.calib_shadow_tint != 0.0 { u.set(.ShadowTint, true) }
+    let curves_on = false
+    for k in 0..5u64 { if !color_curve_identity(k, p.color_curves[k]) { curves_on = true } }
+    if p.density != 0.0 || p.rolloff_highlights != 0.0 || p.rolloff_shadows != 0.0 || curves_on { u.set(.GradeTools, true) }
+    u.density = p.density / 100.0
+    u.rolloff_highlights = p.rolloff_highlights / 100.0
+    u.rolloff_shadows = p.rolloff_shadows / 100.0
+    u.look_misc = [p.calib_shadow_tint / 100.0, p.vignette_roundness / 100.0, p.vignette_highlights / 100.0, p.grain_roughness / 100.0]
+    u.expand = [JPEG_HIGHLIGHTS, 1.0 - JPEG_TOE, JPEG_SATURATION, 0.0]
+    let ext = g.oriented.x.max(g.oriented.y)
+    u.vig_aspect = [g.oriented.x / ext, g.oriented.y / ext, 0.0, 0.0]
+    fill_points(mut u, p)
+    if !t.sdr_input { s.fill_camera(mut u, cams, p) }
+    let cp = p
+    if t.sdr_input {
+        cp.profile_look = .Standard
+        cp.profile_amount = 0.0
+        let f = cp.film
+        f.enabled = false
+        cp.film = f
+    }
+    x.cubes.fill(mut u, cp, t.film == .Scene)
+    // A camera LUT is the whole rendering.
+    if u.has(.CubeScene) { u.set(.CameraProfile, false) }
+
+    let wheels = [p.grade_shadows, p.grade_midtones, p.grade_highlights, p.grade_global]
+    for i in 0..4 {
+        let (_, dir) = oklab_hue_of(wheels[i].hue.to_f64())
+        let amount = wheels[i].saturation.to_f64() / 100.0 * 0.08
+        u.grade[i] = [(dir[0] * amount).to_f32(), (dir[1] * amount).to_f32(), wheels[i].luminance / 100.0, 0.0]
+        if wheels[i].saturation != 0.0 || wheels[i].luminance != 0.0 { u.set(.Grade, true) }
+    }
+    u.grade_width = 0.04 + p.grade_blending / 100.0 * 0.26
+    u.grade_balance = 2.0f64.pow(-p.grade_balance.to_f64() / 100.0).to_f32()
+
+    if p.vignette_amount != 0.0 {
+        u.set(.Vignette, true)
+        u.vig_amount = p.vignette_amount / 100.0
+        u.vig_start = 0.25 + 1.1 * p.vignette_midpoint / 100.0
+        u.vig_width = 0.08 + 1.0 * p.vignette_feather / 100.0
+    }
+    if (p.grain_amount > 0.0 || (t.local_masks && local_any(p, .Grain))) && t.film == .None {
+        u.set(.Grain, true)
+        // In frame pixels, sized by the full-resolution photo (unchanged by unit).
+        let cell = (ext / 3000.0).max(1.0) * (0.7 + p.grain_size / 100.0 * 2.5)
+        u.grain_amount = p.grain_amount / 100.0 * 0.14
+        u.grain_cell = cell
+        u.grain_gain = (cell * r.scale).min(1.0)
+    }
+    if t.exporting { u.set(.Export, true) }
+    if t.film == .Post { u.set(.Film, true) }
+    if r.anchored { u.set(.Anchored, true) }
+    DevelopInput { u, masks: move masks }
+}
+
+/// Defringe amounts (0..20 scale) of Remove Chromatic Aberration, on top of the sliders.
+priv const LENS_CA_PURPLE: f32 = 12.0
+priv const LENS_CA_GREEN: f32 = 6.0
+
+/// Lens corrections: the distortion and the optical vignette use the lens model of the frame; defringe windows are in
+/// OkLab hue angles (purple 240..360, green 60..180 degrees).
+priv fn fill_lens(mut u: DevelopUniforms, p: core.EditParams, g: Geometry, corrections: bool) {
+    u.lens_c = [g.lens.center.x, g.lens.center.y, g.lens.k[0], g.lens.k[1]]
+    if !g.lens.is_identity() { u.set(.LensDistort, true) }
+    u.lens_opt[2] = g.lens.norm
+    u.lens_pd = g.lens.prof.dist
+    if !corrections { return }
+    if p.lens_vignette != 0.0 {
+        u.set(.LensVignette, true)
+        u.lens_opt[0] = p.lens_vignette / 100.0
+        u.lens_opt[1] = p.lens_vignette_midpoint / 100.0
+    }
+    if g.lens.prof.vig_on() {
+        u.set(.LensVignette, true)
+        u.lens_vig = [g.lens.prof.vig[0], g.lens.prof.vig[1], g.lens.prof.vig[2], g.lens.prof.vig_amount]
+    }
+    // Remove Chromatic Aberration: the automatic defringe amounts, when larger than the sliders.
+    let purple = p.defringe_purple_amount
+    let green = p.defringe_green_amount
+    if p.lens_profile_ca {
+        purple = purple.max(LENS_CA_PURPLE)
+        green = green.max(LENS_CA_GREEN)
+    }
+    if purple > 0.0 { u.def_p = fringe_window(p.defringe_purple_hue, 240.0, purple) }
+    if green > 0.0 { u.def_g = fringe_window(p.defringe_green_hue, 60.0, green) }
+    if u.def_p[2] > 0.0 || u.def_g[2] > 0.0 { u.set(.Defringe, true) }
+}
+
+/// Hue window of a defringe slider pair (0..100, over 120 degrees from base) and its amount. The handles may cross: the
+/// window runs from the lower to the upper one.
+priv fn fringe_window(hue: [f32; 2], base: f32, amount: f32) -> [f32; 4] {
+    let lo = (base + hue[0].min(hue[1]) / 100.0 * 120.0) * DEG
+    let hi = (base + hue[0].max(hue[1]) / 100.0 * 120.0) * DEG
+    [lo, hi, amount / 20.0, 0.0]
+}
+
+/// Film Amount: below 1 the film result is mixed with the film-off render of the same pixels in OkLab, so half the amount
+/// is half the look, not a washed-out RGB fade.
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct FilmMixUniforms {
+    /// Output space -> OkLab LMS.
+    lms_from_out: [[f32; 4]; 3]
+    out_from_lms: [[f32; 4]; 3]
+    /// Dst texel of thread (0, 0).
+    offset: [i32; 2]
+    amount: f32
+    pad: f32 = 0.0
+}
+
+/// What the develop kernel reads and writes besides the source, the canvas and its uniforms.
+@derive(Copy)
+pub struct DevelopIo {
+    pub dst: mtl.Texture
+    /// The film result, none() without film.
+    pub film: mtl.Texture = mtl.Texture.none()
+    /// The curve table.
+    pub curves: mtl.Buffer
+    /// Tables of the camera profile and of the creative LUT, none() = off.
+    pub cam: mtl.Buffer = mtl.Buffer.none()
+    pub cube: mtl.Buffer = mtl.Buffer.none()
+    /// Texels to write, zero = all of dst.
+    pub win: [i64; 2] = [0; 2]
+    /// The space of dst, for the film mix.
+    pub space: core.Primaries = core.Primaries.DisplayP3
+    /// Node pass: the input image of the node (slot 6; the film result goes to slot 11).
+    pub node_input: mtl.Texture = mtl.Texture.none()
+}
+
+/// Writes io.dst with the uniforms d. off: the uniforms without film when the film is only mixed in (see film_off), by
+/// amount.
+pub fn Passes.encode_develop(mut x: Passes, enc: mtl.ComputeEncoder, s: Source, mut c: Canvas, d: DevelopInput, off: Option<DevelopInput>, amount: f32, io: DevelopIo) needs { mtl.Gpu } {
+    if off is .Some(plain) && !io.film.is_none() {
+        let i = io.dst.info()
+        ensure_texture(mut c.mix_tmp, i.width, i.height, i.format)
+        x.run_develop(enc, s, c, plain, DevelopIo { dst: c.mix_tmp, film: mtl.Texture.none(), ..io })
+        // Windows: film_mix cannot read dst (UAV), so the film render goes to its own texture.
+        let windows = std.os.target() is .Windows
+        if windows { ensure_texture(mut c.mix_film, i.width, i.height, i.format) }
+        x.run_develop(enc, s, c, d, DevelopIo { dst: if windows { c.mix_film } else { io.dst }, ..io })
+        let m = OKLAB_M1.mul(from_rec2020(.SRGB)).mul(to_rec2020(io.space))
+        enc.texture(c.mix_tmp, 0)
+        enc.texture(io.dst, 1)
+        if windows { enc.texture(c.mix_film, 2) }
+        enc.value(FilmMixUniforms {
+            lms_from_out: m.rows()
+            out_from_lms: m.inverse().rows()
+            offset: if d.u.has(.Anchored) { d.u.dst_offset } else { [0; 2] }
+            amount: amount.clamp(0.0, 1.0)
+        }, 0)
+        let size = if io.win == [0; 2] { [i.width, i.height] } else { [io.win[0].to_u64(), io.win[1].to_u64()] }
+        x.kernels.dispatch(enc, .FilmMix, size[0], size[1])
+        return
+    }
+    x.run_develop(enc, s, c, d, io)
+}
+
+priv fn Passes.run_develop(mut x: Passes, enc: mtl.ComputeEncoder, s: Source, c: Canvas, d: DevelopInput, io: DevelopIo) needs { mtl.Gpu } {
+    enc.texture(c.color, 0)
+    enc.texture(x.texture_or_dummy(s.analysis.ab_local), 1)
+    enc.texture(x.texture_or_dummy(s.analysis.ab_clarity), 2)
+    enc.texture(x.texture_or_dummy(s.analysis.ab_dehaze), 3)
+    enc.texture(if c.has_texture { c.ab_texture } else { x.dummy }, 4)
+    enc.texture(io.dst, 5)
+    if d.u.has(.Node) { enc.texture(x.texture_or_dummy(io.node_input), 6) } else { enc.texture(x.texture_or_dummy(io.film), 6) }
+    enc.texture(x.texture_or_dummy(s.brush.atlas), 7)
+    enc.texture(x.texture_or_dummy(c.local_sharp), 8)
+    enc.texture(x.texture_or_dummy(c.nr_full), 9)
+    enc.texture(x.texture_or_dummy(s.depth), 10)
+    enc.texture(x.texture_or_dummy(io.film), 11)
+    enc.sampler(x.kernels.sampler, 0)
+    x.bind_uniforms(enc, d)
+    enc.buffer(if s.analysis.airlight.is_none() { x.proof } else { s.analysis.airlight }, 1)
+    enc.buffer(x.proof, 4)
+    enc.buffer(if io.cam.is_none() { x.proof } else { io.cam }, 5)
+    enc.buffer(if io.cube.is_none() { x.proof } else { io.cube }, 6)
+    enc.buffer(io.curves, 2)
+    let size = if io.win == [0; 2] { texture_size(io.dst) } else { [io.win[0].to_u64(), io.win[1].to_u64()] }
+    x.kernels.dispatch(enc, if d.u.has(.Anchored) { .DevelopAnchored } else { .Develop }, size[0], size[1])
+}
+
+/// A texture for a slot that a kernel reads only when a flag says so.
+pub fn Passes.texture_or_dummy(x: Passes, t: mtl.Texture) -> mtl.Texture { if t.is_none() { x.dummy } else { t } }
+
+/// Binds the uniforms (buffer 0) and the mask records (buffer 3).
+pub fn Passes.bind_uniforms(mut x: Passes, enc: mtl.ComputeEncoder, d: DevelopInput) needs { mtl.Gpu } {
+    x.masks.bind(enc, d.masks)
+    enc.value(d.u, 0)
+}
+
+/// The film-off uniforms for the mix of Film Amount, .None when the film is used whole. on: the uniforms with film.
+pub fn Passes.film_off(mut x: Passes, cams: [CameraProfile], s: Source, p: core.EditParams, g: Geometry, c: Canvas, r: Region, t: Target, on: DevelopUniforms, film_out: mtl.Texture) -> Option<DevelopInput> needs { mtl.Gpu, CubeFiles, film.Films } {
+    if film_out.is_none() || p.film.amount >= 1.0 { return .None }
+    let d = x.fill_develop(cams, s, p, g, c, r, Target { film: .None, ..t })
+    d.u.dst_offset = on.dst_offset
+    .Some(move d)
+}
+
+/// Where a develop pass writes and what it shows besides the edit.
+@derive(Copy)
+pub struct DevelopPass {
+    /// Texel of dst of frame px (0, 0).
+    pub image_origin: [i64; 2] = [0; 2]
+    /// Size of the whole frame in px.
+    pub image_size: [i64; 2] = [0; 2]
+    /// Anchored regions write only the texels [win_lo, win_lo + win_size) of dst.
+    pub win_lo: [i64; 2] = [0; 2]
+    pub win_size: [i64; 2] = [0; 2]
+    pub headroom: f32 = 1.0
+    pub clip: bool = false
+    pub false_color: bool = false
+    pub overlay: Overlay = Overlay {}
+    pub point_view: u64 = 0
+    /// Call Develop.prepare_proof first.
+    pub proof: Proof = Proof {}
+    pub spot_view: bool = false
+    pub lens_depth: bool = false
+    pub omit_curves: bool = false
+}
+
+/// Develop pass of a region into dst: frame px f lands on dst texel f + image_origin. After encode_region with the same
+/// x, s, p, g, c, r and luts. film_out: RegionResult.film. Returns the output white (histogram scale).
+pub fn Passes.encode_develop_pass(mut x: Passes, cams: [CameraProfile], enc: mtl.ComputeEncoder, s: Source, p: core.EditParams, g: Geometry, mut c: Canvas, r: Region, luts: film.Luts, film_out: mtl.Texture, dst: mtl.Texture, o: DevelopPass) -> f32 needs { mtl.Gpu, CubeFiles, film.Films } {
+    let film = !film_out.is_none()
+    let t = Target {
+        image_origin: o.image_origin
+        image_size: o.image_size
+        white: o.headroom
+        space: .DisplayP3
+        film: if film { .Post } else { .None }
+        film_white: if film { luts.output_white(p.film, o.headroom) } else { 1.0 }
+        curves: !o.omit_curves
+    }
+    let d = x.fill_develop(cams, s, p, g, c, r, t)
+    if o.lens_depth { s.fill_lens_depth(mut d.u, p) }
+    d.u.dst_offset = [o.win_lo[0].to_i32(), o.win_lo[1].to_i32()]
+    d.u.overlay = o.overlay.uniform()
+    d.u.point_info[1] = o.point_view.to_f32()
+    if o.proof.mode != .Off { d.u.set(.Proof, true) }
+    if o.spot_view { d.u.set(.SpotView, true) }
+    // Windows: the histogram cannot write the overlay (no typed UAV loads).
+    if (o.clip || o.false_color) && std.os.target() is .Windows { d.u.set(if o.false_color { .FalseColor } else { .Clip }, true) }
+    let off = x.film_off(cams, s, p, g, c, r, t, d.u, film_out)
+    let io = DevelopIo {
+        dst
+        film: film_out
+        curves: x.curves.current()
+        cam: s.camera_buffer(cams, p)
+        cube: x.cubes.buffer(p)
+        win: if r.anchored { o.win_size } else { [0; 2] }
+    }
+    x.encode_develop(enc, s, mut c, d, off, p.film.amount, io)
+    d.u.tone.t
+}

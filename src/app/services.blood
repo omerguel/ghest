@@ -1,0 +1,70 @@
+/// The services of the app and their layers: what the packages below it ask for, and what the
+/// main thread needs.
+namespace app
+
+/// All services of the main thread.
+pub bundle AppSys = {
+    core.Sys, mtl.Gpu, ui.Host, Texts, text.Native, platform.Native, platform.Wake, decode.Load, decode.Hooks, decode.Pool, lens.Profiles, film.Films,
+    ai.Models, ai.Downloads, catalog.Native, catalog.Writer, catalog.Scanner, develop.CubeFiles, develop.StageHook, develop.People, Folders, Gprof, Io, Jobs, Control, ThumbLog,
+}
+
+/// The layers that the analysis of new photos (develop.People) uses. It decodes files itself,
+/// without the hooks of the app, so its layer is between these and AppLive.
+pub bundle AppBase = {
+    platform.Wake.Live, Folders.Live, decode.Native, decode.Disks.Live, decode.Frames.Live,
+}
+
+/// The other layers of the app, the same on all systems.
+pub bundle AppLive = {
+    DecodeHooks, decode.Pool.Live, lens.Profiles.Live, film.Films.Live, catalog.Writer.Live, catalog.Scanner.Live,
+    LutCubes, Gprof.Live, StageTimes, Texts.Live, FontTexts, Io.Live, Jobs.Live, Control.Live,
+}
+
+/// The folders of the catalog and the LUTs that are on disk, for the workers and for the layers
+/// that cannot see the App.
+pub shareable service Folders {
+    fn dirs() -> catalog.Dirs
+    /// True when the table of the LUT is on disk.
+    fn has_lut(id: u64) -> bool
+    fn set(dirs: catalog.Dirs, luts: [u64])
+}
+
+priv struct FolderState { dirs: catalog.Dirs = catalog.Dirs {}, luts: Set<u64> = Set.new() }
+
+pub layer Folders.Live: Folders {
+    let state: std.sync.Mutex<FolderState> = std.sync.Mutex.new(FolderState {})
+    fn dirs() -> catalog.Dirs { state.with { st => st.dirs.clone() } }
+    fn has_lut(id: u64) -> bool { state.with { st => st.luts.contains(id) } }
+    fn set(dirs: catalog.Dirs, luts: [u64]) {
+        let all: Set<u64> = Set.new()
+        for id in luts { let _ = all.insert(id) }
+        state.with { mut st => { st = FolderState { dirs: dirs.clone(), luts: move all } } }
+    }
+}
+
+/// Tells Folders which LUTs are on disk now. Call it after each change of the list.
+pub fn App.folders_update(mut a: App) needs { AppSys } {
+    a.luts_gen = a.cat.luts_dirty_gen
+    Folders.set(a.cat.dirs, [l.id for l in a.cat.luts if !l.missing])
+}
+
+pub layer LutCubes: develop.CubeFiles needs { Folders, std.sys.Fs } {
+    fn exists(id: u64) -> bool { Folders.has_lut(id) }
+    fn load(id: u64) -> Option<cubelut.Table> { catalog.lut_load(Folders.dirs(), id) }
+}
+
+/// What a decode worker adds to a photo: the analysis for film and scene looks.
+pub layer DecodeHooks: decode.Hooks needs { develop.People, Folders, platform.Wake } {
+    fn post_decode(mut img: core.PixelBuffer, mut meta: core.PhotoMetadata, path: str) { develop.People.fill_decode_analysis(mut img, meta, path, Folders.dirs().ai) }
+    fn wake() { platform.Wake.request_redraw() }
+}
+
+/// Offscreen runs have no system clipboard: the text stays in the app.
+pub layer AppClipboard(headless: bool): ui.Clipboard needs { platform.Native } {
+    let own: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn get() -> Option<str> { .Some(if headless { own.with { t => t.clone() } } else { platform.clipboard_text() }) }
+    fn set(text: str) -> bool {
+        if headless { own.with { mut t => { t = text.clone() } } } else { platform.set_clipboard_text(text) }
+        true
+    }
+}

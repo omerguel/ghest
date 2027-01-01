@@ -1,0 +1,194 @@
+/// Model input pixels. The local AI models learned from display images (sRGB),
+/// so a decoded buffer is converted first: the transfer curve is removed, the
+/// primaries go to sRGB, and scene-linear raw data gets the scene meter
+/// exposure (median at METER_Y) and a soft shoulder. This is the conversion of
+/// the film person matte (film_people.blood), at any size.
+///
+/// Without it a raw file reached the models as linear ProPhoto values with only
+/// the sRGB curve: low saturation and no exposure. The color rules of the agent
+/// region masks (skin, vegetation) then found almost nothing.
+///
+/// The models also learned from upright images. A decoded buffer is in stored
+/// rows: a photo shot in portrait orientation is on its side there, and a person
+/// matte of it is wrong. model_rgb_upright turns the input by the EXIF
+/// orientation; stored_mask turns the result back to the stored rows of a tile.
+namespace develop
+
+/// Linear light of the 16-bit codes of a transfer curve. The HDR curves have no SDR
+/// rendering here: their codes pass as they are.
+priv fn linear_codes(transfer: core.Transfer, primaries: core.Primaries) -> Vec<f64> {
+    let t: Vec<f64> = Vec.with_capacity(65536)
+    for i in 0..65536u64 {
+        let z = i.to_f64() / 65535.0
+        t.push(match transfer {
+            .SRGB => match primaries {
+                .AdobeRGB => z.pow(563.0 / 256.0)
+                .ProPhoto => if z <= 1.0 / 32.0 { z / 16.0 } else { z.pow(1.8) }
+                .SRGB | .DisplayP3 | .Rec2020 => srgb_decode(z)
+            }
+            .Rec709 => if z < 0.081 { z / 4.5 } else { ((z + 0.099) / 1.099).pow(1.0 / 0.45) }
+            .Linear | .PQ | .HLG => z
+        })
+    }
+    t
+}
+
+/// Steps of the sRGB encode table.
+priv const ENCODE_STEPS: u64 = 4096
+
+/// Linear 0..1 -> sRGB code, ENCODE_STEPS steps for linear interpolation.
+priv fn encode_table() -> Vec<f32> {
+    let t: Vec<f32> = Vec.with_capacity(ENCODE_STEPS + 2)
+    for i in 0..ENCODE_STEPS + 2 {
+        let z = i.to_f64() / ENCODE_STEPS.to_f64()
+        t.push((if z <= 0.0031308 { 12.92 * z } else { 1.055 * z.pow(1.0 / 2.4) - 0.055 }).to_f32())
+    }
+    t
+}
+
+/// RGB floats 0..1 (sRGB curve) of b at w x h, box averaged in linear light.
+/// Safe on any thread.
+pub fn model_rgb(b: core.PixelBuffer, w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(w * h * 3, 0.0)
+    if w == 0 || h == 0 || b.width == 0 || b.height == 0 || b.pixels.len() < b.width * b.height * 4 { return out }
+    let pass = b.transfer is .PQ | .HLG
+    let lin: Vec<f32> = [v.to_f32() for v in linear_codes(b.transfer, b.primaries)]
+    let m: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    if !pass {
+        let k: f64 = 1.0
+        if b.is_raw {
+            let pts: Option<[f32; 3]> = if b.scene_done { if b.scene_ok { .Some(b.scene_pts) } else { .None } } else { scene_points(b, true, transfer_peak(b.transfer)) }
+            // No meter (an empty frame): only the EV the decoder took off.
+            k = if pts is .Some(p) { METER_Y.to_f64() / 2.0f64.pow(p[1].to_f64()) } else { 2.0f64.pow(b.scale_ev.to_f64()) }
+        }
+        let srgb = from_rec2020(.SRGB).mul(to_rec2020(b.primaries)).m
+        for i in 0..3 { for j in 0..3 { m[i][j] = (srgb[i][j] * k).to_f32() } }
+    }
+    let enc = encode_table()
+    for y in 0..h {
+        let y0 = y * b.height / h
+        let y1 = std.num.max((y + 1) * b.height / h, y0 + 1)
+        for x in 0..w {
+            let x0 = x * b.width / w
+            let x1 = std.num.max((x + 1) * b.width / w, x0 + 1)
+            let red: f32 = 0.0
+            let green: f32 = 0.0
+            let blue: f32 = 0.0
+            for sy in y0..y1 {
+                let at = (sy * b.width + x0) * 4
+                for _ in x0..x1 {
+                    let px = b.pixels[at..at + 3]
+                    red += lin[px[0].to_u64()]
+                    green += lin[px[1].to_u64()]
+                    blue += lin[px[2].to_u64()]
+                    at += 4
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)).to_f32()
+            let c = [red / n, green / n, blue / n]
+            let at = (y * w + x) * 3
+            if pass {
+                for k in 0..3 { out[at + k] = c[k] }
+                continue
+            }
+            for k in 0..3 {
+                let z = (m[k][0] * c[0] + m[k][1] * c[1] + m[k][2] * c[2]).max(0.0)
+                // Soft shoulder for scene-linear raw; SDR values stay as they are.
+                if b.is_raw && z > 0.7 { z = 0.7 + 0.3 * (1.0 - (-(z - 0.7) / 0.3).exp()) }
+                let t = z.min(1.0) * ENCODE_STEPS.to_f32()
+                let i = t.to_u64()
+                out[at + k] = enc[i] + (enc[i + 1] - enc[i]) * (t - i.to_f32())
+            }
+        }
+    }
+    out
+}
+
+/// Size of the upright image of a stored w x h image.
+pub fn upright_size(w: u64, h: u64, o: core.Orientation) -> (u64, u64) { if swaps_axes(o) { (h, w) } else { (w, h) } }
+
+/// True for the orientations with a quarter turn.
+pub fn swaps_axes(o: core.Orientation) -> bool { o is .Transpose | .Rotate90CW | .Transverse | .Rotate90CCW }
+
+/// Upright pixel -> stored pixel of a stored w x h image.
+pub fn upright_to_stored(x: u64, y: u64, w: u64, h: u64, o: core.Orientation) -> (u64, u64) {
+    match o {
+        .Normal => (x, y)
+        .FlipH => (w - 1 - x, y)
+        .Rotate180 => (w - 1 - x, h - 1 - y)
+        .FlipV => (x, h - 1 - y)
+        .Transpose => (y, x)
+        .Rotate90CW => (y, h - 1 - x)
+        .Transverse => (w - 1 - y, h - 1 - x)
+        .Rotate90CCW => (w - 1 - y, x)
+    }
+}
+
+/// A point in px of a stored w x h image as px of its upright image.
+pub fn upright_point(p: core.Vec2, w: u64, h: u64, o: core.Orientation) -> core.Vec2 {
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    match o {
+        .Normal => p
+        .FlipH => core.v2(fw - p.x, p.y)
+        .Rotate180 => core.v2(fw - p.x, fh - p.y)
+        .FlipV => core.v2(p.x, fh - p.y)
+        .Transpose => core.v2(p.y, p.x)
+        .Rotate90CW => core.v2(fh - p.y, p.x)
+        .Transverse => core.v2(fh - p.y, fw - p.x)
+        .Rotate90CCW => core.v2(p.y, fw - p.x)
+    }
+}
+
+/// RGB floats of an upright image.
+pub struct UprightRgb { pub rgb: Vec<f32>, pub w: u64, pub h: u64 }
+
+/// model_rgb of b at the stored size w x h, turned upright by the orientation o.
+/// Safe on any thread.
+pub fn model_rgb_upright(b: core.PixelBuffer, w: u64, h: u64, o: core.Orientation) -> UprightRgb {
+    let flat = model_rgb(b, w, h)
+    if o == .Normal { return UprightRgb { rgb: move flat, w, h } }
+    let (uw, uh) = upright_size(w, h, o)
+    let rgb: Vec<f32> = Vec.filled(uw * uh * 3, 0.0)
+    for y in 0..uh {
+        for x in 0..uw {
+            let (sx, sy) = upright_to_stored(x, y, w, h, o)
+            let to = (y * uw + x) * 3
+            let from = (sy * w + sx) * 3
+            for k in 0..3 { rgb[to + k] = flat[from + k] }
+        }
+    }
+    UprightRgb { rgb: move rgb, w: uw, h: uh }
+}
+
+/// A mask of the upright image as the stored rows of a w x h tile. Zero when up has
+/// another size.
+pub fn stored_mask(up: [u8], w: u64, h: u64, o: core.Orientation) -> Vec<u8> {
+    let (uw, uh) = upright_size(w, h, o)
+    if up.len() != w * h { return Vec.zeroed_u8(w * h) }
+    if o == .Normal { return up.to_vec() }
+    let out: Vec<u8> = Vec.zeroed_u8(w * h)
+    for y in 0..uh {
+        for x in 0..uw {
+            let (sx, sy) = upright_to_stored(x, y, w, h, o)
+            out[sy * w + sx] = up[y * uw + x]
+        }
+    }
+    out
+}
+
+/// The stored rows of a w x h tile as a mask of the upright image: the inverse of
+/// stored_mask.
+pub fn upright_mask(stored: [u8], w: u64, h: u64, o: core.Orientation) -> Vec<u8> {
+    let (uw, uh) = upright_size(w, h, o)
+    if stored.len() != w * h { return Vec.zeroed_u8(w * h) }
+    if o == .Normal { return stored.to_vec() }
+    let out: Vec<u8> = Vec.zeroed_u8(w * h)
+    for y in 0..uh {
+        for x in 0..uw {
+            let (sx, sy) = upright_to_stored(x, y, w, h, o)
+            out[y * uw + x] = stored[sy * w + sx]
+        }
+    }
+    out
+}

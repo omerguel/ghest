@@ -1,0 +1,262 @@
+namespace decode
+
+/// Slices of the file, empty when the segment is not there.
+priv struct JpegMarkers {
+    /// TIFF data inside APP1.
+    exif: [u8]
+    /// Photoshop resources inside APP13 (IPTC).
+    app13: [u8]
+    /// The APP2 chunks of the color profile, joined.
+    icc: Vec<u8> = []
+    width: u64 = 0
+    height: u64 = 0
+}
+
+const ICC_CHUNKS_MAX: u64 = 16
+
+/// Walks the JPEG segments up to the first SOF. Works on a file prefix too: segments past the
+/// end are skipped. width is 0 when there is no SOF.
+priv fn jpeg_scan_markers(data: [u8]) -> JpegMarkers from { data } {
+    let m = JpegMarkers { exif: data[0..0], app13: data[0..0] }
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 { return m }
+    let chunks: Vec<[u8]> = []
+    let pos: u64 = 2
+    while pos + 4 <= data.len() {
+        let marker = data[pos + 1]
+        if data[pos] != 0xFF || marker == 0xFF {
+            pos += 1
+            continue
+        }
+        if marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+            pos += 2
+            continue
+        }
+        if marker == 0xD9 || marker == 0xDA { break }
+        let seg_len = std.bytes.load_u16_be(data, pos + 2).to_u64()
+        if seg_len < 2 { return m }
+        let end = pos + 2 + seg_len
+        if end <= data.len() {
+            let seg = data[pos + 4..end]
+            if marker == 0xE1 && seg.len() > 14 && std.bytes.starts_with(seg, b"Exif\x00\x00") {
+                if m.exif.len() == 0 { m.exif = seg[6..] }
+            } else if marker == 0xED && seg.len() > 14 && std.bytes.starts_with(seg, IPTC_HEADER) {
+                if m.app13.len() == 0 { m.app13 = seg }
+            } else if marker == 0xE2 && seg.len() > 14 && std.bytes.starts_with(seg, b"ICC_PROFILE\x00") {
+                let chunk = seg[12..]
+                if chunks.len() < ICC_CHUNKS_MAX { chunks.push(move chunk) }
+            } else if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC && seg.len() >= 5 {
+                m.height = std.bytes.load_u16_be(seg, 1).to_u64()
+                m.width = std.bytes.load_u16_be(seg, 3).to_u64()
+            }
+        }
+        if m.width > 0 { break }
+        pos = end
+    }
+    if chunks.len() == 1 {
+        m.icc = chunks[0][2..].to_vec()
+    } else {
+        for seq in 1..chunks.len() + 1 {
+            for c in chunks { if c[0].to_u64() == seq { m.icc.append_copy(c[2..].to_vec()) } }
+        }
+    }
+    m
+}
+
+const TJ_FACTORS: [Scale; 8] = [
+    Scale { num: 1, denom: 8 }, Scale { num: 1, denom: 4 }, Scale { num: 3, denom: 8 }, Scale { num: 1, denom: 2 },
+    Scale { num: 5, denom: 8 }, Scale { num: 3, denom: 4 }, Scale { num: 7, denom: 8 }, Scale { num: 1, denom: 1 },
+]
+
+/// Size of x pixels at a DCT scaling factor (TJSCALED).
+priv fn tj_scaled(x: u64, f: Scale) -> u64 {
+    (x * f.num.to_u64() + f.denom.to_u64() - 1) / f.denom.to_u64()
+}
+
+/// The smallest factor that still covers out_w x out_h.
+priv fn tj_factor(w: u64, h: u64, out_w: u64, out_h: u64) -> Scale {
+    for f in TJ_FACTORS { if tj_scaled(w, f) >= out_w && tj_scaled(h, f) >= out_h { return f } }
+    Scale {}
+}
+
+/// tj3 returns -1 for warnings too (e.g. truncated or corrupt data) when STOPONWARNING is off;
+/// the image is still usable.
+priv fn tj_usable(tj: TurboHandle, result: i32) -> bool needs { Turbo } { result == 0 || Turbo.error_code(tj) == 0 }
+
+priv fn decode_jpeg_file(t: Job, mut w: Worker, mut r: Decoded) needs { Load } fails { DecodeError } {
+    read_file_reuse(mut w.file, t.path, .Some(t.flags))?
+    if is_canceled(t.flags) { fail .Canceled }
+    let m = jpeg_scan_markers(w.file)
+    r.metadata.full_width = m.width
+    r.metadata.full_height = m.height
+    let info = ExifInfo {}
+    if m.exif.len() > 0 && parse_exif_tiff(m.exif, mut info) { exif_to_metadata(info, mut r.metadata) }
+    let primaries = icc_primaries(m.icc)
+    if t.fill {
+        r.image.primaries = primaries
+        return fill_jpeg(w.turbo, mut w, mut r)?
+    }
+    match try decode_jpeg_bytes(t, w.turbo, w.file, mut w.scratch, mut r.image) {
+        .Ok(_) => {
+            r.image.primaries = primaries
+            if t.kind == .Full && !t.cache.is_empty() && r.image.width * r.image.height >= FULL_JPEG_PIXELS { keep_original(mut r, mut w) }
+        }
+        .Err(e) => {
+            // After a file with a cut header the instance gives the size of that file for the next
+            // one, so a new one replaces it.
+            Turbo.destroy(w.turbo)
+            w.turbo = Turbo.new(TJINIT_DECOMPRESS)
+            // CMYK, 12-bit or misnamed file.
+            if e != .Unsupported { fail e }
+            decode_picture(t, mut r)?
+        }
+    }
+}
+
+/// Decodes JPEG bytes into img (sRGB). Thumbnail and Preview use DCT scaling and a box filter
+/// down to max_size; the best preview is the box filter of all pixels, as the GPU makes its mips.
+priv fn decode_jpeg_bytes(t: Job, tj: TurboHandle, data: [u8], mut scratch: Vec<u8>, mut img: core.PixelBuffer) needs { Load } fails { DecodeError } {
+    let s = core.Trace.part("JPEG")
+    defer core.Trace.end(s)
+    if Turbo.header(tj, data) != 0 { fail .Unsupported }
+    let wide = Turbo.get(tj, TJPARAM_JPEGWIDTH)
+    let high = Turbo.get(tj, TJPARAM_JPEGHEIGHT)
+    let cs = Turbo.get(tj, TJPARAM_COLORSPACE)
+    if wide <= 0 || high <= 0 { fail .DecodeFailed }
+    if cs == TJCS_CMYK || cs == TJCS_YCCK || Turbo.get(tj, TJPARAM_PRECISION) != 8 { fail .Unsupported }
+    let w = wide.to_u64()
+    let h = high.to_u64()
+
+    let (out_w, out_h) = output_size(t, w, h)
+    // A lossless file has no DCT to scale with.
+    let factor = if out_w == w || t.best || Turbo.get(tj, TJPARAM_LOSSLESS) == 1 { Scale {} } else { tj_factor(w, h, out_w, out_h) }
+    let fast: i32 = if small_thumb(t) { 1 } else { 0 }
+    let _ = Turbo.set(tj, TJPARAM_FASTDCT, fast)
+    let _ = Turbo.set(tj, TJPARAM_FASTUPSAMPLE, fast)
+    let _ = Turbo.set(tj, TJPARAM_STOPONWARNING, 0)
+    if Turbo.set_scale(tj, factor) != 0 { fail .DecodeFailed }
+    let sw = tj_scaled(w, factor)
+    let sh = tj_scaled(h, factor)
+    let n = out_w * out_h * 4
+    let pixels: Vec<u16> = []
+    if sw == out_w && sh == out_h {
+        // Decode into the upper half of the values, then widen in place. One call for the whole
+        // image: a job that is canceled ends after it. Horizontal bands (tj3SetCroppingRegion)
+        // could stop earlier, but each reads the entropy data above it again: four of them make
+        // a 100 MP decode ~40% slower.
+        pixels = Vec.filled(n, 0)
+        let res = Turbo.decompress8_into(tj, data, mut pixels.items.slice_mut(n / 2, n), (sw * 4).to_i32(), TJPF_RGBA)
+        if !tj_usable(tj, res) { fail .DecodeFailed }
+        expand_u8_tail(mut pixels.items.slice_mut(0, n), 0, n)
+    } else {
+        let need = sw * sh * 4
+        if scratch.len() < need { scratch = Vec.filled(need, 0) }
+        let res = Turbo.decompress8(tj, data, mut scratch.items.slice_mut(0, need), (sw * 4).to_i32(), TJPF_RGBA)
+        if !tj_usable(tj, res) { fail .DecodeFailed }
+        if is_canceled(t.flags) { fail .Canceled }
+        pixels = Vec.filled(n, 0)
+        if !box_resize(.U8(scratch.view_of()[0..need]), sw, sh, mut pixels.items.slice_mut(0, n), out_w, out_h, .Some(t.flags), 1) { fail .Canceled }
+    }
+    img.width = out_w
+    img.height = out_h
+    img.pixels = move pixels
+    img.transfer = .SRGB
+    img.primaries = .SRGB
+}
+
+pub struct JpegOptions {
+    /// 1..100
+    pub quality: i64 = 95
+    /// No YCbCr conversion (no color rounding there).
+    pub rgb: bool = false
+    /// Lossless JPEG (RGB); quality has no effect.
+    pub lossless: bool = false
+    pub progressive: bool = false
+    /// Color profile, empty = none.
+    pub icc: Vec<u8> = []
+}
+
+/// JPEG file of 8-bit pixels without chroma subsampling. values: 4 for RGBA (the alpha is
+/// dropped), 3 for RGB.
+priv fn encode_jpeg(px: [u8], w: u64, h: u64, values: u64, o: JpegOptions) -> Option<Vec<u8>> needs { Turbo, Plat } {
+    if w == 0 || h == 0 || px.len() < w * h * values { return .None }
+    let tj = Turbo.new(TJINIT_COMPRESS)
+    if tj.raw == 0 { return .None }
+    let _ = Turbo.set(tj, TJPARAM_SUBSAMP, TJSAMP_444)
+    let _ = Turbo.set(tj, TJPARAM_OPTIMIZE, 1)
+    if o.lossless {
+        let _ = Turbo.set(tj, TJPARAM_LOSSLESS, 1)
+    } else {
+        let _ = Turbo.set(tj, TJPARAM_QUALITY, std.num.clamp(o.quality, 1, 100).to_i32())
+        if o.rgb { let _ = Turbo.set(tj, TJPARAM_COLORSPACE, TJCS_RGB) }
+    }
+    if o.progressive { let _ = Turbo.set(tj, TJPARAM_PROGRESSIVE, 1) }
+    if o.icc.len() > 0 { let _ = Turbo.set_icc(tj, o.icc) }
+    let at: u64 = 0
+    let size: u64 = 0
+    let res = Turbo.compress8(tj, px, w.to_i32(), (w * values).to_i32(), h.to_i32(), if values == 4 { TJPF_RGBA } else { TJPF_RGB }, mut at, mut size)
+    let out = if res == 0 { .Some(take_jpeg(at, size)) } else { .None }
+    if res != 0 && at != 0 { Turbo.free(at) }
+    Turbo.destroy(tj)
+    out
+}
+
+/// Copies a file that libjpeg-turbo made, and frees it.
+priv fn take_jpeg(at: u64, size: u64) -> Vec<u8> needs { Turbo, Plat } {
+    let out: Vec<u8> = Vec.filled(size, 0)
+    if size > 0 { let _ = Plat.copy_out(mut out.items.slice_mut(0, size), at, size) }
+    if at != 0 { Turbo.free(at) }
+    out
+}
+
+/// JPEG file of RGBA8 pixels, the alpha is dropped. Safe on any thread.
+pub fn encode_jpeg_rgba8(px: [u8], w: u64, h: u64, o: JpegOptions) -> Option<Vec<u8>> needs { Turbo, Plat } { encode_jpeg(px, w, h, 4, o) }
+
+/// JPEG file of RGB8 pixels. Safe on any thread.
+pub fn encode_jpeg_rgb8(px: [u8], w: u64, h: u64, o: JpegOptions) -> Option<Vec<u8>> needs { Turbo, Plat } { encode_jpeg(px, w, h, 3, o) }
+
+/// 8-bit pixels of a JPEG, 4 values (RGBA, alpha 255) or 3 values (RGB) per pixel.
+pub struct JpegPixels { pub px: Vec<u8>, pub width: u64, pub height: u64 }
+
+priv fn decode_jpeg(data: [u8], values: u64) -> Option<JpegPixels> needs { Turbo } {
+    let tj = Turbo.new(TJINIT_DECOMPRESS)
+    if tj.raw == 0 { return .None }
+    defer Turbo.destroy(tj)
+    if Turbo.header(tj, data) != 0 { return .None }
+    let w = Turbo.get(tj, TJPARAM_JPEGWIDTH)
+    let h = Turbo.get(tj, TJPARAM_JPEGHEIGHT)
+    if w <= 0 || h <= 0 || Turbo.get(tj, TJPARAM_PRECISION) != 8 { return .None }
+    let n = w.to_u64() * h.to_u64() * values
+    let px: Vec<u8> = Vec.filled(n, 0)
+    let res = Turbo.decompress8(tj, data, mut px.items.slice_mut(0, n), w * values.to_i32(), if values == 4 { TJPF_RGBA } else { TJPF_RGB })
+    if !tj_usable(tj, res) { return .None }
+    .Some(JpegPixels { px: move px, width: w.to_u64(), height: h.to_u64() })
+}
+
+/// Decodes a JPEG (any of encode_jpeg_rgba8) to RGBA8. Safe on any thread.
+pub fn decode_jpeg_rgba8(data: [u8]) -> Option<JpegPixels> needs { Turbo } { decode_jpeg(data, 4) }
+pub fn decode_jpeg_rgb8(data: [u8]) -> Option<JpegPixels> needs { Turbo } { decode_jpeg(data, 3) }
+
+test "jpeg files" {
+    provide { Turbo, Plat } {
+        let w: u64 = 61
+        let h: u64 = 43
+        let px: Vec<u8> = []
+        for i in 0..w * h { for v in [i % w * 4, i / w * 5, 90, 255] { px.push(v.to_u8()) } }
+        let lossless = decode_jpeg_rgba8(encode_jpeg_rgba8(px, w, h, .{ lossless: true }) ?? []) ?? JpegPixels { px: [], width: 0, height: 0 }
+        assert lossless.width == w && lossless.height == h && lossless.px == px
+        for progressive in [false, true] {
+            let file = encode_jpeg_rgba8(px, w, h, .{ quality: 100, rgb: true, progressive, icc: b"not a real profile" }) ?? []
+            assert file.len() > 100
+            let m = jpeg_scan_markers(file)
+            assert m.width == w && m.height == h && m.icc == b"not a real profile"
+            let back = decode_jpeg_rgb8(file) ?? JpegPixels { px: [], width: 0, height: 0 }
+            assert back.px.len() == w * h * 3
+            for i in 0..w * h * 3 {
+                let a = px[i / 3 * 4 + i % 3].to_i64()
+                assert (a - back.px[i].to_i64()).abs() <= 2
+            }
+        }
+        assert encode_jpeg_rgba8(px, w, h + 1, .{}).is_none()
+        assert decode_jpeg_rgba8(b"no jpeg").is_none()
+    }
+}

@@ -1,0 +1,17 @@
+/// The develop pipeline: turns a decoded image and EditParams into a display texture
+/// (linear Display P3, RGBA16Float) with GPU compute passes, and the math of the edits.
+Package {
+    name: "develop"
+    deps: [
+        Dep { name: "ai", allow_ffi: true }
+        Dep { name: "core" }
+        Dep { name: "cubelut" }
+        Dep { name: "decode", allow_ffi: true }
+        Dep { name: "film" }
+        Dep { name: "lens" }
+        Dep { name: "mtl", allow_ffi: true }
+        Dep { name: "profile" }
+    ]
+    test_caps: [.Fs, .Clock, .Env, .Stdio, .Process, .Random]
+    ffi: Ffi { symbols: [] }
+}

@@ -1,0 +1,272 @@
+namespace cubelut
+
+@inline
+priv fn rgb_at(xs: [f32], i: u64) -> [f32; 3] {
+    let p = xs[i * 3..i * 3 + 3]
+    [p[0], p[1], p[2]]
+}
+
+/// ka * a + kb * b + kc * c + kd * d.
+@inline
+priv fn blend(ka: f32, a: [f32; 3], kb: f32, b: [f32; 3], kc: f32, c: [f32; 3], kd: f32, d: [f32; 3]) -> [f32; 3] {
+    [
+        ka * a[0] + kb * b[0] + kc * c[0] + kd * d[0],
+        ka * a[1] + kb * b[1] + kc * c[1] + kd * d[1],
+        ka * a[2] + kb * b[2] + kc * c[2] + kd * d[2],
+    ]
+}
+
+/// Code values in, code values out. Same math as the shader (cube_table): clamp to the
+/// domain, linear 1D, tetrahedral 3D. Used by fit_residual and by the tests as reference.
+pub fn Table.eval(t: Table, code: [f32; 3]) -> [f32; 3] {
+    let v = code
+    if t.n1 > 0 {
+        let tab = t.view_1d()
+        let hi = (t.n1 - 1).to_f32()
+        for k in 0..3 {
+            let lo = t.dom1.lo[k]
+            let top = t.dom1.hi[k]
+            let p = ((v[k].clamp(lo, top) - lo) * (hi / (top - lo))).clamp(0.0, hi)
+            let i = std.num.min(p.to_u64(), t.n1 - 2)
+            let f = p - i.to_f32()
+            let a = tab[i * 3 + k]
+            v[k] = a + (tab[i * 3 + 3 + k] - a) * f
+        }
+    }
+    if t.n3 == 0 { return v }
+    let tab = t.view_3d()
+    let n = t.n3
+    let hi = (n - 1).to_f32()
+    let f: [f32; 3] = [0.0; 3]
+    let ii: [u64; 3] = [0; 3]
+    for k in 0..3 {
+        let lo = t.dom3.lo[k]
+        let top = t.dom3.hi[k]
+        let p = ((v[k] - lo) * (hi / (top - lo))).clamp(0.0, hi)
+        ii[k] = std.num.min(p.to_u64(), n - 2)
+        f[k] = p - ii[k].to_f32()
+    }
+    let dy = n
+    let dz = n * n
+    let b = ii[2] * dz + ii[1] * dy + ii[0]
+    let c000 = rgb_at(tab, b)
+    let c111 = rgb_at(tab, b + 1 + dy + dz)
+    let x = f[0]
+    let y = f[1]
+    let z = f[2]
+    // One tetrahedron of the six around the main diagonal.
+    if x >= y {
+        if y >= z { return blend(1.0 - x, c000, x - y, rgb_at(tab, b + 1), y - z, rgb_at(tab, b + 1 + dy), z, c111) }
+        if x >= z { return blend(1.0 - x, c000, x - z, rgb_at(tab, b + 1), z - y, rgb_at(tab, b + 1 + dz), y, c111) }
+        return blend(1.0 - z, c000, z - x, rgb_at(tab, b + dz), x - y, rgb_at(tab, b + 1 + dz), y, c111)
+    }
+    if x >= z { return blend(1.0 - y, c000, y - x, rgb_at(tab, b + dy), x - z, rgb_at(tab, b + 1 + dy), z, c111) }
+    if y >= z { return blend(1.0 - y, c000, y - z, rgb_at(tab, b + dy), z - x, rgb_at(tab, b + dy + dz), x, c111) }
+    blend(1.0 - z, c000, z - y, rgb_at(tab, b + dz), y - x, rgb_at(tab, b + dy + dz), x, c111)
+}
+
+/// Display curves that have a decode.
+@derive(Copy, Eq, std.Enum)
+pub enum Curve { SRGB, Gamma24 }
+
+/// Code value to linear. Odd below 0, as in the shader (cube_eotf).
+pub fn decode(x: f32, c: Curve) -> f32 {
+    let a = x.abs()
+    let y = match c {
+        .SRGB => if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).pow(2.4) }
+        .Gamma24 => a.pow(2.4)
+    }
+    if x < 0.0 { -y } else { y }
+}
+
+/// Linear to code value. Odd below 0, as in the shader (cube_oetf).
+pub fn encode(x: f32, c: Curve) -> f32 {
+    let a = x.abs()
+    let y = match c {
+        .SRGB => if a <= 0.0031308 { a * 12.92 } else { 1.055 * a.pow(1.0 / 2.4) - 0.055 }
+        .Gamma24 => a.pow(1.0 / 2.4)
+    }
+    if x < 0.0 { -y } else { y }
+}
+
+/// index() is the curve code of the shader (cube_hi.w, cube_oetf).
+@derive(Copy, Eq, std.Enum)
+pub enum InputCurve { SRGB, Gamma24, LogC3, SLog3, VLog, CLog3, FLog, Rec709Scene }
+
+/// Scene linear (0.18 = mid gray) or display linear to code value. Same formulas
+/// as the shader (cube_oetf).
+pub fn input_encode(x: f32, c: InputCurve) -> f32 {
+    match c {
+        .SRGB => encode(x, .SRGB)
+        .Gamma24 => encode(x, .Gamma24)
+        .LogC3 => if x > 0.010591 { 0.247190 * (5.555556 * x + 0.052272).log10() + 0.385537 } else { 5.367655 * x + 0.092809 }
+        .SLog3 => if x >= 0.01125 {
+            (420.0 + ((x + 0.01) / 0.19).log10() * 261.5) / 1023.0
+        } else {
+            (x * (171.2102946929 - 95.0) / 0.01125 + 95.0) / 1023.0
+        }
+        .VLog => if x >= 0.01 { 0.241514 * (x + 0.00873).log10() + 0.598206 } else { 5.6 * x + 0.125 }
+        .CLog3 => {
+            // Canon Log 3 takes reflectance / 0.9.
+            let k = x / 0.9
+            if k < -0.014 {
+                -0.36726845 * (1.0 - k * 14.98325).log10() + 0.12783901
+            } else if k <= 0.014 {
+                1.9754798 * k + 0.12512219
+            } else {
+                0.36726845 * (k * 14.98325 + 1.0).log10() + 0.12240537
+            }
+        }
+        .FLog => if x >= 0.00089 { 0.344676 * (0.555556 * x + 0.009468).log10() + 0.790453 } else { 8.735631 * x + 0.092864 }
+        .Rec709Scene => if x < 0.018 { 4.5 * x } else { 1.099 * x.pow(0.45) - 0.099 }
+    }
+}
+
+pub const IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+
+/// Rows of the residual matrix for one display curve: the slope of the table in linear
+/// light, least squares y = a + R x over the surface of the input domain. It acts on the
+/// part of a color outside the domain. Identity gives I, gray gives equal rows.
+pub fn Table.fit_residual(t: Table, c: Curve) -> [[f32; 3]; 3] {
+    let dom = if t.n1 > 0 { t.dom1 } else { t.dom3 }
+    // Normal equations with the 3 right sides beside them:
+    // m[i][j] = sum of [x 1][x 1]^T, m[i][4 + row] = sum of y[row] [x 1].
+    let m: [[f64; 7]; 4] = [[0.0; 7]; 4]
+    let last: u64 = 8
+    for b in 0..=last {
+        for g in 0..=last {
+            for r in 0..=last {
+                if r % last != 0 && g % last != 0 && b % last != 0 { continue }
+                let grid = [r, g, b]
+                let code: [f32; 3] = [0.0; 3]
+                for k in 0..3 { code[k] = dom.lo[k] + grid[k].to_f32() / 8.0 * (dom.hi[k] - dom.lo[k]) }
+                let out = t.eval(code)
+                let v: [f64; 4] = [1.0; 4]
+                for k in 0..3 { v[k] = decode(code[k], c).to_f64() }
+                for i in 0..4 {
+                    for j in 0..4 { m[i][j] += v[i] * v[j] }
+                }
+                for row in 0..3 {
+                    let y = decode(out[row], c).to_f64()
+                    for j in 0..4 { m[j][4 + row] += y * v[j] }
+                }
+            }
+        }
+    }
+    // Gauss-Jordan with pivoting.
+    for col in 0..4 {
+        let pivot = col
+        for i in col + 1..4 {
+            if m[i][col].abs() > m[pivot][col].abs() { pivot = i }
+        }
+        if m[pivot][col].abs() < 1e-12 { return IDENTITY }
+        let swap = m[col]
+        m[col] = m[pivot]
+        m[pivot] = swap
+        let d = m[col][col]
+        for j in 0..7 { m[col][j] /= d }
+        for i in 0..4 {
+            if i == col { continue }
+            let f = m[i][col]
+            for j in 0..7 { m[i][j] -= f * m[col][j] }
+        }
+    }
+    let res = IDENTITY
+    let near_identity = true
+    for row in 0..3 {
+        for col in 0..3 {
+            let v = m[col][4 + row].clamp(-4.0, 4.0)
+            res[row][col] = v.to_f32()
+            let want: f64 = if row == col { 1.0 } else { 0.0 }
+            if (v - want).abs() >= 2e-3 { near_identity = false }
+        }
+    }
+    if near_identity { IDENTITY } else { res }
+}
+
+/// A name with its separators removed. Tokens match in this text. A bounded match must
+/// start and end at a word edge of the original name, so "Vlogger" and "Analog Cinema"
+/// do not name a log curve. A wrong guess of a display LUT as log is the worst case.
+priv struct Words {
+    /// Lower case, no separators.
+    text: Vec<u8>
+    /// edge[i]: a word starts at text[i], a digit next to a letter too.
+    edge: Vec<bool>
+    /// hard[i]: a separator or a case change at text[i].
+    hard: Vec<bool>
+}
+
+priv fn words_of(name: [u8]) -> Words {
+    let w = Words { text: [], edge: [], hard: [] }
+    let pending = true
+    let prev: u8 = 0
+    for c in name {
+        if c is '-' | '_' | ' ' | '.' | '(' | ')' | '[' | ']' | '/' | '+' | ',' {
+            pending = true
+            prev = 0
+            continue
+        }
+        let upper = c >= 'A' && c <= 'Z'
+        let digit = c >= '0' && c <= '9'
+        let digit_before = prev >= '0' && prev <= '9'
+        let letter = upper || (c >= 'a' && c <= 'z')
+        let word = pending || (upper && prev >= 'a' && prev <= 'z')
+        w.hard.push(word)
+        w.edge.push(word || (digit && !digit_before && prev != 0) || (letter && digit_before))
+        w.text.push(std.text.ascii_lower(c))
+        pending = false
+        prev = c
+    }
+    w.edge.push(true)
+    w.hard.push(true)
+    w
+}
+
+/// True when the token is in the text.
+priv fn has(w: Words, token: str) -> bool { has_between(w, token, []) }
+
+/// The same with a word edge at both ends: "logc" in "LogC3".
+priv fn has_word(w: Words, token: str) -> bool { has_between(w, token, w.edge) }
+
+/// The same with a hard edge at both ends: "p3" in "DCI P3", not in "p3r" or "2p3".
+priv fn has_whole_word(w: Words, token: str) -> bool { has_between(w, token, w.hard) }
+
+/// Edges at both ends of the token; no edges = anywhere.
+priv fn has_between(w: Words, token: str, edges: [bool]) -> bool {
+    let n = w.text.len()
+    let from: u64 = 0
+    while from + token.len() <= n {
+        let i = std.bytes.find(w.text, from, n, token)
+        if i + token.len() > n { return false }
+        if edges.is_empty() || (edges[i] && edges[i + token.len()]) { return true }
+        from = i + 1
+    }
+    false
+}
+
+priv fn detect_one(name: str) -> core.LutSpace {
+    // "LogC_to_Rec709" names its input first.
+    let low = std.text.ascii_lower_str(name)
+    let len = low.len()
+    for sep in [" to ", "_to_", "2rec", "->"] {
+        if std.text.find_sub_in(low, 0, len, sep) is .Some(i) { len = i }
+    }
+    let bytes: [u8] = name
+    let w = words_of(bytes[..len])
+    if !has(w, "logc4") && (has(w, "logc3") || has_word(w, "logc") || has_word(w, "alexa") || has_word(w, "arri") || has_word(w, "awg") || has(w, "k1s1")) { return .LogC3 }
+    if !has(w, "slog2") && (has(w, "slog3") || has(w, "sgamut3")) { return .SLog3 }
+    if has_word(w, "vlog") || has(w, "vgamut") { return .VLog }
+    if has(w, "clog3") || has(w, "canonlog3") || has(w, "cinemagamut") { return .CLog3 }
+    if !has(w, "flog2") && (has_word(w, "flog") || has(w, "fgamut")) { return .FLog }
+    // "2020" alone is mostly a year ("Summer 2020"): only rec or bt next to it counts.
+    if has(w, "rec2020") || has(w, "bt2020") { return .Rec2020 }
+    if has(w, "displayp3") || has(w, "dcip3") || has_whole_word(w, "p3") { return .DisplayP3 }
+    .SRGB
+}
+
+/// Default input space of a LUT from its file name, then its title. Only exact tokens
+/// match. "log" alone does not.
+pub fn detect_space(file_name: str, title: str) -> core.LutSpace {
+    let s = detect_one(file_name)
+    if s != .SRGB { s } else { detect_one(title) }
+}

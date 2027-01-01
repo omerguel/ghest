@@ -1,0 +1,708 @@
+/// Stage 7 (adjacency) and stage 8 (grain) on layer density (docs/film/science.md 1.12, 5.5).
+namespace film
+
+/// Densities of the grain tables, 0..=GRAIN_D_MAX.
+pub const GRAIN_TABLE_N: u64 = 64
+pub const GRAIN_D_MAX: f32 = 4.0
+/// 36², 15.5 KB of threadgroup memory.
+pub const GRAIN_CELLS_MAX: u64 = 1296
+/// µm², area of the 48 µm circular aperture.
+pub const A48: f32 = 1809.5573684677208
+/// 1 / (4 pi): the pixel area as the variance of a Gaussian.
+priv const PIXEL_VAR: f32 = 0.07957747154594767
+/// Variance of a Gaussian with the full width at half maximum 1.
+priv const CLOUD_VAR: f32 = (1.0f64 / (2.355f64 * 2.355f64)).to_f32()
+
+/// Where the rms granularity of a stock comes from.
+@derive(Copy, Eq, std.Enum)
+pub enum GrainSource {
+    /// rms48 vs density per layer.
+    Curves
+    /// One rms48 value with the shape of the film kind.
+    Single
+    /// Kodak print grain index, mapped to rms48.
+    PGI
+    /// From speed and kind.
+    Estimate
+}
+
+@derive(Copy)
+pub struct GrainModel {
+    /// Per layer and density: x = Selwyn G (D·µm), yzw = fast, mid, slow share.
+    pub table: [[[f32; 4]; 64]; 3] = [[[0.0; 4]; 64]; 3]
+    /// Dye cloud diameter µm per sub-layer (fast, mid, slow), before grain_size.
+    pub cloud: [f32; 3] = [0.0; 3]
+    /// Stock share of G² in clumps.
+    pub clump: f32 = 0.0
+    /// Clump diameter µm, before grain_size.
+    pub clump_cell: f32 = 0.0
+    pub source: GrainSource = GrainSource.Curves
+}
+
+// Granularity vs net density of colour negatives relative to D = 1: the mean of the Kodak
+// Vision3 50D / 250D / 200T / 500T datasheet curves (11 layer curves). Highest just above the
+// toe, falling in dense highlights; the opposite of Nutting's sqrt(D) for silver.
+priv const CN_SHAPE_D: [f32; 10] = [0.0, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+priv const CN_SHAPE: [f32; 10] = [0.8, 1.1, 1.42, 1.18, 1.06, 1.0, 1.01, 0.96, 0.85, 0.8]
+
+/// rms48 (density, not x1000) at density d of a layer.
+pub fn grain_rms48(stock: Stock, layer: u64, d: f32) -> (f32, GrainSource) {
+    let gr = stock.granularity
+    let n = gr.rms48_density.len()
+    if n > 0 {
+        for i in [layer, 0, 1, 2] { if gr.rms48[i].len() == n { return (interp(gr.rms48_density, gr.rms48[i], d) / 1000.0, .Curves) } }
+    }
+    let shape = if stock.kind == .Negative && !stock.ref.is_none() { interp(CN_SHAPE_D, CN_SHAPE, d) } else { ((d.max(0.0) + 0.1) / 1.1).sqrt() }
+    if gr.rms48_at_1 > 0.0 { return (gr.rms48_at_1 / 1000.0 * shape, .Single) }
+    // Print grain index: 4 units per just noticeable difference; the 4x6 -> 8x10 -> 16x20
+    // rows of the Kodak tables give about 28 units per doubling of print granularity. Anchor:
+    // Portra 400 (PGI 37) ~ rms48 4.5.
+    if gr.pgi > 0.0 { return (4.5e-3 * sp_pow(2.0, (gr.pgi - 37.0) / 28.0) * shape, .PGI) }
+    let iso = if stock.iso > 0.0 { stock.iso } else { 200.0 }
+    let v = if stock.kind == .Negative { 4.5e-3 * sp_pow(iso / 400.0, 0.35) } else { 9.0e-3 * sp_pow(iso / 100.0, 0.4) }
+    (v * shape, .Estimate)
+}
+
+priv fn interp(xs: [f32], ys: [f32], x: f32) -> f32 {
+    let n = xs.len()
+    if n == 0 { return 0.0 }
+    if n == 1 || x <= xs[0] { return ys[0] }
+    if x >= xs[n - 1] { return ys[n - 1] }
+    for i in 1..n {
+        if x <= xs[i] {
+            let t = (x - xs[i - 1]) / (xs[i] - xs[i - 1]).max(1.0e-9)
+            return ys[i - 1] + t * (ys[i] - ys[i - 1])
+        }
+    }
+    ys[n - 1]
+}
+
+priv fn smooth_min(a: f32, b: f32) -> f32 {
+    let k: f32 = 0.08
+    let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0)
+    b + (a - b) * h - k * h * (1.0 - h)
+}
+
+/// Fast, mid, slow share of the density of a layer at density d.
+pub fn grain_shares(stock: Stock, layer: u64, d: f32) -> [f32; 3] {
+    let c = stock.curves
+    let n = c.samples[layer].len()
+    if n > 1 && c.sublayers[layer][0].len() == n && c.sublayers[layer][1].len() == n && c.sublayers[layer][2].len() == n {
+        let base: f32 = 0.0
+        if c.dmin_included {
+            base = c.samples[layer][0]
+            for v in c.samples[layer] { base = base.min(v) }
+        }
+        // Nearest crossing of d along log H (curves are monotone).
+        let best: u64 = 0
+        let best_d = std.f32.MAX
+        for i in 0..n {
+            let e = (c.samples[layer][i] - base - d).abs()
+            if e < best_d {
+                best = i
+                best_d = e
+            }
+        }
+        let s: [f32; 3] = [c.sublayers[layer][0][best], c.sublayers[layer][1][best], c.sublayers[layer][2][best]]
+        let sum = s[0] + s[1] + s[2]
+        if sum > 0.0 { return [s[0] / sum, s[1] / sum, s[2] / sum] }
+    }
+    // Negatives: the fast sub-layer forms the first density (toe), the slow one the last.
+    // Reversal keeps the unexposed grains: highlights hold only slow grains.
+    let x = d.max(1.0e-4)
+    let first = smooth_min(x, 0.35)
+    let mid = smooth_min(x - first, 0.8)
+    let last = (x - first - mid).max(0.0)
+    if stock.kind == .Reversal { [last / x, mid / x, first / x] } else { [first / x, mid / x, last / x] }
+}
+
+@inline
+priv fn table_density(j: u64) -> f32 { j.to_f32() * GRAIN_D_MAX / (GRAIN_TABLE_N - 1).to_f32() }
+
+pub fn GrainModel.new(stock: Stock) -> GrainModel {
+    let m = GrainModel {}
+    for i in 0..3 {
+        for j in 0..GRAIN_TABLE_N {
+            let d = table_density(j)
+            let (rms, source) = grain_rms48(stock, i, d)
+            m.source = source
+            let sh = grain_shares(stock, i, d)
+            m.table[i][j] = [rms * A48.sqrt(), sh[0], sh[1], sh[2]]
+        }
+    }
+    // Correlation sizes come from the literature, the amplitude from the datasheet rms48 (the
+    // 48 µm value does not depend on the size, see grain_kappa). The data's grain.cloud_um is
+    // the Nutting equivalent grain area (0.25-2.4 µm): with it the field is white down to 1-3
+    // µm pixels, salt and pepper at 1:1. Real dye clouds are 1-6 µm with clumps to 10-15 µm
+    // (Kodak H-1 via Vitale 2009; Stephenson and Saunders fit colour negative spectra with 6.5
+    // and 15 µm). Single silver grains are smaller, but the visible grain of B&W negatives is
+    // their clumps, with a correlation length of about 5-15 µm like dye clouds; sizes of
+    // single grains give salt and pepper. Sizes scale as ISO^(1/3).
+    let iso = if stock.iso > 0.0 { stock.iso } else { 200.0 }
+    let k = sp_pow(iso.clamp(25.0, 3200.0) / 400.0, 1.0 / 3.0)
+    let share: f32 = 0.25
+    if stock.process == .BW {
+        m.cloud = [5.0 * k, 4.0 * k, 3.0 * k]
+        m.clump_cell = 12.0 * k
+        share = 0.35
+    } else {
+        m.cloud = [6.0 * k, 3.0 * k, 1.5 * k]
+        m.clump_cell = 10.0 * k
+    }
+    m.clump = if stock.grain.clumping > 0.0 { stock.grain.clumping } else { share }
+    m
+}
+
+/// The grain model of a stock, made one time.
+pub fn Spatial.grain_model(mut s: Spatial, stock: Stock) -> GrainModel {
+    if s.grains.lookup(stock.ref) is .Some(m) { return m }
+    let m = GrainModel.new(stock)
+    s.grains.insert(stock.ref, m)
+    m
+}
+
+/// Smooth ramp from 0 at a to 1 at b.
+priv fn band_smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// G_i(D) and shares with grain_bands: the amplitude times 2^(band weight), the bands shadows
+/// (low density), mid tones and highlights (high density) with a partition of unity over
+/// density. Off: the model table itself.
+pub fn Spatial.grain_table(mut s: Spatial, stock: Stock, p: core.FilmParams) -> [[[f32; 4]; 64]; 3] {
+    let t = s.grain_model(stock).table
+    let b = p.grain_bands
+    if b == [0.0; 3] { return t }
+    for j in 0..GRAIN_TABLE_N {
+        let d = table_density(j)
+        let hi = band_smooth(1.0, 2.0, d)
+        let sh = 1.0 - band_smooth(0.0, 1.0, d)
+        let mid = 1.0 - sh - hi
+        let gain = sp_pow(2.0, b[0] * sh + b[1] * mid + b[2] * hi)
+        for i in 0..3 { t[i][j][0] *= gain }
+    }
+    t
+}
+
+/// Granule tails (shader sp_grain_tail): sign(z) |z|^p per side with p = 2^-x, bright
+/// (positive) and dark (negative) deviations. The mean and the variance of the map for a unit
+/// Gaussian are taken out, so the RMS stays the same. Gives (p bright, p dark, mean, 1 / sd),
+/// or zeros when both are off.
+pub fn grain_tail(p: core.FilmParams) -> [f32; 4] {
+    if p.grain_gran_bright == 0.0 && p.grain_gran_dark == 0.0 { return [0.0; 4] }
+    let bright = (2.0f64).pow(-p.grain_gran_bright.to_f64().clamp(-1.0, 1.0))
+    let dark = (2.0f64).pow(-p.grain_gran_dark.to_f64().clamp(-1.0, 1.0))
+    let mean = 0.5 * (gauss_moment(bright) - gauss_moment(dark))
+    let variance = 0.5 * (gauss_moment(2.0 * bright) + gauss_moment(2.0 * dark)) - mean * mean
+    [bright.to_f32(), dark.to_f32(), mean.to_f32(), (1.0 / variance.sqrt()).to_f32()]
+}
+
+/// E |z|^q for a unit Gaussian z.
+priv fn gauss_moment(q: f64) -> f64 { (2.0f64).pow(q / 2.0) * gamma((q + 1.0) / 2.0) / std.f64.PI.sqrt() }
+
+/// The gamma function for x > 0: rational approximation of Cephes on 2..3.
+priv fn gamma(x_in: f64) -> f64 {
+    let x = x_in
+    let z: f64 = 1.0
+    while x >= 3.0 {
+        x -= 1.0
+        z *= x
+    }
+    while x < 2.0 {
+        z /= x
+        x += 1.0
+    }
+    if x == 2.0 { return z }
+    x -= 2.0
+    let p = (((((x * 1.60119522476751861407e-4 + 1.19135147006586384913e-3) * x + 1.04213797561761569935e-2) * x + 4.76367800457137231464e-2) * x + 2.07448227648435975150e-1) * x + 4.94214826801497100753e-1) * x + 9.99999999999999996796e-1
+    let q = ((((((x * -2.31581873324120129819e-5 + 5.39605580493303397842e-4) * x - 4.45641913851797240494e-3) * x + 1.18139785222060435552e-2) * x + 3.58236398605498653373e-2) * x - 2.34591795718243348568e-1) * x + 7.14304917030273074085e-2) * x + 1.0
+    z * p / q
+}
+
+/// Above this many grains per pixel the Boolean model is in its Gaussian limit, where the
+/// normal grain is the same, so high detail falls back to it.
+pub const BOOL_GRAINS_MAX: f32 = 256.0
+
+/// Expected grains of the Boolean model in one pixel footprint (green layer, D = 1).
+pub fn Spatial.bool_grains(mut s: Spatial, stock: Stock, p: core.FilmParams, um_per_px: f32) -> f32 {
+    let row = s.grain_table(stock, p)[1][(GRAIN_TABLE_N - 1) / 4]
+    let gf = s.grain_fields(stock, p)
+    let g = row[0] * gf.gain[1]
+    let wt: [f32; 3] = [row[1] * gf.dsq[0], row[2] * gf.dsq[1], row[3] * gf.dsq[2]]
+    let tot = (wt[0] + wt[1] + wt[2]).max(1.0e-9)
+    let blur = 0.35 * p.grain_softness.max(0.0) * gf.cell[1]
+    let sf = (um_per_px * um_per_px * PIXEL_VAR + blur * blur).sqrt()
+    let n: f32 = 0.0
+    for i in 0..3 {
+        let a = g * g * wt[i] / tot / (0.4343 * row[i + 1].max(1.0e-6))
+        if a <= 0.0 { continue }
+        let lam = row[i + 1] * 2.302585 / a
+        let r = 3.0 * sf + (a / std.f32.PI).sqrt()
+        n += lam * std.f32.PI * r * r
+    }
+    n
+}
+
+/// Radius of the 48 µm aperture.
+priv const RHO: f64 = 24.0
+/// Step of the 600 distances in grain_kappa, µm.
+priv const KAPPA_DR: f64 = 2.0 * RHO / 600.0
+/// Area (µm²) that two apertures at each distance share.
+priv const LENS: [f64; 600] = lens_table()
+
+priv fn lens_table() -> [f64; 600] {
+    let o: [f64; 600] = [0.0; 600]
+    for i in 0..600 {
+        let r = (i.to_f64() + 0.5) * KAPPA_DR
+        o[i] = 2.0 * RHO * RHO * (r / (2.0 * RHO)).acos() - 0.5 * r * (4.0 * RHO * RHO - r * r).sqrt()
+    }
+    o
+}
+
+/// Variance of the 48 µm aperture mean of a field with Gaussian clouds of sigma (µm), relative
+/// to Selwyn's W(0) / A48. The covariance is a Gaussian of sigma sqrt 2; the aperture sees it
+/// through the lens area of two circles.
+pub fn grain_kappa(sigma: f32) -> f32 {
+    if sigma <= 0.0 { return 1.0 }
+    let s2 = sigma.to_f64() * sigma.to_f64()
+    let area = std.f64.PI * RHO * RHO
+    let fall: [f64; 600] = [0.0; 600]
+    for i in 0..600 {
+        let r = (i.to_f64() + 0.5) * KAPPA_DR
+        fall[i] = -r * r / (4.0 * s2)
+    }
+    sp_exp_all(mut fall)
+    let k: f64 = 0.0
+    for i in 0..600 { k += fall[i] / (4.0 * std.f64.PI * s2) * LENS[i] / area * 2.0 * std.f64.PI * ((i.to_f64() + 0.5) * KAPPA_DR) * KAPPA_DR }
+    k.to_f32()
+}
+
+/// The 32 frequencies of grain_box_tap, cycles per pixel.
+@inline
+priv fn box_f(i: u64) -> f64 { (i.to_f64() + 0.5) / 64.0 }
+
+/// sinc(f + k) for each frequency and k = -8..=8.
+priv const BOX_SINC: [[f64; 17]; 32] = box_sinc()
+/// cos(2 pi f)
+priv const BOX_COS: [f64; 32] = box_cos()
+
+priv fn box_sinc() -> [[f64; 17]; 32] {
+    let o: [[f64; 17]; 32] = [[0.0; 17]; 32]
+    for i in 0..32 {
+        for k in 0..17 {
+            let x = box_f(i) + (k.to_f64() - 8.0)
+            o[i][k] = (std.f64.PI * x).sin() / (std.f64.PI * x)
+        }
+    }
+    o
+}
+
+priv fn box_cos() -> [f64; 32] {
+    let o: [f64; 32] = [0.0; 32]
+    for i in 0..32 { o[i] = (2.0 * std.f64.PI * box_f(i)).cos() }
+    o
+}
+
+/// Side tap h1 of the 3-tap filter (h1, 1 - 2 h1, h1) whose power response matches a cloud
+/// field of sigma (px) integrated over the pixel box and sampled:
+/// S(f) = sum_k W(f + k) sinc²(f + k), W(f) = exp(-4 pi² sigma² f²).
+pub fn grain_box_tap(sigma_px: f32) -> f32 {
+    if sigma_px < 0.02 { return 0.0 }
+    let s2 = sigma_px.to_f64() * sigma_px.to_f64()
+    let target: [f64; 32] = [0.0; 32]
+    for i in 0..32 {
+        let w: [f64; 17] = [0.0; 17]
+        for k in 0..17 {
+            let x = box_f(i) + (k.to_f64() - 8.0)
+            w[k] = -4.0 * std.f64.PI * std.f64.PI * s2 * x * x
+        }
+        sp_exp_all(mut w)
+        let norm: f64 = 0.0
+        for k in 0..17 {
+            let sinc = BOX_SINC[i][k]
+            target[i] += w[k] * sinc * sinc
+            norm += sinc * sinc
+        }
+        // The full alias sum of sinc² is 1.
+        target[i] /= norm
+    }
+    // The best of 501 taps from 0 to 0.25, two at a time.
+    let best: f64 = 0.0
+    let best_e = std.f64.MAX
+    let one = std.simd.f64x2.splat(1.0)
+    let two = std.simd.f64x2.splat(2.0)
+    for pair in 0..251u64 {
+        let h = std.simd.f64x2.from_array([(2 * pair).to_f64() * 0.25 / 500.0, (2 * pair + 1).to_f64() * 0.25 / 500.0])
+        let e = std.simd.f64x2.splat(0.0)
+        for i in 0..32 {
+            let r = one - two * h + two * h * std.simd.f64x2.splat(BOX_COS[i])
+            let d = r * r - std.simd.f64x2.splat(target[i])
+            e = e + d * d
+        }
+        for n in 0..2u64 {
+            if e.lane(n) < best_e && 2 * pair + n <= 500 {
+                best = h.lane(n)
+                best_e = e.lane(n)
+            }
+        }
+    }
+    best.to_f32()
+}
+
+// Every grain frame asks for the same few values.
+
+priv fn sp_kappa(mut s: Spatial, sigma: f32) -> f32 {
+    let i = if sp_recall(s.kappas, sigma) is .Some(i) { i } else { sp_remember(mut s.kappas, sigma, grain_kappa(sigma), 16) }
+    s.kappas.vals[i]
+}
+
+priv fn sp_box_tap(mut s: Spatial, sigma_px: f32) -> f32 {
+    let i = if sp_recall(s.box_taps, sigma_px) is .Some(i) { i } else { sp_remember(mut s.box_taps, sigma_px, grain_box_tap(sigma_px), 16) }
+    s.box_taps.vals[i]
+}
+
+// Uniforms: the structs of spatial.metal. A test checks the sizes.
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpLowUniforms {
+    eps: [f32; 2] = [0.0; 2]
+    scale: f32 = 1.0
+    pad: f32 = 0.0
+    k: [f32; 4] = [0.0; 4]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpAcutUniforms {
+    radius: i32 = 0
+    pad: [u32; 3] = [0; 3]
+    k: [f32; 4] = [0.0; 4]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpGrainUniforms {
+    origin: [f32; 2] = [0.0; 2]
+    um_per_px: f32 = 0.0
+    seed: u32 = 0
+    /// Lattice cell µm per field (fast, mid, slow, clump); 0 = off.
+    cell: [f32; 4] = [0.0; 4]
+    sigma: [f32; 4] = [0.0; 4]
+    dsq: [f32; 4] = [0.0; 4]
+    /// Per-layer amplitude, w = colour (layer independence).
+    gain: [f32; 4] = [0.0; 4]
+    kappa: [f32; 4] = [0.0; 4]
+    h1: [f32; 4] = [0.0; 4]
+    /// Variance factor of the 3-tap filter.
+    q: [f32; 4] = [0.0; 4]
+    acut_k: [f32; 4] = [0.0; 4]
+    d_max: f32 = GRAIN_D_MAX
+    use_sub: u32 = 0
+    use_src: u32 = 0
+    /// Impulse cells that fit the threadgroup memory.
+    gc_cap: u32 = 0
+    /// Stage 7 radius, 0 = off.
+    acut_r: i32 = 0
+    /// Shared white field: 0 off, 1 unshaped, 2 shaped (planes).
+    merged: u32 = 0
+    /// Stage 7 from the low-resolution blur.
+    acut_low: u32 = 0
+    pad: u32 = 0
+    /// Pyramid level grid: eps.xy, scale.
+    low: [f32; 4] = [0.0; 4]
+    tail: [f32; 4] = [0.0; 4]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpBoolUniforms {
+    origin: [f32; 2] = [0.0; 2]
+    um_per_px: f32 = 0.0
+    seed: u32 = 0
+    cell: [f32; 4] = [0.0; 4]
+    dsq: [f32; 4] = [0.0; 4]
+    /// w = 1: one silver image (layer G).
+    gain: [f32; 4] = [0.0; 4]
+    d_max: f32 = GRAIN_D_MAX
+    /// Extra Gaussian blur (cloud softness).
+    blur_um: f32 = 0.0
+    pad: u32 = 0
+    use_src: u32 = 0
+}
+
+/// Grain field parameters for the uniforms.
+@derive(Copy, Eq)
+pub struct GrainFields {
+    /// µm: fast, mid, slow, clump.
+    pub cell: [f32; 4] = [0.0; 4]
+    /// µm
+    pub sigma: [f32; 4] = [0.0; 4]
+    /// d² of the sub-layers, w = clump share of G².
+    pub dsq: [f32; 4] = [0.0; 4]
+    pub gain: [f32; 3] = [0.0; 3]
+}
+
+pub fn Spatial.grain_fields(mut s: Spatial, stock: Stock, p: core.FilmParams) -> GrainFields {
+    let m = s.grain_model(stock)
+    let size = p.grain_size.clamp(0.05, 4.0)
+    let soft = p.grain_softness.max(0.0)
+    let out = GrainFields {}
+    let spread = (CLOUD_VAR + (0.35 * soft) * (0.35 * soft)).sqrt()
+    for i in 0..3 {
+        let d = m.cloud[i] * size
+        out.cell[i] = d
+        out.sigma[i] = d * spread
+        out.dsq[i] = d * d
+    }
+    let dc = m.clump_cell * size
+    out.cell[3] = dc
+    out.sigma[3] = dc * 0.5
+    out.dsq[3] = (m.clump + 0.5 * p.grain_roughness).clamp(0.0, 0.85)
+    let push_gain = sp_pow(2.0, 0.25 * p.push)
+    // grain_rgb is R G B; layers are B G R.
+    for i in 0..3 { out.gain[i] = p.grain.max(0.0) * p.grain_rgb[2 - i].max(0.0) * size * push_gain }
+    out
+}
+
+@derive(Copy, Eq)
+priv struct SigmaInput { stock: core.StockRef, v: [f32; 7], rgb: [f32; 3], bands: [f32; 3] }
+
+@derive(Copy)
+priv struct SigmaTable { tab: [[f32; 4]; 64], rho: f32 }
+
+/// Expected density sigma per pixel of the grain at a pixel size, per layer (xyz) and table row
+/// (density 0..=GRAIN_D_MAX), the same field variances as sp_grain: a sparse field of cloud
+/// sigma s has G² / (4 pi s² + w²), the white plane G² / w². The second result is rho, the
+/// correlation of the grain between layers.
+pub fn Spatial.grain_sigma_table(mut s: Spatial, stock: Stock, p: core.FilmParams, um_per_px: f32) -> ([[f32; 4]; 64], f32) {
+    // Cached: the box taps and aperture factors cost about 1 ms of CPU.
+    let key = SigmaInput { stock: stock.ref, v: [p.grain, p.grain_size, p.grain_softness, p.grain_roughness, p.grain_color, p.push, um_per_px], rgb: p.grain_rgb, bands: p.grain_bands }
+    let i = if sp_recall(s.sigmas, key) is .Some(i) {
+        i
+    } else {
+        let t = sp_sigma_table(mut s, stock, p, um_per_px)
+        sp_remember(mut s.sigmas, key, t, 4)
+    }
+    let t = s.sigmas.vals[i]
+    (t.tab, t.rho)
+}
+
+priv fn sp_sigma_table(mut s: Spatial, stock: Stock, p: core.FilmParams, um_per_px: f32) -> SigmaTable {
+    let gt = s.grain_table(stock, p)
+    let gf = s.grain_fields(stock, p)
+    let w = um_per_px.max(1.0e-3)
+    let kappa: [f32; 4] = [0.0; 4]
+    let v: [f32; 4] = [0.0; 4]
+    for f in 0..4 {
+        kappa[f] = sp_kappa(mut s, gf.sigma[f])
+        let c = gf.cell[f]
+        if c <= 0.0 { continue }
+        let x = ((w / c - 0.5) / 0.17).clamp(0.0, 1.0)
+        // smoothstep(0.5, 0.67, w / c) as in the kernel.
+        let t = x * x * (3.0 - 2.0 * x)
+        // 3-tap shaping of the white plane.
+        let q = tap_variance(sp_box_tap(mut s, gf.sigma[f] / w))
+        v[f] = (1.0 - t) / (4.0 * std.f32.PI * gf.sigma[f] * gf.sigma[f] + w * w) + t * q / (w * w)
+    }
+    let out = SigmaTable { tab: [[0.0; 4]; 64], rho: 1.0 }
+    for i in 0..3 {
+        for j in 0..GRAIN_TABLE_N {
+            let row = gt[i][j]
+            let wt: [f32; 3] = [row[1] * gf.dsq[0], row[2] * gf.dsq[1], row[3] * gf.dsq[2]]
+            let tot = wt[0] + wt[1] + wt[2]
+            let one = 1.0 - gf.dsq[3]
+            let g2: [f32; 3] = if tot > 0.0 { [wt[0] / tot * one, wt[1] / tot * one, wt[2] / tot * one] } else { [0.0, one, 0.0] }
+            let k = g2[0] * kappa[0] + g2[1] * kappa[1] + g2[2] * kappa[2] + gf.dsq[3] * kappa[3]
+            let var = row[0] * row[0] / k.max(1.0e-3) * (g2[0] * v[0] + g2[1] * v[1] + g2[2] * v[2] + gf.dsq[3] * v[3])
+            out.tab[j][i] = gf.gain[i] * var.sqrt()
+        }
+    }
+    let c = p.grain_color.clamp(0.0, 1.0)
+    if !stock.is_mono() { out.rho = (1.0 - c) / (c * c + (1.0 - c) * (1.0 - c)).sqrt() }
+    out
+}
+
+/// Variance factor of the 3 x 3 filter with the side tap h1.
+priv fn tap_variance(h1: f32) -> f32 {
+    let a = (1.0 - 2.0 * h1) * (1.0 - 2.0 * h1) + 2.0 * h1 * h1
+    a * a
+}
+
+/// Stage 7 and 8 in place on the layer density d (B, G, R in xyz, density above Dmin). sub:
+/// xyz = the fast share per layer. none(): the fast/mid/slow split follows the stock's curve
+/// sub-layers as a function of density.
+pub fn Spatial.density(mut s: Spatial, cmd: mtl.CommandBuffer, d: mtl.Texture, sub: mtl.Texture, stock: Stock, p: core.FilmParams, g: FilmGeometry) needs { mtl.Gpu } { s.density_into(cmd, d, d, sub, stock, p, g) }
+
+/// Stage 7 and 8 from src into dst (same size). src may be dst; distinct textures save a copy
+/// when stage 7 is on.
+pub fn Spatial.density_into(mut s: Spatial, cmd: mtl.CommandBuffer, src: mtl.Texture, dst: mtl.Texture, sub: mtl.Texture, stock: Stock, p: core.FilmParams, g: FilmGeometry) needs { mtl.Gpu } {
+    let info = dst.info()
+    let size = sp_size(info)
+    let m = s.mtf_model(stock, p)
+    let same = src == dst
+
+    // Stage 7: in the grain kernel from a threadgroup tile (narrow), or from a frame-anchored
+    // pyramid level (wide).
+    let sigma: [f32; 3] = [m.acut_sigma[0] / g.um_per_px, m.acut_sigma[1] / g.um_per_px, m.acut_sigma[2] / g.um_per_px]
+    let k: [f32; 4] = [m.acut_k[0], m.acut_k[1], m.acut_k[2], 0.0]
+    let acut = m.acut_k != [0.0; 3]
+    let wide = acut && sp_max3(sigma) > s.options.acut_pyramid_px && !s.options.no_tiles
+    let radius = if acut && !wide { sp_radius3(sigma) } else { 0 }
+    let grain = p.grain > 0.0
+    if !grain && !acut {
+        if !same { sp_copy(cmd, src, dst) }
+        return
+    }
+    let gf = s.grain_fields(stock, p)
+    let high = grain && s.options.grain_high_detail && g.um_per_px < 2.0 * gf.cell[0] && s.bool_grains(stock, p, g.um_per_px) <= BOOL_GRAINS_MAX
+    let fused = radius > 0 && radius <= SPATIAL_TILE_RADIUS && !high && !s.options.no_tiles
+    let read = src
+    if (fused || wide) && same {
+        // Stage 7 reads neighbours, so it reads a copy.
+        read = sp_scratch(mut s, cmd, size, info.format, 0, 0)
+        sp_copy(cmd, src, read)
+    }
+    let low = SpLowRes {}
+    if wide {
+        let enc = cmd.compute()
+        low = sp_lowres_blur(mut s, cmd, enc, read, size, sigma, g.origin_px, 0)
+        if high || !grain {
+            // Stage 7 on its own, then the Boolean grain (or nothing) in place.
+            enc.texture(read, 0)
+            enc.texture(dst, 1)
+            enc.texture(low.tex, 2)
+            enc.value(SpLowUniforms { eps: low.eps, scale: low.scale, k }, 0)
+            sp_dispatch(s, enc, .AcutLow, size)
+            read = dst
+            wide = false
+        }
+        enc.end()
+    } else if acut && !fused {
+        // Narrow stage 7 before the Boolean grain, or two passes.
+        if !same { sp_copy(cmd, src, dst) }
+        let tmp = sp_scratch(mut s, cmd, size, info.format, 0, 0)
+        // Windows: sp_acut reads the density at index 20, not from its UAV.
+        let input = if same { sp_readable(mut s, cmd, dst, size, info.format, SP_COPY_ACUT) } else { src }
+        let taps = mtl.raw_slice(sp_taps3(sigma, radius))
+        let enc = cmd.compute()
+        enc.texture(dst, 0)
+        enc.texture(tmp, 1)
+        enc.value(SpBlurUniforms { dir: [1, 0], radius: radius.to_i32() }, 0)
+        enc.bytes(taps, 1)
+        sp_dispatch(s, enc, .Blur, size)
+        enc.texture(tmp, 0)
+        enc.texture(dst, 1)
+        if std.os.target() is .Windows { enc.texture(input, 20) }
+        enc.value(SpAcutUniforms { radius: radius.to_i32(), k }, 0)
+        enc.bytes(taps, 1)
+        sp_dispatch(s, enc, .Acut, size)
+        enc.end()
+        read = dst
+    }
+    if !grain && read == dst { return }
+
+    let gt = s.grain_table(stock, p)
+    let seed = g.seed ^ stock.grain.seed ^ 0x5bd1_e995
+    // Windows (cs_5_0): the grain kernels cannot read their RGBA16F/32F UAV; in place they read
+    // a copy.
+    if read == dst { read = sp_readable(mut s, cmd, dst, size, info.format, SP_COPY_GRAIN) }
+    let use_src = if read == dst { 0u32 } else { 1u32 }
+    let source = if read == dst { s.dummy } else { read }
+    let table = sp_table_bytes(gt)
+    if high {
+        let u = SpBoolUniforms {
+            origin: g.origin_px
+            um_per_px: g.um_per_px
+            seed
+            gain: [gf.gain[0], gf.gain[1], gf.gain[2], if stock.is_mono() { 1.0 } else { 0.0 }]
+            dsq: gf.dsq
+            blur_um: 0.35 * p.grain_softness.max(0.0) * gf.cell[1]
+            use_src
+        }
+        // Poisson cells hold about three grains at D = 1 (green layer).
+        let row = gt[1][(GRAIN_TABLE_N - 1) / 4]
+        let g1 = row[0] * gf.gain[1]
+        let tot = row[1] * gf.dsq[0] + row[2] * gf.dsq[1] + row[3] * gf.dsq[2]
+        for i in 0..3 {
+            let a = g1 * g1 * gf.dsq[i] / (0.4343 * tot.max(1.0e-9))
+            let lam = row[i + 1].max(0.05) * 2.302585 / a.max(1.0e-9)
+            // The upper limit wins when they cross.
+            u.cell[i] = (3.0 / lam).sqrt().max(2.0 * (a / std.f32.PI).sqrt()).min(4.0 * gf.cell[i])
+        }
+        let enc = cmd.compute()
+        enc.texture(dst, 0)
+        enc.texture(source, 2)
+        enc.value(u, 0)
+        enc.bytes(table, 1)
+        sp_dispatch(s, enc, .GrainBool, size)
+        enc.end()
+        return
+    }
+
+    let u = SpGrainUniforms {
+        origin: g.origin_px
+        um_per_px: g.um_per_px
+        seed
+        cell: gf.cell
+        sigma: gf.sigma
+        dsq: gf.dsq
+        // One silver image: the same grain in every layer.
+        gain: [gf.gain[0], gf.gain[1], gf.gain[2], if stock.is_mono() { 0.0 } else { p.grain_color.clamp(0.0, 1.0) }]
+        use_sub: if sub.is_none() { 0 } else { 1 }
+        use_src
+        tail: grain_tail(p)
+    }
+    for f in 0..4 { if !grain || s.options.field_mask & (1u32 << f.to_u32()) != 0 { u.cell[f] = 0.0 } }
+    if fused {
+        u.acut_r = radius.to_i32()
+        u.acut_k = k
+    }
+    if wide {
+        u.acut_low = 1
+        u.acut_k = k
+        u.low = [low.eps[0], low.eps[1], low.scale, 0.0]
+    }
+    // Threadgroup memory: stage 7 tile, then impulse cells of the sparse fields and the shared
+    // white plane (same bounds as the kernel, one cell of slack).
+    let w = g.um_per_px
+    let cap: u64 = 0
+    for f in 0..4 {
+        u.kappa[f] = sp_kappa(mut s, gf.sigma[f])
+        u.h1[f] = sp_box_tap(mut s, gf.sigma[f] / w)
+        u.q[f] = tap_variance(u.h1[f])
+        let c = u.cell[f]
+        if c <= 0.0 { continue }
+        // As the kernel: white from 1.5 px cells.
+        let t = ((w / c - 0.5) / 0.17).clamp(0.0, 1.0)
+        if t < 1.0 {
+            let r = 2.5 * (gf.sigma[f] * gf.sigma[f] + w * w * PIXEL_VAR).sqrt()
+            let nb = (((SPATIAL_TILE - 1).to_f32() * w + 2.0 * r) / c).ceil().to_u64() + 3
+            cap = std.num.max(cap, std.num.min(nb * nb, GRAIN_CELLS_MAX))
+        }
+        if t > 0.0 { u.merged = std.num.max(u.merged, if u.h1[f] >= 0.002 { 2 } else { 1 }) }
+    }
+    cap = (cap + 1) & ~1
+    u.gc_cap = cap.to_u32()
+    let memory = cap * 12 + (if u.merged == 2 { 2 * 18 * 18 * 8 } else { 0 })
+    if fused { memory = std.num.max(memory, sp_tile_bytes(radius, 1)) }
+    let enc = cmd.compute()
+    enc.group_memory(std.num.max((memory + 15) & ~15, 16), 0)
+    enc.texture(dst, 0)
+    enc.texture(if sub.is_none() { s.dummy } else { sub }, 1)
+    enc.texture(source, 2)
+    enc.texture(if wide { low.tex } else { s.dummy }, 3)
+    enc.value(u, 0)
+    enc.bytes(table, 1)
+    if fused { enc.bytes(mtl.raw_slice(sp_taps3(sigma, radius)), 2) } else { enc.value([0.0f32; 4], 2) }
+    sp_dispatch(s, enc, .Grain, size)
+    enc.end()
+}
+
+/// A grain table as the kernels read it.
+priv fn sp_table_bytes(t: [[[f32; 4]; 64]; 3]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(3 * 64 * 16, 0)
+    for i in 0..3 { for j in 0..GRAIN_TABLE_N { std.simd.f32x4.store(std.simd.f32x4.from_array(t[i][j]), mut out, (i * GRAIN_TABLE_N + j) * 16) } }
+    out
+}

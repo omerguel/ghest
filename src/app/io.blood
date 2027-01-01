@@ -1,0 +1,549 @@
+/// Worker threads for file and pixel work that must not run on the main thread: cached thumbnail
+/// reads and writes, pixel conversion, metadata reads, eyedropper samples, export files and the
+/// files of the LUT library.
+namespace app
+
+/// ReadThumb jobs older than this many frames are dropped (scrolled away).
+priv const READ_STALE_FRAMES: u64 = 45
+/// Preview writes wait while decodes run, but a queued write keeps its decoded photo in memory.
+/// From WRITES_RUN on they do not wait; over WRITES_MAX the photo is dropped (sources writes its
+/// file later, when it is near the photo on screen).
+priv const WRITES_RUN: u64 = 2
+priv const WRITES_MAX: u64 = 6
+/// How many times io_worker is forked.
+pub const IO_THREADS: u64 = 3
+/// Long edge of a Sample.
+pub const SAMPLE_SIZE: u64 = 1024
+
+/// Develop output (16 bit, sRGB curve, P3) -> texture and cache file.
+pub struct MakeThumb {
+    pub id: catalog.PhotoId
+    /// Request generation, echoed back.
+    pub gen: u64
+    /// Catalog thumb key of the edit that the picture shows, echoed back.
+    pub key: u64
+    /// The cache file to write.
+    pub path: str
+    pub pixels: develop.PendingExport
+    /// The decoded photo that the GPU still reads. After the thumbnail it goes to the file preview.
+    pub photo: Option<decode.Decoded> = .None
+    /// Preview file to write from photo, "" = none.
+    pub preview: str = ""
+    /// Long edge of the preview file.
+    pub edge: u64 = 0
+}
+
+/// Small copy of a develop source for the CPU (eyedropper, auto white balance). It also keeps the
+/// decoded photo until the GPU has read it.
+pub struct SampleTask {
+    pub id: catalog.PhotoId
+    pub kind: SrcKind
+    pub photo: decode.Decoded
+    /// The upload that reads photo. The task releases it.
+    pub cmd: mtl.CommandBuffer
+    /// Preview file to write from photo, "" = none.
+    pub preview: str = ""
+    /// Full resolution file to write from photo, "" = none.
+    pub full: str = ""
+    pub edge: u64 = 0
+    /// Also the colors of the auto brush.
+    pub brush_colors: bool = false
+    /// Full size of the photo, 0 = the size of the pixels.
+    pub full_size: [u64; 2] = [0; 2]
+}
+
+pub struct ExportWrite {
+    pub id: catalog.PhotoId
+    pub path: str
+    pub pixels: develop.PendingExport
+    /// The decoded photo that the GPU still reads. It is dropped before the file is encoded.
+    pub photo: decode.Decoded
+    pub settings: catalog.ExportSettings
+    pub source: catalog.ExportSource
+}
+
+pub enum IoTask {
+    /// Cached JPEG -> texture. frame: App.frame of the request.
+    ReadThumb { id: catalog.PhotoId, gen: u64, path: str, frame: u64 }
+    MakeThumb(MakeThumb)
+    /// viewer: for the photo on screen; it does not wait for the file of that photo.
+    Metadata { id: catalog.PhotoId, path: str, viewer: bool }
+    Sample(SampleTask)
+    ExportWrite(ExportWrite)
+    /// Keeps the files of the cache below their limits.
+    PruneCaches { previews: str, thumbs: str, full: str }
+    WritePreview { id: catalog.PhotoId, path: str, edge: u64, photo: decode.Decoded }
+    /// None: an empty file, see Catalog.full_path.
+    WriteFull { id: catalog.PhotoId, path: str, data: Option<decode.FullData> }
+    /// A .cube file.
+    LutImport { path: str, dirs: catalog.Dirs }
+    /// The photos of ids whose sidecar names one of luts. stale: they get a new thumbnail.
+    LutRefs { ids: Vec<catalog.PhotoId>, luts: Vec<u64>, stale: bool, dirs: catalog.Dirs }
+    LutLoad { lut: u64, dirs: catalog.Dirs }
+}
+
+/// Result of ReadThumb and MakeThumb.
+pub struct ThumbResult {
+    pub id: catalog.PhotoId
+    pub gen: u64
+    /// From MakeThumb.
+    pub made: bool = false
+    pub key: u64 = 0
+    pub ok: bool = false
+    /// Too old: nothing was read.
+    pub dropped: bool = false
+    /// The cache file is written.
+    pub wrote: bool = false
+    /// Owned. None: the device had no memory, pixels has them (RGBA8).
+    pub tex: mtl.Texture = mtl.Texture.none()
+    pub pixels: Vec<u8> = []
+    pub size: [u64; 2] = [0; 2]
+}
+
+pub struct MetadataResult {
+    pub id: catalog.PhotoId
+    pub viewer: bool
+    /// None: the file could not be read.
+    pub meta: Option<core.PhotoMetadata>
+    pub xmp: catalog.XmpPacket
+}
+
+pub struct SampleResult {
+    pub id: catalog.PhotoId
+    pub kind: SrcKind
+    /// None: the photo had no pixels.
+    pub sample: Option<Sample> = .None
+    /// develop.brush_photo_colors, when asked.
+    pub brush: Vec<[f32; 3]> = []
+    /// The preview file is written.
+    pub wrote: bool = false
+}
+
+pub enum IoResult {
+    Thumb(ThumbResult)
+    Metadata(MetadataResult)
+    Sample(SampleResult)
+    /// path: the file, None when it failed.
+    Export { id: catalog.PhotoId, path: Option<str> }
+    /// Result of WritePreview. dropped: too many waited.
+    Preview { id: catalog.PhotoId, wrote: bool, dropped: bool }
+    /// Result of WriteFull. bytes: of the file, 0 = none.
+    Full { id: catalog.PhotoId, bytes: u64, dropped: bool }
+    /// Result of PruneCaches: bytes of the preview and full resolution files, and the limit of
+    /// the second.
+    Caches { previews: u64, full: u64, full_budget: u64 }
+    LutImport { path: str, lut: Result<catalog.LutEntry, cubelut.ParseError> }
+    LutRefs { ids: Vec<catalog.PhotoId>, luts: Vec<u64>, stale: bool }
+    LutLoad { lut: u64, table: Option<cubelut.Table> }
+    Done
+}
+
+priv struct IoJob {
+    task: IoTask
+    /// Trace time of the request.
+    queued: i64
+}
+
+priv struct IoState {
+    /// Thumbnails, samples, exports.
+    high: Vec<IoJob> = []
+    /// Metadata, cache files.
+    low: Vec<IoJob> = []
+    out: Vec<IoResult> = []
+    quit: bool = false
+    busy: u64 = 0
+    /// batch_begin depth: submits wake no worker.
+    batch: u64 = 0
+    /// Submits during the batch.
+    held: u64 = 0
+    /// WritePreview and WriteFull jobs that run (one at a time).
+    preview_writes: u64 = 0
+    /// WritePreview and WriteFull jobs in low; each holds a decoded photo (20 to 120 MB).
+    writes_queued: u64 = 0
+}
+
+pub shareable service Io {
+    fn submit(move task: IoTask)
+    /// Submits up to batch_end wake no worker: idle workers then see the whole batch and take
+    /// the newest job first.
+    fn batch_begin()
+    fn batch_end()
+    /// The results since the last call.
+    fn poll() -> Vec<IoResult>
+    /// Jobs that wait or run and results that nobody took, without the jobs of low priority.
+    fn pending() -> u64
+    fn low_pending() -> u64
+    /// Preview files that wait or are being written.
+    fn writes_pending() -> u64
+    /// App.frame, for the age of ReadThumb jobs.
+    fn set_frame(frame: u64)
+    fn frame() -> u64
+    /// Ends the workers. Jobs that wait are dropped.
+    fn close()
+    priv fn take() -> Option<IoJob>
+    priv fn finish(was_write: bool, move r: IoResult, move write: Option<IoTask>)
+}
+
+priv enum IoPick { Job(IoJob), Quit, Sleep, Park }
+
+priv fn io_is_write(t: IoTask) -> bool { t is .WritePreview { .. } | .WriteFull { .. } }
+
+/// reading: a worker reads the file of the photo on screen. decoding: decodes run or wait.
+priv fn IoState.pick(mut st: IoState, reading: bool, decoding: bool) -> IoPick {
+    if st.quit { return .Quit }
+    // Newest first: the photos the user looks at now.
+    if st.high.try_pop() is .Some(j) { return .Job(move j) }
+    if st.low.is_empty() { return .Sleep }
+    // Preview files use CPU and wait while decodes still run, so the visible thumbnails get every
+    // core. One write at a time (each encodes its strips on several threads). The metadata scan
+    // waits while the photo on screen reads its file.
+    let other: Option<u64> = .None
+    let waiting = false
+    for i in 0..st.low.len() {
+        if st.low[i].task is .Metadata { viewer, .. } && reading && !viewer {
+            waiting = true
+        } else if !io_is_write(st.low[i].task) {
+            other = .Some(i)
+            break
+        }
+    }
+    if other is .Some(i) { return if st.low.try_remove(i) is .Some(j) { .Job(move j) } else { .Sleep } }
+    // A running write wakes the others when it ends; the end of a file read does not.
+    if st.writes_queued == 0 || st.preview_writes > 0 { return if waiting { .Park } else { .Sleep } }
+    if st.writes_queued < WRITES_RUN && decoding { return .Park }
+    // The oldest write first; scan jobs that wait stay in the list.
+    let .Some(i) = st.low.find_index({ j => io_is_write(j.task) }) else { return .Sleep }
+    let .Some(j) = st.low.try_remove(i) else { return .Sleep }
+    st.preview_writes += 1
+    st.writes_queued -= 1
+    .Job(move j)
+}
+
+pub layer Io.Live: Io needs { decode.Disks, decode.Pool, core.Trace } {
+    let state: std.sync.Mutex<IoState> = std.sync.Mutex.new(IoState {})
+    let gate: core.Gate = core.Gate.new()
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    defer core.drop_bell(move bell)
+    let now: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn submit(move task: IoTask) {
+        let job = IoJob { task: move task, queued: if core.Trace.active() { core.now() } else { 0 } }
+        state.with { mut st =>
+            if st.quit { return }
+            if job.task is .Metadata { .. } | .PruneCaches { .. } | .WritePreview { .. } | .WriteFull { .. } {
+                if io_is_write(job.task) { st.writes_queued += 1 }
+                st.low.push(move job)
+            } else {
+                st.high.push(move job)
+            }
+            if st.batch == 0 { gate.wake(bell) } else { st.held += 1 }
+        }
+    }
+    fn batch_begin() { state.with { mut st => st.batch += 1 } }
+    fn batch_end() {
+        state.with { mut st =>
+            st.batch -= 1
+            if st.batch == 0 && st.held > 0 {
+                st.held = 0
+                gate.wake(bell)
+            }
+        }
+    }
+    fn poll() -> Vec<IoResult> { state.with { mut st => std.mem.take(mut st.out) } }
+    fn pending() -> u64 { state.with { st => st.high.len() + st.busy + st.out.len() } }
+    fn low_pending() -> u64 { state.with { st => st.low.len() } }
+    fn writes_pending() -> u64 { state.with { st => st.writes_queued + st.preview_writes } }
+    fn set_frame(frame: u64) { now.store(frame, .Relaxed) }
+    fn frame() -> u64 { now.load(.Relaxed) }
+    fn close() {
+        state.with { mut st =>
+            st.quit = true
+            gate.wake(bell)
+        }
+    }
+    fn take() -> Option<IoJob> {
+        loop {
+            let reading = decode.Disks.urgent()
+            let decoding = decode.Pool.pending_count() > 0
+            let pick = state.with { mut st =>
+                let p = st.pick(reading, decoding)
+                match p {
+                    .Job(_) => { st.busy += 1 }
+                    .Sleep | .Park => gate.enter()
+                    .Quit => {}
+                }
+                p
+            }
+            match move pick {
+                .Job(j) => return .Some(move j)
+                .Quit => return .None
+                .Sleep => gate.sleep(bell)
+                .Park => gate.park(bell, 10)
+            }
+        }
+    }
+    fn finish(was_write: bool, move r: IoResult, move write: Option<IoTask>) {
+        // A photo that is dropped goes after the lock: that takes a while.
+        let _dropped: Option<IoTask> = state.with { mut st =>
+            st.busy -= 1
+            st.out.push(move r)
+            if was_write {
+                st.preview_writes -= 1
+                gate.wake(bell)
+            }
+            if write.is_some() && st.writes_queued >= WRITES_MAX {
+                if write is .Some(.WritePreview { id, .. }) { st.out.push(.Preview { id, wrote: false, dropped: true }) }
+                if write is .Some(.WriteFull { id, .. }) { st.out.push(.Full { id, bytes: 0, dropped: true }) }
+                write
+            } else {
+                if write is .Some(t) {
+                    st.low.push(IoJob { task: move t, queued: 0 })
+                    st.writes_queued += 1
+                    gate.wake(bell)
+                }
+                Option.None
+            }
+        }
+    }
+}
+
+/// What the jobs need.
+pub bundle IoSys = {
+    core.WorkerSys, mtl.Gpu, text.Native, decode.Native, catalog.Native, catalog.Writer,
+    ThumbLog, platform.Wake,
+}
+
+pub fn io_worker() needs { Io, IoSys } {
+    let colors = ColorTables.new()
+    while Io.take() is .Some(job) {
+        let was_write = io_is_write(job.task)
+        let pool = mtl.Gpu.pool_push()
+        let (r, write) = io_run(move job, colors)
+        mtl.Gpu.pool_pop(pool)
+        Io.finish(was_write, move r, move write)
+        platform.Wake.request_redraw()
+    }
+}
+
+/// The names of the jobs in the Performance window, and the file.
+priv fn IoTask.title(t: IoTask) -> (str, str) {
+    match t {
+        .ReadThumb { .. } => ("Read thumbnail", "")
+        .MakeThumb(m) => ("Make thumbnail", if m.photo is .Some(p) { p.path.clone() } else { "" })
+        .Metadata { path, .. } => ("Metadata", path.clone())
+        .Sample(s) => ("Sample", s.photo.path.clone())
+        .ExportWrite(e) => ("Export", e.source.path.clone())
+        .PruneCaches { .. } => ("Clean cache", "")
+        .WritePreview { photo, .. } => ("Write preview", photo.path.clone())
+        .WriteFull { path, .. } => ("Write full size", path.clone())
+        .LutImport { path, .. } => ("Import LUT", path.clone())
+        .LutRefs { .. } => ("Find LUT", "")
+        .LutLoad { .. } => ("Load LUT", "")
+    }
+}
+
+/// The second value is a cache file to write with low priority: the thumbnail is on screen at
+/// once, and Loupe and Develop later open the preview file instead of the raw file.
+priv fn io_run(move job: IoJob, colors: ColorTables) -> (IoResult, Option<IoTask>) needs { Io, IoSys } {
+    let (name, path) = job.task.title()
+    let span = core.Trace.begin(.Files, .Files, name, path, job.queued)
+    defer core.Trace.end(span)
+    match move job.task {
+        .ReadThumb { id, gen, path, frame } => (.Thumb(read_thumb(id, gen, path, frame)), .None)
+        .MakeThumb(m) => {
+            let (r, write) = make_thumb(move m, colors)
+            (.Thumb(move r), move write)
+        }
+        .Metadata { id, path, viewer } => {
+            let meta = decode.read_metadata(path)
+            let kind = catalog.file_type_from_path(path)
+            let xmp = if meta.is_some() && kind is .Some(k) { catalog.xmp_packet_read(path, k) } else { catalog.XmpPacket.None }
+            (.Metadata(MetadataResult { id, viewer, meta: move meta, xmp: move xmp }), .None)
+        }
+        .Sample(s) => {
+            let (r, write) = take_sample(move s)
+            (.Sample(move r), move write)
+        }
+        .ExportWrite(e) => {
+            let ExportWrite { id, path, pixels, photo, settings, source } = move e
+            // Then the pixels of the source are done with: free them before the file is encoded.
+            pixels.cmd.wait()
+            drop_photo(move photo)
+            let buf = pixels.take()
+            (.Export { id, path: catalog.write_export(path, mut buf, settings, .Some(source)) }, .None)
+        }
+        .PruneCaches { previews, thumbs, full } => {
+            let _ = catalog.prune_previews(previews, catalog.PREVIEW_CACHE_BYTES)
+            let _ = catalog.prune_previews(thumbs, catalog.THUMB_CACHE_BYTES)
+            let full_budget = catalog.full_cache_budget(catalog.folder_bytes(full), decode.disk_free(full))
+            let _ = catalog.prune_previews(full, full_budget)
+            (.Caches { previews: catalog.folder_bytes(previews), full: catalog.folder_bytes(full), full_budget }, .None)
+        }
+        .WriteFull { id, path, data } => {
+            let bytes = if data is .Some(d) && decode.write_full(path, d) { d.bytes() } else { 0 }
+            if data.is_none() { let _ = try std.sys.Fs.write(path, []) }
+            (.Full { id, bytes, dropped: false }, .None)
+        }
+        .WritePreview { id, path, edge, photo } => {
+            (.Preview { id, wrote: decode.write_preview(path, photo, edge), dropped: false }, .None)
+        }
+        .LutImport { path, dirs } => {
+            let lut = try catalog.lut_import_prepare(dirs, path)
+            (.LutImport { path, lut: move lut }, .None)
+        }
+        .LutRefs { ids, luts, stale, dirs } => (.LutRefs { ids: catalog.luts_using_any(dirs, ids, luts), luts, stale }, .None)
+        .LutLoad { lut, dirs } => (.LutLoad { lut, table: catalog.lut_load(dirs, lut) }, .None)
+    }
+}
+
+priv fn drop_photo(move p: decode.Decoded) { let _ = move p }
+
+priv fn read_thumb(id: catalog.PhotoId, gen: u64, path: str, frame: u64) -> ThumbResult needs { Io, IoSys } {
+    let r = ThumbResult { id, gen }
+    if Io.frame() > frame + READ_STALE_FRAMES {
+        r.dropped = true
+        return r
+    }
+    let t0 = core.now()
+    if catalog.decode_thumb_file(path) is .Some(px) {
+        r.ok = true
+        r.size = [px.width, px.height]
+        r.pixels = px.px
+        r.make_texture()
+    }
+    if ThumbLog.on() { ThumbLog.line("read ${hex_id(id)} ms=${one_digit(ms_since(t0))}") }
+    r
+}
+
+/// The texture upload costs the main thread up to 0.3 ms per thumbnail; here it costs nothing
+/// there. The pixels go when the texture holds them.
+priv fn ThumbResult.make_texture(mut r: ThumbResult) needs { mtl.Gpu } {
+    r.tex = gpu.make_texture(r.size[0], r.size[1], .RGBA8SrgbP3, r.pixels, r.size[0] * 4)
+    if !r.tex.is_none() { r.pixels = [] }
+}
+
+priv fn make_thumb(move m: MakeThumb, colors: ColorTables) -> (ThumbResult, Option<IoTask>) needs { IoSys } {
+    let r = ThumbResult { id: m.id, gen: m.gen, made: true, key: m.key }
+    let t0 = core.now()
+    let buf = m.pixels.take()
+    if buf.width == 0 || buf.height == 0 { return (r, .None) }
+    let gpu_ms = ms_since(t0)
+    let t1 = core.now()
+    let (px, w, h) = thumb_pixels(buf, catalog.THUMB_SIZE, colors)
+    let filter_ms = ms_since(t1)
+    let t2 = core.now()
+    r.wrote = catalog.encode_thumb_file(m.path, px, w, h)
+    let encode_ms = ms_since(t2)
+    let t3 = core.now()
+    r.ok = true
+    r.size = [w, h]
+    r.pixels = move px
+    r.make_texture()
+    if ThumbLog.on() {
+        ThumbLog.line("make ${hex_id(m.id)} gpu=${one_digit(gpu_ms)} filter=${one_digit(filter_ms)} encode=${one_digit(encode_ms)} tex=${one_digit(ms_since(t3))} ${buf.width}x${buf.height}")
+    }
+    let write: Option<IoTask> = .None
+    if m.preview != "" && m.photo is .Some(photo) { write = .Some(.WritePreview { id: m.id, path: m.preview, edge: m.edge, photo }) }
+    (move r, move write)
+}
+
+priv fn take_sample(move s: SampleTask) -> (SampleResult, Option<IoTask>) needs { IoSys } {
+    let r = SampleResult { id: s.id, kind: s.kind }
+    let img = s.photo.image
+    if img.width > 0 && img.height > 0 && img.pixels.len() >= img.width * img.height * 4 {
+        let (px, w, h) = downscale_u16(img, SAMPLE_SIZE)
+        r.sample = .Some(Sample { pixels: move px, w, h, transfer: img.transfer, primaries: img.primaries, is_raw: img.is_raw, kind: s.kind })
+        if s.brush_colors { r.brush = develop.brush_photo_colors(img, core.PhotoMetadata { full_width: s.full_size[0], full_height: s.full_size[1] }) }
+        if s.preview != "" { r.wrote = decode.write_preview(s.preview, s.photo, s.edge) }
+    }
+    // The GPU reads the pixels of the photo in place.
+    s.cmd.wait()
+    s.cmd.release()
+    let write: Option<IoTask> = .None
+    if s.full != "" { write = .Some(.WriteFull { id: s.id, path: s.full, data: decode.full_data(move s.photo) }) }
+    (move r, move write)
+}
+
+/// The part of the pixels of a line that one output pixel covers.
+priv struct Span { first: u64, w: Vec<f32> }
+
+priv fn spans(n: u64, m: u64) -> Vec<Span> {
+    let step = n.to_f64() / m.to_f64()
+    let out: Vec<Span> = Vec.with_capacity(m)
+    for i in 0..m {
+        let a = i.to_f64() * step
+        let b = (i + 1).to_f64() * step
+        let j0 = a.to_u64()
+        let j1 = std.num.min(b.ceil().to_u64(), n)
+        out.push(Span { first: j0, w: [(((j + 1).to_f64().min(b) - j.to_f64().max(a)) / step).to_f32() for j in j0..j1] })
+    }
+    out
+}
+
+/// Area average of a develop output (16 bit, sRGB curve) down to long_edge, in linear light like
+/// a downscale of the Develop view, to 8 bit with the sRGB curve. Gives the pixels and their size.
+pub fn thumb_pixels(buf: core.PixelBuffer, long_edge: u64, colors: ColorTables) -> (Vec<u8>, u64, u64) {
+    let w = buf.width
+    let h = buf.height
+    let k = (long_edge.to_f64() / std.num.max(w, h).to_f64()).min(1.0)
+    let dw = std.num.max((w.to_f64() * k).round().to_u64(), 1)
+    let dh = std.num.max((h.to_f64() * k).round().to_u64(), 1)
+    let xs = spans(w, dw)
+    let ys = spans(h, dh)
+    let lin = colors.srgb.slice(0, 65536)
+    // Rows to dw columns, then columns to dh rows.
+    let tmp: Vec<[f32; 3]> = Vec.filled(h * dw, [0.0; 3])
+    for y in 0..h {
+        let row = buf.pixels.slice(y * w * 4, (y + 1) * w * 4)
+        for x in 0..dw {
+            let r: f32 = 0.0
+            let g: f32 = 0.0
+            let b: f32 = 0.0
+            for j in 0..xs[x].w.len() {
+                let wt = xs[x].w[j]
+                let q = (xs[x].first + j) * 4
+                r += lin[row[q].to_u64()] * wt
+                g += lin[row[q + 1].to_u64()] * wt
+                b += lin[row[q + 2].to_u64()] * wt
+            }
+            tmp[y * dw + x] = [r, g, b]
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(dw * dh * 4)
+    for sp in ys {
+        for x in 0..dw {
+            let c: [f32; 3] = [0.0; 3]
+            for j in 0..sp.w.len() {
+                let t = tmp[(sp.first + j) * dw + x]
+                for i in 0..3u64 { c[i] += t[i] * sp.w[j] }
+            }
+            for i in 0..3u64 { out.push(colors.encode8(c[i])) }
+            out.push(255)
+        }
+    }
+    (move out, dw, dh)
+}
+
+/// Block average to at most max_edge on the long side. Gives the pixels and their size.
+pub fn downscale_u16(buf: core.PixelBuffer, max_edge: u64) -> (Vec<u16>, u64, u64) {
+    let k = std.num.max((std.num.max(buf.width, buf.height) + max_edge - 1) / max_edge, 1)
+    let w = std.num.max(buf.width / k, 1)
+    let h = std.num.max(buf.height / k, 1)
+    let out: Vec<u16> = Vec.with_capacity(w * h * 4)
+    let inv = 1.0 / (k * k).to_f32()
+    let px = buf.pixels.slice(0, buf.pixels.len())
+    for y in 0..h {
+        for x in 0..w {
+            let acc: [f32; 4] = [0.0; 4]
+            for dy in 0..k {
+                let row = (y * k + dy) * buf.width
+                for dx in 0..k {
+                    let i = (row + x * k + dx) * 4
+                    for c in 0..4u64 { acc[c] += px[i + c].to_f32() }
+                }
+            }
+            for c in 0..4u64 { out.push((acc[c] * inv + 0.5).to_u16()) }
+        }
+    }
+    (move out, w, h)
+}

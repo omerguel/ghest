@@ -1,0 +1,107 @@
+/// XXH3-64 by Yann Collet, over the bytes of a float array. std.hash has no XXH3, and the
+/// ids that it makes are stored in sidecars, so they must stay the same numbers.
+namespace cubelut
+
+/// The default secret of XXH3 as little endian words.
+priv const XXH_SECRET: [u64; 24] = [
+    0xbe4ba423396cfeb8, 0x1cad21f72c81017c, 0xdb979083e96dd4de, 0x1f67b3b7a4a44072,
+    0x78e5c0cc4ee679cb, 0x2172ffcc7dd05a82, 0x8e2443f7744608b8, 0x4c263a81e69035e0,
+    0xcb00c391bb52283c, 0xa32e531b8b65d088, 0x4ef90da297486471, 0xd8acdea946ef1938,
+    0x3f349ce33f76faa8, 0x1d4f0bc7c7bbdcf9, 0x3159b4cd4be0518a, 0x647378d9c97e9fc8,
+    0xc3ebd33483acc5ea, 0xeb6313faffa081c5, 0x49daf0b751dd0d17, 0x9e68d429265516d3,
+    0xfca1477d58be162b, 0xce31d07ad1b8f88f, 0x280416958f3acb45, 0x7e404bbbcafbd7af,
+]
+
+priv const PRIME32_1: u64 = 0x9E3779B1
+priv const PRIME32_2: u64 = 0x85EBCA77
+priv const PRIME32_3: u64 = 0xC2B2AE3D
+priv const PRIME64_1: u64 = 0x9E3779B185EBCA87
+priv const PRIME64_2: u64 = 0xC2B2AE3D27D4EB4F
+priv const PRIME64_3: u64 = 0x165667B19E3779F9
+priv const PRIME64_4: u64 = 0x85EBCA77C2B2AE63
+priv const PRIME64_5: u64 = 0x27D4EB2F165667C5
+
+@inline @overflow(wrap)
+priv fn mul_fold(a: u64, b: u64) -> u64 { (a * b) ^ a.mul_hi(b) }
+
+@inline @overflow(wrap)
+priv fn avalanche(h: u64) -> u64 {
+    let x: u64 = (h ^ (h >> 37)) * 0x165667919E3779F9
+    x ^ (x >> 32)
+}
+
+/// Eight bytes from byte `at` of the secret.
+@inline @overflow(wrap)
+priv fn secret_at(key: [u64; 24], at: u64) -> u64 {
+    let i = at >> 3
+    let s = (at & 7) << 3
+    if s == 0 { key[i] } else { (key[i] >> s) | (key[i + 1] << (64 - s)) }
+}
+
+/// Two floats from index i as one little endian word.
+@inline
+priv fn word_at(xs: [f32], i: u64) -> u64 { xs[i].to_bits().to_u64() | (xs[i + 1].to_bits().to_u64() << 32) }
+
+/// 16 bytes from float i with the secret from byte `at`.
+@inline @overflow(wrap)
+priv fn mix16(xs: [f32], i: u64, at: u64, seed: u64) -> u64 {
+    mul_fold(word_at(xs, i) ^ (secret_at(XXH_SECRET, at) + seed), word_at(xs, i + 2) ^ (secret_at(XXH_SECRET, at + 8) - seed))
+}
+
+/// One stripe of 64 bytes. `key` holds its 8 words of the secret.
+@inline(always) @overflow(wrap)
+priv fn accumulate(mut acc: [u64; 8], stripe: [f32], key: [u64]) requires stripe.len() == 16 && key.len() == 8 {
+    let swapped: [u64; 8] = [0; 8]
+    for i in 0..8 {
+        let v = word_at(stripe, i * 2)
+        let k = v ^ key[i]
+        swapped[i ^ 1] = v
+        acc[i] += (k & 0xFFFF_FFFF) * (k >> 32)
+    }
+    for i in 0..8 { acc[i] += swapped[i] }
+}
+
+@overflow(wrap)
+priv fn hash_long(xs: [f32], seed: u64) -> u64 {
+    let key: [u64; 24] = XXH_SECRET
+    for i in 0..12 {
+        key[i * 2] += seed
+        key[i * 2 + 1] -= seed
+    }
+    let acc: [u64; 8] = [PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1]
+    // Stripes of 16 floats, 16 stripes to a block. The last stripe always ends the input,
+    // so the input that is a whole number of stripes has one less here.
+    let stripes = (xs.len() * 4 - 1) / 64
+    for n in 0..stripes {
+        let k = n % 16
+        accumulate(mut acc, xs[n * 16..n * 16 + 16], key[k..k + 8])
+        if k == 15 {
+            for i in 0..8 { acc[i] = (acc[i] ^ (acc[i] >> 47) ^ key[16 + i]) * PRIME32_1 }
+        }
+    }
+    let last: [u64; 8] = [0; 8]
+    for i in 0..8 { last[i] = secret_at(key, 121 + i * 8) }
+    accumulate(mut acc, xs[xs.len() - 16..], last)
+    let h = xs.len() * 4 * PRIME64_1
+    for i in 0..4 { h += mul_fold(acc[i * 2] ^ secret_at(key, 11 + i * 16), acc[i * 2 + 1] ^ secret_at(key, 19 + i * 16)) }
+    avalanche(h)
+}
+
+/// The hash of the bytes of xs. 0 is the seed of the plain XXH3-64.
+@overflow(wrap)
+priv fn xxh3_64(xs: [f32], seed: u64) -> u64 requires xs.len() > 4 {
+    let n = xs.len()
+    let bytes = n * 4
+    if bytes > 240 { return hash_long(xs, seed) }
+    let h = bytes * PRIME64_1
+    if bytes <= 128 {
+        // Pairs from both ends to the middle.
+        let pairs = (bytes - 1) / 32
+        for i in 0..=pairs { h += mix16(xs, i * 4, i * 32, seed) + mix16(xs, n - 4 - i * 4, i * 32 + 16, seed) }
+        return avalanche(h)
+    }
+    for i in 0..8 { h += mix16(xs, i * 4, i * 16, seed) }
+    h = avalanche(h)
+    for i in 8..bytes / 16 { h += mix16(xs, i * 4, (i - 8) * 16 + 3, seed) }
+    avalanche(h + mix16(xs, n - 4, 119, seed))
+}

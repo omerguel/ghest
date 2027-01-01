@@ -1,0 +1,186 @@
+/// The pickers of the film stock and of the print: a button like a dropdown, and a grid of stocks
+/// with a live preview each. The main view shows the stock below the mouse.
+namespace app
+
+/// Least width of a cell. A longer name makes it wider.
+priv const PICKER_CELL_W: f32 = 220.0
+priv const PICKER_THUMB: core.Vec2 = core.Vec2 { x: 40.0, y: 28.0 }
+/// Least width and largest height of the popup.
+priv const PICKER_MIN_W: f32 = 300.0
+priv const PICKER_MAX_H: f32 = 420.0
+/// Least room below the button for the popup in the panel.
+priv const PICKER_BELOW_H: f32 = 260.0
+
+@derive(Copy, Eq)
+enum StockPicker { Film, Print }
+
+/// A cell of a picker.
+priv struct StockCell { id: str, name: str, ref: core.StockRef }
+
+/// The groups of the grid.
+priv fn StockPicker.kinds(k: StockPicker) -> [film.StockKind; 3] {
+    match k {
+        .Film => [.Negative, .Reversal, .BWNegative]
+        .Print => [.PrintFilm, .Paper, .BWPaper]
+    }
+}
+
+/// The stocks of a kind by maker and name.
+priv fn stocks_of(kind: film.StockKind) -> Vec<StockCell> needs { film.Films } {
+    film.read { sys =>
+        let order = [i for i in 0..sys.stocks.len() if sys.stocks[i].kind == kind]
+        order.sort_by { x, y => sys.stocks[x].maker.cmp(sys.stocks[y].maker).then(sys.stocks[x].name.cmp(sys.stocks[y].name)) }
+        [StockCell { id: sys.stocks[i].id.clone(), name: sys.stocks[i].name.clone(), ref: sys.stocks[i].ref } for i in order]
+    }
+}
+
+priv fn picker_cell_h(th: ui.Theme) -> f32 { (PICKER_THUMB.y + 2.0 * th.spacing).max(th.button_h + 4.0 * th.spacing) }
+
+/// The width that shows all names of the picker.
+priv fn App.picker_cell_w(a: App, k: StockPicker) -> f32 needs { AppSys } {
+    let w = PICKER_CELL_W
+    for kind in k.kinds() {
+        for s in stocks_of(kind) { w = w.max(PICKER_THUMB.x + 6.0 * a.ui.theme.spacing + a.ui.measure(s.name, font: .Medium).x) }
+    }
+    w.ceil()
+}
+
+/// Height of the grid (picker_grid).
+priv fn App.picker_grid_h(a: App, k: StockPicker) -> f32 needs { AppSys } {
+    let gap = a.ui.theme.spacing
+    // The row without a print.
+    let (rows, groups) = if k == .Print { (1u64, 1u64) } else { (0u64, 0u64) }
+    for kind in k.kinds() {
+        let n = stocks_of(kind).len()
+        if n == 0 { continue }
+        rows += (n + 1) / 2
+        groups += 1
+    }
+    rows.to_f32() * (picker_cell_h(a.ui.theme) + gap) - gap + (groups.to_f32() - 1.0) * 2.0 * gap
+}
+
+/// The film with this choice of the picker. "" = no print.
+priv fn App.picker_apply(mut a: App, k: StockPicker, f: core.FilmParams, id: str) -> core.FilmParams needs { AppSys } {
+    let out = f
+    match k {
+        .Film => a.film_choose_stock(mut out, id)
+        .Print => { out.print = a.cat.register_stock_id(id) }
+    }
+    out
+}
+
+/// The control of a stock row in the next cell. name: the stock in use.
+fn App.stock_picker(mut a: App, k: StockPicker, name: str, dim: bool) needs { AppSys } {
+    let th = a.ui.theme
+    let id = a.ui.id(if k == .Film { "stock" } else { "print" })
+    let popup = ui.sub_id(id, 1)
+    let r = a.ui.next_rect(th.button_h)
+    // A stock turns the film on, a print does not.
+    let ia = if dim && k == .Print { ui.Interaction {} } else { a.ui.interact(id, r) }
+    let open = a.ui.popup_is_open(popup)
+    if ia.clicked && open {
+        a.ui.popup_close_id(popup)
+    } else if ia.clicked {
+        let w = r.w.max(2.0 * a.picker_cell_w(k)) + 2.0 * ui.POPUP_PAD
+        a.ui.popup_open(popup, core.Vec2 {}, min_w: w, owner: r)
+    }
+    a.ui.draw_button_bg(id, r, ia, .Normal, open)
+    let dead = dim && k == .Print
+    a.ui.draw_text_rect(name, core.rect(r.x + 9.0, r.y, r.w - 32.0, r.h), if dead { th.text_disabled } else { th.text_control })
+    a.ui.draw_icon(if open { .ChevronUp } else { .ChevronDown }, core.rect(r.x + r.w - 22.0, r.y + (r.h - 12.0) / 2.0, 12.0, 12.0), if dead { th.text_disabled } else if open { th.text_strong } else { th.text_faint })
+    a.ui.tooltip(name)
+
+    if !a.picker_begin(k, popup, r) { return }
+    if a.picker_grid(k) is .Some(f) { a.edit.params.film = f }
+    a.ui.scroll_end()
+    a.ui.popup_end()
+}
+
+/// The popup opens below its button in a Film panel that has the width: so it does not cover the photo, which shows the
+/// stock below the mouse. Else it is in the photo area. The grid scrolls: the list of stocks can be higher than the window.
+priv fn App.picker_begin(mut a: App, k: StockPicker, popup: ui.Id, button: core.Rect) -> bool needs { AppSys } {
+    if !a.ui.popup_is_open(popup) { return false }
+    let st = a.ui.popup_state(popup)
+    let w = st.min_w.max(PICKER_MIN_W)
+    let full = a.picker_grid_h(k) + 2.0 * ui.POPUP_PAD
+    let area = a.viewer.view_rect
+    let below = a.fp.panel is .Some(p) && w <= p.w - 16.0 && p.bottom() - button.bottom() >= PICKER_BELOW_H
+    if !below && (area.w < 136.0 || area.h < 80.0) {
+        a.ui.popup_close_id(popup)
+        return false
+    }
+    if below && a.fp.panel is .Some(p) {
+        st.pos = core.v2((button.x - ui.POPUP_PAD).min(p.right() - w - 8.0), button.bottom() + 3.0)
+        st.size = core.v2(w, full.min(p.bottom() - st.pos.y - 8.0))
+    } else {
+        w = w.min(area.w - 16.0)
+        st.size = core.v2(w, full.min(PICKER_MAX_H).min(area.h - 16.0))
+        st.pos = core.v2(area.x + area.w - w - 8.0, area.y + 8.0)
+    }
+    st.min_w = w
+    st.want_w = 0.0
+    let h = st.size.y
+    a.ui.set_popup_state(popup, st)
+    if !a.ui.popup_begin(popup) { return false }
+    let r = a.ui.next_rect(h - 2.0 * ui.POPUP_PAD)
+    a.ui.scroll_begin("film picker ${popup.n}", r)
+    true
+}
+
+/// Two columns per group. The film with the cell that was clicked.
+priv fn App.picker_grid(mut a: App, k: StockPicker) -> Option<core.FilmParams> needs { AppSys } {
+    let f = a.edit.params.film
+    let current = if k == .Film { f.stock } else { f.print }
+    let h = picker_cell_h(a.ui.theme)
+    let chosen: Option<core.FilmParams> = .None
+    let first = true
+    if k == .Print {
+        first = false
+        a.ui.row(h, [.Fill, .Fill])
+        let none = StockCell { id: "", name: a.no_print_name(f.stock), ref: core.NO_STOCK }
+        if a.picker_cell(k, f, none, current.is_none()) is .Some(c) { chosen = .Some(c) }
+    }
+    for kind in k.kinds() {
+        let list = stocks_of(kind)
+        if list.is_empty() { continue }
+        if !first { a.ui.space(a.ui.theme.spacing * 2.0) }
+        first = false
+        for i in 0..list.len() {
+            if i % 2 == 0 { a.ui.row(h, [.Fill, .Fill]) }
+            if a.picker_cell(k, f, list[i], list[i].ref == current) is .Some(c) { chosen = .Some(c) }
+        }
+    }
+    chosen
+}
+
+/// Preview and name in the next cell. The film with this stock after a click.
+priv fn App.picker_cell(mut a: App, k: StockPicker, f: core.FilmParams, s: StockCell, selected: bool) -> Option<core.FilmParams> needs { AppSys } {
+    let th = a.ui.theme
+    let id = a.ui.id(s.name)
+    let r = a.ui.next_rect()
+    let ia = a.ui.interact(id, r)
+    let h = a.ui.hover_fade(id, ia.hovered || ia.active)
+    if selected {
+        a.ui.draw_rect(r, th.accent_soft, radius: th.radius_sm)
+    } else if h > 0.0 {
+        a.ui.draw_rect(r, th.raised_hover.fade(h), radius: th.radius_sm)
+    }
+
+    // The preview shows the stock as it is, without the changes of the user.
+    let plain = a.picker_apply(k, core.FilmParams { enabled: true, stock: f.stock, print: f.print }, s.id)
+    let thumb = core.rect(r.x + 2.0 * th.spacing, r.y + (r.h - PICKER_THUMB.y) / 2.0, PICKER_THUMB.x, PICKER_THUMB.y)
+    let image = a.film_preview(plain)
+    draw_preview(mut a.ui, id, thumb, image, th.radius_sm - 1.0)
+
+    let x = thumb.x + thumb.w + 2.0 * th.spacing
+    let name = core.rect(x, r.y, (r.x + r.w - 2.0 * th.spacing - x).max(0.0), r.h)
+    a.ui.draw_text_rect(s.name, name, if selected { th.accent } else { th.text }, font: if selected { .Medium } else { .Regular })
+
+    let hovered = ia.hovered && a.ui.active.is_none()
+    if !hovered && !ia.clicked { return .None }
+    let chosen = a.picker_apply(k, f, s.id)
+    if hovered { a.film_hover(chosen) }
+    if !ia.clicked { return .None }
+    a.ui.popup_close()
+    .Some(chosen)
+}

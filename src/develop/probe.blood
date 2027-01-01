@@ -1,0 +1,81 @@
+/// Two single-texel copies for the color picker. Poll completion on a later frame; never wait for
+/// the GPU on the input thread. Both backends support the same blit contract.
+namespace develop
+
+/// Two texels on their way back from the GPU.
+@derive(Copy)
+pub struct ColorProbe { pub buffer: mtl.Buffer = mtl.Buffer.none(), pub cmd: mtl.CommandBuffer = mtl.CommandBuffer.none() }
+
+/// The row alignment of Metal is 256 bytes. Only eight bytes per copy are used.
+priv const PROBE_ROW: u64 = 256
+
+pub fn ColorProbe.release(mut p: ColorProbe) needs { mtl.Gpu } {
+    p.cmd.release()
+    p.buffer.release()
+    p = ColorProbe {}
+}
+
+/// Stored source texel under a device pixel in the rendered view. Uses the render geometry,
+/// including film borders, EXIF, crop, straighten and flips.
+pub fn Develop.view_source_pixel(d: Develop, id: SourceId, p: core.EditParams, view: View, point: core.Vec2) -> Option<[u64; 2]> needs { lens.Profiles } {
+    if d.source(id) is .Some(s) {
+        let g = s.geometry(p, view.show_full_for_crop)
+        let f = compute_layout(g, view).to_frame(point)
+        if f.x < 0.0 || f.y < 0.0 || f.x >= g.frame.x || f.y >= g.frame.y { return .None }
+        if g.image.x > 0.0 {
+            let q = f.sub(g.border_lo)
+            if q.x < 0.0 || q.y < 0.0 || q.x >= g.image.x || q.y >= g.image.y { return .None }
+        }
+        let q = g.src_from_oriented.apply(g.oriented_from_frame.apply(f))
+        if q.x < 0.0 || q.y < 0.0 || q.x >= s.tex_w.to_f32() || q.y >= s.tex_h.to_f32() { return .None }
+        return .Some([q.x.floor().to_u64(), q.y.floor().to_u64()])
+    }
+    .None
+}
+
+/// Starts the copies on cmd. False: the probe is busy, or a pixel is outside.
+/// edited_pixel includes ViewResult.offset (the texture origin of the zoom cache).
+pub fn Develop.color_probe_begin(d: Develop, mut probe: ColorProbe, cmd: mtl.CommandBuffer, id: SourceId, source_pixel: [u64; 2], edited: mtl.Texture, edited_pixel: [i64; 2]) -> bool needs { mtl.Gpu } {
+    if !probe.cmd.is_none() || edited.is_none() { return false }
+    if d.source(id) is .Some(s) {
+        if source_pixel[0] >= s.tex_w || source_pixel[1] >= s.tex_h { return false }
+        let size = edited.info()
+        if edited_pixel[0] < 0 || edited_pixel[1] < 0 || edited_pixel[0] >= size.width.to_i64() || edited_pixel[1] >= size.height.to_i64() { return false }
+        if probe.buffer.is_none() { probe.buffer = mtl.Gpu.new_buffer(2 * PROBE_ROW, .Shared) }
+        if probe.buffer.is_none() { return false }
+        let blit = cmd.blit()
+        blit.to_buffer(s.tex, mtl.Region { x: source_pixel[0], y: source_pixel[1], w: 1, h: 1 }, probe.buffer, 0, PROBE_ROW)
+        blit.to_buffer(edited, mtl.Region { x: edited_pixel[0].to_u64(), y: edited_pixel[1].to_u64(), w: 1, h: 1 }, probe.buffer, PROBE_ROW, PROBE_ROW)
+        blit.end()
+        cmd.retain()
+        probe.cmd = cmd
+        return true
+    }
+    false
+}
+
+@derive(Copy)
+pub struct ProbeColors {
+    /// Linear Rec.2020.
+    pub source: [f32; 4]
+    /// Linear Display P3. Alpha 0: a pixel outside the rotated image.
+    pub edited: [f32; 4]
+}
+
+/// None: not ready, or nothing asked.
+pub fn ColorProbe.poll(mut p: ColorProbe) -> Option<ProbeColors> needs { mtl.Gpu } {
+    if p.cmd.is_none() { return .None }
+    let st = p.cmd.status()
+    if !(st is .Done | .Failed) { return .None }
+    p.cmd.release()
+    p.cmd = mtl.CommandBuffer.none()
+    if st is .Failed { return .None }
+    let a = p.buffer.to_u16(0, 4)
+    let b = p.buffer.to_u16(PROBE_ROW, 4)
+    let c = ProbeColors { source: [0.0; 4], edited: [0.0; 4] }
+    for i in 0..4 {
+        c.source[i] = std.f16.from_bits(a[i]).to_f32()
+        c.edited[i] = std.f16.from_bits(b[i]).to_f32()
+    }
+    .Some(c)
+}

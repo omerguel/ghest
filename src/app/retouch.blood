@@ -1,0 +1,168 @@
+/// The retouch tool (Q): heal and clone spots, heal strokes, generative remove (a stroke that a model fills, ai_remove.blood)
+/// and red eye. The spots are in the edit (core/retouch.blood), so each change is one history step. Here: the settings of the
+/// tool and its panel. The spots on the photo are in retouch_view.blood, the search of a heal source in retouch_heal.blood.
+namespace app
+
+pub const RETOUCH_SIZE_MAX: f32 = 100.0
+/// Radius of a spot of that size, fraction of the long edge.
+priv const RETOUCH_RADIUS_MAX: f32 = 0.125
+
+@derive(Copy, Eq, std.Enum)
+pub enum RetouchMode {
+    /// Content-aware: the default when the AI runtime is there.
+    Remove
+    Heal, Clone, RedEye
+}
+
+pub struct RetouchState {
+    pub active: bool = false
+    /// Panel tab.
+    pub mode: RetouchMode = RetouchMode.Heal
+    /// The first use of the tool picks the mode.
+    priv mode_set: bool = false
+    /// The photo of the selected spot.
+    photo: catalog.PhotoId = catalog.NO_PHOTO
+    selected: Option<u64> = .None
+    /// A spot is being dragged or painted.
+    pub dragging: bool = false
+    drag: RetouchDrag = RetouchDrag.Spot
+    /// Stored offset from the center of a stroke to the press on it.
+    grab: core.Vec2 = core.Vec2 {}
+    /// 1..100
+    pub size: f32 = 8.0
+    /// 0..100
+    pub feather: f32 = 50.0
+    /// 0..100
+    pub opacity: f32 = 100.0
+    /// Red eye, 0..100.
+    priv pupil: f32 = 50.0
+    /// Red eye, 0..100.
+    priv darken: f32 = 50.0
+    /// A: a high-pass view of the photo, which helps to find dust.
+    priv visualize: bool = false
+    /// H: spot overlays off.
+    pub hidden: bool = false
+    heal: HealSearch = HealSearch {}
+}
+
+/// Remove when the AI runtime is there. It loads after the first photo (Job.AiStart).
+priv fn App.retouch_pick_mode(mut a: App) needs { AppSys } {
+    if a.retouch.mode_set { return }
+    a.retouch.mode_set = true
+    a.retouch.mode = if ai.Models.available() { .Remove } else { .Heal }
+}
+
+pub fn App.retouch_toggle(mut a: App) needs { AppSys } {
+    if a.crop.active { return }
+    a.retouch_pick_mode()
+    a.retouch.active = !a.retouch.active
+    a.retouch.dragging = false
+    if a.retouch.active {
+        a.masks.active = false
+        a.masks.brush = false
+        a.masks.stroking = false
+    }
+    a.redraw()
+}
+
+pub fn App.retouch_toggle_visualize(mut a: App) {
+    a.retouch.visualize = !a.retouch.visualize
+    a.redraw()
+}
+
+pub fn App.retouch_spot_view(a: App) -> bool { a.module is .Develop && a.retouch.active && a.retouch.visualize && !a.crop.active }
+
+/// Index of the selected spot, when the edit has it.
+fn App.retouch_selected(a: App) -> Option<u64> {
+    let i = a.retouch.selected?
+    if a.retouch.photo == a.edit.photo && i < a.edit.params.spot_count { .Some(i) } else { .None }
+}
+
+/// [ and ]: the size; with Shift the feather.
+pub fn App.retouch_nudge(mut a: App, feather: bool, dir: f32) {
+    if feather {
+        a.retouch.feather = (a.retouch.feather + 5.0 * dir).clamp(0.0, 100.0)
+    } else {
+        a.retouch.size = (a.retouch.size + (a.retouch.size * 0.1).max(1.0) * dir).clamp(1.0, RETOUCH_SIZE_MAX)
+    }
+    a.retouch_apply_selected()
+    a.redraw()
+}
+
+/// Radius of a new spot, fraction of the long edge.
+fn RetouchState.radius(r: RetouchState) -> f32 { r.size / RETOUCH_SIZE_MAX * RETOUCH_RADIUS_MAX }
+
+fn RetouchState.set_radius(mut r: RetouchState, radius: f32) { r.size = (radius / RETOUCH_RADIUS_MAX * RETOUCH_SIZE_MAX).clamp(1.0, RETOUCH_SIZE_MAX) }
+
+/// Gives the settings of the tool to a spot. The spot keeps its kind.
+fn RetouchState.apply(r: RetouchState, mut spot: core.RetouchSpot) {
+    spot.radius = r.radius()
+    spot.feather = r.feather
+    spot.opacity = r.opacity
+    spot.pupil = r.pupil
+    spot.darken = r.darken
+}
+
+/// Takes the settings of a spot.
+fn RetouchState.load(mut r: RetouchState, spot: core.RetouchSpot) {
+    r.set_radius(spot.radius)
+    r.feather = spot.feather
+    r.opacity = spot.opacity
+    if spot.kind == .RedEye {
+        r.pupil = spot.pupil
+        r.darken = spot.darken
+    }
+}
+
+priv fn App.retouch_apply_selected(mut a: App) { if a.retouch_selected() is .Some(i) { a.retouch.apply(mut a.edit.params.spots[i]) } }
+
+/// Removes the selected spot.
+pub fn App.retouch_delete(mut a: App) needs { AppSys } {
+    let .Some(i) = a.retouch_selected() else { return }
+    let p = a.edit.params
+    p.spot_count -= 1
+    for j in i..p.spot_count { p.spots[j] = p.spots[j + 1] }
+    p.spots[p.spot_count] = core.RetouchSpot {}
+    a.retouch.selected = .None
+    a.retouch.dragging = false
+    a.edit_set(p, "Delete Spot")
+}
+
+fn RetouchMode.kind(m: RetouchMode) -> core.RetouchKind { match m { .Remove => .Remove, .Heal => .Heal, .Clone => .Clone, .RedEye => .RedEye } }
+
+/// Dots that move while a job runs.
+fn busy_dots(time: f64) -> str { ["   ", ".  ", ".. ", "..."][(time * 3.0).to_u64() % 4].clone() }
+
+/// The settings of the tool, while it is on.
+pub fn App.retouch_panel(mut a: App) needs { AppSys } {
+    if !a.ui.section_begin("Retouch") { return }
+    a.ui.push_id("retouch panel")
+    a.ui.columns_begin([7.0], max_w: PANEL_COLUMN_MAX_W, gutter: a.ui.theme.revert_w)
+    a.retouch_pick_mode()
+    let remove = if a.remove_busy() { "Remove${busy_dots(a.ui.time)}" } else { "Remove" }
+    let first = RetouchMode.Remove.index()
+    let mode = a.retouch.mode.index()
+    if a.ui.tabs("Mode", [remove, "Heal", "Clone", "Red Eye"], mut mode, default: first, disabled: if ai.Models.available() { ui.NO_ITEM } else { first }) {
+        a.retouch.mode = RetouchMode.at(mode) ?? .Heal
+        a.retouch_set_kind()
+    }
+    let changed = a.ui.slider("Size", mut a.retouch.size, 1.0, RETOUCH_SIZE_MAX, default: 20.0)
+    if a.ui.slider("Feather", mut a.retouch.feather, 0.0, 100.0, default: 50.0) { changed = true }
+    if a.ui.slider("Opacity", mut a.retouch.opacity, 0.0, 100.0, default: 100.0) { changed = true }
+    if a.retouch.mode == .RedEye {
+        if a.ui.slider("Pupil", mut a.retouch.pupil, 0.0, 100.0, default: 50.0) { changed = true }
+        if a.ui.slider("Darken", mut a.retouch.darken, 0.0, 100.0, default: 50.0) { changed = true }
+    }
+    if changed { a.retouch_apply_selected() }
+    let _ = a.ui.toggle("Visualize Spots", mut a.retouch.visualize, default: .Some(false))
+    if a.retouch_selected().is_some() && a.ui.button("Delete") { a.retouch_delete() }
+    a.ui.columns_end()
+    a.ui.pop_id()
+    a.ui.section_end()
+}
+
+/// The selected spot changes to the mode of the tool. A red eye stays one, and no other spot becomes one.
+priv fn App.retouch_set_kind(mut a: App) {
+    let kind = a.retouch.mode.kind()
+    if a.retouch_selected() is .Some(i) && a.edit.params.spots[i].kind != .RedEye && kind != .RedEye { a.edit.params.spots[i].kind = kind }
+}

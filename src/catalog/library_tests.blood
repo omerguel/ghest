@@ -1,0 +1,432 @@
+/// Photo info, smart collections, copies, stacks, moves, XMP, backups and custom order.
+namespace catalog
+
+priv fn in_smart(index: u64) -> Filter { Filter { collection: .Smart(index) } }
+
+priv fn info_checks(root: str) needs { core.Sys, Writer, Scanner, Native, lens.Profiles, decode.Native } fails { std.sys.IoError } {
+    let c = library_at(root, ["a.jpg", "b.jpg", "c.png"])?
+    put_file("$root/photos/c.png", "other")?
+    c.rescan_all()
+    c.wait_scans()
+    let a = id_at(root, "a.jpg")
+    let b = id_at(root, "b.jpg")
+    let d = id_at(root, "c.png")
+    assert photo_of(c, d).size == 5
+
+    assert keyword_path(" Places > Europe|France ") == "Places|Europe|France" && keyword_path(" | ").is_empty()
+
+    c.set_info_text([a], .Title, "  Beach day ")
+    c.set_info_text([a], .Caption, "Sunny")
+    assert photo_of(c, a).info.title == "Beach day" && photo_of(c, b).info.title.is_empty()
+
+    c.add_keywords([a, b], ["Places>Europe|France", "trip", "trip"])
+    assert photo_of(c, a).info.keywords.len() == 2
+    c.add_keywords([a], ["trip"])
+    assert photo_of(c, a).info.keywords.len() == 2
+    // The last word comes first.
+    assert c.recent_keywords == ["trip", "Places|Europe|France"]
+    c.add_keywords([a], ["Places|Europe|France"])
+    assert c.recent_keywords == ["Places|Europe|France", "trip"]
+
+    assert c.count(Filter { text: "sunny" }) == 1 && c.count(Filter { text: "beach" }) == 1
+    assert c.count(Filter { keyword: "Places|Europe" }) == 2 && c.count(Filter { keyword: "Places|Europe|France" }) == 2
+    assert c.count(Filter { keyword: "Places|Eu" }) == 0
+
+    // A parent counts the photos of its children and comes before them.
+    let stats = c.keyword_stats()
+    assert stats[0].name == "Places" && stats[0].count == 2 && stats[0].depth == 0
+    assert stats[1].name == "Places|Europe" && stats[2].name == "Places|Europe|France" && stats[2].depth == 2
+    c.remove_keyword([a], "trip")
+    assert photo_of(c, a).info.keywords.len() == 1
+
+    // Smart collections.
+    let europe = SmartRule { field: .Keyword, text: "europe" }
+    let rated = c.smart_add(SmartDef { name: "Europe", rules: [europe.clone(), SmartRule { field: .Rating, value: 0 }] })
+    assert c.count(in_smart(rated)) == 2
+    c.set_rating(a, 4)
+    assert c.count(in_smart(rated)) == 2
+    c.smart_update(rated, SmartDef { name: "Europe 4+", rules: [move europe, SmartRule { field: .Rating, value: 4 }] })
+    assert c.count(in_smart(rated)) == 1
+    let either = c.smart_add(SmartDef { name: "Either", any: true, rules: [SmartRule { field: .Rating, value: 5 }, SmartRule { field: .FileName, text: "c.png" }] })
+    assert c.count(in_smart(either)) == 1 && c.count(in_smart(either + 5)) == 0
+    let png = std.Flags.of(FileType.PNG)
+    let types = c.smart_add(SmartDef { name: "PNG", rules: [SmartRule { field: .FileType, types: png }] })
+    assert c.count(in_smart(types)) == 1
+    let iso = c.smart_add(SmartDef { name: "ISO", rules: [SmartRule { field: .ISO, lo: 100.0, hi: 200.0 }] })
+    assert c.count(in_smart(iso)) == 0 && c.smart.len() == 4
+    c.smart_remove(iso)
+    assert c.smart.len() == 3
+
+    // Files a and b have the same size and bytes.
+    assert c.find_duplicates() >= 2
+    assert photo_of(c, a).dup && photo_of(c, b).dup && !photo_of(c, d).dup
+    let dups = c.query(Filter { collection: .Builtin(.Duplicates) }, Sort {})
+    assert dups.len() == 2 && dups.contains(a) && dups.contains(b)
+
+    c = reopen(move c, root)?
+    let p = photo_of(c, a)
+    assert p.info.title == "Beach day" && p.info.caption == "Sunny" && p.info.keywords == ["Places|Europe|France"] && p.rating == 4
+    assert c.smart.len() == 3 && c.smart[0].name == "Europe 4+" && c.smart[0].rules[1].value == 4
+    assert c.smart[1].any && c.smart[2].rules[0].types == png
+    assert c.recent_keywords.len() == 2 && c.count(in_smart(rated)) == 1
+
+    // IPTC text of a JPEG comes in at the first metadata read, when the photo has no info.
+    std.sys.Fs.make_dir_all("$root/iptc")?
+    for name in ["iptc.jpg", "kept.jpg"] { std.sys.Fs.write("$root/iptc/$name", iptc_jpeg())? }
+    c.add_source("$root/iptc", false)
+    c.wait_scans()
+    let iptc = id_of("$root/iptc/iptc.jpg")
+    let kept = id_of("$root/iptc/kept.jpg")
+    let meta = decode.read_metadata("$root/iptc/iptc.jpg") ?? core.PhotoMetadata {}
+    assert meta.text.title == "Beach day" && meta.text.caption == "Calm water" && meta.text.keywords == ["Sunny", "Sea"] && meta.text.creator == "Ada"
+    c.set_info_text([kept], .Title, "Mine")
+    c.set_metadata(iptc, meta.clone(), .Unread)
+    let q = photo_of(c, iptc)
+    assert q.info.title == "Beach day" && q.info.caption == "Calm water" && q.info.creator == "Ada" && q.info.keywords == ["Sunny", "Sea"]
+    assert c.count(Filter { keyword: "Sunny" }) == 1
+    c.set_metadata(kept, move meta, .Unread)
+    assert photo_of(c, kept).info.title == "Mine" && photo_of(c, kept).info.caption.is_empty()
+    c.close()
+}
+
+/// A JPEG with IPTC text in APP13 and a SOF0 for the size. Enough for read_metadata.
+priv fn iptc_jpeg() -> Vec<u8> {
+    let iim: Vec<u8> = []
+    let sets: [(u8, str); 5] = [(5, "Beach day"), (25, "Sunny"), (25, "Sea"), (120, "Calm water"), (80, "Ada")]
+    for (id, text) in sets {
+        iim.append_copy([0x1C, 0x02, id])
+        iim.push_u16_be(text.len().to_u16())
+        iim.append_copy(std.bytes.of_str(text))
+    }
+    // Resource 0x0404 with an empty name.
+    let res = std.bytes.of_str("Photoshop 3.0\x008BIM\x04\x04\x00\x00")
+    res.push_u32_be(iim.len().to_u32())
+    res.append_copy(iim)
+    if res.len() % 2 == 1 { res.push(0) }
+    let out: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xED]
+    out.push_u16_be((res.len() + 2).to_u16())
+    out.append_copy(res)
+    out.append_copy([0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x28, 0x00, 0x3C, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9])
+    out
+}
+
+test "library: info, keywords, smart collections and duplicates" {
+    provide { LibraryHost, core.Assets.Dir("build/assets"), decode.Native } { with_workers({ root => try info_checks(root) })? }
+}
+
+priv fn copy_checks(root: str) needs { core.Sys, Writer, Scanner, Native, lens.Profiles } fails { std.sys.IoError } {
+    let c = library_at(root, ["a.jpg", "b.jpg", "c.jpg"])?
+    let a = id_at(root, "a.jpg")
+    let b = id_at(root, "b.jpg")
+    c.set_rating(a, 3)
+    c.set_flag(a, .Pick)
+    c.add_keywords([a], ["trip"])
+    let copies = c.create_virtual_copies([a])
+    assert copies.len() == 1
+    let one = copies[0]
+    let v = photo_of(c, one)
+    assert v.master == a && v.copy_no == 1 && v.rating == 3 && v.flag == .Pick && v.info.keywords.len() == 1
+    assert photo_name(v) == "a.jpg Copy 1" && c.count(Filter {}) == 4
+
+    // The edits and ratings of a copy are its own.
+    let (edit, _) = c.load_edit(a)
+    edit.exposure = 0.5
+    c.save_edit(a, edit)
+    assert photo_of(c, a).has_edits && !photo_of(c, one).has_edits
+    c.set_rating(one, 5)
+    assert photo_of(c, a).rating == 3
+    // A copy of a copy belongs to the master.
+    let more = c.create_virtual_copies([one])
+    assert more.len() == 1 && photo_of(c, more[0]).copy_no == 2 && photo_of(c, more[0]).master == a
+
+    c = reopen(move c, root)?
+    let w = photo_of(c, one)
+    assert w.master == a && w.copy_no == 1 && w.rating == 5 && photo_of(c, more[0]).copy_no == 2
+    let (saved, found) = c.load_edit(a)
+    assert found && saved.exposure == 0.5
+
+    // Without a copy the master stays. The copies go with their master.
+    c.remove_photos([one])
+    assert c.photo(one).is_none() && c.photo(a).is_some() && c.photo(more[0]).is_some() && !c.is_excluded(a)
+    c.remove_photos([a])
+    assert c.photo(a).is_none() && c.photo(more[0]).is_none() && c.is_excluded(a)
+    assert c.photo(b).is_some() && c.photo(id_at(root, "c.jpg")).is_some()
+    c.rescan_all()
+    c.wait_scans()
+    assert c.photo(a).is_none()
+
+    let again = c.create_virtual_copies([b])
+    assert again.len() == 1 && photo_of(c, again[0]).copy_no == 1
+    assert photo_of(c, b).capture_set == 0 && !photo_of(c, b).has_gps
+    c.close()
+}
+
+test "library: virtual copies" {
+    provide { LibraryHost, core.Assets.Dir("build/assets") } { with_workers({ root => try copy_checks(root) })? }
+}
+
+priv fn move_checks(root: str) needs { core.Sys, Writer, Scanner, Native, lens.Profiles } fails { std.sys.IoError } {
+    let c = library_at(root, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"])?
+    let a = id_at(root, "a.jpg")
+    let b = id_at(root, "b.jpg")
+    let e = id_at(root, "c.jpg")
+    let d = id_at(root, "d.jpg")
+    let total = c.count(Filter {})
+
+    // Stacks. A collapse from any photo of the stack hides the photos below the top.
+    c.stack_photos([b, e], e)
+    assert c.stack_top(b) == e && c.stack_top(e) == e && c.stack_members(e).len() == 2
+    c.stack_toggle_collapsed(b)
+    assert c.count(Filter {}) == total - 1
+    c.stack_toggle_collapsed(e)
+    assert c.count(Filter {}) == total
+    c.stack_set_top(b)
+    assert c.stack_top(b) == b && c.stack_top(e) == b
+    c.unstack_photos([e])
+    assert c.stack_top(b).is_none() && c.stack_top(e).is_none()
+
+    // Capture time and location.
+    c.set_capture_time([a], 1000)
+    c.set_capture_time([b], 1002)
+    c.set_capture_time([e], 2000)
+    c.shift_capture_time([e], 3600)
+    assert photo_of(c, e).capture_time() == 5600
+    assert c.stack_by_time([a, b, e, d], 5) == 1 && c.stack_top(a) == a && c.stack_top(b) == a && c.stack_top(e).is_none()
+    c.unstack_photos([a])
+    c.set_location([d], .Some([47.5, 19.04]))
+    assert photo_of(c, d).has_gps && photo_of(c, d).gps[0] == 47.5
+
+    let moves = c.add_collection("moves")
+    c.collection_add(moves, [d])
+    let (edit, _) = c.load_edit(d)
+    edit.exposure = 0.25
+    c.save_edit(d, edit)
+    c = reopen(move c, root)?
+    assert photo_of(c, d).gps[1] == 19.04 && photo_of(c, e).capture_time() == 5600
+
+    // The file moves out of the source, and the photo follows with its data, edit and collections.
+    std.sys.Fs.make_dir_all("$root/elsewhere")?
+    std.sys.Fs.rename("$root/photos/d.jpg", "$root/elsewhere/d_moved.jpg")?
+    c.rescan_all()
+    c.wait_scans()
+    assert photo_of(c, d).missing
+    let nd = c.relink_photo(d, "$root/elsewhere/d_moved.jpg") ?? NO_PHOTO
+    assert nd == id_of("$root/elsewhere/d_moved.jpg") && c.photo(d).is_none()
+    assert !photo_of(c, nd).missing && photo_of(c, nd).gps[0] == 47.5
+    let (followed, found) = c.load_edit(nd)
+    assert found && followed.exposure == 0.25 && c.collections[0].ids == [nd]
+
+    // The photos and the source follow a folder.
+    let (mine, _) = c.load_edit(a)
+    mine.exposure = -0.5
+    c.save_edit(a, mine)
+    assert c.move_folder("$root/photos", "$root/moved")
+    c.wait_scans()
+    let moved = id_of("$root/moved/a.jpg")
+    assert c.photo(a).is_none() && !photo_of(c, moved).missing
+    assert c.sources.len() == 1 && c.sources[0].path == native_path("$root/moved") && c.count(Filter {}) == total
+    let (there, kept) = c.load_edit(moved)
+    assert kept && there.exposure == -0.5
+    c.close()
+}
+
+test "library: stacks, times, relink and folder moves" {
+    provide { LibraryHost, core.Assets.Dir("build/assets") } { with_workers({ root => try move_checks(root) })? }
+}
+
+priv const XMP_EMBEDDED: str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">Embedded</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#
+
+priv const XMP_SIDECAR: str = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:lr="http://ns.adobe.com/lightroom/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    xmp:Rating="4" xmp:Label="Red" crs:Exposure2012="+0.50">
+   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Beach &amp; sea</rdf:li></rdf:Alt></dc:title>
+   <dc:description><rdf:Alt><rdf:li xml:lang="x-default">Caption text</rdf:li></rdf:Alt></dc:description>
+   <dc:rights><rdf:Alt><rdf:li xml:lang="x-default">(c) Ghest</rdf:li></rdf:Alt></dc:rights>
+   <dc:creator><rdf:Seq><rdf:li>Ada</rdf:li></rdf:Seq></dc:creator>
+   <dc:subject><rdf:Bag><rdf:li>France</rdf:li><rdf:li>trip</rdf:li></rdf:Bag></dc:subject>
+   <lr:hierarchicalSubject><rdf:Bag><rdf:li>Places|Europe|France</rdf:li><rdf:li>trip</rdf:li></rdf:Bag></lr:hierarchicalSubject>
+   <crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#
+
+priv fn text_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
+
+priv fn xmp_checks(root: str) needs { core.Sys, Writer, Scanner, Native, lens.Profiles } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/photos")?
+    for name in ["a.xmp", "c.xmp"] { put_file("$root/photos/$name", XMP_SIDECAR)? }
+    let c = library_at(root, ["a.jpg", "b.jpg", "c.jpg", "e.jpg", "g.dng"])?
+    let a = id_at(root, "a.jpg")
+    let b = id_at(root, "b.jpg")
+
+    // The sidecar comes in at the first metadata read. Keyword paths win over flat words.
+    c.set_metadata(a, core.PhotoMetadata {}, .Unread)
+    let p = photo_of(c, a)
+    assert p.info.title == "Beach & sea" && p.info.caption == "Caption text" && p.info.copyright == "(c) Ghest" && p.info.creator == "Ada"
+    assert p.info.keywords == ["Places|Europe|France", "trip"] && p.rating == 4 && p.label == .Red
+
+    // A packet in the APP1 segment of a JPEG.
+    let body = "http://ns.adobe.com/xap/1.0/\x00$XMP_EMBEDDED"
+    let jpeg: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE1]
+    jpeg.push_u16_be((body.len() + 2).to_u16())
+    jpeg.append_copy(std.bytes.of_str(body))
+    jpeg.append_copy([0xFF, 0xD9])
+    std.sys.Fs.write("$root/photos/e.jpg", jpeg)?
+    let e = id_at(root, "e.jpg")
+    c.set_metadata(e, core.PhotoMetadata {}, .Unread)
+    assert photo_of(c, e).info.title == "Embedded"
+
+    // A packet in a DNG: tag 700 (BYTE) of the first IFD, the only entry.
+    let dng: Vec<u8> = [73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 0xBC, 0x02, 1, 0]
+    dng.push_u32_le(XMP_EMBEDDED.len().to_u32())
+    dng.push_u32_le(26)
+    dng.push_u32_le(0)
+    dng.append_copy(std.bytes.of_str(XMP_EMBEDDED))
+    std.sys.Fs.write("$root/photos/g.dng", dng)?
+    let g = id_at(root, "g.dng")
+    c.set_metadata(g, core.PhotoMetadata {}, xmp_packet_read("$root/photos/g.dng", .DNG))
+    assert photo_of(c, g).info.title == "Embedded"
+
+    c.set_info_text([b], .Title, "Hi & <bye>")
+    c.set_rating(b, 3)
+    c.set_label(b, .Blue)
+    c.add_keywords([b], ["Places|Europe"])
+    assert c.xmp_write_sidecars([b]) == 1
+    let text = text_file("$root/photos/b.xmp")?
+    assert text.contains("Hi &amp; &lt;bye&gt;") && text.contains("xmp:Rating=\"3\"") && text.contains("xmp:Label=\"Blue\"")
+    assert text.contains("<lr:hierarchicalSubject>") && text.contains("Places|Europe")
+
+    // The Camera Raw settings of a sidecar stay.
+    let d = id_at(root, "c.jpg")
+    c.set_metadata(d, core.PhotoMetadata {}, .Unread)
+    c.set_info_text([d], .Caption, "Kept")
+    assert c.xmp_write_sidecars([a, d]) == 2
+    let kept = text_file("$root/photos/c.xmp")?
+    assert kept.contains("crs:Exposure2012=\"+0.50\"") && kept.contains("<crs:ToneCurvePV2012>") && kept.contains("Kept")
+
+    // The sidecar reads back.
+    put_file("$root/photos/f.jpg", "not a real photo")?
+    put_file("$root/photos/f.xmp", text)?
+    c.rescan_all()
+    c.wait_scans()
+    let f = id_at(root, "f.jpg")
+    c.set_metadata(f, core.PhotoMetadata {}, .Unread)
+    assert photo_of(c, f).info.title == "Hi & <bye>" && photo_of(c, f).info.keywords == ["Places|Europe"] && photo_of(c, f).label == .Blue
+    c.close()
+}
+
+test "library: XMP sidecars and packets" {
+    provide { LibraryHost, core.Assets.Dir("build/assets") } { with_workers({ root => try xmp_checks(root) })? }
+}
+
+priv fn backup_checks(root: str) needs { core.Sys, Writer, Scanner, Native, lens.Profiles } fails { std.sys.IoError } {
+    let c = library_at(root, ["a.jpg"])?
+    let a = id_at(root, "a.jpg")
+    c.set_rating(a, 4)
+    let (edit, _) = c.load_edit(a)
+    edit.exposure = 1.0
+    c.save_edit(a, edit)
+    assert c.flush()
+    assert !c.has_backup() && !c.backup_catalog(.Never)
+    assert c.backup_catalog(.Daily) && !c.backup_catalog(.Daily) && !c.backup_catalog(.Weekly) && c.has_backup()
+    let sidecar = c.edit_sidecar_path(a)
+    c.close()
+
+    put_file("$root/support/catalog.bin", "broken")?
+    std.sys.Fs.remove(sidecar)?
+    c = Catalog.open(root)?
+    assert c.damaged && c.photos.is_empty() && path_exists("$root/support/catalog.bin.damaged")
+    assert c.restore_latest_backup()
+    assert !c.damaged && photo_of(c, a).rating == 4
+    let (back, found) = c.load_edit(a)
+    assert found && back.exposure == 1.0
+
+    // The newest BACKUP_KEEP folders stay.
+    for i in 1..9 { std.sys.Fs.make_dir_all("$root/support/backups/2020-01-0$i")? }
+    prune_backups("$root/support/backups")
+    let names = list_dirs("$root/support/backups")
+    assert names.len() == BACKUP_KEEP && names.contains("2020-01-08") && !names.contains("2020-01-04")
+    c.close()
+}
+
+test "library: backups and a damaged catalog" {
+    provide { LibraryHost, core.Assets.Dir("build/assets") } { with_workers({ root => try backup_checks(root) })? }
+}
+
+priv fn order_checks(root: str) needs { core.Sys, Writer, Scanner, Native } fails { std.sys.IoError } {
+    let c = library_at(root, ["a.jpg", "b.jpg", "c.jpg"])?
+    let a = id_at(root, "a.jpg")
+    let b = id_at(root, "b.jpg")
+    let d = id_at(root, "c.jpg")
+    c.set_capture_time([a], 3000)
+    c.set_capture_time([b], 2000)
+    c.set_capture_time([d], 1000)
+    let ci = c.add_collection("order")
+    c.collection_add(ci, [a, b, d])
+    let custom = Sort { key: .Custom }
+    let inside = Filter { collection: .User(ci) }
+    assert c.query(inside, custom) == [a, b, d] && c.query(inside, Sort {}) == [d, b, a]
+    // Before another photo, then to the end.
+    c.collection_move(ci, d, a)
+    assert c.query(inside, custom) == [d, a, b]
+    c.collection_move(ci, a, NO_PHOTO)
+    assert c.query(inside, custom) == [d, b, a]
+    // Outside a collection: by capture time.
+    assert c.query(Filter {}, custom) == [d, b, a]
+    c.close()
+}
+
+test "library: custom order of a collection" {
+    provide { LibraryHost, core.Assets.Dir("build/assets") } { with_workers({ root => try order_checks(root) })? }
+}
+
+priv fn moved_checks(root: str) needs { core.Sys, Writer, Scanner, Native, lens.Profiles } fails { std.sys.IoError } {
+    let c = library_at(root, ["a.jpg", "b.jpg"])?
+    let a = id_at(root, "a.jpg")
+    c.set_rating(a, 4)
+    let (edit, _) = c.load_edit(a)
+    let _ = c.history(a)
+    edit.contrast = 12.0
+    c.save_step(a, "Contrast", edit)
+
+    // To a folder that is a source of its own: the same photo.
+    std.sys.Fs.make_dir_all("$root/photos/trip")?
+    std.sys.Fs.rename("$root/photos/a.jpg", "$root/photos/trip/a.jpg")?
+    let _ = c.add_source("$root/photos/trip", true)
+    c.rescan_all()
+    c.wait_scans()
+    let trip = id_of("$root/photos/trip/a.jpg")
+    assert c.moved == [(a, trip)] && c.photo(a).is_none() && c.photos.len() == 2
+    assert !photo_of(c, trip).missing && photo_of(c, trip).rating == 4 && c.load_edit(trip).0.contrast == 12.0
+    c.histories.clear()
+    let _ = c.history(trip)
+    assert c.history_if_open(trip) is .Some(h) && h.can_undo()
+
+    // And back.
+    std.sys.Fs.rename("$root/photos/trip/a.jpg", "$root/photos/a.jpg")?
+    c.rescan_all()
+    c.wait_scans()
+    assert c.photo(trip).is_none() && !photo_of(c, a).missing && photo_of(c, a).rating == 4
+
+    // Another file with that name is another photo, and so is a copy.
+    put_file("$root/photos/trip/a.jpg", "another picture")?
+    c.rescan_all()
+    c.wait_scans()
+    assert c.photos.len() == 3 && photo_of(c, trip).rating == 0 && photo_of(c, a).rating == 4
+
+    // The folder of a photo is not there (a drive without power): it did not move.
+    std.sys.Fs.rename("$root/photos", "$root/off")?
+    std.sys.Fs.make_dir_all("$root/backup")?
+    std.sys.Fs.rename("$root/off/b.jpg", "$root/backup/b.jpg")?
+    let _ = c.add_source("$root/backup", true)
+    c.wait_scans()
+    assert c.photo(id_at(root, "b.jpg")).is_some() && c.photo(id_of("$root/backup/b.jpg")).is_some()
+    c.close()
+}
+
+test "library: a photo keeps its edit when its file moves" {
+    provide { LibraryHost, core.Assets.Dir("build/assets") } { with_workers({ root => try moved_checks(root) })? }
+}

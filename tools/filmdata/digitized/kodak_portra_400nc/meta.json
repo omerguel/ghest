@@ -1,0 +1,132 @@
+{
+  "stock_id": "kodak_portra_400nc",
+  "name": "Kodak Professional Portra 400NC",
+  "maker": "Kodak",
+  "documents": [
+    {
+      "title": "E-4040",
+      "url": "https://www.125px.com/docs/film/kodak/e4040-Portra-2006.pdf",
+      "revision": "2006-09 (New 9-06)",
+      "pages": [
+        1,
+        2,
+        3,
+        6,
+        7,
+        10
+      ],
+      "source_note": "mirror of Kodak E-4040, 2006-09 (125px.com); URL not re-checked online at digitization time (no network), file name as downloaded"
+    }
+  ],
+  "method": "vector paths from the PDF (pymupdf get_drawings), axes fitted to tick marks; tools/filmdata/digitize_color.py",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": -1.44,
+  "facts": {
+    "iso": 400,
+    "iso_filtered": [
+      {
+        "light": "photolamp 3400 K",
+        "filter": "WRATTEN 80B",
+        "iso": 125
+      },
+      {
+        "light": "tungsten 3200 K",
+        "filter": "WRATTEN 80A",
+        "iso": 100
+      }
+    ],
+    "base_thickness_um": {
+      "135": 130,
+      "120": 100,
+      "220": 100,
+      "long_roll": [
+        130,
+        100
+      ],
+      "sheet": 190
+    },
+    "base_type": {
+      "135": "acetate",
+      "120": "acetate",
+      "220": "acetate",
+      "long_roll": "acetate 0.13 mm or ESTAR Thick 0.10 mm",
+      "sheet": "ESTAR Thick"
+    },
+    "antihalation": null,
+    "process": "C-41",
+    "densitometry": "Status M",
+    "gray_card_density": [
+      0.77,
+      0.87
+    ],
+    "gray_scale_lightest_step_density": [
+      1.13,
+      1.23
+    ],
+    "forehead_density": {
+      "light": [
+        1.08,
+        1.18
+      ],
+      "dark": [
+        0.93,
+        1.03
+      ]
+    },
+    "reciprocity": [
+      {
+        "t_s": 0.0001,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 1,
+        "stops": 0,
+        "filter": ""
+      }
+    ],
+    "pgi": {
+      "scale": "Kodak Print Grain Index",
+      "viewing_distance_in": 14,
+      "by_format": {
+        "135": {
+          "4x6": 40,
+          "8x10": 62,
+          "16x20": 92,
+          "magnification": [
+            4.4,
+            8.8,
+            17.8
+          ]
+        },
+        "120 (6x6)": {
+          "4x6": 28,
+          "8x10": 40,
+          "16x20": 62,
+          "magnification": [
+            2.6,
+            4.4,
+            8.8
+          ]
+        },
+        "4x5 sheet": {
+          "4x6": "<25",
+          "8x10": "<25",
+          "16x20": 39,
+          "magnification": [
+            1.2,
+            2.1,
+            4.2
+          ]
+        }
+      }
+    },
+    "rms48_at_1": null,
+    "other": "Reciprocity: no filter or exposure correction from 1/10000 s to 1 s; longer: make tests. Gray card, gray scale and forehead densities are Status M red (p6)."
+  },
+  "rms_x": null,
+  "pgi_note": "Kodak Print Grain Index: diffuse-printing illumination, 14 in viewing distance for all print sizes, 4 units = 1 JND for 90 % of observers, 25 = visual threshold; not comparable to rms granularity",
+  "mtf_note": "response in percent vs cycles/mm, as printed (log-log plot); daylight exposure, C-41",
+  "sensitivity_note": "log10 sensitivity, sensitivity = 1/(exposure in erg/cm^2) to reach density 0.2 above D-min; effective exposure 1/50 s, daylight, Status M",
+  "notes": "p1: product description; p2: sizes and base; p3: ISO, reciprocity; p6: exposure aims; p7: PGI; p10: all plots (figures E4040C curves, E4040G sensitivity, E4040K dye, E4040P MTF). Characteristic curves: daylight, Status M, Log H Ref -1.44; drawn from -3.40 to 0.55 (about Log H Ref +/- 2.0). The three characteristic curves are sub-paths of one drawing. Spectral sensitivity: the magenta-forming layer has a blue plateau (~1.15-1.55, 385-475 nm) joined to its main lobe; the curves are chained from path pieces in the spec. 400NC and 400VC print the same spectral-sensitivity figure E4040G (identical paths), so their sensitivity.csv files are equal. No rms granularity and no antihalation information in the sheet. Same figures as the 2016 Portra 400 sheet (E-4050): our kodak_portra_400 curves.csv equals this curves.csv within 0.001 D and mtf.csv within 0.2 % (E-4050 reuses figures E4040C / E4040P); the E-4050 spectral sensitivity and dye plots differ. MTF: the green curve is drawn as two path pieces, joined in the spec."
+}

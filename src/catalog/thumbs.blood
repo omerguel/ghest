@@ -1,0 +1,143 @@
+/// Thumbnails are the develop output of the photo with its current edit (app thumbs), stored as
+/// 8-bit Display P3 with the sRGB curve: the color space of the Develop view, so they draw like
+/// it. The files are lossless JPEG: lossy JPEG moves colors by 0.6 to 1.4 dE00 on average.
+namespace catalog
+
+/// Long edge.
+pub const THUMB_SIZE: u64 = 512
+pub const THUMB_PRIMARIES: core.Primaries = core.Primaries.DisplayP3
+/// Disk budget of the thumbnail folder (about 250 KB a file); the least recently used files go
+/// at start.
+pub const THUMB_CACHE_BYTES: u64 = 1 << 30
+
+/// Bump when thumbnails come from other pixels or another rendering.
+/// 3: every photo through develop at the Develop view size, Display P3, lossless, raw look from
+/// the scene meter.
+/// 5: invalidates raw thumbnails decoded after a GPU raw job on the same worker (LibRaw params
+/// leak: green no-demosaic output).
+priv const THUMB_VERSION: u64 = 5
+
+pub fn Catalog.thumb_cache_path(c: Catalog, id: PhotoId) -> str { "${c.dirs.thumbs}/${std.text.fmt_hex_u64(id.raw, 16)}.jpg" }
+
+/// Key of the thumbnail the photo needs now: changes with file size, mtime and edits. Never 0.
+pub fn thumb_key(p: Photo) -> u64 {
+    let k = hash_u64s([p.size.to_u64(), p.mtime.to_u64(), p.edit_hash, THUMB_VERSION])
+    if k == 0 { 1 } else { k }
+}
+
+/// True when a cached thumbnail matches the current file and edit.
+pub fn Catalog.thumb_valid(c: Catalog, id: PhotoId) -> bool needs { std.sys.Fs } {
+    c.photo(id) is .Some(p) && p.thumb_key == thumb_key(p) && path_exists(c.thumb_cache_path(id))
+}
+
+/// The cached file does not match the look any more: the next request renders.
+pub fn Catalog.thumb_drop(mut c: Catalog, id: PhotoId) {
+    let i = c.at(id) ?? return
+    if c.photos[i].thumb_key == 0 { return }
+    c.photos[i].thumb_key = 0
+    c.mark_dirty()
+}
+
+/// Scales the pixels (RGBA8 or RGBA16) to THUMB_SIZE, writes the JPEG and records the key.
+pub fn Catalog.write_thumb<T: Channel>(mut c: Catalog, id: PhotoId, px: [T], w: u64, h: u64) -> bool needs { std.sys.Fs, decode.Native } {
+    let key = if c.photo(id) is .Some(p) { thumb_key(p) } else { return false }
+    encode_thumb_file(c.thumb_cache_path(id), px, w, h) && c.set_thumb_written(id, key)
+}
+
+/// Records the key of the picture in the cache file: the thumb_key when its render started. For
+/// callers that write the file themselves (on a worker with encode_thumb_file).
+pub fn Catalog.set_thumb_written(mut c: Catalog, id: PhotoId, key: u64) -> bool {
+    let i = c.at(id) ?? return false
+    if c.photos[i].thumb_key != key {
+        c.photos[i].thumb_key = key
+        c.mark_dirty()
+    }
+    true
+}
+
+/// Reads the cached thumbnail (RGBA8) when it is still valid.
+pub fn Catalog.read_thumb(c: Catalog, id: PhotoId) -> Option<decode.JpegPixels> needs { std.sys.Fs, std.sys.Clock, decode.Native } {
+    if c.photo(id) is .Some(p) && p.thumb_key == thumb_key(p) { decode_thumb_file(c.thumb_cache_path(id)) } else { .None }
+}
+
+/// Writes RGBA8 or RGBA16 pixels as a lossless JPEG, scaled down to THUMB_SIZE. Any thread.
+pub fn encode_thumb_file<T: Channel>(path: str, px: [T], w: u64, h: u64) -> bool needs { std.sys.Fs, decode.Native } {
+    if w == 0 || h == 0 || px.len() < w * h * 4 { return false }
+    let small = downscale_rgba8(px, w, h, std.num.min(THUMB_SIZE, std.num.max(w, h)))
+    let data = decode.encode_jpeg_rgba8(small.px, small.width, small.height, decode.JpegOptions { quality: 100, lossless: true }) ?? return false
+    write_file_atomic(path, data)
+}
+
+/// Reads a JPEG to RGBA8. Any thread.
+pub fn decode_thumb_file(path: str) -> Option<decode.JpegPixels> needs { std.sys.Fs, std.sys.Clock, decode.Native } {
+    let .Ok(data) = try std.sys.Fs.read(path) else { return .None }
+    let img = decode.decode_jpeg_rgba8(data)?
+    core.cache_file_used(path)
+    .Some(move img)
+}
+
+/// A color value of 8 or 16 bits.
+pub trait Channel {
+    fn wide(x: Self) -> u64
+    /// Steps of the value in one step of 8 bits.
+    fn unit() -> u64
+}
+
+impl Channel for u8 {
+    @inline
+    fn wide(x: u8) -> u64 { x.to_u64() }
+    @inline
+    fn unit() -> u64 { 1 }
+}
+
+impl Channel for u16 {
+    @inline
+    fn wide(x: u16) -> u64 { x.to_u64() }
+    @inline
+    fn unit() -> u64 { 257 }
+}
+
+/// Box filter to 8 bits: each output pixel is the average of the source pixels it covers.
+pub fn downscale_rgba8<T: Channel>(src: [T], w: u64, h: u64, long_edge: u64) -> decode.JpegPixels {
+    let scale = long_edge.to_f64() / std.num.max(w, h).to_f64()
+    let dw = std.num.max((w.to_f64() * scale + 0.5).to_u64(), 1)
+    let dh = std.num.max((h.to_f64() * scale + 0.5).to_u64(), 1)
+    // Column c goes to c * dw / w: where the source columns of each output column end.
+    let ends: Vec<u64> = [std.num.min(((x + 1) * w + dw - 1) / dw, w) for x in 0..dw]
+    let out: Vec<u8> = Vec.with_capacity_u8(dw * dh * 4)
+    let sum: Vec<u64> = Vec.filled(dw * 4, 0)
+    let sy: u64 = 0
+    for y in 0..dh {
+        let y_end = (y + 1) * h / dh
+        let rows = y_end - sy
+        for i in 0..sum.len() { sum[i] = 0 }
+        while sy < y_end {
+            add_row(mut sum, src[sy * w * 4..(sy + 1) * w * 4], ends)
+            sy += 1
+        }
+        let from: u64 = 0
+        for x in 0..dw {
+            let n = std.num.max((ends[x] - from) * rows, 1) * T.unit()
+            for k in 0..4 { out.push(std.num.min((sum[x * 4 + k] + n / 2) / n, 255).to_u8()) }
+            from = ends[x]
+        }
+    }
+    decode.JpegPixels { px: move out, width: dw, height: dh }
+}
+
+/// Adds the pixels of a row to the sums of their output pixels.
+priv fn add_row<T: Channel>(mut sum: [u64], row: [T], ends: [u64]) {
+    let c: u64 = 0
+    for x in 0..ends.len() {
+        let s: [u64; 4] = [sum[x * 4], sum[x * 4 + 1], sum[x * 4 + 2], sum[x * 4 + 3]]
+        while c < ends[x] {
+            let p = row[c * 4..c * 4 + 4]
+            s[0] += T.wide(p[0])
+            s[1] += T.wide(p[1])
+            s[2] += T.wide(p[2])
+            s[3] += T.wide(p[3])
+            c += 1
+        }
+        for k in 0..4 { sum[x * 4 + k] = s[k] }
+    }
+}

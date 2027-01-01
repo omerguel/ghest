@@ -1,0 +1,111 @@
+/// Sony compressed ARW (ARW2, the lossy one): one byte per pixel. A block of 16 bytes holds 16
+/// pixels of one color of a row: the largest and the smallest value (11 bits), their places (4
+/// bits), and 14 differences to the smallest (7 bits, shifted). Two blocks fill 32 columns,
+/// first the even ones. The values go through the tone curve of the file. LibRaw decodes the
+/// rows on one core; they are independent. The values are the ones of LibRaw
+/// (sony_arw2_load_raw).
+namespace decode
+
+priv struct Arw2 {
+    curve: [u16; 2048]
+    /// Place of pixel i among 14 differences, largest (14) and smallest (15), by the places of
+    /// the largest and the smallest.
+    order: [[u8; 16]; 256]
+}
+
+/// curve: the first 4096 values of the tone curve.
+priv fn arw2_tables(curve: [u16]) -> Arw2 {
+    let a = Arw2 { curve: [0; 2048], order: [[0; 16]; 256] }
+    for i in 0..2048 { a.curve[i] = curve[i * 2] }
+    for k in 0..256 {
+        let n: u8 = 0
+        for i in 0..16 {
+            if i == k & 15 {
+                a.order[k][i] = 14
+            } else if i == k >> 4 {
+                a.order[k][i] = 15
+            } else {
+                a.order[k][i] = n
+                n += 1
+            }
+        }
+    }
+    a
+}
+
+/// One row: src and dst have one byte and one value per pixel.
+@overflow(wrap)
+priv fn arw2_row(a: Arw2, src: [u8], mut dst: [u16]) {
+    let w = dst.len()
+    assert src.len() == w
+    let col: u64 = 0
+    let at: u64 = 0
+    while col + 30 < w {
+        arw2_block(a, src, at, mut dst[col..col + 31])
+        col += if col & 1 == 0 { 1 } else { 31 }
+        at += 16
+    }
+}
+
+/// The 16 bytes at `at` -> each second value of out.
+@inline
+@overflow(wrap)
+priv fn arw2_block(a: Arw2, src: [u8], at: u64, mut out: [u16]) {
+    assert out.len() == 31
+    let lo = std.bytes.load_u64_le(src, at)
+    let hi = std.bytes.load_u64_le(src, at + 8)
+    let top = lo & 0x7FF
+    let low = lo >> 11 & 0x7FF
+    let places = lo >> 22 & 0xFF
+    let range = if top > low { top - low } else { 0 }
+    let shift: u64 = 0
+    while shift < 4 && 0x80u64 << shift <= range { shift += 1 }
+    if places & 15 == places >> 4 {
+        // One place for both (a broken or flat block): 15 differences, the last from the bytes
+        // after the block.
+        let bit: u64 = 30
+        for i in 0..16 {
+            let v = top
+            if i != places & 15 {
+                let b = at + (bit >> 3)
+                let two = (if b < src.len() { src[b].to_u64() } else { 0 }) | (if b + 1 < src.len() { src[b + 1].to_u64() << 8 } else { 0 })
+                v = std.num.min(((two >> (bit & 7) & 0x7F) << shift) + low, 0x7FF)
+                bit += 7
+            }
+            out[i * 2] = a.curve[v]
+        }
+        return
+    }
+    let v: [u16; 16] = [0; 16]
+    // Differences 0..14 start at bit 30.
+    let d0 = lo >> 30 | hi << 34
+    let d1 = hi >> 29
+    for i in 0..9 { v[i] = a.curve[std.num.min(((d0 >> (i * 7) & 0x7F) << shift) + low, 0x7FF)] }
+    for i in 0..5 { v[9 + i] = a.curve[std.num.min(((d1 >> (i * 7) & 0x7F) << shift) + low, 0x7FF)] }
+    v[14] = a.curve[top]
+    v[15] = a.curve[low]
+    for i in 0..16 { out[i * 2] = v[(a.order[places][i] & 15).to_u64()] }
+}
+
+/// Decodes the rows of the strip into the frame of LibRaw. pitch: values from row to row.
+priv fn sony_arw2_decode(file: [u8], t: SonyTiles, lr: RawHandle, pitch: u64, job: Flags, threads: u64) -> bool needs { std.tasks.Tasks, Plat, Raw } {
+    let curve: Vec<u16> = Vec.filled(4096, 0)
+    Raw.curve(lr, mut curve.items.slice_mut(0, 4096))
+    let a = arw2_tables(curve)
+    let rows = std.num.min(t.raw_h, t.strip_size / t.raw_w)
+    let step: u64 = 64
+    let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    std.tasks.for_n_unordered(chunks_of(rows, step), std.num.clamp(threads, 1, 16)) { k =>
+        if failed.load(.Relaxed) || Plat.canceled(job) != 0 {
+            failed.store(true, .Relaxed)
+        } else {
+            let row: Vec<u16> = Vec.filled(t.raw_w, 0)
+            for y in k * step..std.num.min((k + 1) * step, rows) {
+                let at = t.strip + y * t.raw_w
+                arw2_row(a, file[at..at + t.raw_w], mut row.items.slice_mut(0, t.raw_w))
+                Raw.store(lr, y * pitch, row)
+            }
+        }
+    }
+    !failed.load(.Relaxed)
+}

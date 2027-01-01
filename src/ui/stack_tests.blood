@@ -1,0 +1,530 @@
+namespace ui
+
+priv const BANDS: u64 = 8
+
+/// A list of 8 bands with rows of sliders.
+priv struct Bands {
+    view: core.Rect
+    bands: Vec<StackBand>
+    rows: [u64; 8] = [5; 8]
+    vals: Vec<f32>
+    /// Draws a modal over the list.
+    modal: bool = false
+}
+
+/// Starts a new list in u: the stack state is zero but for the open bits.
+priv fn new_bands(mut u: Ui, h: f32, open: u32) -> Bands {
+    u.stack = StackState { open }
+    let bands: Vec<StackBand> = []
+    for name in ["Basic", "Color", "Effects", "Detail", "Optics", "Geometry", "Film", "LUT"] {
+        bands.push(StackBand { title: name.clone() })
+    }
+    Bands { view: core.rect(0.0, 40.0, 360.0, h), bands, vals: Vec.filled(BANDS * 32, 0.0) }
+}
+
+priv fn stack_frame(mut u: Ui, mut t: Bands) needs { Host } {
+    u.begin()
+    u.stack_begin("list", t.view, t.bands)
+    for i in 0..BANDS {
+        if u.stack_body_begin(i) {
+            u.push_id(i)
+            for r in 0..t.rows[i] { u.slider("r$r", mut t.vals[i * 32 + r], -100.0, 100.0) }
+            u.pop_id()
+            u.stack_body_end(i)
+        }
+    }
+    u.stack_end()
+    if t.modal && u.modal_begin("m", core.v2(200.0, 0.0)) {
+        u.button("OK")
+        u.modal_end()
+    }
+    finish(mut u)
+}
+
+priv fn settle(mut u: Ui, mut t: Bands, frames: u64 = 150) needs { Host } {
+    for _ in 0..frames { stack_frame(mut u, mut t) }
+}
+
+priv fn click_at(mut u: Ui, mut t: Bands, p: core.Vec2) needs { Host } {
+    move_to(mut u, p.x, p.y)
+    stack_frame(mut u, mut t)
+    press(mut u)
+    stack_frame(mut u, mut t)
+    release(mut u)
+    stack_frame(mut u, mut t)
+}
+
+priv fn wheel(mut u: Ui, mut t: Bands, dy: f32) needs { Host } {
+    u.input.scroll = core.v2(0.0, dy)
+    stack_frame(mut u, mut t)
+}
+
+priv fn band_center(u: Ui, i: u64) -> core.Vec2 { core.v2(120.0, u.stack.y[i] + u.theme.header_h / 2.0) }
+
+/// S1: all band blocks are inside the list, in order.
+priv fn all_inside(u: Ui, t: Bands) -> bool {
+    let y = t.view.y
+    for i in 0..BANDS {
+        let block = u.theme.header_h + u.stack.extra[i]
+        if u.stack.y[i] < y - 0.01 || u.stack.y[i] + block > t.view.y + t.view.h + 0.01 { return false }
+        y = u.stack.y[i] + block
+    }
+    true
+}
+
+priv fn body_hash(u: Ui, n: u64) -> u64 { layer_hash(u.dl, sub_id(u.id("list"), n)) }
+
+/// Height of a body of n rows: the strides and the pad.
+priv fn rows_h(n: u64) -> f32 { n.to_f32() * 27.0 + 4.0 }
+
+test "bands open and close without a move of the bands above" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let band_h = u.theme.header_h
+        let body = rows_h(5)
+        let t = new_bands(mut u, 760.0, 1)
+        settle(mut u, mut t, 10)
+        assert u.stack.reveal is .None && u.stack.clicked is .None
+        assert u.stack.body_h[0] == body
+        assert u.stack.y[1] == 40.0 + band_h + body
+        assert u.stack.t[0] == 1.0 && u.stack.t[1] == 0.0 // the first frame takes the open bits
+        assert !u.wants_redraw() // S10
+
+        // S2, S3: its own click moves neither the band nor those above it.
+        let before = u.stack.y
+        click_at(mut u, mut t, band_center(u, 3))
+        assert u.stack.open == 0b1001
+        for _ in 0u64..150 {
+            stack_frame(mut u, mut t)
+            for i in 0u64..4 { assert u.stack.y[i] == before[i] }
+        }
+        for i in 4..BANDS { assert u.stack.y[i] == before[i] + body }
+        assert !u.wants_redraw()
+        click_at(mut u, mut t, band_center(u, 3))
+        assert u.stack.open == 0b0001
+        settle(mut u, mut t)
+        for i in 0..BANDS { assert u.stack.y[i] == before[i] }
+
+        // A press on a row takes the row, not the band.
+        click_at(mut u, mut t, core.v2(40.0, u.stack.y[0] + band_h + 14.0))
+        assert u.stack.open == 0b0001
+    }
+}
+
+test "a long list scrolls, the bands stick" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let band_h = u.theme.header_h
+        let t = new_bands(mut u, 500.0, 1)
+        t.rows[0] = 32
+        settle(mut u, mut t, 3)
+        let max_off = rows_h(32) - (500.0 - 8.0 * band_h)
+        assert all_inside(u, t)
+
+        // S8: the wheel over a band and over a row scrolls the list.
+        let p = band_center(u, 5)
+        move_to(mut u, p.x, p.y)
+        stack_frame(mut u, mut t)
+        wheel(mut u, mut t, -100.0)
+        assert u.stack.offset == 100.0 && all_inside(u, t)
+        let first = t.vals[0]
+        move_to(mut u, 40.0, u.stack.y[0] + band_h + 40.0)
+        stack_frame(mut u, mut t)
+        wheel(mut u, mut t, -50.0)
+        assert u.stack.offset == 150.0 && t.vals[0] == first
+        wheel(mut u, mut t, -9000.0)
+        assert u.stack.offset == max_off && all_inside(u, t)
+        assert u.stack.y[0] == 40.0 && u.stack.y[7] + band_h == 540.0
+        wheel(mut u, mut t, 9000.0)
+        assert u.stack.offset == 0.0
+
+        // S9: a scroll keeps the body hash and, with no band moving, the band hash.
+        let q = band_center(u, 7)
+        move_to(mut u, q.x, q.y)
+        settle(mut u, mut t, 40)
+        let body0 = body_hash(u, 100)
+        let bands0 = body_hash(u, 1)
+        assert body0 != 0 && bands0 != 0
+        wheel(mut u, mut t, -60.0)
+        let y7 = u.stack.y[7]
+        stack_frame(mut u, mut t)
+        assert body_hash(u, 100) == body0 && body_hash(u, 1) == bands0
+        wheel(mut u, mut t, -33.5)
+        assert body_hash(u, 100) == body0
+        assert u.stack.y[7] == y7 // S4
+
+        // S7: rows under the bands take no press and no hover. A band with
+        // caller controls takes no press there, so nothing is left to take it.
+        t.bands[6].right_w = 200.0
+        settle(mut u, mut t, 3)
+        let vals = t.vals.clone()
+        let open = u.stack.open
+        click_at(mut u, mut t, core.v2(248.0, u.stack.y[6] + band_h / 2.0))
+        assert t.vals == vals && u.stack.open == open
+        press(mut u)
+        stack_frame(mut u, mut t)
+        assert u.active.is_none()
+        release(mut u)
+        stack_frame(mut u, mut t)
+        t.bands[6].right_w = 0.0
+
+        // S6: a stuck open band reveals and stays open. Offset 0: its top is natural.
+        click_at(mut u, mut t, band_center(u, 0))
+        assert u.stack.is_open(0) && (u.stack.reveal == .Some(0) || u.stack.offset == 0.0)
+        settle(mut u, mut t)
+        assert u.stack.offset == 0.0 && u.stack.reveal is .None && !u.wants_redraw()
+
+        // S5: a closed band gets as much of its body as the zone allows.
+        click_at(mut u, mut t, band_center(u, 7))
+        assert u.stack.is_open(7)
+        settle(mut u, mut t)
+        assert u.stack.y[7] + band_h + u.stack.body_h[7] <= 540.01
+        assert near(u.stack.y[7], 540.0 - band_h - u.stack.body_h[7], 1.0) && all_inside(u, t)
+        click_at(mut u, mut t, band_center(u, 7)) // closes, it is in view
+        settle(mut u, mut t)
+        assert !u.stack.is_open(7)
+        click_at(mut u, mut t, band_center(u, 4))
+        wheel(mut u, mut t, -1.0)
+        assert u.stack.reveal is .None // the wheel cancels a reveal
+
+        // A body taller than the zone shows its top.
+        let t = new_bands(mut u, 500.0, 0)
+        t.rows[3] = 32
+        settle(mut u, mut t, 3)
+        click_at(mut u, mut t, band_center(u, 3))
+        settle(mut u, mut t)
+        assert u.stack.y[3] == t.view.y + 3.0 * band_h
+    }
+}
+
+test "the scrollbar of the list" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let t = new_bands(mut u, 500.0, 1)
+        t.rows[0] = 32
+        settle(mut u, mut t, 3)
+        move_to(mut u, 355.0, t.view.y + 250.0)
+        stack_frame(mut u, mut t)
+        press(mut u)
+        stack_frame(mut u, mut t)
+        let off = u.stack.offset
+        assert off > 0.0
+        move_to(mut u, 355.0, t.view.y + 300.0)
+        stack_frame(mut u, mut t)
+        assert u.stack.offset > off
+        release(mut u)
+        stack_frame(mut u, mut t)
+        let open = u.stack.open
+        click_at(mut u, mut t, core.v2(355.0, u.stack.y[5] + u.theme.header_h / 2.0))
+        assert u.stack.open == open // no band click under the bar
+        move_to(mut u, -100.0, -100.0)
+        stack_frame(mut u, mut t)
+        u.input.time += 1.0 // past the time the bar stays after a move
+        settle(mut u, mut t)
+        assert !u.wants_redraw() && u.stack.bar == 0.0
+    }
+}
+
+test "amount rows and growing bodies" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let band_h = u.theme.header_h
+        let t = new_bands(mut u, 500.0, 0)
+        settle(mut u, mut t, 3)
+        let y7 = u.stack.y[7]
+        t.bands[6].extra_h = 27.0
+        settle(mut u, mut t, 2)
+        assert u.stack.y[7] == y7 + 27.0 && u.stack.extra[6] == 27.0
+        assert u.stack.y[6] + band_h + 27.0 == u.stack.y[7]
+        move_to(mut u, 40.0, u.stack.y[6] + 5.0)
+        stack_frame(mut u, mut t)
+        t.bands[6].extra_h = 0.0
+        settle(mut u, mut t, 2)
+        assert u.stack.extra[6] == 27.0 // it stays under the pointer
+        move_to(mut u, -100.0, -100.0)
+        stack_frame(mut u, mut t)
+        assert u.stack.extra[6] == 0.0
+        // A list too small for bodies and Amount rows hides the rows.
+        let t = new_bands(mut u, 8.0 * band_h + 54.0 + 90.0, 0)
+        t.bands[6].extra_h = 27.0
+        t.bands[7].extra_h = 27.0
+        settle(mut u, mut t, 2)
+        assert u.stack.extra[6] == 0.0 && u.stack.extra[7] == 0.0
+        t.view.h += 10.0
+        settle(mut u, mut t, 2)
+        assert u.stack.extra[6] == 27.0 && u.stack.extra[7] == 27.0
+
+        // A part opens more rows: the height follows without a jump, and settles.
+        let t = new_bands(mut u, 760.0, 1)
+        settle(mut u, mut t, 3)
+        let y1 = u.stack.y[1]
+        t.rows[0] = 6
+        stack_frame(mut u, mut t) // measures
+        assert u.wants_redraw()
+        stack_frame(mut u, mut t)
+        assert u.stack.y[1] > y1 && u.stack.y[1] < y1 + 27.0
+        settle(mut u, mut t)
+        assert u.stack.y[1] == y1 + 27.0 && !u.wants_redraw()
+    }
+}
+
+test "bands are 26 pt in a small window" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(960.0, 600.0)
+        let t = new_bands(mut u, 300.0, 0)
+        settle(mut u, mut t, 3)
+        assert u.stack.y[1] - u.stack.y[0] == 26.0
+    }
+}
+
+test "a filter forces bands open, a click ends it" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let t = new_bands(mut u, 760.0, 0b1)
+        settle(mut u, mut t, 3)
+        u.stack.forced = 0b100
+        u.stack.use_force = true
+        settle(mut u, mut t)
+        assert u.stack.t[0] == 0.0 && u.stack.t[2] == 1.0 && u.stack.open == 0b1
+        click_at(mut u, mut t, band_center(u, 4))
+        assert !u.stack.use_force && u.stack.open == 0b10001
+        settle(mut u, mut t)
+        assert u.stack.t[0] == 1.0 && u.stack.t[2] == 0.0 && u.stack.t[4] == 1.0
+
+        // The hash of the band layer follows the marks.
+        move_to(mut u, -100.0, -100.0)
+        settle(mut u, mut t, 40)
+        let a = body_hash(u, 1)
+        stack_frame(mut u, mut t)
+        assert body_hash(u, 1) == a
+        t.bands[1].count = 3
+        stack_frame(mut u, mut t)
+        let b = body_hash(u, 1)
+        assert b != a
+        t.bands[1].missing = true
+        t.bands[1].choice = "Kodak 2383"
+        stack_frame(mut u, mut t)
+        assert body_hash(u, 1) != b
+    }
+}
+
+test "hover, reveal and wheel of a list with hidden rows" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let band_h = u.theme.header_h
+        let t = new_bands(mut u, 500.0, 1)
+        t.rows[0] = 32
+        settle(mut u, mut t, 3)
+        move_to(mut u, 100.0, 300.0)
+        stack_frame(mut u, mut t)
+        wheel(mut u, mut t, -200.0)
+        settle(mut u, mut t, 40)
+        // S7: the last band is stuck, rows run under it. Only the band is hot.
+        let last = sub_id(u.id("list"), 207)
+        move_to(mut u, 150.0, u.stack.y[7] + band_h / 2.0)
+        settle(mut u, mut t, 2)
+        assert u.hot == last
+        move_to(mut u, 150.0, 200.0)
+        settle(mut u, mut t, 2)
+        assert !u.hot.is_none() && u.hot != last
+
+        // The band of a reveal goes away before it lands.
+        move_to(mut u, -100.0, -100.0)
+        let t = new_bands(mut u, 500.0, 1)
+        t.rows[0] = 32
+        settle(mut u, mut t, 3)
+        click_at(mut u, mut t, band_center(u, 4))
+        assert u.stack.reveal == .Some(4)
+        u.stack.forced = 0b1
+        u.stack.use_force = true
+        settle(mut u, mut t)
+        assert u.stack.reveal is .None
+        u.stack.use_force = false
+        settle(mut u, mut t)
+
+        // S8: a modal over the list keeps the wheel.
+        let t = new_bands(mut u, 500.0, 1)
+        t.rows[0] = 32
+        settle(mut u, mut t, 3)
+        t.modal = true
+        u.begin()
+        u.modal_open("m")
+        finish(mut u)
+        move_to(mut u, 100.0, 200.0)
+        settle(mut u, mut t, 30)
+        wheel(mut u, mut t, -100.0)
+        assert u.stack.offset == 0.0
+        key(mut u, .Escape)
+        settle(mut u, mut t, 40)
+
+        // The wheel outside the list, and during the drag of a row.
+        let t = new_bands(mut u, 500.0, 1)
+        t.rows[0] = 32
+        settle(mut u, mut t, 3)
+        move_to(mut u, 500.0, 200.0)
+        stack_frame(mut u, mut t)
+        wheel(mut u, mut t, -100.0)
+        assert u.stack.offset == 0.0
+        move_to(mut u, 200.0, 200.0)
+        stack_frame(mut u, mut t)
+        press(mut u)
+        stack_frame(mut u, mut t)
+        wheel(mut u, mut t, -100.0)
+        assert u.stack.offset == 0.0
+        release(mut u)
+        stack_frame(mut u, mut t)
+    }
+}
+
+/// Runs frames until nothing asks for one more.
+priv fn rest(mut u: Ui, mut t: Bands) -> u64 needs { Host } {
+    let frames: u64 = 0
+    while (u.wants_redraw() || frames == 0) && frames < 600 {
+        stack_frame(mut u, mut t)
+        assert all_inside(u, t)
+        frames += 1
+    }
+    frames
+}
+
+test "a body that grows and shrinks at the edge of the list" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1280.0, 820.0)
+        let t = new_bands(mut u, 500.0, 0b1001)
+        let room = 500.0 - 8.0 * u.theme.header_h
+        t.rows[0] = 10
+        t.rows[3] = 6
+        settle(mut u, mut t, 3)
+        t.rows[3] = 30
+        assert rest(mut u, mut t) < 100
+        assert u.stack.shown_h[3] == u.stack.body_h[3]
+        let max_off = u.stack.shown_h[0] + u.stack.shown_h[3] - room
+        move_to(mut u, 100.0, 200.0)
+        stack_frame(mut u, mut t)
+        wheel(mut u, mut t, -9000.0)
+        assert u.stack.offset == max_off
+        move_to(mut u, -100.0, -100.0)
+        stack_frame(mut u, mut t)
+        t.rows[3] = 6
+        assert rest(mut u, mut t) < 100
+        assert u.stack.offset <= u.stack.shown_h[0] + u.stack.shown_h[3] - room + 0.01
+    }
+}
+
+// The rows stay on the same device pixels of the layer whatever the offset,
+// also where a stride is half a device pixel.
+test "the body hash holds on scroll at every interface scale" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        for scale in [0.9f32, 1.0, 1.1, 1.25, 1.5, 1.8, 2.0, 2.2, 2.5, 3.0] {
+            let u = window(1280.0, 820.0)
+            u.input.dpi_scale = scale
+            let t = new_bands(mut u, 500.0, 0b101)
+            t.rows[0] = 32
+            t.bands[0].extra_h = 27.0
+            settle(mut u, mut t, 3)
+            move_to(mut u, 150.0, u.stack.y[7] + u.theme.header_h / 2.0)
+            settle(mut u, mut t, 40)
+            let b0 = body_hash(u, 100)
+            let b2 = body_hash(u, 102)
+            for k in 0u64..60 {
+                wheel(mut u, mut t, if k % 20 < 10 { -7.3 } else { 7.1 })
+                assert body_hash(u, 100) == b0 && body_hash(u, 102) == b2
+            }
+        }
+    }
+}
+
+/// Natural y of band i without the scroll.
+priv fn natural(u: Ui, i: u64) -> f32 {
+    let n: f32 = 0.0
+    for j in 0..i { n += u.theme.header_h + u.stack.extra[j] + u.stack.shown_h[j] * u.stack.t[j] }
+    n
+}
+
+/// The rules of the list that hold in each frame without a frozen Amount row.
+priv fn check_layout(u: Ui, t: Bands) {
+    let blocks: f32 = 0.0
+    let bodies: f32 = 0.0
+    for i in 0..BANDS {
+        blocks += u.theme.header_h + u.stack.extra[i]
+        bodies += u.stack.shown_h[i] * u.stack.t[i]
+    }
+    assert u.stack.offset >= 0.0 && u.stack.offset <= (bodies - (t.view.h - blocks)).max(0.0) + 0.01
+    let y = t.view.y
+    for i in 0..BANDS {
+        let bottom = u.stack.y[i] + u.theme.header_h + u.stack.extra[i]
+        assert u.stack.y[i] >= y - 0.51
+        assert u.stack.y[i] >= t.view.y - 0.01 && bottom <= t.view.y + t.view.h + 0.51
+        y = bottom
+    }
+}
+
+/// True when the list with no input stops within 600 frames.
+priv fn comes_to_rest(mut u: Ui, mut t: Bands) -> bool needs { Host } {
+    move_to(mut u, -100.0, -100.0)
+    for _ in 0..600 {
+        stack_frame(mut u, mut t)
+        if !u.wants_redraw() { return u.stack.reveal is .None }
+    }
+    false
+}
+
+// Random clicks, wheels, parts, Amount rows and sizes. After each step the
+// rules hold, and with no input the list comes to rest. A debug build is slow
+// here; with --release 1500 steps take 3 s.
+test "random use of the list keeps its rules" {
+    provide { Font.Fixed, Clipboard.Memory } {
+        let u = window(1440.0, 900.0)
+        let rng = std.rand.seeded(0xfeed)
+        let t = new_bands(mut u, 500.0, 1)
+        for step in 0u64..100 {
+            let i = rng.below(BANDS)
+            match rng.below(8) {
+                0 | 1 | 2 => {
+                    let known = rng.below(2) == 0
+                    if known {
+                        // From rest, so the state at the press is the one read here.
+                        let p = band_center(u, i)
+                        move_to(mut u, p.x, p.y)
+                        stack_frame(mut u, mut t)
+                        for _ in 0..200 {
+                            if !u.wants_redraw() { break }
+                            stack_frame(mut u, mut t)
+                        }
+                    }
+                    let open = u.stack.is_open(i)
+                    let stuck = (u.stack.y[i] - (t.view.y - u.stack.offset + natural(u, i))).abs() > 1.0
+                    click_at(mut u, mut t, band_center(u, i))
+                    assert !(known && open && stuck) || u.stack.is_open(i)
+                }
+                3 => {
+                    move_to(mut u, rng.below(360).to_f32(), t.view.y + rng.below(t.view.h.to_u64()).to_f32())
+                    stack_frame(mut u, mut t)
+                    wheel(mut u, mut t, rng.below(400).to_f32() - 200.0)
+                }
+                4 => {
+                    t.rows[i] = rng.below(32)
+                    stack_frame(mut u, mut t)
+                }
+                5 => {
+                    t.bands[i].extra_h = if rng.below(2) == 0 { 27.0 } else { 0.0 }
+                    stack_frame(mut u, mut t)
+                }
+                6 => {
+                    t.view.h = 300.0 + rng.below(500).to_f32()
+                    stack_frame(mut u, mut t)
+                }
+                _ => {
+                    move_to(mut u, -100.0, -100.0)
+                    stack_frame(mut u, mut t)
+                }
+            }
+            if u.input.mouse_pos.x < 0.0 { check_layout(u, t) }
+            if step % 7 == 0 {
+                assert comes_to_rest(mut u, mut t)
+                check_layout(u, t)
+            }
+        }
+        assert comes_to_rest(mut u, mut t)
+    }
+}

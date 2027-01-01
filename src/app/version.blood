@@ -1,0 +1,23 @@
+/// The version of this build. The build tool writes it to version.txt of the assets: the build
+/// number, the revision and the dirty flag, one per line.
+namespace app
+
+pub struct BuildInfo {
+    /// 0 = made without the build tool.
+    pub number: u64 = 0
+    /// Ends with "-dirty" when the checkout had changes.
+    pub revision: str = "local"
+    pub dirty: bool = false
+}
+
+pub fn BuildInfo.load() -> BuildInfo needs { core.Assets } {
+    let .Ok(data) = try core.Assets.read("version.txt") else { return BuildInfo {} }
+    let lines = std.text.from_utf8_lossy(data).split("\n")
+    if lines.len() < 3 { return BuildInfo {} }
+    BuildInfo { number: std.num.parse_u64(lines[0]) ?? 0, revision: lines[1].clone(), dirty: lines[2] == "true" }
+}
+
+pub fn BuildInfo.label(b: BuildInfo) -> str {
+    if b.number == 0 { return "dev" }
+    if b.dirty { "build ${b.number}+" } else { "build ${b.number}" }
+}

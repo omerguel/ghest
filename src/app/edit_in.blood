@@ -1,0 +1,175 @@
+/// External editor. Edit In renders the photos with their edits to "<name>-Edit" files beside the
+/// originals (the export pipeline), stacks each file with its original and opens the files in the
+/// editor. The settings and the list of edit files are in <support>/editor.prefs.
+namespace app
+
+priv const EDITOR_FORMATS: [str; 2] = ["TIFF 16-bit", "JPEG"]
+priv const EDITOR_FORMAT_OF: [catalog.ExportFormat; 2] = [catalog.ExportFormat.TIFF16, catalog.ExportFormat.JPEG]
+/// Edit files in the prefs file, for the check for changes on focus.
+priv const EDITOR_FILES_MAX: u64 = 200
+
+struct EditFile {
+    path: str
+    /// At the last check. None = never checked.
+    mtime: Option<i64> = .None
+}
+
+/// A written edit file that the scan has not found yet, and the photo it was made from.
+struct EditPending { photo: catalog.PhotoId, path: str }
+
+pub struct EditorState {
+    /// The app that opens the files.
+    priv path: str = ""
+    /// Index into EDITOR_FORMATS.
+    priv format: u64 = 0
+    /// Index into EXPORT_SPACES.
+    priv space: u64 = 0
+    priv ppi: str = "300"
+    /// Edit files that Ghest wrote, newest last.
+    priv files: Vec<EditFile> = []
+    priv pending: Vec<EditPending> = []
+    priv dirty: bool = false
+}
+
+pub fn App.editor_init(mut a: App) needs { AppSys } {
+    for line in file_lines(a.editor_prefs_path()) {
+        let (key, value) = key_value(line)
+        let n = whole_number(value) ?? -1
+        match key {
+            "path" => { a.editor.path = value }
+            "format" => set_index(mut a.editor.format, n, EDITOR_FORMATS.len())
+            "space" => set_index(mut a.editor.space, n, EXPORT_SPACES.len())
+            "ppi" => { a.editor.ppi = value }
+            "edit" => { if value != "" { a.editor.files.push(EditFile { path: value }) } }
+            _ => {}
+        }
+    }
+}
+
+/// Cmd+Alt+E and the Photo menu.
+pub fn App.edit_in_command(mut a: App) needs { AppSys } {
+    let ids = a.target_ids()
+    if ids.is_empty() { return }
+    if a.editor.path.trim() == "" {
+        a.request_modal(MODAL_SETTINGS)
+        a.ui.toast("Set an external editor")
+        return
+    }
+    if a.export.running {
+        a.ui.toast("Export running")
+        return
+    }
+    a.edit_flush()
+    let s = catalog.ExportSettings {
+        format: EDITOR_FORMAT_OF[a.editor.format], color_space: catalog.ExportColorSpace.at(a.editor.space) ?? .SRGB
+        ppi: whole_number(a.editor.ppi.trim()) ?? 0, edit_in: true
+    }
+    a.export_run(move s, move ids)
+}
+
+/// An edit file is written: remembers it for the stack and for the check for changes.
+pub fn App.editor_written(mut a: App, photo: catalog.PhotoId, path: str) needs { AppSys } {
+    a.editor.pending.push(EditPending { photo, path: path.clone() })
+    a.editor.remember(path)
+    a.editor.dirty = true
+}
+
+priv fn EditorState.remember(mut ed: EditorState, path: str) needs { std.sys.Fs } {
+    if ed.files.any({ f => f.path == path }) { return }
+    if ed.files.len() >= EDITOR_FILES_MAX { let _ = ed.files.try_remove(0) }
+    ed.files.push(EditFile { path: path.clone(), mtime: file_mtime(path) })
+}
+
+priv fn file_mtime(path: str) -> Option<i64> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok().map { move s => s.modified.ns }
+}
+
+/// The run is over: scans the folders of the files and opens them in the editor.
+pub fn App.editor_finish(mut a: App, paths: [str]) needs { AppSys } {
+    if paths.is_empty() { return }
+    for p in paths { a.cat.scan_folder_of(p) }
+    let app = a.editor.path.trim()
+    if app != "" { let _ = Jobs.start(.Open(.Editor { app, paths: [p.clone() for p in paths] })) }
+}
+
+/// Stacks the edit files that the scan has found with their originals. Called every frame.
+pub fn App.editor_update(mut a: App) needs { AppSys } {
+    let waiting = std.mem.take(mut a.editor.pending)
+    a.editor.pending = a.stack_new_files(move waiting)
+}
+
+/// Stacks the files that the scan has found with their photos, the newest file first. Gives the files
+/// that still wait.
+fn App.stack_new_files(mut a: App, move waiting: Vec<EditPending>) -> Vec<EditPending> {
+    let left: Vec<EditPending> = []
+    while waiting.try_pop() is .Some(f) {
+        let new = catalog.photo_id_from_path(f.path)
+        if a.cat.at(f.photo).is_none() { continue }
+        if a.cat.at(new).is_some() { a.stack_new_file(f.photo, new) } else { left.push(move f) }
+    }
+    left.reverse()
+    left
+}
+
+/// The new file goes on top of a photo without a stack; else it joins the stack.
+priv fn App.stack_new_file(mut a: App, photo: catalog.PhotoId, new: catalog.PhotoId) {
+    if new == photo { return }
+    let top = a.cat.stack_top(photo)
+    if top.is_none() {
+        a.cat.stack_photos([new, photo], new)
+        return
+    }
+    let members = a.cat.stack_members(top)
+    if !members.contains(new) { members.push(new) }
+    a.cat.stack_photos(members, top)
+}
+
+/// The window got the focus: files that changed in the editor get a new scan.
+pub fn App.editor_check_files(mut a: App) needs { AppSys } {
+    for i in 0..a.editor.files.len() {
+        let .Some(now) = file_mtime(a.editor.files[i].path) else { continue }
+        let changed = a.editor.files[i].mtime is .Some(t) && t != now
+        a.editor.files[i].mtime = .Some(now)
+        if changed { a.cat.scan_folder_of(a.editor.files[i].path) }
+    }
+}
+
+/// Rows of the Settings dialog.
+pub fn App.editor_settings_rows(mut a: App) needs { AppSys } {
+    let h = a.ui.theme.button_h
+    a.ui.row(h, [.Fixed(SETTINGS_LABEL_W), .Fill, .Fixed(h)])
+    a.ui.label("External editor", dim: true)
+    let path = a.ui.text_field("editor path", mut a.editor.path, "App")
+    if icon_button(mut a.ui, "choose editor", .Folder, false) {
+        let dir = core.parent_path(a.editor.path)
+        if dir == "." || dir == "" { dir = home_dir() }
+        a.set_library_dialog(.EditorApp, catalog.NO_PHOTO, "")
+        let _ = a.win.open_file_dialog(platform.DialogOptions { location: dir, filter_name: "Apps", filter_pattern: "exe;app" })
+    }
+    a.settings_label("Format")
+    let format = a.ui.dropdown("editor format", EDITOR_FORMATS, mut a.editor.format)
+    a.settings_label("Color")
+    let space = a.ui.dropdown("editor space", EXPORT_SPACES, mut a.editor.space)
+    a.settings_label("Resolution")
+    let ppi = a.ui.text_field("editor ppi", mut a.editor.ppi, "ppi")
+    if path.changed || path.submitted || format || space || ppi.changed || ppi.submitted { a.editor.dirty = true }
+}
+
+/// The app that the user picked in Settings.
+pub fn App.editor_app_result(mut a: App, path: str) needs { AppSys } {
+    a.editor.path = path.clone()
+    a.editor.dirty = true
+}
+
+priv fn App.editor_prefs_path(a: App) -> str { core.join_path(a.cat.dirs.support, "editor.prefs") }
+
+/// Saves the settings once the mouse is up.
+pub fn App.editor_prefs_update(mut a: App) needs { AppSys } {
+    if !a.editor.dirty || !a.ui.input.mouse_down.is_empty() { return }
+    a.editor.dirty = false
+    let out: Vec<(str, str)> = [
+        ("path", a.editor.path.trim()), ("format", "${a.editor.format}"), ("space", "${a.editor.space}"), ("ppi", a.editor.ppi.trim()),
+    ]
+    for f in a.editor.files { out.push(("edit", f.path.clone())) }
+    write_prefs(a.editor_prefs_path(), out)
+}

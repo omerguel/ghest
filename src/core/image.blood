@@ -1,0 +1,122 @@
+namespace core
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Transfer {
+    Linear
+    /// Also used for Display P3 (same curve).
+    @std.Name(text: "srgb") SRGB
+    Rec709
+    @std.Name(text: "pq") PQ
+    @std.Name(text: "hlg") HLG
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Primaries {
+    /// Rec.709.
+    @std.Name(text: "srgb") SRGB
+    DisplayP3
+    Rec2020
+    ProPhoto
+    AdobeRGB
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Orientation {
+    Normal
+    FlipH
+    Rotate180
+    FlipV
+    Transpose
+    Rotate90CW
+    Transverse
+    Rotate90CCW
+}
+
+@derive(Copy, Eq)
+pub enum SkinState {
+    Unknown
+    /// Empty mask: no faces found.
+    Ready
+    Unavailable
+}
+
+/// Decoded image. Interleaved RGBA, 16 bits per channel, unsigned normalized.
+/// The develop pipeline linearizes and converts to the working space on the GPU.
+pub struct PixelBuffer {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// width * height * 4 values.
+    pub pixels: Vec<u16> = []
+    pub transfer: Transfer = Transfer.Linear
+    pub primaries: Primaries = Primaries.SRGB
+    /// Scene-referred from a RAW developer (linear, camera WB applied).
+    pub is_raw: bool = false
+    /// Linear raw: EV the decoder took off to keep rebuilt highlights below 1; develop adds it back.
+    pub scale_ev: f32 = 0.0
+    /// Develop scene points, set on the decode thread when scene_done.
+    pub scene_pts: [f32; 3] = [0.0; 3]
+    pub scene_done: bool = false
+    /// Linear raw: sensor noise of the luminance, sigma^2 = x Y + y (develop noise_profile), set with scene_done.
+    pub noise: [f32; 2] = [0.0; 2]
+    pub scene_ok: bool = false
+    pub skin_state: SkinState = SkinState.Unknown
+    /// Transient person matte in unrotated source coordinates.
+    pub skin_mask: Vec<u8> = []
+    pub skin_size: [u64; 2] = [0; 2]
+    /// Transient, set on the decode thread (develop film_input_analyze).
+    pub film_input: FilmInputAnalysis = FilmInputAnalysis {}
+}
+
+/// Whole-frame analysis of a linear raw for the film input (develop
+/// film_input). Transient: never saved. The bounds and the edit gates
+/// apply when it is read, so tools can tune them without a new decode.
+@derive(Copy, Eq)
+pub struct FilmInputAnalysis {
+    /// Analyzed (a non-raw image is done and not ok).
+    pub done: bool = false
+    /// Linear raw with usable samples.
+    pub ok: bool = false
+    /// Residual cast of the neutral reference in stops of linear Rec.2020: warm (+) / cool, green (+) / magenta.
+    pub wb: [f32; 2] = [0.0; 2]
+    /// 0..1 of the neutral evidence; 0 = no white balance correction.
+    pub confidence: f32 = 0.0
+    /// Share of the sampled frame at the decoder's highlight clip.
+    pub clip: f32 = 0.0
+}
+
+pub struct PhotoMetadata {
+    /// Before orientation.
+    pub full_width: u64 = 0
+    pub full_height: u64 = 0
+    pub orientation: Orientation = Orientation.Normal
+    pub camera_make: str = ""
+    pub camera_model: str = ""
+    pub lens: str = ""
+    pub iso: f32 = 0.0
+    pub shutter_s: f32 = 0.0
+    pub aperture: f32 = 0.0
+    pub focal_mm: f32 = 0.0
+    /// Unix seconds, 0 if unknown.
+    pub capture_time: i64 = 0
+    /// Kelvin, 0 if unknown.
+    pub as_shot_temp: f32 = 0.0
+    pub as_shot_tint: f32 = 0.0
+    /// Raw: LibRaw camera multipliers (as shot), 0 if unknown.
+    pub cam_mul: [f32; 3] = [0.0; 3]
+    /// Raw: LibRaw camera multipliers applied -> linear ProPhoto (rgb_cam), 0 if unknown.
+    pub cam_rgb: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    /// EV, from DNG BaselineExposure; develop adds it.
+    pub baseline_exposure: f32 = 0.0
+    /// IPTC text in the file (JPEG); the catalog copies it on first read.
+    pub text: PhotoText = PhotoText {}
+}
+
+/// Descriptive text of a photo from its file. Strings and keywords are flat
+/// IPTC words (no hierarchy).
+pub struct PhotoText {
+    pub title: str = ""
+    pub caption: str = ""
+    pub copyright: str = ""
+    pub creator: str = ""
+    pub keywords: Vec<str> = []
+}

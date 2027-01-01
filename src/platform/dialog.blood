@@ -1,0 +1,149 @@
+/// File dialogs of the system. The result comes later, through poll_dialog.
+namespace platform
+
+@derive(Copy, Eq, std.Enum)
+pub enum DialogKind { OpenFolder, SaveFile, OpenFile }
+
+/// No paths when the user canceled or the dialog failed.
+pub struct DialogResult {
+    pub kind: DialogKind = DialogKind.OpenFolder
+    pub paths: Vec<str> = []
+    pub canceled: bool = false
+    pub error: bool = false
+}
+
+pub struct DialogOptions {
+    /// Folder or file the dialog starts at, "" = the system decides.
+    pub location: str = ""
+    /// Name of the file type, "" = the pattern.
+    pub filter_name: str = ""
+    /// Semicolon list of extensions, e.g. "jpg;jpeg", "" = all files.
+    pub filter_pattern: str = ""
+}
+
+priv struct Dialog {
+    /// From the start of a dialog until poll_dialog gives its result.
+    open: bool = false
+    kind: DialogKind = DialogKind.OpenFolder
+    result: Option<DialogResult> = .None
+    /// SDL_DialogFileFilter in the memory of C. SDL reads it until the callback runs.
+    filter: u64 = 0
+}
+
+/// The code of a DIALOG_EVENT.
+priv const DIALOG_PATHS: u32 = 0
+priv const DIALOG_CANCELED: u32 = 1
+priv const DIALOG_ERROR: u32 = 2
+
+/// Shows the folder picker. False if a dialog is already open.
+pub fn Platform.open_folder_dialog(mut p: Platform, location: str) -> bool needs { Native } {
+    if p.window == 0 || !begin(mut p.dialog, .OpenFolder) { return false }
+    provide { std.mem.Arena } { Sdl.show_open_folder(Sdl.dialog_done_fn(), 0, p.window, start_at(location), false) }
+    true
+}
+
+/// Shows the save panel.
+pub fn Platform.save_file_dialog(mut p: Platform, o: DialogOptions) -> bool needs { Native } {
+    if p.window == 0 || !begin(mut p.dialog, .SaveFile) { return false }
+    let n = set_filter(mut p.dialog, o)
+    provide { std.mem.Arena } { Sdl.show_save_file(Sdl.dialog_done_fn(), 0, p.window, p.dialog.filter, n, start_at(o.location)) }
+    true
+}
+
+/// Shows the file picker for one file.
+pub fn Platform.open_file_dialog(mut p: Platform, o: DialogOptions) -> bool needs { Native } { p.pick_files(o, false) }
+
+/// Shows the file picker with many files allowed.
+pub fn Platform.open_files_dialog(mut p: Platform, o: DialogOptions) -> bool needs { Native } { p.pick_files(o, true) }
+
+priv fn Platform.pick_files(mut p: Platform, o: DialogOptions, many: bool) -> bool needs { Native } {
+    if p.window == 0 || !begin(mut p.dialog, .OpenFile) { return false }
+    let n = set_filter(mut p.dialog, o)
+    provide { std.mem.Arena } { Sdl.show_open_file(Sdl.dialog_done_fn(), 0, p.window, p.dialog.filter, n, start_at(o.location), many) }
+    true
+}
+
+/// Returns the finished dialog result once.
+pub fn Platform.poll_dialog(mut p: Platform) -> Option<DialogResult> {
+    if p.dialog.result.is_none() { return .None }
+    p.dialog.open = false
+    std.mem.replace(mut p.dialog.result, .None)
+}
+
+priv fn start_at(location: str) -> Option<std.ffi.CStr> needs { std.mem.Arena } {
+    if location == "" { .None } else { .Some(c_str(location)) }
+}
+
+priv fn begin(mut d: Dialog, kind: DialogKind) -> bool {
+    if d.open { return false }
+    d.open = true
+    d.kind = kind
+    true
+}
+
+/// Keeps the filter of o for SDL. Returns the number of filters.
+priv fn set_filter(mut d: Dialog, o: DialogOptions) -> i32 needs { Sdl } {
+    free_filter(d.filter)
+    d.filter = 0
+    if o.filter_pattern == "" { return 0 }
+    let size = std.mem.size_of<SdlFilter>()
+    d.filter = Sdl.calloc(1, size)
+    provide { std.mem.Arena } {
+        let name = if o.filter_name == "" { c_str(o.filter_pattern) } else { c_str(o.filter_name) }
+        Sdl.store_filter(d.filter, SdlFilter { name: Sdl.strdup(name), pattern: Sdl.strdup(c_str(o.filter_pattern)) }, size)
+    }
+    1
+}
+
+priv fn free_filter(at: u64) needs { Sdl } {
+    if at == 0 { return }
+    Sdl.free(read_address(at))
+    Sdl.free(read_address(at + 8))
+    Sdl.free(at)
+}
+
+priv fn finish(mut d: Dialog, status: u32, paths: Vec<str>) {
+    d.result = .Some(DialogResult { kind: d.kind, paths: paths.clone(), canceled: status == DIALOG_CANCELED, error: status == DIALOG_ERROR })
+}
+
+/// SDL calls this when the user is done, on another thread on Windows.
+@c_fn("ghest_dialog_done")
+priv fn dialog_done(user: u64, files: u64, filter: i32) { provide { Sdl } { send_result(files) } }
+
+/// files is an array of C strings with a NULL at the end: NULL itself after an error, empty
+/// when canceled. It goes away after the callback.
+priv fn send_result(files: u64) needs { Sdl } {
+    let status = if files == 0 { DIALOG_ERROR } else if read_address(files) == 0 { DIALOG_CANCELED } else { DIALOG_PATHS }
+    let size: u64 = 0
+    let block: u64 = 0
+    if status == DIALOG_PATHS {
+        let list = files
+        while read_address(list) != 0 {
+            size += Sdl.strlen(read_address(list)) + 1
+            list += 8
+        }
+        block = Sdl.calloc(size, 1)
+        let at = block
+        list = files
+        while read_address(list) != 0 {
+            let n = Sdl.strlen(read_address(list)) + 1
+            Sdl.copy(at, read_address(list), n)
+            at += n
+            list += 8
+        }
+    }
+    let e = user_event(DIALOG_EVENT, status, block, size)
+    Sdl.push(mut e)
+}
+
+/// The paths of a DIALOG_EVENT; frees its block.
+priv fn take_paths(block: u64, size: u64) -> Vec<str> needs { Sdl } {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < size {
+        out.push(text_at(block + at))
+        at += Sdl.strlen(block + at) + 1
+    }
+    Sdl.free(block)
+    out
+}

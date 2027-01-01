@@ -1,0 +1,58 @@
+/// PNG, TIFF, WebP and HEIF on macOS, and the JPEG files that libjpeg-turbo does not read: the system decodes them, see
+/// imageio.c. Windows does the same with FFmpeg (ffmpeg.blood).
+namespace decode
+
+/// Gives the size in the file.
+priv fn imageio_picture(t: Job, mut img: core.PixelBuffer) -> (u64, u64) needs { Load } fails { DecodeError } {
+    let pic = open_picture(t.path)?
+    defer Pic.close(pic)
+    let info = PicInfo {}
+    if Pic.load(pic, 0, mut info) == 0 { fail .DecodeFailed }
+    read_picture(t, pic, info, mut img)?
+    (info.width.to_u64(), info.height.to_u64())
+}
+
+/// The pixels of a HEIF file.
+priv fn imageio_heif(t: Job, mut img: core.PixelBuffer) needs { Load } fails { DecodeError } {
+    let pic = open_picture(t.path)?
+    defer Pic.close(pic)
+    let info = PicInfo {}
+    // The thumbnail in the file is enough for a small one.
+    let small = t.kind == .Thumbnail && t.max_size > 0 && Pic.load(pic, t.max_size.to_i32(), mut info) != 0
+    if !small && Pic.load(pic, 0, mut info) == 0 { fail .DecodeFailed }
+    read_picture(t, pic, info, mut img)?
+}
+
+priv fn open_picture(path: str) -> PicHandle needs { std.sys.Fs, Pic } fails { DecodeError } {
+    let pic = Pic.open(path)
+    if pic.raw == 0 { fail if std.sys.Fs.exists(path) ?? false { DecodeError.DecodeFailed } else { DecodeError.NotFound } }
+    pic
+}
+
+/// The loaded image in the size for the job.
+priv fn read_picture(t: Job, pic: PicHandle, info: PicInfo, mut img: core.PixelBuffer) needs { Load } fails { DecodeError } {
+    if is_canceled(t.flags) { fail .Canceled }
+    let w = info.width.to_u64()
+    let h = info.height.to_u64()
+    let (ow, oh) = output_size(t, w, h)
+    let n = ow * oh * 4
+    let pixels: Vec<u16> = Vec.filled(n, 0)
+    if ow == w && oh == h {
+        if Pic.read16(pic, 16, mut pixels, n * 2) == 0 { fail .DecodeFailed }
+    } else if info.bits == 8 {
+        let all: Vec<u8> = Vec.filled(w * h * 4, 0)
+        if Pic.read8(pic, 8, mut all, w * h * 4) == 0 { fail .DecodeFailed }
+        if !box_resize(.U8(all), w, h, mut pixels.items.slice_mut(0, n), ow, oh, .Some(t.flags), 1) { fail .Canceled }
+    } else {
+        let all: Vec<u16> = Vec.filled(w * h * 4, 0)
+        if Pic.read16(pic, 16, mut all, w * h * 8) == 0 { fail .DecodeFailed }
+        if !box_resize(.U16(all), w, h, mut pixels.items.slice_mut(0, n), ow, oh, .Some(t.flags), 1) { fail .Canceled }
+    }
+    let icc: Vec<u8> = Vec.filled(info.icc.to_u64(), 0)
+    if info.icc > 0 { Pic.icc(pic, mut icc) }
+    img.width = ow
+    img.height = oh
+    img.pixels = move pixels
+    img.transfer = transfer_from_code(info.transfer)
+    img.primaries = primaries_from_code(info.primaries) ?? icc_primaries(icc)
+}

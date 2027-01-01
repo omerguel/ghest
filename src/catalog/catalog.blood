@@ -1,0 +1,376 @@
+/// Open, close and save of the library, and the changes of photos, sources and collections.
+/// Functions of Catalog are for the main thread. The folder scan runs on a worker, and update
+/// merges its results and saves the catalog. Files of the user are only read, never written.
+namespace catalog
+
+/// Nanoseconds from the first change to the save.
+pub const SAVE_DELAY: i64 = 1_000_000_000
+
+priv fn user_folders(root: str) -> Dirs needs { std.sys.Env, Native } fails { std.sys.IoError } {
+    let d = Dirs {}
+    if root.is_empty() {
+        let u = user_dirs() ?? fail std.sys.IoError { kind: .NotFound, path: "application data" }
+        d.support = core.join_path(u.data, "Ghest")
+        d.cache = if std.os.target() is .Windows { core.join_path(u.cache, "Ghest") } else { core.join_path(d.support, "cache") }
+        d.old_cache = core.join_path(u.cache, "Ghest")
+        d.export = core.join_path(u.pictures ?? u.data, "Ghest Export")
+    } else {
+        d.support = core.clean_path(core.join_path(root, "support"))
+        d.cache = core.clean_path(core.join_path(root, "cache"))
+        d.export = core.clean_path(core.join_path(root, "export"))
+    }
+    d.thumbs = core.join_path(d.cache, "thumbs")
+    d.previews = core.join_path(d.cache, "previews")
+    d.full = core.join_path(d.cache, "full")
+    d.ai = core.join_path(d.cache, "ai")
+    d.edits = core.join_path(d.support, "edits")
+    d.history = core.join_path(d.support, "history")
+    d.presets = core.join_path(d.support, "presets")
+    d.luts = core.join_path(d.support, "luts")
+    d.luts_cache = core.join_path(d.cache, "luts")
+    d
+}
+
+/// Makes the folders and loads the catalog. root puts the support, cache and export folders
+/// under one folder (for tests), "" = the folders of the user. writer_worker and scan_worker
+/// must run.
+pub fn Catalog.open(root: str) -> Catalog needs { core.Sys, Writer, Scanner, Native } fails { std.sys.IoError } {
+    let c = Catalog { dirs: user_folders(root)?, root_override: root.clone() }
+    let d = c.dirs.clone()
+    std.sys.Fs.make_dir_all(d.support)?
+    if !d.old_cache.is_empty() && d.old_cache != d.cache && path_exists(d.old_cache) && !path_exists(d.cache) { let _ = try std.sys.Fs.rename(d.old_cache, d.cache) }
+    for dir in [d.thumbs, d.previews, d.full, d.ai, d.edits, d.history, d.presets, d.luts, d.luts_cache] { std.sys.Fs.make_dir_all(dir)? }
+    no_backup(d.cache)
+    let path = c.catalog_path()
+    if !load_catalog(mut c) && path_exists(path) {
+        // Keep the damaged file for the user; the next save writes a new one.
+        c.damaged = true
+        let aside = "$path.damaged"
+        let _ = try std.sys.Fs.remove(aside)
+        let _ = try std.sys.Fs.rename(path, aside)
+    }
+    c.presets_reload()
+    c.luts_load()
+    c
+}
+
+/// Saves the changes and waits until all files are written. The workers go on.
+pub fn Catalog.close(move c: Catalog) needs { std.sys.Fs, Writer, Scanner } {
+    Scanner.clear()
+    let _ = c.flush()
+}
+
+/// Call it one time for each frame (or on a timer). Merges scan results and saves the catalog
+/// SAVE_DELAY after the first change; the background writer writes the file.
+pub fn Catalog.update(mut c: Catalog) needs { std.sys.Fs, std.sys.Clock, Writer, Scanner } {
+    merge_scan_results(mut c)
+    if c.dirty && core.now() - c.dirty_since >= SAVE_DELAY { c.save_async() }
+}
+
+/// Encodes the catalog now; the background writer writes the file.
+pub fn Catalog.save_async(mut c: Catalog) needs { Writer } {
+    Writer.write(c.catalog_path(), encode_catalog(c))
+    c.dirty = false
+}
+
+/// Saves the changes now and waits for the queued writes. False when the write failed.
+pub fn Catalog.flush(mut c: Catalog) -> bool needs { std.sys.Fs, Writer } {
+    Writer.wait()
+    if c.dirty {
+        if write_file_atomic(c.catalog_path(), encode_catalog(c)) {
+            c.dirty = false
+        } else {
+            // Try again after SAVE_DELAY.
+            c.dirty_since = core.now()
+        }
+    }
+    !c.dirty
+}
+
+/// Stable id from the absolute path.
+pub fn photo_id_from_path(path: str) -> PhotoId { PhotoId { raw: std.hash.fnv1a(path) } }
+
+pub fn file_type_from_path(path: str) -> Option<FileType> {
+    match std.text.lower(ext_of(path)) {
+        ".jpg" | ".jpeg" => .Some(.JPEG)
+        ".png" => .Some(.PNG)
+        ".tif" | ".tiff" => .Some(.TIFF)
+        ".heic" | ".heif" => .Some(.HEIF)
+        ".webp" => .Some(.WebP)
+        ".dng" => .Some(.DNG)
+        ".arw" => .Some(.ARW)
+        ".cr2" => .Some(.CR2)
+        ".cr3" => .Some(.CR3)
+        ".nef" => .Some(.NEF)
+        ".raf" => .Some(.RAF)
+        ".rw2" => .Some(.RW2)
+        ".orf" => .Some(.ORF)
+        _ => .None
+    }
+}
+
+pub fn is_supported(path: str) -> bool { file_type_from_path(path).is_some() }
+
+/// All raw types, for a filter.
+pub fn raw_types() -> std.Flags<FileType> {
+    let out: std.Flags<FileType> = std.Flags.empty()
+    for t in FileType.values() { if t.is_raw() { out.insert(t) } }
+    out
+}
+
+/// Appends a photo. Returns its index, or the index of the photo that has the id already.
+priv fn insert_photo(mut c: Catalog, move p: Photo) -> u64 {
+    if c.at(p.id) is .Some(i) { return i }
+    let i = c.photos.len()
+    c.index.insert(p.id, i)
+    c.photos.push(move p)
+    c.name_rank_valid = false
+    i
+}
+
+priv fn rebuild_index(mut c: Catalog) {
+    c.index.clear()
+    c.name_rank_valid = false
+    for i in 0..c.photos.len() { c.index.insert(c.photos[i].id, i) }
+}
+
+/// Stores the metadata of a photo. Text in the file (XMP, then IPTC) becomes the photo info
+/// when the photo has none yet. True when the photo has no sidecar and an open history at its
+/// defaults took the new defaults (the match of the lens profile needs the metadata).
+pub fn Catalog.set_metadata(mut c: Catalog, id: PhotoId, move meta: core.PhotoMetadata, move xmp: XmpPacket) -> bool needs { std.sys.Fs, lens.Profiles } {
+    let i = c.at(id) ?? return false
+    let before = c.photo_defaults(id)
+    store_metadata(mut c, i, move meta, move xmp)
+    let at_defaults = c.history_if_open(id) is .Some(h) && h.steps.len() == 1 && !h.in_change && h.steps[0].params == before
+    if !at_defaults || c.photos[i].has_edits { return false }
+    let after = c.photo_defaults(id)
+    if after == before { return false }
+    c.histories.modify(id) { mut h => h.steps[0] = EditState { name: h.steps[0].name.clone(), params: after } }
+}
+
+priv fn store_metadata(mut c: Catalog, i: u64, move meta: core.PhotoMetadata, move xmp: XmpPacket) needs { std.sys.Fs } {
+    let text = std.mem.replace(mut meta.text, core.PhotoText {})
+    c.photos[i].meta = move meta
+    c.photos[i].has_meta = true
+    if !has_info(c.photos[i]) {
+        // First metadata read of the photo: XMP of the file, then IPTC text.
+        let imported = false
+        if !c.photos[i].xmp_read {
+            c.photos[i].xmp_read = true
+            if xmp is .Unread { xmp = xmp_packet_read(c.photos[i].path, c.photos[i].kind) }
+            if xmp is .Data(packet) { imported = xmp_import(mut c.photos[i], packet) }
+        }
+        if imported || import_text(mut c.photos[i], text) {
+            c.mark_user()
+            return
+        }
+    }
+    c.mark_dirty()
+}
+
+/// Capture time in unix seconds: the one set in the catalog, else the one of the file. 0 = unknown.
+pub fn Photo.capture_time(p: Photo) -> i64 {
+    if p.capture_set != 0 { return p.capture_set }
+    if p.has_meta { p.meta.capture_time } else { 0 }
+}
+
+/// Sets the missing mark of a photo and its virtual copies.
+pub fn Catalog.set_missing(mut c: Catalog, id: PhotoId, missing: bool) -> bool {
+    let i = c.at(id) ?? return false
+    let master = if c.photos[i].master.is_none() { id } else { c.photos[i].master }
+    let changed = false
+    for q in mut c.photos {
+        if (q.id == master || q.master == master) && q.missing != missing {
+            q.missing = missing
+            changed = true
+        }
+    }
+    if changed { c.mark_dirty() }
+    changed
+}
+
+/// Marks a photo missing when its file is gone. True when it is marked now.
+pub fn Catalog.mark_missing_if_gone(mut c: Catalog, id: PhotoId) -> bool needs { std.sys.Fs } {
+    let i = c.at(id) ?? return false
+    if c.photos[i].missing || path_exists(c.photos[i].path) { return false }
+    c.set_missing(id, true)
+}
+
+/// Stores the default raw look.
+pub fn Catalog.set_look(mut c: Catalog, id: PhotoId, ev: f32) {
+    let i = c.at(id) ?? return
+    c.photos[i].look_ev = ev
+    c.photos[i].has_look = true
+    c.mark_dirty()
+}
+
+/// Stores the scene points of a photo.
+pub fn Catalog.set_scene(mut c: Catalog, id: PhotoId, pts: [f32; 3]) {
+    let i = c.at(id) ?? return
+    c.photos[i].scene_pts = pts
+    c.photos[i].has_scene = true
+    c.mark_dirty()
+}
+
+pub fn Catalog.set_rating(mut c: Catalog, id: PhotoId, rating: i64) {
+    let i = c.at(id) ?? return
+    c.photos[i].rating = std.num.clamp(rating, 0, 5).to_u8()
+    c.mark_user()
+}
+
+pub fn Catalog.set_flag(mut c: Catalog, id: PhotoId, flag: Flag) {
+    let i = c.at(id) ?? return
+    c.photos[i].flag = flag
+    c.mark_user()
+}
+
+pub fn Catalog.set_label(mut c: Catalog, id: PhotoId, label: ColorLabel) {
+    let i = c.at(id) ?? return
+    c.photos[i].label = label
+    c.mark_user()
+}
+
+/// Removes photos from the catalog and its collections. Files on disk, edit sidecars and
+/// thumbnails stay. Scans skip the removed files until clear_exclusions is called for their
+/// folder.
+pub fn Catalog.remove_photos(mut c: Catalog, ids: [PhotoId]) needs { std.sys.Fs, Writer } {
+    if ids.is_empty() { return }
+    let drop: Set<PhotoId> = Set.with_capacity(ids.len())
+    for id in ids { drop.insert(id) }
+    // Virtual copies go with their photo.
+    for p in c.photos { if !p.master.is_none() && drop.contains(p.master) { drop.insert(p.id) } }
+    for i in 0..c.photos.len() {
+        let id = c.photos[i].id
+        if !drop.contains(id) { continue }
+        c.tags.remove(id)
+        if c.photos[i].master.is_none() {
+            c.excluded.insert(id, c.photos[i].path.clone())
+        } else {
+            // A virtual copy has no file of its own: drop its edit and thumbnail. The writer
+            // removes the edit after a queued save of it.
+            Writer.remove(c.edit_sidecar_path(id))
+            Writer.remove(c.history_path(id))
+            let _ = try std.sys.Fs.remove(c.thumb_cache_path(id))
+        }
+        c.histories.remove(id)
+        c.brushes.remove(id)
+    }
+    c.photos.retain { p => !drop.contains(p.id) }
+    for col in mut c.collections { col.ids.retain { id => !drop.contains(id) } }
+    rebuild_index(mut c)
+    stack_repair(mut c)
+    c.mark_user()
+}
+
+/// Lets scans add removed photos again: those in the folder path and below, or the one file
+/// when path is a file.
+pub fn Catalog.clear_exclusions(mut c: Catalog, path: str) {
+    let root = trim_seps(native_path(path))
+    let n = c.excluded.len()
+    c.excluded.retain { _, p => !under(p, root) }
+    if c.excluded.len() != n { c.mark_dirty() }
+}
+
+pub fn Catalog.is_excluded(c: Catalog, id: PhotoId) -> bool { c.excluded.contains(id) }
+
+/// Adds a folder and starts a scan. Returns the index of the source.
+pub fn Catalog.add_source(mut c: Catalog, path: str, recursive: bool) -> u64 needs { Scanner, Native } {
+    let p = native_path(path)
+    let abs = trim_seps(absolute_path(p) ?? p.clone())
+    if c.sources.find_index({ s => s.path == abs }) is .Some(i) {
+        if c.sources[i].recursive != recursive {
+            c.sources[i].recursive = recursive
+            c.mark_dirty()
+        }
+        c.rescan(i)
+        return i
+    }
+    c.sources.push(Source { path: move abs, recursive })
+    c.mark_dirty()
+    c.rescan(c.sources.len() - 1)
+    c.sources.len() - 1
+}
+
+/// Scans the folder of path: the source that has it is scanned again, else the folder becomes
+/// a source (without its subfolders).
+pub fn Catalog.scan_folder_of(mut c: Catalog, path: str) needs { Scanner, Native } {
+    let dir = dir_of(path)
+    for i in 0..c.sources.len() {
+        let s: view str = c.sources[i].path
+        if s == dir || (c.sources[i].recursive && under(dir, s)) {
+            c.rescan(i)
+            return
+        }
+    }
+    let _ = c.add_source(dir, false)
+}
+
+/// Removes a source and its photos that have no user data. Photos with ratings, flags, labels
+/// or edits stay without a source.
+pub fn Catalog.remove_source(mut c: Catalog, index: u64) {
+    if index >= c.sources.len() { return }
+    let _ = c.sources.try_remove(index)
+    let source = index.to_i64()
+    // Masters that go, and their virtual copies.
+    let gone: Set<PhotoId> = Set.new()
+    for p in c.photos {
+        if p.source == source && p.master.is_none() && !has_user_data(c, p) { gone.insert(p.id) }
+    }
+    c.photos.retain { p => !gone.contains(p.master) && !(p.source == source && gone.contains(p.id)) }
+    for p in mut c.photos {
+        if p.source == source {
+            p.source = -1
+        } else if p.source > source {
+            p.source -= 1
+        }
+    }
+    rebuild_index(mut c)
+    c.mark_user()
+}
+
+priv fn has_user_data(c: Catalog, p: Photo) -> bool {
+    p.rating > 0 || p.flag != .None || p.label != .None || p.has_edits || has_info(p) || c.tags.contains(p.id)
+}
+
+/// Returns the index of the new collection.
+pub fn Catalog.add_collection(mut c: Catalog, name: str) -> u64 {
+    c.collections.push(Collection { name: name.clone() })
+    c.mark_dirty()
+    c.collections.len() - 1
+}
+
+pub fn Catalog.remove_collection(mut c: Catalog, index: u64) { if c.collections.try_remove(index).is_some() { c.mark_dirty() } }
+
+pub fn Catalog.rename_collection(mut c: Catalog, index: u64, name: str) {
+    if index >= c.collections.len() { return }
+    c.collections[index].name = name.clone()
+    c.mark_dirty()
+}
+
+pub fn Catalog.collection_add(mut c: Catalog, index: u64, ids: [PhotoId]) {
+    if index >= c.collections.len() { return }
+    let have: Set<PhotoId> = Set.with_capacity(c.collections[index].ids.len() + ids.len())
+    for id in c.collections[index].ids { have.insert(id) }
+    for id in ids { if have.insert(id) { c.collections[index].ids.push(id) } }
+    c.mark_dirty()
+}
+
+pub fn Catalog.collection_remove(mut c: Catalog, index: u64, ids: [PhotoId]) {
+    if index >= c.collections.len() { return }
+    let drop: Set<PhotoId> = Set.with_capacity(ids.len())
+    for id in ids { drop.insert(id) }
+    c.collections[index].ids.retain { id => !drop.contains(id) }
+    c.mark_dirty()
+}
+
+/// Moves a photo of a collection in front of another one (before = NO_PHOTO: to the end).
+pub fn Catalog.collection_move(mut c: Catalog, index: u64, id: PhotoId, before: PhotoId) {
+    if index >= c.collections.len() || id == before { return }
+    let from: Option<u64> = .None
+    for i in 0..c.collections[index].ids.len() { if c.collections[index].ids[i] == id { from = .Some(i) } }
+    let _ = c.collections[index].ids.try_remove(from ?? return)
+    let n = c.collections[index].ids.len()
+    let to = c.collections[index].ids.find_index({ x => x == before }) ?? n
+    let _ = try c.collections[index].ids.insert(to, id)
+    c.mark_user()
+}

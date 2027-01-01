@@ -1,0 +1,94 @@
+/// Soft proofing (display only): the preview shows the photo as an output profile renders it. The transform is baked on
+/// the CPU into a PROOF_N^3 table (Develop.proof, buffer 4 of the develop kernels) and read there with trilinear
+/// interpolation. The table is indexed by sqrt-encoded display P3 values, so the shadows get as many steps as the
+/// highlights (develop.metal proof_colors). Entries: display P3 linear rgb, and w = 1 where the gamut warning shows.
+namespace develop
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ProofMode {
+    Off
+    /// sRGB, Display P3 or Adobe RGB (matrix and gamma, no file).
+    Space
+    /// A profile from the icc folder (set_proof_icc).
+    Icc
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Proof {
+    pub mode: ProofMode = ProofMode.Off
+    /// Space: the output space.
+    pub space: core.Primaries = core.Primaries.SRGB
+    /// Icc: identifies the profile given to set_proof_icc.
+    pub icc_id: u32 = 0
+    pub intent: profile.Intent = profile.Intent.Perceptual
+    /// Simulate paper white and ink black.
+    pub paper: bool = false
+    /// Gamut warning: out-of-gamut pixels in a flat color.
+    pub warn: bool = false
+}
+
+pub const PROOF_N: u64 = 33
+/// Size of Develop.proof: PROOF_N^3 float4.
+pub const PROOF_BYTES: u64 = 574992
+
+/// The profile of Icc proofs.
+pub fn Develop.set_proof_icc(mut d: Develop, id: u32, icc: Option<profile.IccProfile>) {
+    d.proof_icc = icc.clone()
+    d.proof_key = 0
+    d.proof_icc_id = id
+}
+
+/// Bakes the table of p into d.proof when it differs from the baked one. Cheap otherwise. Call it when p.mode is not .Off.
+pub fn Develop.prepare_proof(mut d: Develop, p: Proof) needs { mtl.Gpu } {
+    let key = core.HASH_SEED
+    core.hash_mix(mut key, p)
+    if key == d.proof_key { return }
+    d.proof_key = key
+    d.passes.proof.write_f32(0, if p.mode is .Icc && d.proof_icc_id == p.icc_id { bake_proof(p, d.proof_icc) } else { bake_proof(p, .None) })
+}
+
+/// Four floats per entry, red first. icc: the profile of a proof in mode Icc; without it the table is the identity.
+pub fn bake_proof(p: Proof, icc: Option<profile.IccProfile>) -> Vec<f32> {
+    // Conversions through XYZ (D50 PCS). The display is Display P3 (D65).
+    let to_d50 = adapt(xy_to_xyz(D65), xy_to_xyz(D50))
+    let p3_to_xyz = to_d50.mul(rgb_to_xyz(primaries_def(.DisplayP3)))
+    let xyz_to_p3 = p3_to_xyz.inverse()
+    let space_to_xyz = to_d50.mul(rgb_to_xyz(primaries_def(if p.mode is .Space { p.space } else { core.Primaries.SRGB })))
+    let xyz_to_space = space_to_xyz.inverse()
+
+    // Ink black relative to paper white, lifted into the display (paper on).
+    let black: f64 = 0.0
+    if p.paper && icc is .Some(prof) {
+        let yw = prof.to_xyz([1.0; 3], p.intent)[1]
+        if yw > 0.0 { black = (prof.to_xyz([0.0; 3], p.intent)[1] / yw).clamp(0.0, 0.5) }
+    }
+
+    let out: Vec<f32> = Vec.with_capacity(PROOF_BYTES / 4)
+    for i in 0..PROOF_N * PROOF_N * PROOF_N {
+        let at: [u64; 3] = [i % PROOF_N, i / PROOF_N % PROOF_N, i / (PROOF_N * PROOF_N)]
+        let c: [f64; 3] = [0.0; 3]
+        for k in 0..3 {
+            let v = at[k].to_f64() / (PROOF_N - 1).to_f64()
+            // Inverse of the sqrt encoding (proof_colors).
+            c[k] = v * v
+        }
+        let xyz = p3_to_xyz.apply(c)
+        let clipped = false
+        if icc is .Some(prof) {
+            let dev = prof.from_xyz(xyz, p.intent)
+            clipped = dev.clipped
+            xyz = prof.to_xyz(dev.color, p.intent)
+        } else if p.mode is .Space {
+            let s = xyz_to_space.apply(xyz)
+            for k in 0..3 {
+                clipped = clipped || s[k] < 0.0 || s[k] > 1.0
+                s[k] = s[k].clamp(0.0, 1.0)
+            }
+            xyz = space_to_xyz.apply(s)
+        }
+        let o = xyz_to_p3.apply(xyz)
+        for k in 0..3 { out.push((if p.paper { black + (1.0 - black) * o[k] } else { o[k] }).to_f32()) }
+        out.push(if p.warn && clipped { 1.0 } else { 0.0 })
+    }
+    out
+}

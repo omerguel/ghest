@@ -1,0 +1,192 @@
+/// Import and delete of LUTs, dropped files, and the menu of a tile. They work in any module, also
+/// while the LUT band is closed.
+namespace app
+
+priv const LUT_MODAL: str = "lut delete"
+priv const LUT_MENU: str = "lut menu"
+/// Seconds of a message about a bad file.
+priv const LUT_ERROR_S: f32 = 6.0
+
+/// The files that were dropped or picked together.
+@derive(Copy)
+priv struct LutBatch {
+    /// Files that a worker still reads.
+    pending: u64 = 0
+    added: u64 = 0
+    duplicates: u64 = 0
+    bad: u64 = 0
+    /// The last good one.
+    last: Option<u64> = .None
+}
+
+/// A LUT that the user wants to delete, and what uses it.
+priv struct LutDelete { id: u64, photos: Vec<catalog.PhotoId>, presets: u64 }
+
+struct LutFiles {
+    /// The open file dialog picks LUTs.
+    priv dialog: bool = false
+    priv batch: LutBatch = LutBatch {}
+    /// A right click on a tile asks for the menu of this LUT.
+    menu_request: Option<u64> = .None
+    /// The LUT of the menu.
+    priv menu: u64 = 0
+    /// A worker looks for the photos that use this LUT.
+    priv searching: Option<u64> = .None
+    /// The dialog asks before this delete.
+    priv delete: Option<LutDelete> = .None
+}
+
+// Import
+
+pub fn App.lut_import_dialog(mut a: App) needs { AppSys } {
+    if a.win.open_files_dialog(location: home_dir(), filter_name: "LUT or Lightroom Preset", filter_pattern: "cube;xmp") { a.lb.files.dialog = true }
+}
+
+/// Takes the files of a finished dialog when it picks LUTs.
+pub fn App.lut_dialog_result(mut a: App, res: platform.DialogResult) -> bool needs { AppSys } {
+    if !a.lb.files.dialog { return false }
+    a.lb.files.dialog = false
+    if !res.canceled && !res.error { a.open_dropped(res.paths) }
+    true
+}
+
+/// .cube files and Lightroom presets (or a folder of them) import, other LUT files are refused, the rest opens.
+pub fn App.open_dropped(mut a: App, paths: [str]) needs { AppSys } {
+    let presets: Vec<str> = []
+    for path in paths {
+        match std.text.ascii_lower_str(core.extension(path)) {
+            "cube" => {
+                a.lb.files.batch.pending += 1
+                Io.submit(.LutImport { path: path.clone(), dirs: a.cat.dirs.clone() })
+            }
+            "xmp" => presets.push(path.clone())
+            "3dl" | "look" | "lut" | "csp" => a.ui.toast("${shown_name(path)}: not a cube", duration: LUT_ERROR_S)
+            _ => if catalog.lr_preset_folder(path) { presets.push(path.clone()) } else { a.open_path(path) }
+        }
+    }
+    a.presets_import(presets)
+}
+
+/// The last part of a path, or the whole path when it is a root.
+fn shown_name(path: str) -> str {
+    let name = core.file_name(path)
+    if name == "" { path.clone() } else { name }
+}
+
+/// A worker read one file.
+pub fn App.lut_on_imported(mut a: App, path: str, move r: Result<catalog.LutImported, cubelut.ParseError>) needs { AppSys } {
+    let b = a.lb.files.batch
+    b.pending -= 1
+    match move r {
+        .Ok(done) => {
+            if done.duplicate { b.duplicates += 1 } else { b.added += 1 }
+            b.last = .Some(done.id)
+        }
+        .Err(e) => {
+            b.bad += 1
+            a.ui.toast("${shown_name(path)}: ${e.text()}", duration: LUT_ERROR_S)
+        }
+    }
+    a.lb.files.batch = b
+    if b.pending > 0 { return }
+    a.lb.files.batch = LutBatch {}
+    a.lut_batch_done(b)
+}
+
+/// Shows the band. One new LUT goes on the photo.
+priv fn App.lut_batch_done(mut a: App, b: LutBatch) needs { AppSys } {
+    a.redraw()
+    let .Some(id) = b.last else { return }
+    a.lb.open_request = true
+    if a.dock_find(.Inspector).is_none() { a.dock_open(.Lut) }
+    if b.added + b.duplicates + b.bad > 1 {
+        a.ui.toast(if b.added == 0 { "Already added" } else if b.added == 1 { "1 LUT" } else { "${b.added} LUTs" })
+        return
+    }
+    let .Some(e) = a.cat.lut_find(id) else { return }
+    let lut = core.LutRef { id, space: e.space }
+    if b.added == 1 && a.module is .Develop && !a.edit.photo.is_none() { a.lut_set(lut, "LUT") } else { a.ui.toast(e.name) }
+}
+
+// Delete
+
+/// A worker finds the photos that use the LUT; then lut_on_refs deletes it or asks.
+fn App.lut_delete_start(mut a: App, id: u64) needs { AppSys } {
+    a.lb.files.searching = .Some(id)
+    Io.submit(.LutRefs { ids: a.cat.lut_edit_ids(), luts: [id], stale: false, dirs: a.cat.dirs.clone() })
+}
+
+pub fn App.lut_on_refs(mut a: App, ids: [catalog.PhotoId], luts: [u64]) needs { AppSys } {
+    let .Some(id) = a.lb.files.searching else { return }
+    if !std.slice.any(luts, { l => l == id }) { return }
+    a.lb.files.searching = .None
+    let photos = [p for p in ids]
+    // The edit of the open photo is maybe not saved yet.
+    let open = a.edit.photo
+    if !open.is_none() && a.edit.params.lut.id == id && !photos.contains(open) { photos.push(open) }
+    let d = LutDelete { id, photos: move photos, presets: a.cat.luts_preset_refs(id) }
+    if d.photos.is_empty() && d.presets == 0 {
+        a.lut_delete_now(d)
+    } else {
+        a.lb.files.delete = .Some(move d)
+        a.ui.modal_open(LUT_MODAL)
+    }
+    a.redraw()
+}
+
+priv fn App.lut_delete_now(mut a: App, d: LutDelete) needs { AppSys } {
+    let name = a.cat.lut_name(d.id)
+    if !a.cat.lut_delete(d.id) { return }
+    a.lut_table_changed(d.id)
+    for id in d.photos { a.thumb_stale(id) }
+    if a.lb.renaming == .Some(d.id) { a.lb.renaming = .None }
+    a.ui.toast("$name deleted")
+}
+
+priv fn LutDelete.used_text(d: LutDelete) -> str {
+    let photos = if d.photos.len() == 1 { "1 photo" } else { "${d.photos.len()} photos" }
+    let presets = if d.presets == 1 { "1 preset" } else { "${d.presets} presets" }
+    if d.photos.is_empty() { "Used by $presets" } else if d.presets == 0 { "Used by $photos" } else { "Used by $photos, $presets" }
+}
+
+// Menu and dialog
+
+/// True while the delete dialog is open: the shortcuts are off.
+pub fn App.lut_modal_is_open(a: App) -> bool needs { AppSys } { a.ui.popup_is_open(LUT_MODAL) }
+
+/// The menu of a tile and the delete dialog, once per frame after the panels.
+pub fn App.lut_overlays(mut a: App) needs { AppSys } {
+    a.lut_delete_dialog()
+    if a.lb.files.menu_request is .Some(id) {
+        a.lb.files.menu_request = .None
+        a.lb.files.menu = id
+        a.ui.popup_open(LUT_MENU, a.ui.input.mouse_pos)
+    }
+    if a.ui.popup_begin(LUT_MENU) {
+        a.lut_menu(a.lb.files.menu)
+        a.ui.popup_end()
+    }
+    a.lut_hover_end()
+}
+
+priv fn App.lut_delete_dialog(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(LUT_MODAL, core.v2(300.0, 0.0)) { return }
+    if std.mem.take(mut a.lb.files.delete) is .Some(d) {
+        a.ui.label(a.cat.lut_name(d.id), font: .Medium)
+        a.ui.label(d.used_text())
+        let button = a.dialog_buttons("Delete")
+        if button != .None { a.ui.modal_close() }
+        if button == .Ok { a.lut_delete_now(d) } else { a.lb.files.delete = .Some(move d) }
+    }
+    a.ui.modal_end()
+}
+
+priv fn App.lut_menu(mut a: App, id: u64) needs { AppSys } {
+    let .Some(e) = a.cat.lut_find(id) else { return }
+    let favorite = e.favorite
+    if a.ui.menu_item("Favorite", checked: favorite) { a.cat.lut_set_favorite(id, !favorite) }
+    if a.ui.menu_item("Rename") { a.lut_rename_start(id) }
+    if a.ui.menu_item("Reveal") { a.reveal_in_finder([catalog.lut_cube_path(a.cat.dirs, id)]) }
+    a.ui.menu_separator()
+    if a.ui.menu_item("Delete") { a.lut_delete_start(id) }
+}

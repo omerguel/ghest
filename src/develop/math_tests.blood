@@ -1,0 +1,436 @@
+/// The math of develop, most of it without a GPU. Expected numbers are from the Odin version.
+namespace develop
+
+priv const TEST_FRAME: core.Vec2 = core.Vec2 { x: 6000.0, y: 4000.0 }
+
+priv fn near_point(a: core.Vec2, b: core.Vec2, limit: f32) -> bool { (a.x - b.x).abs() < limit && (a.y - b.y).abs() < limit }
+
+test "neutral settings leave the frame untouched" {
+    let p = core.EditParams.defaults(true)
+    assert transform_proj(p, TEST_FRAME, 1.0) == Proj {}
+    assert lens_params(p, TEST_FRAME, lens.Model {}).is_identity()
+}
+
+test "constrain keeps the crop inside the source" {
+    let frame = core.rect(0.0, 0.0, TEST_FRAME.x, TEST_FRAME.y)
+    let p = core.EditParams.defaults(true)
+    p.tf_vertical = 100.0
+    p.tf_constrain = true
+    let warp = lens_params(p, TEST_FRAME, lens.Model {})
+    let s = constrain_scale(p, warp, TEST_FRAME, Proj {}, frame)
+    assert s > 1.0
+    assert warp_inside(transform_proj(p, TEST_FRAME, s), warp, frame, TEST_FRAME)
+    // No smaller zoom does.
+    assert !warp_inside(transform_proj(p, TEST_FRAME, s * 0.98), warp, frame, TEST_FRAME)
+    p.tf_vertical = 0.0
+    p.lens_distortion = -100.0
+    warp = lens_params(p, TEST_FRAME, lens.Model {})
+    s = constrain_scale(p, warp, TEST_FRAME, Proj {}, frame)
+    assert warp_inside(transform_proj(p, TEST_FRAME, s), warp, frame, TEST_FRAME)
+}
+
+test "the inverse of a transform undoes it" {
+    let p = core.EditParams.defaults(true)
+    p.tf_vertical = 40.0
+    p.tf_horizontal = -25.0
+    p.tf_rotate = 4.0
+    p.tf_aspect = 15.0
+    p.tf_scale = 120.0
+    p.tf_offset_x = 20.0
+    p.tf_offset_y = -10.0
+    let m = transform_proj(p, TEST_FRAME, 1.2)
+    let back = m.inverse()
+    for at in [core.v2(0.0, 0.0), core.v2(1.0, 0.0), core.v2(0.0, 1.0), core.v2(1.0, 1.0), core.v2(0.5, 0.5)] {
+        let q = at.mul(TEST_FRAME)
+        assert near_point(back.apply(m.apply(q)), q, 0.05)
+    }
+}
+
+test "a mask point stays on its content under the lens model" {
+    let center = TEST_FRAME.scale(0.5)
+    // Inside the reach of a +100 correction (the corners are not reachable).
+    let points = [center, center.add(core.v2(1200.0, 0.0)), center.add(core.v2(0.0, -900.0)), center.add(core.v2(-1500.0, 1000.0))]
+    let p = core.EditParams.defaults(true)
+    p.lens_distortion = 100.0
+    let slider = lens_params(p, TEST_FRAME, lens.Model {})
+    let profile = lens_params(core.EditParams.defaults(true), TEST_FRAME, lens.Model { dist: [0.02, -0.01, 0.003, 0.0] })
+    for q in points {
+        assert near_point(slider.distort(slider.undistort(q), 0.0), q, 0.01)
+        assert near_point(profile.distort(profile.undistort(q), 0.0), q, 0.01)
+    }
+    // A profile moves the radius as its polynomial says.
+    let s = 1200.0 * profile.norm
+    let want = center.x + 1200.0 * (1.0 + s * (0.02 + s * (-0.01 + s * 0.003)))
+    assert (profile.distort(points[1], 0.0).x - want).abs() < 0.01
+}
+
+test "the crop rectangle fills the view" {
+    let s = Source { full_w: 4000, full_h: 3000, tex_w: 4000, tex_h: 3000 }
+    let p = core.EditParams.defaults(false)
+    p.crop.rect = core.rect(0.2, 0.1, 0.5, 0.6)
+    p.crop.angle_deg = 3.0
+    p.rotate_quarters = 1
+    let view = View { size: [1600, 1000] }
+    let v = s.placed_with(p, view, lens.Model {})
+    let r = v.image_rect()
+    assert near_point(v.image_to_view(core.v2(0.2, 0.1)), core.v2(r.x, r.y), 0.75)
+    assert near_point(v.image_to_view(core.v2(0.7, 0.7)), core.v2(r.x + r.w, r.y + r.h), 0.75)
+    view.show_full_for_crop = true
+    let full = s.placed_with(p, view, lens.Model {})
+    let at = core.v2(500.0, 400.0)
+    assert near_point(full.image_to_view(full.view_to_image(at)), at, 0.75)
+    assert near_point(full.mask_to_view(full.mask_from_view(at)), at, 0.75)
+}
+
+/// The front of a house with rows of windows, from below: the verticals converge by key and the horizon leans by
+/// lean (radians).
+priv fn house(w: u64, h: u64, key: f32, lean: f32) -> Vec<f32> {
+    let (c, s) = cos_sin(lean)
+    let k = 2.0 / w.to_f32()
+    let out: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let px = (x.to_f32() - w.to_f32() / 2.0) * k
+            let py = (y.to_f32() - h.to_f32() / 2.0) * k
+            let v = py * c - px * s
+            let u = (px * c + py * s) * (1.0 + key * v)
+            let (fu, fv) = ((u * 5.0 + 50.0) % 1.0, (v * 6.0 + 50.0) % 1.0)
+            let window = fu > 0.25 && fu < 0.75 && fv > 0.25 && fv < 0.75
+            out.push(if u.abs() > 0.8 || v.abs() > 0.5 { 0.75 } else if window { 0.15 } else { 0.45 })
+        }
+    }
+    out
+}
+
+test "upright gives the same sliders for every EXIF turn" {
+    let photo = house(240, 160, 0.12, 0.05)
+    for o in core.Orientation.values() {
+        let (w, h) = upright_size(240, 160, o)
+        let px = Proxy { w, h, pix: Vec.filled(w * h * 3, 0.0) }
+        for y in 0..160u64 {
+            for x in 0..240u64 {
+                let (sx, sy) = upright_to_stored(x, y, w, h, o)
+                for k in 0..3 { px.pix[(sy * w + sx) * 3 + k] = photo[y * 240 + x] }
+            }
+        }
+        let s = Source { full_w: w * 24, full_h: h * 24, orientation: o }
+        let level = core.EditParams.defaults(false)
+        let lines = s.upright_lines(px, level)
+        assert s.upright_fit(mut level, lines, .Level)
+        // 0.05 rad is 2.865 degrees; the lines of this small picture are not exact.
+        assert (level.tf_rotate + 2.865).abs() < 0.3 && level.tf_vertical == 0.0
+        let auto = core.EditParams.defaults(false)
+        assert s.upright_fit(mut auto, lines, .Auto)
+        assert (auto.tf_rotate + 2.865).abs() < 0.3 && (auto.tf_vertical - 16.0).abs() < 1.0 && auto.tf_horizontal == 0.0
+    }
+}
+
+/// A raw photo: 0 near neutrals with a cast of 0.15 stops, 1 a sunset, 2 neutrals only at the left, 3 mostly foliage.
+priv fn cast_photo(kind: u64) -> core.PixelBuffer {
+    let px: Vec<u16> = Vec.with_capacity(256 * 256 * 4)
+    let (warm, cool) = (2.0f64.pow(0.15), 2.0f64.pow(-0.15))
+    for y in 0..256u64 {
+        let level = 0.08 + 0.4 * y.to_f64() / 256.0
+        for x in 0..256u64 {
+            let c: [f64; 3] = if kind == 1 { [0.5, 0.12, 0.02] } else if kind == 2 && x >= 32 || kind == 3 && x % 4 != 0 { [0.015, 0.4, 0.025] } else { [level * warm, level, level * cool] }
+            for v in c { px.push((v.clamp(0.0, 1.0) * 65535.0 + 0.5).to_u16()) }
+            px.push(65535)
+        }
+    }
+    core.PixelBuffer { width: 256, height: 256, pixels: move px, transfer: .Linear, primaries: .Rec2020, is_raw: true }
+}
+
+priv fn luma_2020(v: [f64; 3]) -> f64 { 0.2627 * v[0] + 0.6780 * v[1] + 0.0593 * v[2] }
+
+test "the film input takes out a part of a cast" {
+    let a = film_input_analyze(cast_photo(0), [], [0; 2])
+    assert a.done && a.ok && a.confidence > 0.5
+    assert (a.wb[0] - 0.15).abs() < 0.01 && a.wb[1].abs() < 0.01
+    let s = Source { is_raw: true, film_input: a, has_pts: true, scene_pts: [-6.0, -3.0, 1.0] }
+    let p = core.EditParams.defaults(true)
+    p.film.enabled = true
+    let c = [2.0f64.pow(0.15), 1.0, 2.0f64.pow(-0.15)]
+    let r = s.film_input_matrix(p).apply(c)
+    let before = (c[0] / c[2]).log2().abs()
+    let after = (r[0] / r[2]).log2().abs()
+    assert after < before && after > 0.03
+    // The luminance stays.
+    assert (luma_2020(r) / luma_2020(c) - 1.0).abs() < 0.002
+    // Not enough neutrals: no correction.
+    for kind in 1..4u64 { assert film_input_analyze(cast_photo(kind), [], [0; 2]).confidence == 0.0 }
+}
+
+/// The provided services of the tests that need the film stocks.
+priv bundle StockTest = {
+    std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemProcess,
+    std.tasks.PoolTasks, core.Trace.Live, film.Films.Live,
+}
+
+test "the film input stops when the edit or the user takes over" {
+    provide { StockTest, core.Assets.Dir("build/assets") } {
+        let s = Source { is_raw: true, film_input: film_input_analyze(cast_photo(0), [], [0; 2]), has_pts: true, scene_pts: [-6.0, -3.0, 1.0] }
+        let p = core.EditParams.defaults(true)
+        p.film.enabled = true
+        p.film.stock = core.stock_ref("kodak_gold_200")
+        p.film.print = core.stock_ref("kodak_endura_premier")
+        assert s.film_input_matrix(p) != Mat3 {}
+        for mode in 0..7u64 {
+            let q = p
+            let t = s
+            match mode {
+                0 => { q.film.enabled = false }
+                1 => { t.is_raw = false }
+                2 => { q.film.pipeline_version = 5 }
+                3 => { q.film.mode = .NegativeOnly }
+                4 => { q.film.balance = .Film }
+                5 => { q.temperature = 5000.0 }
+                _ => { q.tint = 0.1 }
+            }
+            assert t.film_input_matrix(q) == Mat3 {} && t.film_input_exposure(q) == 0.0
+        }
+        // A long highlight range comes down by a bounded exposure, but not a clipped frame.
+        let ev = s.film_input_exposure(p)
+        assert ev < 0.0 && ev >= -0.5
+        s.film_input.clip = 0.03
+        assert s.film_input_exposure(p) == 0.0
+        s.film_input.clip = 0.0
+        p.exposure = 0.5
+        assert s.film_input_exposure(p) == 0.0
+    }
+}
+
+test "uniform blocks have the layout of the shaders" {
+    assert std.mem.size_of<ResampleUniforms>() == 192 && std.mem.size_of<PixelSnapUniforms>() == 144
+    assert std.mem.size_of<SpotGpu>() == 128 && std.mem.size_of<RetouchUniforms>() == 16
+    assert std.mem.size_of<ProxyUniforms>() == 16 && std.mem.size_of<RegionUniforms>() == 32
+    let bytes = mtl.raw_bytes(DevelopUniforms { scene_pts: [1.0; 4], lens_blur: [2.0; 4], cube_scene: [3.0; 4], density: 4.0 })
+    assert bytes.len() == 3440 && std.mem.size_of<DevelopUniforms>() == 3440
+    let b = bytes.view_of()
+    assert people_f32(b, 736) == 1.0 && people_f32(b, 2896) == 2.0 && people_f32(b, 3184) == 3.0
+    let g = DevelopUniforms { node_key_mask: [1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 4], node_key_inv: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5], node_keys: 6, node_amount: 7.0, node_mode: 8, node_src: 9, node_last: 10 }
+    let nb = mtl.raw_bytes(g).view_of()
+    assert std.bytes.load_u32_le(nb, 3200) == 1 && std.bytes.load_u32_le(nb, 3244) == 4 && std.bytes.load_u32_le(nb, 3292) == 5
+    assert std.bytes.load_u32_le(nb, 3296) == 6 && people_f32(nb, 3300) == 7.0 && std.bytes.load_u32_le(nb, 3304) == 8
+    assert std.bytes.load_u32_le(nb, 3308) == 9 && std.bytes.load_u32_le(nb, 3312) == 10
+}
+
+/// The value of the first brush tile at a texel.
+priv fn BrushCache.first_at(b: BrushCache, x: u64, y: u64) -> u8 { b.tiles[0][y * BRUSH_TILE + x] }
+
+test "undo takes a stroke out of the brush tile" {
+    let store = core.BrushStore {}
+    let comp = store.new_id()
+    let paint = core.BrushStroke { comp, size: 0.05, feather: 0.5, flow: 1.0, density: 1.0 }
+    let first = store.add(paint, [[0.25f32, 0.5], [0.5, 0.5]])
+    let p = core.EditParams.defaults(false)
+    p.mask_count = 1
+    p.mask_groups[0].visible = true
+    p.mask_groups[0].count = 1
+    p.mask_groups[0].masks[0] = core.Mask { kind: .Brush, visible: true, uid: comp }
+    p.brush_rev = first
+    // The long edge of the photo fills the tile.
+    let (w, h) = brush_grid_size(6000, 4000)
+    assert w == BRUSH_TILE && h == 683
+    let b = BrushCache {}
+    assert b.update(w, h, p, .Some(store)) == .Changed && b.tile_of(comp) == .Some(0)
+    // Full inside the radius of 51 texels, soft to 77.
+    assert b.first_at(384, 341) == 255 && b.first_at(384, 385) == 255 && b.first_at(384, 430) == 0 && b.first_at(600, 341) == 0
+    let edge = b.first_at(384, 405)
+    assert edge > 0 && edge < 255
+    let before = b.tiles[0].clone()
+    assert b.update(w, h, p, .Some(store)) == .Same
+    // An erase stroke over the paint, its undo and a photo without the mask.
+    p.brush_rev = store.add(core.BrushStroke { erase: true, ..paint }, [[0.375f32, 0.5]])
+    assert b.update(w, h, p, .Some(store)) == .Changed && b.first_at(384, 341) == 0 && b.first_at(256, 341) == 255
+    p.brush_rev = first
+    assert b.update(w, h, p, .Some(store)) == .Changed && b.tiles[0] == before
+    assert b.update(w, h, core.EditParams.defaults(false), .Some(store)) == .Empty && b.tiles.is_empty()
+}
+
+test "a heal spot takes its source from the same texture" {
+    // Fine stripes on the left half, plain gray of the same mean on the right half.
+    let px = Proxy { w: 200, h: 120, pix: Vec.with_capacity(200 * 120 * 3) }
+    for _ in 0..120u64 { for x in 0..200u64 { for _ in 0..3 { px.pix.push(if x >= 100 { 0.4 } else if x % 4 < 2 { 0.3 } else { 0.5 }) } } }
+    let whole: [f32; 4] = [0.0, 0.0, 200.0, 120.0]
+    let on_stripes = heal_search(px, [core.v2(60.0, 60.0)], 8.0, [], whole, HEAL_CANDIDATES)
+    assert !on_stripes.is_empty() && on_stripes[0].c.x < 88.0 && on_stripes[0].score < 0.02
+    for i in 1..on_stripes.len() { assert hypot(on_stripes[i].c.x - on_stripes[0].c.x, on_stripes[i].c.y - on_stripes[0].c.y) >= 24.0 }
+    let on_gray = heal_search(px, [core.v2(140.0, 60.0)], 8.0, [], whole, 1)
+    assert on_gray.len() == 1 && on_gray[0].c.x > 112.0 && on_gray[0].score == 0.0
+    // Clear of the other spots.
+    let other = [Disk { c: on_gray[0].c, r: 8.0 }]
+    let next = heal_search(px, [core.v2(140.0, 60.0)], 8.0, other, whole, 1)
+    assert next.len() == 1 && hypot(next[0].c.x - other[0].c.x, next[0].c.y - other[0].c.y) >= 24.0
+}
+
+test "a radial mask keeps its shape when its handles stay" {
+    let s = Source { full_w: 6000, full_h: 4000 }
+    let m = core.Mask { kind: .RadialGradient, a: [0.4, 0.6], b: [0.2, 0.1], angle: 30.0 }
+    let at = s.radial_handles(m)
+    assert near_point(at.center, core.v2(0.4, 0.6), 1.0e-6)
+    // The radii are fractions of the width: 1200 px at 30 degrees.
+    assert near_point(at.x, core.v2(0.4 + 0.2 * 0.8660254, 0.6 + 0.2 * 0.5 * 1.5), 1.0e-5)
+    for (handle, point) in [(RadialHandle.Center, at.center), (.X, at.x), (.Y, at.y)] {
+        let q = m
+        s.set_radial(mut q, handle, point)
+        for i in 0..2 { assert (q.a[i] - m.a[i]).abs() < 1.0e-5 && (q.b[i] - m.b[i]).abs() < 1.0e-5 }
+        assert (q.angle - 30.0).abs() < 0.001
+    }
+}
+
+/// A photo without people: soft color fields.
+priv fn plain_photo(is_raw: bool) -> core.PixelBuffer {
+    let px: Vec<u16> = Vec.with_capacity(320 * 240 * 4)
+    for y in 0..240u64 { for x in 0..320u64 { for c in [6000 + 90 * x, 9000 + 60 * y, 12000 + 40 * x, 65535] { px.push(c.to_u16()) } } }
+    core.PixelBuffer { width: 320, height: 240, pixels: move px, transfer: if is_raw { .Linear } else { .SRGB }, primaries: .Rec2020, is_raw }
+}
+
+/// The provided services of the People tests, without the models.
+priv bundle PeopleTest = {
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks,
+    core.Trace.Live, ai.Ort, decode.Live, decode.Demosaic.Off, decode.Hooks.Off,
+}
+
+test "the person matte stays unknown without the models" {
+    provide { PeopleTest, core.Assets.Dir("build/assets") } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let file = "$root/photo.dng"
+        std.sys.Fs.write(file, [1, 2, 3])?
+        provide { ai.Models.Live(ai.ModelOptions { library: "none" }) } {
+            provide { People.Live } {
+                // Without film only the scene meter.
+                let a = plain_photo(true)
+                People.fill_decode_analysis(mut a, core.PhotoMetadata {}, "", "")
+                assert a.scene_ok && a.scene_done && a.noise == [0.0; 2] && a.film_input.done && !a.film_input.ok
+                let b = plain_photo(true)
+                People.fill_decode_analysis(mut b, core.PhotoMetadata {}, file, root)
+                assert b.scene_pts == a.scene_pts && b.film_input.done && b.skin_state == .Unavailable && b.skin_mask.is_empty()
+            }
+        }
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}
+
+test "the person matte of a file is kept on disk" {
+    provide { PeopleTest, core.Assets.Dir("build/assets") } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let file = "$root/photo.dng"
+        let kept = "$root/kept"
+        std.sys.Fs.write(file, [1, 2, 3])?
+        std.sys.Fs.make_dir_all(kept)?
+        provide { ai.Models.Live(ai.ModelOptions {}) } {
+            if !ai.Models.available() { return }
+            // The pixels are the full photo, so the file is not decoded.
+            let meta = core.PhotoMetadata { full_width: 320, full_height: 240 }
+            let made = plain_photo(true)
+            provide { People.Live } { People.fill_decode_analysis(mut made, meta, file, kept) }
+            assert made.skin_state == .Ready && made.skin_mask.is_empty() && made.film_input.done
+            assert std.sys.Fs.list(kept)?.len() == 1
+            // A new start reads the result from disk: this picture is another one.
+            provide { People.Live } {
+                let other = cast_photo(0)
+                People.fill_decode_analysis(mut other, meta, file, kept)
+                assert other.skin_state == .Ready && other.film_input == made.film_input
+                People.forget(file, kept)
+                assert std.sys.Fs.list(kept)?.is_empty()
+                let again = cast_photo(0)
+                People.fill_decode_analysis(mut again, meta, file, kept)
+                assert again.film_input.ok && again.film_input != made.film_input
+            }
+        }
+    }
+}
+
+/// The real lens database takes seconds in a test build, and the photo here has no lens.
+priv layer EmptyLenses: lens.Profiles { fn share() -> std.sync.Shared<lens.Database> { std.sync.Shared.new(lens.Database {}) } }
+
+/// The provided services of a render, without the GPU and the assets.
+priv bundle AutoTest = {
+    std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemProcess,
+    std.tasks.PoolTasks, core.Trace.Live, EmptyLenses, film.Films.Live, CubeFiles.Off, StageHook.Off,
+}
+
+/// The 1 %, 50 % and 99 % points of the encoded Rec.709 luma of an sRGB export.
+priv fn luma_points(img: core.PixelBuffer) -> [f32; 3] {
+    let hist: Vec<u64> = Vec.filled(4096, 0)
+    let n = img.width * img.height
+    let step = std.num.max(1, n / 4_000_000)
+    let count = (n + step - 1) / step
+    for k in 0..count {
+        let i = 4 * k * step
+        let y = (0.2126 * img.pixels[i].to_f64() + 0.7152 * img.pixels[i + 1].to_f64() + 0.0722 * img.pixels[i + 2].to_f64()) / 65535.0
+        hist[std.num.min((y * 4096.0).to_u64(), 4095)] += 1
+    }
+    let out: [f32; 3] = [1.0; 3]
+    let shares: [f64; 3] = [0.01, 0.5, 0.99]
+    for j in 0..3 {
+        let seen: u64 = 0
+        for i in 0..4096u64 {
+            seen += hist[i]
+            if seen.to_f64() >= count.to_f64() * shares[j] {
+                out[j] = (i.to_f32() + 0.5) / 4096.0
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Auto on a photo: its values, and the luma points of the export with the default sliders and with the values.
+priv struct AutoResult { tone: AutoTone, before: [f32; 3], after: [f32; 3] }
+
+priv fn auto_result(mut d: Develop, img: core.PixelBuffer, meta: core.PhotoMetadata) -> AutoResult needs { Host } {
+    let cmd = d.queue.commands()
+    // The brush colors take 2 s in a test build.
+    let id = d.set_source(cmd, img, meta, SourceOptions { brush_colors: false })
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    // The default look of the app.
+    if d.source_meter(id) is .Some(ev) { d.set_look(id, SourceLook { exposure: (ev * 100.0).round() / 100.0, shadows: 30.0, highlights: -20.0 }) }
+    let p = core.EditParams.defaults(img.is_raw)
+    let before = luma_points(d.export(id, p, .None, ExportOptions {}))
+    let tone = if d.source(id) is .Some(s) { s.auto_tone(img.pixels, img.transfer, img.primaries, img.is_raw) ?? AutoTone {} } else { AutoTone {} }
+    p.exposure = tone.exposure
+    p.contrast = tone.contrast
+    p.highlights = tone.highlights
+    p.shadows = tone.shadows
+    p.whites = tone.whites
+    p.blacks = tone.blacks
+    let after = luma_points(d.export(id, p, .None, ExportOptions {}))
+    d.release_source(id)
+    AutoResult { tone, before, after }
+}
+
+/// A landscape: a sky, hills in haze and a dark ground with some detail. stops moves the exposure.
+priv fn landscape(stops: f32) -> core.PixelBuffer {
+    let gain = 2.0f32.pow(stops)
+    let px: Vec<u16> = Vec.with_capacity(300 * 200 * 4)
+    for y in 0..200u64 {
+        for x in 0..300u64 {
+            let n = ((x * 73856093) ^ (y * 19349663)) % 1024
+            let grain = 0.8 + 0.4 * n.to_f32() / 1024.0
+            let c: [f32; 3] = if y < 90 { [0.20, 0.26, 0.36] } else if y < 140 + x / 20 { [0.09, 0.11, 0.12] } else { [0.05, 0.045, 0.03] }
+            let shade = if y < 90 { 1.4 - y.to_f32() / 180.0 } else { grain * (0.5 + x.to_f32() / 300.0) }
+            for v in c { px.push((v * shade * gain * 65535.0).clamp(0.0, 65535.0).to_u16()) }
+            px.push(65535)
+        }
+    }
+    core.PixelBuffer { width: 300, height: 200, pixels: move px, transfer: .Linear, primaries: .Rec2020, is_raw: true }
+}
+
+@target(os: "macos")
+test "Auto gives a normal picture" {
+    provide { AutoTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new(false)?
+        for stops in [-3.0f32, 0.0, 1.0] {
+            let r = auto_result(mut d, landscape(stops), core.PhotoMetadata {})
+            assert r.after[1] >= 0.40 && r.after[1] <= 0.50 && r.after[2] < 0.97 && r.after[0] > 0.02
+        }
+        d.release()
+    }
+}

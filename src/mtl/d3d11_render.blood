@@ -1,0 +1,160 @@
+/// Render passes of the Direct3D 11 layer.
+namespace mtl
+
+/// View slots lo..hi.
+@derive(Copy)
+priv struct DxSlots { lo: u64 = 128, hi: u64 = 0 }
+
+/// The render pass that the replay is in, and what its last draw left on the context.
+priv struct DxPass {
+    /// 0 = no pass: draws do nothing.
+    target: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    drawn: bool = false
+    pipe: u64 = 0
+    from: u64 = 0
+    n: u64 = 0
+    scissor: DxRect = DxRect {}
+    shape: Shape = Shape.Triangle
+    vertex: DxSlots = DxSlots {}
+    fragment: DxSlots = DxSlots {}
+    counting: u64 = 0
+}
+
+/// Starts an encoder that draws into a texture. 0 = the command buffer takes no commands.
+priv fn dx_render(mut s: DxState, id: u64, target: u64, load: Load) -> u64 {
+    dx_step(mut s, id, target, 0, DxOp.Pass { target, load })
+    dx_encode(mut s, id)
+}
+
+priv fn dx_draw(mut s: DxState, e: u64, shape: Shape, first: u64, count: u64, instances: u64, base: u64) {
+    let .Some(i) = dx_recording(s, e) else { return }
+    let pipe = s.commands.items[i].encoder.pipe
+    let .Some(k) = dx_at(s.pipelines, pipe) else { return }
+    if count == 0 || instances == 0 { return }
+    if s.commands.items[i].encoder.changed {
+        let from = s.commands.items[i].record.binds.len()
+        dx_add_binds(mut s.commands.items[i], s.pipelines.items[k].vertex.slots, false)
+        dx_add_binds(mut s.commands.items[i], s.pipelines.items[k].fragment.slots, true)
+        s.commands.items[i].encoder.from = from
+        s.commands.items[i].encoder.n = s.commands.items[i].record.binds.len() - from
+        s.commands.items[i].encoder.changed = false
+    }
+    let d = DxDraw { pipe, from: s.commands.items[i].encoder.from, n: s.commands.items[i].encoder.n, scissor: s.commands.items[i].encoder.scissor, shape, first, count, instances, base }
+    s.commands.items[i].record.ops.push(DxOp.Draw(d))
+}
+
+priv fn dx_begin_pass(mut s: DxState, mut p: DxPass, target: u64, load: Load) needs { Dx, std.sys.Stdio } {
+    dx_end_pass(s, mut p)
+    let .Some(i) = dx_at(s.textures, target) else { return }
+    let t = s.textures.items[i]
+    if t.target == 0 {
+        dx_log("a render pass draws into a texture that was made without target")
+        return
+    }
+    p.target = t.target
+    p.w = t.w
+    p.h = t.h
+    let ctx = s.ctx
+    Dx.set_targets(dx_fn(ctx, DX_TARGETS), ctx, 1, [t.target], 0)
+    Dx.set_one(dx_fn(ctx, DX_RASTER), ctx, s.raster)
+    Dx.set_viewport(dx_fn(ctx, DX_VIEWPORTS), ctx, 1, DxViewport { w: t.w.to_f32(), h: t.h.to_f32() })
+    match load {
+        .Clear { r, g, b, a } => Dx.clear_target(dx_fn(ctx, DX_CLEAR_TARGET), ctx, t.target, [r.to_f32(), g.to_f32(), b.to_f32(), a.to_f32()])
+        _ => {}
+    }
+}
+
+/// Unbinds the target and all views, so the next step can use them in another way.
+priv fn dx_end_pass(s: DxState, mut p: DxPass) needs { Dx } {
+    if p.target == 0 { return }
+    let ctx = s.ctx
+    if p.vertex.hi > p.vertex.lo { Dx.set_many(dx_fn(ctx, DX_VS_VIEWS), ctx, p.vertex.lo.to_u32(), (p.vertex.hi - p.vertex.lo).to_u32(), DX_NONE) }
+    if p.fragment.hi > p.fragment.lo { Dx.set_many(dx_fn(ctx, DX_PS_VIEWS), ctx, p.fragment.lo.to_u32(), (p.fragment.hi - p.fragment.lo).to_u32(), DX_NONE) }
+    Dx.set_targets(dx_fn(ctx, DX_TARGETS), ctx, 0, [0], 0)
+    p = DxPass {}
+}
+
+/// The part of a scissor x, y, w, h in a target of w x h pixels.
+priv fn dx_scissor(r: [u64; 4], w: u64, h: u64) -> DxRect {
+    DxRect {
+        x0: std.num.min(r[0], w).to_i32()
+        y0: std.num.min(r[1], h).to_i32()
+        x1: std.num.min(r[0] + r[2], w).to_i32()
+        y1: std.num.min(r[1] + r[3], h).to_i32()
+    }
+}
+
+priv fn dx_play_draw(mut s: DxState, r: DxRecord, mut p: DxPass, d: DxDraw) needs { Dx, std.sys.Stdio } {
+    if p.target == 0 { return }
+    let .Some(k) = dx_at(s.pipelines, d.pipe) else { return }
+    let ctx = s.ctx
+    let rect = dx_scissor(d.scissor, p.w, p.h)
+    if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 { return }
+    let layout = s.pipelines.items[k].layout
+    if layout != 0 {
+        let b = dx_counting(mut s, std.num.max(d.first + d.count, d.base + d.instances))
+        if b == 0 { return }
+        if b != p.counting { Dx.set_streams(dx_fn(ctx, DX_STREAMS), ctx, 0, 2, [b, b], [4, 4], [0, 0]) }
+        p.counting = b
+    }
+    if !p.drawn || p.pipe != d.pipe {
+        Dx.set_shader(dx_fn(ctx, DX_VS_SHADER), ctx, s.pipelines.items[k].vertex.com, 0, 0)
+        Dx.set_shader(dx_fn(ctx, DX_PS_SHADER), ctx, s.pipelines.items[k].fragment.com, 0, 0)
+        Dx.set_one(dx_fn(ctx, DX_LAYOUT), ctx, layout)
+        Dx.set_blend(dx_fn(ctx, DX_BLEND), ctx, if s.pipelines.items[k].blend == .Over { s.over } else { 0 }, 0, 0xffffffff)
+    }
+    if !p.drawn || p.pipe != d.pipe || p.from != d.from || p.n != d.n {
+        s.draw += 1
+        dx_bind_stage(mut s, r, mut p.vertex, false, d.from, d.n)
+        dx_bind_stage(mut s, r, mut p.fragment, true, d.from, d.n)
+    }
+    if !p.drawn || p.shape != d.shape { Dx.set_u32(dx_fn(ctx, DX_TOPOLOGY), ctx, if d.shape == .Triangle { DX_TRIANGLES } else { DX_STRIP }) }
+    if !p.drawn || p.scissor != rect { Dx.set_scissor(dx_fn(ctx, DX_SCISSORS), ctx, 1, rect) }
+    p.drawn = true
+    p.pipe = d.pipe
+    p.from = d.from
+    p.n = d.n
+    p.shape = d.shape
+    p.scissor = rect
+    Dx.draw(dx_fn(ctx, DX_DRAW), ctx, d.count.to_u32(), d.instances.to_u32(), d.first.to_u32(), d.base.to_u32())
+}
+
+/// Binds the resources of one stage. used: the view slots of the last draw; those that
+/// this one does not use become empty.
+priv fn dx_bind_stage(mut s: DxState, r: DxRecord, mut used: DxSlots, fragment: bool, from: u64, n: u64) needs { Dx, std.sys.Stdio } {
+    let b = dx_gather(mut s, r, fragment, from, n)
+    let ctx = s.ctx
+    if b.const_hi > 0 { Dx.set_many(dx_fn(ctx, if fragment { DX_PS_CONSTS } else { DX_VS_CONSTS }), ctx, 0, b.const_hi.to_u32(), b.consts) }
+    if b.sampler_hi > 0 { Dx.set_many(dx_fn(ctx, if fragment { DX_PS_SAMPLERS } else { DX_VS_SAMPLERS }), ctx, 0, b.sampler_hi.to_u32(), b.samplers) }
+    let lo = std.num.min(used.lo, b.read_lo)
+    let hi = std.num.max(used.hi, b.read_hi)
+    if hi > lo { Dx.set_many(dx_fn(ctx, if fragment { DX_PS_VIEWS } else { DX_VS_VIEWS }), ctx, lo.to_u32(), (hi - lo).to_u32(), b.reads[lo..hi]) }
+    used = DxSlots { lo: b.read_lo, hi: b.read_hi }
+}
+
+/// The most instances or vertices of a draw with vertex inputs.
+priv const DX_MOST_COUNTED: u64 = 67108864
+
+/// A vertex buffer with 0, 1, 2, ... up to n - 1 or more: Direct3D adds the first
+/// instance and vertex to the place in a vertex buffer, but not to SV_InstanceID and
+/// SV_VertexID. 0 = failed.
+priv fn dx_counting(mut s: DxState, n: u64) -> u64 needs { Dx, std.sys.Stdio } {
+    if n <= s.counted { return s.counting }
+    if n > DX_MOST_COUNTED {
+        dx_log("a draw up to number $n is too large")
+        return 0
+    }
+    let size: u64 = 16384
+    while size < n { size *= 2 }
+    let b = dx_make_buffer(s, DxBufferDesc { size: (size * 4).to_u32(), bind: DX_BIND_VERTEX })
+    if b == 0 { return 0 }
+    let xs: Vec<u32> = Vec.with_capacity(size)
+    for i in 0..size { xs.push(i.to_u32()) }
+    Dx.update_u32(dx_fn(s.ctx, DX_UPDATE), s.ctx, b, 0, DxBox { x0: 0, x1: (size * 4).to_u32() }, xs, 0, 0)
+    dx_free(s.counting)
+    s.counting = b
+    s.counted = size
+    b
+}

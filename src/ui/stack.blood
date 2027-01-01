@@ -1,0 +1,383 @@
+namespace ui
+
+// One stack of bands: every title stays on screen, the bodies scroll between
+// them. Band blocks stick to the list edges when the list scrolls past them.
+//
+//     a.ui.stack_begin("inspector", r, bands)
+//     for i in 0..bands.len() {
+//         // the caller draws revert, eye and switch in a.ui.stack_band_rect(i)
+//         // and the Amount row in a.ui.stack_extra_rect(i)
+//         if a.ui.stack_body_begin(i) {
+//             ...rows...
+//             a.ui.stack_body_end(i)
+//         }
+//     }
+//     a.ui.stack_end()
+//
+// The state is Ui.stack, which the frame cleanup never drops. The first frame
+// takes the open bits without an animation.
+
+pub const STACK_MAX: u64 = 16
+
+/// Offset and height approach their target and stop at this distance in points.
+priv const STACK_SETTLE: f32 = 0.25
+/// Extra rows hide when the bodies keep less than this.
+priv const STACK_EXTRA_ROOM: f32 = 96.0
+
+pub struct StackBand {
+    pub title: str
+    /// Film, LUT: current name, small, after the title.
+    pub choice: str = ""
+    /// Changed rows, from the collect pass.
+    pub count: u64 = 0
+    /// Red dot.
+    pub missing: bool = false
+    /// 27 when the band has an Amount row, else 0.
+    pub extra_h: f32 = 0.0
+    /// Width at the right edge for the caller's controls: no band click there.
+    pub right_w: f32 = 0.0
+    /// The part of right_w that shows when the pointer is not on the band.
+    pub rest_w: f32 = 0.0
+    /// The title steps back (no hits in a filter).
+    pub dim: bool = false
+}
+
+@derive(Copy)
+pub struct StackState {
+    /// User bits, saved in prefs.
+    pub open: u32 = 0
+    /// Search and Changed: bands with hits.
+    pub forced: u32 = 0
+    pub use_force: bool = false
+    /// List scroll.
+    pub offset: f32 = 0.0
+    /// Scroll target while a reveal runs.
+    pub target: f32 = 0.0
+    /// Band to bring into view.
+    pub reveal: Option<u64> = .None
+    /// Open animation.
+    pub t: [f32; 16] = [0.0; 16]
+    /// Measured height, last frame.
+    pub body_h: [f32; 16] = [0.0; 16]
+    /// Body height approach, so a part does not jump.
+    pub shown_h: [f32; 16] = [0.0; 16]
+    /// Current extra height, frozen under the pointer.
+    pub extra: [f32; 16] = [0.0; 16]
+    /// Band y this frame.
+    pub y: [f32; 16] = [0.0; 16]
+    /// Band clicked this frame.
+    pub clicked: Option<u64> = .None
+    pub ready: bool = false
+    /// Scrollbar opacity.
+    pub bar: f32 = 0.0
+    pub last_move: f64 = 0.0
+}
+
+/// True when band i is open now, by the user or by a filter.
+pub fn StackState.is_open(st: StackState, i: u64) -> bool {
+    (if st.use_force { st.forced } else { st.open }) & stack_bit(i) != 0
+}
+
+@inline
+priv fn stack_bit(i: u64) -> u32 { 1u32 << i.to_u32() }
+
+/// The stack being built.
+@derive(Copy)
+priv struct StackFrame {
+    id: Id = NO_ID
+    n: u64 = 0
+    view: core.Rect = core.Rect {}
+    band_h: f32 = 0.0
+    max_offset: f32 = 0.0
+    natural: [f32; 16] = [0.0; 16]
+    hover: [bool; 16] = [false; 16]
+    // While a body runs: its visible part. Rows draw in full for a stable layer
+    // hash, so this one decides the hover (see hoverable).
+    body_on: bool = false
+    body_clip: core.Rect = core.Rect {}
+    body_depth: u64 = 0
+}
+
+/// Heights of the band blocks and of the shown bodies.
+@derive(Copy)
+priv struct StackMetrics {
+    block: [f32; 16] = [0.0; 16]
+    body: [f32; 16] = [0.0; 16]
+    sum_block: f32 = 0.0
+    sum_body: f32 = 0.0
+    max_offset: f32 = 0.0
+}
+
+priv fn stack_metrics(st: StackState, f: StackFrame) -> StackMetrics {
+    let m = StackMetrics {}
+    for i in 0..f.n {
+        m.block[i] = f.band_h + st.extra[i]
+        m.body[i] = st.shown_h[i] * st.t[i]
+        m.sum_block += m.block[i]
+        m.sum_body += m.body[i]
+    }
+    m.max_offset = (m.sum_body - (f.view.h - m.sum_block)).max(0.0)
+    m
+}
+
+/// Places all bands with the current state.
+priv fn stack_place(mut u: Ui, m: StackMetrics) {
+    let off = u.snap(u.stack.offset)
+    let v = u.stack_frame.view
+    let above: f32 = 0.0
+    let above_body: f32 = 0.0
+    for i in 0..u.stack_frame.n {
+        let top = v.y + above
+        let bottom = v.y + v.h - (m.sum_block - above)
+        let natural = u.snap(v.y - off + above + above_body)
+        u.stack_frame.natural[i] = natural
+        u.stack.y[i] = natural.min(bottom).max(top) // the top edge wins in a list too small for the bands
+        above += m.block[i]
+        above_body += m.body[i]
+    }
+}
+
+/// The next value of v on its way to target.
+priv fn settled(mut u: Ui, v: f32, target: f32, speed: f32) -> f32 {
+    let x = v
+    u.approach(mut x, target, speed)
+    if (target - x).abs() < STACK_SETTLE { target } else { x }
+}
+
+priv fn stack_click(mut u: Ui, i: u64) {
+    let f = u.stack_frame
+    let y = u.stack.y[i]
+    u.stack.clicked = .Some(i)
+    if u.stack.use_force || !u.stack.is_open(i) {
+        // The caller ends its filter and restores the offset when it sees this.
+        u.stack.use_force = false
+        u.stack.open |= stack_bit(i)
+        u.stack.reveal = .Some(i)
+    } else if (y - f.natural[i]).abs() > 1.0 || y + f.band_h + u.stack.extra[i] >= f.view.y + f.view.h - 1.0 {
+        u.stack.reveal = .Some(i) // stuck on a stack, or its body is below the view: it does not close
+    } else {
+        u.stack.open &= ~stack_bit(i)
+        if u.stack.reveal == .Some(i) { u.stack.reveal = .None }
+    }
+}
+
+/// Moves the bands and draws them. Then the bodies, in the order of the bands.
+pub fn Ui.stack_begin(mut u: Ui, label: str, r: core.Rect, bands: [StackBand]) needs { Font } {
+    let id = u.id(label)
+    let n = std.num.min(bands.len(), STACK_MAX)
+    let band_h = if u.input.window_size.y < 700.0 { 26.0 } else { u.theme.header_h }
+    u.stack_frame = StackFrame { id, n, view: r, band_h }
+    u.stack.clicked = .None
+    if !u.stack.ready {
+        u.stack.ready = true
+        u.stack.reveal = .None
+        for i in 0..n {
+            u.stack.t[i] = if u.stack.is_open(i) { 1.0 } else { 0.0 }
+            u.stack.extra[i] = bands[i].extra_h
+        }
+    }
+
+    // Amount rows. One does not move under the pointer.
+    let room = r.h - n.to_f32() * band_h
+    for i in 0..n { room -= bands[i].extra_h }
+    for i in 0..n {
+        let want = if room < STACK_EXTRA_ROOM { 0.0 } else { bands[i].extra_h }
+        let block = core.rect(r.x, u.stack.y[i], r.w, band_h + u.stack.extra[i])
+        if !block.contains(u.input.mouse_pos) { u.stack.extra[i] = want }
+    }
+
+    // Wheel. Any band or row in the list scrolls the list.
+    if u.hoverable(r) { u.scroll_target_next = id }
+    if u.scroll_target == id && u.input.scroll.y != 0.0 && u.active.is_none() {
+        u.stack.offset -= u.input.scroll.y
+        u.stack.reveal = .None
+        u.stack.last_move = u.time
+    }
+    let seen = stack_metrics(u.stack, u.stack_frame)
+    u.stack.offset = clamped(u.stack.offset, 0.0, seen.max_offset)
+    stack_place(mut u, seen)
+
+    // Click: before bodies, on the positions the user sees.
+    let bar_w: f32 = if seen.max_offset > 0.0 { 10.0 } else { 0.0 }
+    for i in 0..n {
+        let band = u.stack_band_rect(i)
+        let hit = band
+        hit.w -= (if bands[i].right_w > 0.0 { bands[i].right_w + u.theme.pad } else { 0.0 }).max(bar_w)
+        let ia = u.interact(stack_band_id(id, i), hit)
+        u.stack_frame.hover[i] = (u.active.is_none() && u.hoverable(band)) || ia.active
+        if ia.clicked { stack_click(mut u, i) }
+    }
+
+    // Animation.
+    for i in 0..n {
+        let t = u.stack.t[i]
+        u.approach(mut t, if u.stack.is_open(i) { 1.0 } else { 0.0 }, u.theme.expand_speed)
+        u.stack.t[i] = t
+        let h = u.stack.body_h[i]
+        u.stack.shown_h[i] = if t < 1.0 || u.stack.shown_h[i] <= 0.0 { h } else { settled(mut u, u.stack.shown_h[i], h, u.theme.expand_speed) }
+    }
+    let m = stack_metrics(u.stack, u.stack_frame)
+    u.stack_frame.max_offset = m.max_offset
+    u.stack.offset = clamped(u.stack.offset, 0.0, m.max_offset)
+    stack_reveal(mut u, m)
+    stack_place(mut u, m)
+
+    u.push_clip(r)
+    // Bands, one layer. Its hash changes only with a title, a mark, a hover or a band y.
+    u.layer_begin(sub_id(id, 1), r)
+    for i in 0..n { draw_band(mut u, i, bands[i], m.block[i]) }
+    u.layer_end()
+}
+
+/// Scrolls toward the band in Ui.stack.reveal. It runs again each frame, so a
+/// body with no measured height still lands right.
+priv fn stack_reveal(mut u: Ui, m: StackMetrics) {
+    let n = u.stack_frame.n
+    let i = u.stack.reveal ?? return
+    if i >= n || !u.stack.is_open(i) {
+        u.stack.reveal = .None
+        return
+    }
+    let natural: f32 = 0.0
+    let zone_top: f32 = 0.0
+    for j in 0..i {
+        natural += m.block[j] + m.body[j]
+        zone_top += m.block[j]
+    }
+    let zone_bottom = u.stack_frame.view.h
+    for j in i + 1..n { zone_bottom -= m.block[j] }
+    let need_low = natural + m.block[i] + m.body[i] - zone_bottom
+    let need_high = natural - zone_top
+    // need_high wins when the body is taller than the zone.
+    let target = clamped(u.stack.offset.max(need_low).min(need_high), 0.0, m.max_offset)
+    u.stack.target = target
+    u.stack.offset = settled(mut u, u.stack.offset, target, u.theme.expand_speed)
+    if u.stack.t[i] >= 1.0 && u.stack.shown_h[i] == u.stack.body_h[i] && u.stack.offset == target { u.stack.reveal = .None }
+}
+
+@inline
+priv fn stack_band_id(id: Id, i: u64) -> Id { sub_id(id, 200 + i) }
+
+priv fn draw_band(mut u: Ui, i: u64, band: StackBand, block_h: f32) needs { Font } {
+    let th = u.theme
+    let f = u.stack_frame
+    let r = u.stack_band_rect(i)
+    let h = u.hover_fade(stack_band_id(f.id, i), f.hover[i])
+    u.draw_rect(r, (if u.stack.is_open(i) { th.band_open } else { th.band }).lerp(th.band_hover, h))
+    if block_h > f.band_h { u.draw_rect(core.rect(r.x, r.y + f.band_h, r.w, block_h - f.band_h), th.band) }
+    u.draw_hline(r.x, r.x + r.w, r.y, th.separator)
+    let cy = r.y + r.h / 2.0
+    u.draw_chevron(core.v2(r.x + th.pad + 3.0, cy), 12.0, u.stack.t[i] * 90.0, th.text_faint.lerp(th.text, h))
+
+    // Marks from the right, then the title and the choice with what is left.
+    let small = TextOpts { size: th.font_size_small }
+    let reserve = if f.hover[i] { band.right_w } else { band.rest_w }
+    let x = r.x + r.w - th.pad - (if reserve > 0.0 { reserve + 8.0 } else { 0.0 })
+    if band.count > 0 {
+        let s = format_value(band.count.to_f32(), 0, false)
+        let bold = TextOpts { font: .Medium, ..small }
+        let w = u.measure(s, bold).x
+        x -= w
+        u.draw_text_rect(s, core.rect(x, r.y, w + 1.0, r.h), th.text_strong, bold)
+        x -= 4.0
+    }
+    if band.missing {
+        u.draw_circle(core.v2(x - 3.0, cy), 3.0, th.missing)
+        x -= 12.0
+    } else if band.count > 0 {
+        u.draw_circle(core.v2(x - 2.5, cy), 2.5, th.track_fill)
+        x -= 11.0
+    }
+    let title = TextOpts { font: .Medium, size: th.font_size_section }
+    let title_x = r.x + th.pad + 16.0
+    let title_w = u.measure(band.title, title).x.min((x - title_x).max(0.0))
+    u.draw_text_rect(band.title, core.rect(title_x, r.y, title_w + 1.0, r.h), if band.dim { th.text_disabled } else { th.text_strong }, title)
+    let cx = title_x + title_w + 8.0
+    if band.choice.len() > 0 && x > cx { u.draw_text_rect(band.choice, core.rect(cx, r.y, x - cx, r.h), th.text_dim, small) }
+}
+
+/// The part of the layout that the user sees: in a body of the stack the current clip has all rows.
+pub fn Ui.seen_clip(u: Ui) -> core.Rect { if u.stack_frame.body_on { u.stack_frame.body_clip } else { u.current_clip() } }
+
+/// Band row, for the caller's revert, eye and switch.
+pub fn Ui.stack_band_rect(u: Ui, i: u64) -> core.Rect {
+    let v = u.stack_frame.view
+    core.rect(v.x, u.stack.y[i], v.w, u.stack_frame.band_h)
+}
+
+/// Amount row under the band, 0 high when the band has none.
+pub fn Ui.stack_extra_rect(u: Ui, i: u64) -> core.Rect {
+    let v = u.stack_frame.view
+    core.rect(v.x, u.stack.y[i] + u.stack_frame.band_h, v.w, u.stack.extra[i])
+}
+
+/// True while the pointer is on the band.
+@inline
+pub fn Ui.stack_band_hot(u: Ui, i: u64) -> bool { u.stack_frame.hover[i] }
+
+/// True once the pointer rested on the band for the tooltip delay, else it asks
+/// for the wake. The caller builds the text only then, and sets Ui.tooltip_text.
+pub fn Ui.stack_tooltip_due(mut u: Ui, i: u64) -> bool {
+    u.stack_frame.hover[i] && u.hover_id == stack_band_id(u.stack_frame.id, i) && hover_rested(mut u)
+}
+
+/// True: run the rows, then stack_body_end. In a collect pass the rows get a dry layout.
+pub fn Ui.stack_body_begin(mut u: Ui, i: u64) -> bool {
+    let f = u.stack_frame
+    let pad = core.v2(u.theme.pad, 2.0)
+    if i >= f.n { return false }
+    if u.row_mode == .Collect {
+        u.layout_push(f.view, pad: pad)
+        return true
+    }
+    if u.stack.t[i] <= 0.0 && u.row_mode == .Draw { return false }
+    let v = f.view
+    let block = f.band_h + u.stack.extra[i]
+    let top = u.stack.y[i] + block
+    let next = if i + 1 < f.n { u.stack.y[i + 1] } else { v.y + v.h }
+    let body = core.rect(v.x, f.natural[i] + block, v.w, u.stack.body_h[i])
+    u.push_clip(core.rect(v.x, top, v.w, (next - top).max(0.0)))
+    u.stack_frame.body_on = true
+    u.stack_frame.body_clip = u.current_clip()
+    u.stack_frame.body_depth = u.depth
+    u.layer_begin(sub_id(f.id, 100 + i), body, smoothstep(u.stack.t[i] * 1.4))
+    // Rows draw in full whatever the scroll: only this cull rect sees them, no
+    // clip command is emitted. So the layer hash does not change on scroll.
+    u.clips.push(core.rect(v.x, body.y, v.w, 10000000.0))
+    u.layout_push(body, pad: pad)
+    u.keep_gutter(u.theme.revert_w)
+    true
+}
+
+pub fn Ui.stack_body_end(mut u: Ui, i: u64) {
+    if u.row_mode == .Collect {
+        let _ = u.layout_pop()
+        return
+    }
+    // Height is the sum of the strides: the spacing after the last row counts.
+    u.layout.bottom = u.layout.bottom.max(u.layout.y)
+    let h = u.layout_pop()
+    if (h - u.stack.body_h[i]).abs() > 0.5 { u.animating = true } // the height is read next frame
+    u.stack.body_h[i] = h
+    u.clips.truncate(u.clips.len() - 1)
+    u.layer_end(h)
+    u.stack_frame.body_on = false
+    u.pop_clip()
+}
+
+/// Closes the list and draws the scrollbar. The wheel ran in stack_begin, so
+/// the list moves in the frame of the event.
+pub fn Ui.stack_end(mut u: Ui) {
+    u.pop_clip()
+    let f = u.stack_frame
+    if f.max_offset <= 0.5 {
+        u.stack.bar = 0.0
+    } else {
+        let bar = ScrollBar { offset: u.stack.offset, last_move: u.stack.last_move, alpha: u.stack.bar }
+        if scroll_bar(mut u, sub_id(f.id, 2), f.view, f.view.h + f.max_offset, f.max_offset, mut bar) { u.stack.reveal = .None }
+        u.stack.offset = bar.offset
+        u.stack.last_move = bar.last_move
+        u.stack.bar = bar.alpha
+    }
+    u.stack_frame = StackFrame {}
+}

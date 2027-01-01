@@ -1,0 +1,350 @@
+/// The bands of the Inspector: one stack, and the collect pass that gives each band its count and
+/// each part its mark. A part is a named group of rows of a band. The parts of Color and Film take
+/// turns: one is open. Those of the other bands always show.
+namespace app
+
+priv const BAND_ICON_W: f32 = 20.0
+priv const BAND_SWITCH_W: f32 = 34.0
+/// Height of the fixed Amount row of Film and LUT.
+const BAND_AMOUNT_H: f32 = 27.0
+/// Between the parts and the rows of the open one.
+priv const PARTS_GAP: f32 = 4.0
+
+pub struct RowsState {
+    /// The rows of all bands, from the collect pass.
+    list: Vec<ui.RowInfo> = []
+    /// Changed rows of each band.
+    band_count: [u64; 8] = [0; 8]
+    /// Parts with a changed row.
+    part_marks: [u32; 8] = [0; 8]
+    total: u64 = 0
+    /// The part that a narrow Mixer panel shows.
+    mixer_part: MixerPart = MixerPart.Hue
+    // What the list is made from.
+    priv photo: catalog.PhotoId = catalog.NO_PHOTO
+    priv is_raw: bool = false
+    priv params: core.EditParams = core.EditParams {}
+}
+
+fn band_title(s: PanelSection) -> str {
+    match s {
+        .Basic => "Basic"
+        .Color => "Color"
+        .Effects => "Effects"
+        .Detail => "Detail"
+        .Optics => "Optics"
+        .Geometry => "Geometry"
+        .Film => "Film"
+        .Lut => "LUT"
+    }
+}
+
+fn part_names(s: PanelSection) -> Vec<str> {
+    match s {
+        .Color => COLOR_PARTS.to_vec()
+        .Effects => EFFECTS_PARTS.to_vec()
+        .Optics => OPTICS_PARTS.to_vec()
+        .Film => FILM_PARTS.to_vec()
+        _ => []
+    }
+}
+
+@inline
+priv fn section_bit(s: PanelSection) -> u32 { 1u32 << s.index().to_u32() }
+
+/// The band with this name.
+pub fn band_index(name: str) -> Option<u64> { PanelSection.values().find_index({ s => std.text.eq_ignore_ascii_case(band_title(s), name) }) }
+
+/// Lists the rows again after a change of the edit.
+fn App.rows_refresh(mut a: App) needs { AppSys } {
+    if !film.Films.stocks_ready() { return }
+    if a.rows.photo == a.edit.photo && a.rows.is_raw == a.edit.is_raw && a.rows.params == a.edit.params { return }
+    a.rows_collect()
+    a.rows.photo = a.edit.photo
+    a.rows.is_raw = a.edit.is_raw
+    a.rows.params = a.edit.params
+}
+
+/// Runs all bodies with all parts open. Draws nothing and takes no input.
+priv fn App.rows_collect(mut a: App) needs { AppSys } {
+    a.ui.rows.clear()
+    a.ui.row_mode = .Collect
+    a.ui.layout_push(core.rect(0.0, 0.0, 400.0, 10000.0))
+    for s in PanelSection.values() {
+        a.row_place(s.index())
+        a.band_body(s)
+    }
+    let _ = a.ui.layout_pop()
+    a.ui.row_mode = .Draw
+    std.mem.swap(mut a.ui.rows, mut a.rows.list)
+    a.rows.band_count = [0; 8]
+    a.rows.part_marks = [0; 8]
+    a.rows.total = 0
+    for r in a.rows.list {
+        if !r.changed { continue }
+        let band = r.band.to_u64()
+        a.rows.band_count[band] += 1
+        a.rows.total += 1
+        if r.part >= 0 { a.rows.part_marks[band] |= 1u32 << r.part.to_u32() }
+    }
+}
+
+/// The rows that follow are in this band, outside of its parts.
+fn App.row_place(mut a: App, band: u64) {
+    a.ui.row_band = band.to_u8()
+    a.ui.row_part = -1
+}
+
+priv fn App.band_body(mut a: App, s: PanelSection) needs { AppSys } {
+    match s {
+        .Basic => a.basic_body()
+        .Color => a.color_body()
+        .Effects => a.effects_body()
+        .Detail => a.detail_body()
+        .Optics => a.optics_body()
+        .Geometry => a.geometry_body()
+        .Film => a.film_body()
+        .Lut => a.lut_body()
+    }
+}
+
+/// The browser is its own code: Search and Changed see one LUT row and one Amount row, and show
+/// the body of the band whole.
+priv fn App.lut_body(mut a: App) needs { AppSys } {
+    let mode = a.ui.row_mode
+    if mode != .Draw {
+        let on = a.edit.params.lut.id != 0
+        let lut = a.ui.row_gate("LUT", on)
+        let amount = a.ui.row_gate("LUT Amount", on && a.edit.params.lut.amount != 100.0)
+        if !lut && !amount { return }
+    }
+    a.ui.row_mode = .Draw
+    a.lut_band_body()
+    a.ui.row_mode = mode
+}
+
+/// The parts to choose from. A filter draws rows only.
+pub fn App.band_parts(mut a: App, s: PanelSection, items: [str]) needs { AppSys } {
+    if a.ui.row_mode != .Draw { return }
+    let i = s.index()
+    if a.ui.parts("parts", items, mut a.open_parts[i], a.rows.part_marks[i]) {
+        a.prefs_dirty = true
+        a.redraw()
+    }
+    if a.open_parts[i] != 0 { a.ui.space(PARTS_GAP) }
+}
+
+/// True: run the rows of this part.
+pub fn App.part_on(mut a: App, s: PanelSection, bit: u32) -> bool needs { AppSys } {
+    a.ui.row_part = bit.to_i8()
+    a.ui.row_mode != .Draw || a.open_parts[s.index()] & (1u32 << bit) != 0
+}
+
+pub fn App.part_end(mut a: App) needs { AppSys } { a.ui.row_part = -1 }
+
+/// The curve histogram costs a readback: only while the editor shows.
+pub fn App.curve_shown(a: App) -> bool needs { AppSys } {
+    if a.dock_visible(.Curve) && !a.masks.active { return true }
+    let color = PanelSection.Color.index()
+    if !a.dock_visible(.Inspector) || !a.ui.stack.is_open(color) { return false }
+    a.ui.stack.use_force || a.open_parts[color] & 2 != 0
+}
+
+/// Cmd+1..8 and the script: as a click on the band.
+pub fn App.band_toggle(mut a: App, i: u64) needs { AppSys } {
+    let .Some(s) = PanelSection.at(i) else { return }
+    if a.dock_find(.Inspector).is_none() {
+        a.dock_open(section_panel(s))
+        return
+    }
+    let _ = a.dock_focus(.Inspector)
+    if a.ui.stack.open & section_bit(s) == 0 {
+        a.band_show(s)
+    } else {
+        a.filter_clear()
+        a.ui.stack.open &= ~section_bit(s)
+    }
+    a.bands_chosen()
+}
+
+/// Opens a band of the inspector.
+pub fn App.band_show(mut a: App, s: PanelSection) needs { AppSys } {
+    a.filter_clear()
+    a.ui.stack.open |= section_bit(s)
+    a.ui.stack.reveal = .Some(s.index())
+    a.develop_open_set = true
+    a.redraw()
+}
+
+/// The user chose the open bands: they go to the prefs.
+priv fn App.bands_chosen(mut a: App) {
+    a.develop_open_set = true
+    a.prefs_dirty = true
+    a.redraw()
+}
+
+/// The script: as a click on a part. False when there is no such part.
+pub fn App.part_toggle(mut a: App, band: str, name: str) -> bool needs { AppSys } {
+    let .Some(i) = band_index(band) else { return false }
+    let .Some(s) = PanelSection.at(i) else { return false }
+    let .Some(at) = part_names(s).find_index({ c => std.text.eq_ignore_ascii_case(c, name) }) else { return false }
+    let bit = 1u32 << at.to_u32()
+    a.open_parts[i] = if a.open_parts[i] == bit { 0 } else { bit }
+    a.prefs_dirty = true
+    a.redraw()
+    true
+}
+
+/// The bands and their rows.
+fn App.inspector_stack(mut a: App, r: core.Rect) needs { AppSys } {
+    // Until the first click: Basic, in a tall window also Effects.
+    if !a.develop_open_set {
+        a.ui.stack.open = section_bit(.Basic)
+        if a.ui.input.window_size.y >= 1200.0 { a.ui.stack.open |= section_bit(.Effects) }
+    }
+    a.filter_frame(r)
+    let bands = a.stack_bands()
+    if a.lb.open_request {
+        a.lb.open_request = false
+        // The tiles get the height. One click brings Basic back.
+        a.ui.stack.open = 0
+        a.band_show(.Lut)
+        a.bands_chosen()
+    }
+    a.ui.stack_begin("inspector", r, bands)
+    if a.ui.stack.clicked.is_some() {
+        // The stack ended the filter and opened the band.
+        a.filter_clear()
+        a.bands_chosen()
+    }
+    for s in PanelSection.values() { a.band_controls(s) }
+
+    let filter = a.rfilter.on
+    for s in PanelSection.values() {
+        let i = s.index()
+        if filter && a.rfilter.hits[i] == 0 && a.ui.stack.t[i] <= 0.0 { continue }
+        a.ui.row_mode = if filter { .Filter } else { .Draw }
+        a.row_place(i)
+        if a.ui.stack_body_begin(i) {
+            a.band_body(s)
+            if !filter && s is .Detail | .Optics { a.detail_row(s) }
+            a.ui.stack_body_end(i)
+        }
+    }
+    a.ui.row_mode = .Draw
+    a.ui.stack_end()
+}
+
+priv fn App.stack_bands(a: App) -> Vec<ui.StackBand> needs { AppSys } {
+    let bands: Vec<ui.StackBand> = []
+    for s in PanelSection.values() {
+        let i = s.index()
+        let count = a.rows.band_count[i]
+        let b = ui.StackBand { title: band_title(s), count, dim: a.rfilter.on && a.rfilter.hits[i] == 0 }
+        if count > 0 { b.right_w = BAND_ICON_W * 2.0 }
+        if s == .Film {
+            b.choice = a.film_band_choice()
+            b.right_w += BAND_SWITCH_W
+            b.rest_w = BAND_SWITCH_W
+            if a.edit.params.film.enabled { b.extra_h = BAND_AMOUNT_H }
+        } else if s == .Lut {
+            b.choice = a.lut_band_choice()
+            b.missing = a.lut_band_missing()
+            if a.lut_band_has_amount() { b.extra_h = BAND_AMOUNT_H }
+        }
+        bands.push(move b)
+    }
+    bands
+}
+
+/// Revert and eye on hover, the Film switch, the fixed Amount rows, the tooltip.
+priv fn App.band_controls(mut a: App, s: PanelSection) needs { AppSys } {
+    let th = a.ui.theme
+    let i = s.index()
+    let r = a.ui.stack_band_rect(i)
+    let x = r.x + r.w - th.pad
+    let cy = r.y + r.h / 2.0
+    a.ui.push_id(band_title(s))
+    if s == .Film {
+        a.ui.set_next_rect(core.rect(x - 26.0, cy - th.row_h / 2.0, 26.0, th.row_h))
+        a.film_switch("##film switch")
+        x -= BAND_SWITCH_W
+    }
+    if a.rows.band_count[i] > 0 {
+        a.band_icons(s, core.rect(x - 2.0 * BAND_ICON_W, cy - 10.0, 2.0 * BAND_ICON_W, 20.0))
+        if !a.ui.stack.is_open(i) && a.ui.stack_tooltip_due(i) { a.ui.tooltip_text = a.band_tooltip(i) }
+    }
+    if a.edit.peek == .Some(i) && a.ui.input.mouse_down.is_empty() {
+        a.edit.peek = .None
+        a.redraw()
+    }
+
+    let extra = a.ui.stack_extra_rect(i)
+    if extra.h > 0.0 && s == .Film {
+        a.ui.layout_push(extra, pad: core.v2(th.pad, (extra.h - th.row_h) / 2.0))
+        a.ui.keep_gutter(th.revert_w)
+        a.film_amount_row()
+        let _ = a.ui.layout_pop()
+    } else if extra.h > 0.0 && s == .Lut {
+        a.lut_band_amount(extra)
+    }
+    a.ui.pop_id()
+}
+
+/// Revert and eye of a changed band, on hover. The view shows the photo without the band while
+/// the eye is held.
+priv fn App.band_icons(mut a: App, s: PanelSection, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let i = s.index()
+    let eye_id = a.ui.id("eye")
+    let revert_id = a.ui.id("revert")
+    // A press takes the mouse and the band loses its hover: the pressed icon stays.
+    if !a.ui.stack_band_hot(i) && a.edit.peek != .Some(i) && a.ui.active != eye_id && a.ui.active != revert_id { return }
+    let revert = core.rect(r.x, r.y, BAND_ICON_W, r.h)
+    let eye = core.rect(r.x + BAND_ICON_W, r.y, BAND_ICON_W, r.h)
+    let ia = a.ui.interact(eye_id, eye)
+    if ia.pressed {
+        a.edit.peek = .Some(i)
+        a.redraw()
+    }
+    let held = a.edit.peek == .Some(i)
+    let h = a.ui.hover_fade(eye_id, ia.hovered || ia.active)
+    a.ui.draw_icon(if held { .EyeOff } else { .Eye }, ui.center_square(eye, 14.0), th.text_dim.lerp(th.text_strong, if held { 1.0 } else { h }))
+
+    let ra = a.ui.interact(revert_id, revert)
+    let rh = a.ui.hover_fade(revert_id, ra.hovered || ra.active)
+    a.ui.draw_icon(.Revert, ui.center_square(revert, 12.0), th.text_dim.lerp(th.text_strong, rh), 1.0)
+    if ra.clicked { a.band_reset(s) }
+}
+
+/// The switch of the film.
+fn App.film_switch(mut a: App, label: str) needs { AppSys } {
+    let on = a.edit.params.film.enabled
+    if !a.ui.toggle(label, mut on) { return }
+    let f = a.edit.params.film
+    a.film_set_enabled(mut f, on)
+    a.edit.params.film = f
+}
+
+/// Resets this band. No band resets a group of another band.
+fn App.band_reset(mut a: App, s: PanelSection) needs { AppSys } {
+    let p = a.edit.params
+    if s == .Film {
+        p.film = film_default(p.film)
+    } else {
+        let d = a.edit_defaults()
+        panel_section_apply(mut p, d, s)
+    }
+    if s == .Basic { a.edit.wb_index = 0 }
+    a.edit_set(p, "Reset ${band_title(s)}")
+}
+
+/// The changed rows of a closed band with their values.
+priv fn App.band_tooltip(a: App, band: u64) -> str {
+    let parts: Vec<str> = []
+    for r in a.rows.list {
+        if r.band.to_u64() != band || !r.changed { continue }
+        parts.push(if r.has_value { "${r.label} ${decimal(r.value, r.decimals)}" } else { r.label.clone() })
+    }
+    std.text.join(parts, "   ")
+}

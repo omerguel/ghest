@@ -1,0 +1,270 @@
+/// The device of the Direct3D 11 layer: adapter, formats, fixed states, debug messages.
+namespace mtl
+
+/// Native formats: of the resource, its view for shader reads, its view for shader
+/// writes and its render target view.
+@derive(Copy, Eq)
+priv struct DxFormat { res: u32, read: u32, write: u32, target: u32 }
+
+priv fn dx_format(f: PixelFormat) -> DxFormat {
+    let one: u32 = match f {
+        .R8Unorm => 61
+        .R16Unorm => 56
+        .R16Float => 54
+        .R32Uint => 42
+        .R32Float => 41
+        .RG16Float => 34
+        .RG32Float => 16
+        .RG11B10Float => 26
+        .RGBA8Unorm => 28
+        // Kernels cannot write sRGB: the resource is typeless and the write view UNORM.
+        .RGBA8Srgb => return DxFormat { res: 27, read: 29, write: 28, target: 29 }
+        .BGRA8Unorm => 87
+        .BGRA8Srgb => return DxFormat { res: 90, read: 91, write: 87, target: 91 }
+        .RGBA16Unorm => 11
+        .RGBA16Float => 10
+        .RGBA32Float => 2
+    }
+    DxFormat { res: one, read: one, write: one, target: one }
+}
+
+/// Seconds of the clock of gpu_start.
+@inline
+priv fn dx_now() -> f64 { std.perf.now_ns().to_f64() / 1000000000.0 }
+
+/// An environment variable with an ASCII name, "" = not set. std.sys.Env is not for
+/// layers that threads share.
+priv fn dx_env(name: str) -> str needs { Dx } {
+    let wide: Vec<u16> = []
+    for i in 0..name.len() { wide.push(name.byte(i).to_u16()) }
+    wide.push(0)
+    let out: [u16; 1024] = [0; 1024]
+    let n = Dx.env(wide, mut out, 1024).to_u64()
+    if n == 0 || n >= 1024 { "" } else { dx_wide(out) }
+}
+
+/// The state with an open device, or with a problem.
+priv fn dx_open() -> std.sync.Mutex<Vec<DxState>> needs { Dx, std.sys.Stdio } {
+    let s = DxState {}
+    dx_start(mut s)
+    // The state is large; in a Vec the mutex moves only its address.
+    let v: Vec<DxState> = []
+    v.push(s)
+    std.sync.Mutex.new(v)
+}
+
+priv fn dx_start(mut s: DxState) needs { Dx, std.sys.Stdio } {
+    let factory: u64 = 0
+    let hr = Dx.create_factory(DX_IID_FACTORY2, mut factory)
+    if hr < 0 {
+        s.problem = "Ghest cannot start Direct3D 11."
+        dx_log("no DXGI factory, ${dx_hr(hr)}")
+        return
+    }
+    let adapter = dx_pick(factory, dx_env("GHEST_GPU"))
+    let debug = dx_env("GHEST_D3D_DEBUG") != ""
+    hr = dx_create(mut s, adapter, if debug { DX_DEBUG } else { 0 })
+    if hr < 0 && debug {
+        dx_log("no Direct3D debug layer, ${dx_hr(hr)}")
+        hr = dx_create(mut s, adapter, 0)
+    }
+    // The chosen adapter may lack feature level 11_1: try the default one of the system.
+    if hr < 0 && adapter != 0 { hr = dx_create(mut s, 0, 0) }
+    dx_free(adapter)
+    dx_free(factory)
+    if hr < 0 || s.dev == 0 || s.ctx == 0 {
+        s.problem = "Ghest needs a Direct3D 11.1 GPU (feature level 11_1). Update the graphics driver or use a newer GPU."
+        dx_log("no feature level 11_1 device, ${dx_hr(hr)}")
+        s.dev = 0
+        s.ctx = 0
+        return
+    }
+    let m = dx_query(s.ctx, DX_IID_MULTITHREAD)
+    if m != 0 {
+        let _ = Dx.protect(dx_fn(m, DX_PROTECT), m, 1)
+        dx_free(m)
+    }
+    dx_describe(mut s)
+    if debug { s.info = dx_query(s.dev, DX_IID_INFO_QUEUE) }
+    let dir = dx_env("LOCALAPPDATA")
+    if dir != "" { s.cache = "$dir\\ghest\\shaders" }
+    dx_fixed_states(mut s)
+}
+
+/// Creates the device on an adapter, 0 = the default one.
+priv fn dx_create(mut s: DxState, adapter: u64, flags: u32) -> i32 needs { Dx } {
+    // Kernels write at u32..u63: that needs the 64 UAV slots of feature level 11_1.
+    let levels: [u32; 1] = [DX_LEVEL_11_1]
+    let level: u32 = 0
+    let driver = if adapter != 0 { DX_DRIVER_UNKNOWN } else { DX_DRIVER_HARDWARE }
+    s.dev = 0
+    s.ctx = 0
+    Dx.create_device(adapter, driver, 0, DX_BGRA | flags, levels, 1, DX_SDK, mut s.dev, mut level, mut s.ctx)
+}
+
+/// The high performance adapter where DXGI 1.6 knows it, else the one with the most
+/// memory. want: a part of the name of the adapter to take instead.
+priv fn dx_pick(factory: u64, want: str) -> u64 needs { Dx } {
+    let name = std.text.lower(want)
+    if name == "" {
+        let f6 = dx_query(factory, DX_IID_FACTORY6)
+        if f6 != 0 {
+            let a: u64 = 0
+            let hr = Dx.adapter_by(dx_fn(f6, DX_ADAPTER_BY_PREFERENCE), f6, 0, DX_HIGH_PERFORMANCE, DX_IID_ADAPTER1, mut a)
+            dx_free(f6)
+            if hr >= 0 && a != 0 { return a }
+        }
+    }
+    let best: u64 = 0
+    let best_score: u64 = 0
+    let i: u32 = 0
+    while true {
+        let a: u64 = 0
+        if Dx.adapter(dx_fn(factory, DX_ADAPTERS), factory, i, mut a) < 0 || a == 0 { break }
+        let d = DxAdapterDesc {}
+        let _ = Dx.adapter_desc(dx_fn(a, DX_ADAPTER_DESC), a, mut d)
+        let score = dx_score(d, name)
+        if best == 0 || score > best_score {
+            dx_free(best)
+            best = a
+            best_score = score
+        } else {
+            dx_free(a)
+        }
+        i += 1
+    }
+    best
+}
+
+/// The adapter with the highest score wins. want is in lower case.
+priv fn dx_score(d: DxAdapterDesc, want: str) -> u64 {
+    if d.flags & DX_SOFTWARE != 0 { return 0 }
+    if want != "" && std.text.contains(std.text.lower(dx_wide(d.name)), want) { return 0xffffffffffffffff }
+    d.video
+}
+
+/// UTF-16 text up to its zero.
+priv fn dx_wide(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.sys.utf16_slice_to_utf8(units[0..n]) ?? ""
+}
+
+/// The name and the factory of the adapter that the device really uses.
+priv fn dx_describe(mut s: DxState) needs { Dx } {
+    let d = dx_query(s.dev, DX_IID_DXGI_DEVICE)
+    if d == 0 { return }
+    let a: u64 = 0
+    if Dx.adapter_of(dx_fn(d, DX_GET_ADAPTER), d, mut a) >= 0 && a != 0 {
+        let a1 = dx_query(a, DX_IID_ADAPTER1)
+        if a1 != 0 {
+            let desc = DxAdapterDesc {}
+            if Dx.adapter_desc(dx_fn(a1, DX_ADAPTER_DESC), a1, mut desc) >= 0 { s.name = dx_wide(desc.name) }
+            dx_free(a1)
+        }
+        let _ = Dx.query(dx_fn(a, DX_PARENT), a, DX_IID_FACTORY2, mut s.factory)
+        dx_free(a)
+    }
+    dx_free(d)
+}
+
+/// What the device can do with a native format (D3D11_FORMAT_SUPPORT).
+priv fn dx_support(s: DxState, format: u32) -> u32 needs { Dx } {
+    let bits: u32 = 0
+    if Dx.format_support(dx_fn(s.dev, DX_FORMAT_SUPPORT), s.dev, format, mut bits) < 0 { 0 } else { bits }
+}
+
+priv fn dx_make_sampler(s: DxState, filter: u32, address: u32, max_lod: f32) -> u64 needs { Dx } {
+    let out: u64 = 0
+    let d = DxSamplerDesc { filter, u: address, v: address, w: address, compare: DX_NEVER, max_lod }
+    if Dx.create_sampler(dx_fn(s.dev, DX_CREATE_SAMPLER), s.dev, d, mut out) < 0 { 0 } else { out }
+}
+
+/// The samplers s8..s11 stay bound for the life of the device.
+priv fn dx_fixed_states(mut s: DxState) needs { Dx } {
+    s.samplers = [
+        dx_make_sampler(s, DX_LINEAR, DX_CLAMP, 1000.0)
+        dx_make_sampler(s, DX_POINT, DX_CLAMP, 1000.0)
+        dx_make_sampler(s, DX_LINEAR | DX_LINEAR_MIP, DX_CLAMP, 1000.0)
+        dx_make_sampler(s, DX_LINEAR, DX_WRAP, 1000.0)
+    ]
+    Dx.set_many(dx_fn(s.ctx, DX_CS_SAMPLERS), s.ctx, 8, 4, s.samplers)
+    Dx.set_many(dx_fn(s.ctx, DX_VS_SAMPLERS), s.ctx, 8, 4, s.samplers)
+    Dx.set_many(dx_fn(s.ctx, DX_PS_SAMPLERS), s.ctx, 8, 4, s.samplers)
+    // Source over, premultiplied alpha.
+    let t = DxBlendTarget { on: 1, src: DX_ONE, dst: DX_INV_SRC_ALPHA, op: DX_ADD, src_a: DX_ONE, dst_a: DX_INV_SRC_ALPHA, op_a: DX_ADD, mask: DX_WRITE_ALL }
+    let _ = Dx.create_blend(dx_fn(s.dev, DX_CREATE_BLEND), s.dev, DxBlendDesc { targets: [t; 8] }, mut s.over)
+    let r = DxRasterDesc { fill: DX_SOLID, cull: DX_CULL_NONE, depth_clip: 1, scissor: 1 }
+    let _ = Dx.create_raster(dx_fn(s.dev, DX_CREATE_RASTER), s.dev, r, mut s.raster)
+    s.consts = Vec.filled(2 * DX_CONST_SLOTS * DX_CONST_SIZES.len() * 2, DxConst {})
+}
+
+/// Prints the new messages of the debug layer.
+priv fn dx_messages(s: DxState) needs { Dx, std.sys.Stdio } {
+    if s.info == 0 { return }
+    let n = Dx.word(dx_fn(s.info, DX_MESSAGE_COUNT), s.info)
+    if n == 0 { return }
+    let get = dx_fn(s.info, DX_MESSAGE)
+    for i in 0..std.num.min(n, 20) {
+        let size: u64 = 0
+        if Dx.message(get, s.info, i, 0, mut size) < 0 || size < 32 { continue }
+        let p = Dx.alloc(dx_size(size), dx_size(1))
+        if p == 0 { continue }
+        let m = DxMessage {}
+        if Dx.message(get, s.info, i, p, mut size) >= 0 { let _ = Dx.load_message(mut m, p, dx_size(32)) }
+        if m.severity <= DX_WARNING && m.text != 0 && m.size > 1 {
+            // The size counts the zero at the end.
+            let text: Vec<u8> = Vec.zeroed_u8(m.size - 1)
+            let _ = Dx.get_u8(mut text.items.slice_mut(0, m.size - 1), m.text, dx_size(m.size - 1))
+            dx_log(std.text.from_utf8_lossy(text))
+        }
+        Dx.free(p)
+    }
+    Dx.run(dx_fn(s.info, DX_MESSAGE_CLEAR), s.info)
+}
+
+/// Releases all COM objects of the layer.
+priv fn dx_close(move m: std.sync.Mutex<Vec<DxState>>) needs { Dx } {
+    let v = std.sync.Mutex.into_inner(m)
+    let s = std.mem.replace(mut v[0], DxState {})
+    if s.dev == 0 { return }
+    for f in s.surfaces.items {
+        dx_free(f.swap)
+        if f.ready != 0 { let _ = Dx.close_handle(f.ready) }
+    }
+    for t in s.textures.items {
+        dx_free_views(t)
+        if t.parent == 0 { dx_free(t.res) }
+    }
+    for i in 0..s.buffers.items.len() { dx_free_buffer(s, s.buffers.items[i]) }
+    for x in s.filters.items { dx_free(x) }
+    for k in s.kernels.items { dx_free(k.com) }
+    for p in s.pipelines.items {
+        dx_free(p.vertex.com)
+        dx_free(p.fragment.com)
+        dx_free(p.layout)
+    }
+    for f in s.flight {
+        dx_free(f.event)
+        dx_free(f.disjoint)
+        dx_free(f.t0)
+        dx_free(f.t1)
+    }
+    for q in s.events { dx_free(q) }
+    for q in s.stamps { dx_free(q) }
+    for q in s.disjoints { dx_free(q) }
+    for c in s.consts { dx_free(c.res) }
+    for r in s.raws {
+        dx_free(r.read)
+        dx_free(r.res)
+    }
+    for t in s.staging { dx_free(t.res) }
+    for x in s.samplers { dx_free(x) }
+    dx_free(s.counting)
+    dx_free(s.over)
+    dx_free(s.raster)
+    dx_free(s.info)
+    dx_free(s.factory)
+    dx_free(s.ctx)
+    dx_free(s.dev)
+}

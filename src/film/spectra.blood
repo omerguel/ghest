@@ -1,0 +1,189 @@
+/// Shared spectral tables of the engine (CIE 1931 2 degree CMFs, illuminants,
+/// densitometer responses) and f64 spectral helpers used by the CPU calibration and
+/// by the test reference. Filled from film/common.json.
+namespace film
+
+/// Spectral grid of all data: 380-780 nm, 5 nm. Arrays in the types have the
+/// literal length 81, because an array type takes no constant.
+pub const SPECTRAL_N: u64 = 81
+pub const SPECTRAL_START_NM: u64 = 380
+pub const SPECTRAL_STEP_NM: u64 = 5
+
+@derive(Copy)
+pub struct Spectrum { pub v: [f64; 81] = [0.0; 81] }
+
+pub struct SpectralTables {
+    /// x, y, z.
+    pub cmf: [Spectrum; 3] = [Spectrum {}; 3]
+    /// CIE daylight basis S0, S1, S2. All zero = not known: daylight falls back to Planck.
+    pub basis: [Spectrum; 3] = [Spectrum {}; 3]
+    /// Used to normalize D65-relative scene colour.
+    pub d65: Spectrum = Spectrum {}
+    /// B G R channel response (linear).
+    pub status_m: [Spectrum; 3] = [Spectrum {}; 3]
+    pub status_a: [Spectrum; 3] = [Spectrum {}; 3]
+    /// ISO 5-3 visual (illuminant A x y-bar, peak 1) in all channels.
+    pub visual: [Spectrum; 3] = [Spectrum {}; 3]
+    /// Named spectra by common.json id ("D50", "xenon", "enlarger", ...). Looked up first.
+    pub named: Map<str, Spectrum> = Map.new()
+    /// Full-filter transmittance by id.
+    pub filters: Map<str, Spectrum> = Map.new()
+}
+
+/// True when common.json gave a full set of tables.
+pub fn SpectralTables.is_ok(t: SpectralTables) -> bool {
+    t.cmf[1].v[40] > 0.0 && t.status_m[1].v[34] > 0.0 && t.status_a[1].v[34] > 0.0 && t.d65.v[36] > 0.0
+}
+
+@inline
+pub fn wavelength(i: u64) -> f64 { (SPECTRAL_START_NM + i * SPECTRAL_STEP_NM).to_f64() }
+
+priv fn widen(a: [f32; 81]) -> Spectrum {
+    let s = Spectrum {}
+    for k in 0..81 { s.v[k] = a[k].to_f64() }
+    s
+}
+
+priv fn widen3(a: [[f32; 81]; 3]) -> [Spectrum; 3] { [widen(a[0]), widen(a[1]), widen(a[2])] }
+
+/// Tables from film/common.json. The CIE daylight basis is not in the file: it is
+/// solved per wavelength from the D50, D55 and D65 tables, which are S0 + M1 S1 + M2 S2
+/// with the CIE 015 M factors of their CCTs.
+pub fn SpectralTables.from_common(c: Common) -> SpectralTables {
+    let t = SpectralTables { cmf: widen3(c.cmf_xyz) }
+    for l in c.illuminants { t.named.insert(l.id.clone(), widen(l.spd)) }
+    for f in c.filters { t.filters.insert(f.id.clone(), widen(f.transmittance)) }
+    if t.named.get_view("D65") is .Some(s) { t.d65 = s.to_owned() }
+    if t.named.get_view("A") is .Some(a) {
+        let v = Spectrum {}
+        let peak: f64 = 0.0
+        for k in 0..81 {
+            v.v[k] = a.v[k] * t.cmf[1].v[k]
+            peak = peak.max(v.v[k])
+        }
+        for k in 0..81 { v.v[k] /= peak.max(1.0e-30) }
+        t.visual = [v; 3]
+    }
+    for d in c.densitometers {
+        if d.id == "status_a" { t.status_a = widen3(d.response) }
+        if d.id == "status_m" { t.status_m = widen3(d.response) }
+        if d.id == "visual" { t.visual = widen3(d.response) }
+    }
+    if t.named.get_view("D50") is .Some(d50) && t.named.get_view("D55") is .Some(d55) && t.named.get_view("D65") is .Some(d65) {
+        let a = Mat3d {}
+        let cct: [f64; 3] = [5003.0, 5503.0, 6504.0]
+        for i in 0..3 {
+            let m = daylight_m(cct[i])
+            a.m[i] = [1.0, m[0], m[1]]
+        }
+        let inv = a.inverse()
+        let basis: [Spectrum; 3] = [Spectrum {}; 3]
+        for k in 0..81 {
+            let b = inv.apply([d50.v[k], d55.v[k], d65.v[k]])
+            for j in 0..3 { basis[j].v[k] = b[j] }
+        }
+        t.basis = basis
+    }
+    t
+}
+
+/// CIE 015 daylight factors M1, M2 of a CCT (rounded to 3 decimals as CIE does).
+pub fn daylight_m(kelvin: f64) -> [f64; 2] {
+    let k = kelvin.clamp(4000.0, 25000.0)
+    let x = if k <= 7000.0 {
+        -4.6070e9 / (k * k * k) + 2.9678e6 / (k * k) + 0.09911e3 / k + 0.244063
+    } else {
+        -2.0064e9 / (k * k * k) + 1.9018e6 / (k * k) + 0.24748e3 / k + 0.237040
+    }
+    let y = -3.000 * x * x + 2.870 * x - 0.275
+    let m = 0.0241 + 0.2562 * x - 0.7341 * y
+    let m1 = (-1.3515 - 1.7703 * x + 5.9114 * y) / m
+    let m2 = (0.0300 - 31.4424 * x + 30.0717 * y) / m
+    [(m1 * 1000.0).round() / 1000.0, (m2 * 1000.0).round() / 1000.0]
+}
+
+pub fn planck(kelvin: f64) -> Spectrum {
+    let c2: f64 = 1.4387769e7 // nm K
+    let ref_nm: f64 = 560.0
+    let s = Spectrum {}
+    for i in 0..81 {
+        let l = wavelength(i)
+        s.v[i] = (ref_nm / l).pow(5.0) * ((c2 / (ref_nm * kelvin)).exp() - 1.0) / ((c2 / (l * kelvin)).exp() - 1.0)
+    }
+    s
+}
+
+/// CIE daylight at a correlated colour temperature, 4000..25000 K.
+pub fn SpectralTables.daylight(t: SpectralTables, kelvin: f64) -> Spectrum {
+    if t.basis[0].v[40] == 0.0 { return planck(kelvin) }
+    let m = daylight_m(kelvin)
+    let s = Spectrum {}
+    for i in 0..81 { s.v[i] = t.basis[0].v[i] + m[0] * t.basis[1].v[i] + m[1] * t.basis[2].v[i] }
+    s
+}
+
+/// Light of a colour temperature: Planck below 4000 K, daylight above.
+pub fn SpectralTables.light_kelvin(t: SpectralTables, kelvin: f64) -> Spectrum {
+    if kelvin < 4000.0 { planck(kelvin) } else { t.daylight(kelvin) }
+}
+
+/// Illuminant by common.json id ("D50", "D55", "D65", "A", "3200K", "3400K", "xenon",
+/// "enlarger") or a colour temperature ("5600K"). Unknown names give D55.
+pub fn SpectralTables.illuminant(t: SpectralTables, name: str) -> Spectrum {
+    if t.named.get_view(name) is .Some(s) { return s.to_owned() }
+    let n = std.text.ascii_upper_str(name)
+    for k in t.named.keys_view() {
+        if std.text.ascii_upper_str(k) == n { if t.named.get_view(k) is .Some(s) { return s.to_owned() } }
+    }
+    if n == "LIGHT_TABLE" || n == "LIGHT TABLE" { return t.illuminant("D50") }
+    if n == "K75P" { return t.illuminant("xenon") }
+    if n.ends_with("K") {
+        let k = std.num.parse_f64(n[..n.len() - 1]) ?? 0.0
+        if k > 1000.0 { return t.light_kelvin(k) }
+    }
+    if t.named.get_view("D55") is .Some(s) { return s.to_owned() }
+    t.daylight(5503.0)
+}
+
+/// Product per band.
+pub fn Spectrum.mul(a: Spectrum, b: Spectrum) -> Spectrum {
+    let s = Spectrum {}
+    for i in 0..81 { s.v[i] = a.v[i] * b.v[i] }
+    s
+}
+
+pub fn Spectrum.dot(a: Spectrum, b: Spectrum) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..81 { s += a.v[i] * b.v[i] }
+    s
+}
+
+/// Light that dye amounts c and a base let through, per band.
+priv fn transmittance(dye: [Spectrum; 3], base: Spectrum, c: [f64; 3]) -> Spectrum {
+    let t = Spectrum {}
+    for k in 0..81 { t.v[k] = exp10(-(c[0] * dye[0].v[k] + c[1] * dye[1].v[k] + c[2] * dye[2].v[k] + base.v[k])) }
+    t
+}
+
+pub fn Spectrum.to_f32(s: Spectrum) -> [f32; 81] {
+    let o: [f32; 81] = [0.0; 81]
+    for i in 0..81 { o[i] = s.v[i].to_f32() }
+    o
+}
+
+/// Scales a light so that a white reflector under it has luminance 1.
+pub fn SpectralTables.normalize_light(t: SpectralTables, s: Spectrum) -> Spectrum {
+    let y = s.dot(t.cmf[1])
+    let out = s
+    if y > 0.0 { for i in 0..81 { out.v[i] /= y } }
+    out
+}
+
+pub fn SpectralTables.xyz_of(t: SpectralTables, s: Spectrum) -> [f64; 3] { [s.dot(t.cmf[0]), s.dot(t.cmf[1]), s.dot(t.cmf[2])] }
+
+/// XYZ -> Rec.2020 scaled so a flat reflectance under the (normalized) D65 table gives rgb 1.
+pub fn SpectralTables.rgb_from_xyz_white(t: SpectralTables) -> Mat3d {
+    let m = REC2020_TO_XYZ.inverse()
+    let w = m.apply(t.xyz_of(t.normalize_light(t.d65)))
+    diagonal([1.0 / w[0], 1.0 / w[1], 1.0 / w[2]]).mul(m)
+}

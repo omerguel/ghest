@@ -1,0 +1,193 @@
+Changes to spektrafilm profile data in data/film/stocks (Ghest project)
+
+Source: https://github.com/andreavolpato/spektrafilm, src/spektrafilm/data/profiles,
+commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc (profile version 0.3.2).
+Converter: tools/filmdata/sfprofile.py and tools/filmdata/build.py.
+
+2026-10-23, all converted profiles:
+- Channel order changed from R, G, B / C, M, Y to B, G, R / Y, M, C.
+- Dye spectral densities divided by their peak (peak = 1). Characteristic
+  curves, sublayer curves and curve-model amplitudes multiplied by the same
+  peak, so the spectral density of the film is unchanged.
+- Characteristic curves and sublayer curves resampled from 256 samples
+  (-3..4) to a 0.025 log H grid (PCHIP).
+- NaN spectral samples filled: first valid value held at short wavelengths;
+  at long wavelengths dye densities and the dye part of the midscale neutral
+  fade linearly to zero over 40 nm, base density held.
+- Curve model: sigmas stored negative for reversal stocks (one formula).
+  Sublayer order fast, mid, slow.
+- hanatos2025 adaptation parameters removed.
+- Where our digitized datasheet prints a Log H Ref (Kodak Portra 160, 400,
+  800, Ektar 100, ...), the log H axis is shifted so that 0 is that
+  reference; the shift is fitted (Status M) and written in provenance.notes.
+- Portra 800 push 1 and push 2 profiles: stored as push_pull rows of
+  kodak_portra_800 on the base log H axis (axis shift fitted to the
+  datasheet push curves).
+- Where our vector extraction of the datasheet spectral sensitivity exists,
+  log sensitivity inside the plotted range is replaced by it (level matched,
+  profile tails kept).
+- cinestill_800t uses the kodak_vision3_500t profile with a different base
+  (no antihalation) and ISO; no curve change.
+- Added from other sources (not spektrafilm): base, MTF, granularity,
+  reciprocity, DIR, grain and halation parameters; see each provenance block.
+
+2026-10-23, second pass (tools/filmdata build.py, sheets.py):
+- New fields only (layers, log_h_ref_abs, log_h_ref_source, grades); B&W
+  stocks use the ISO visual densitometer.
+- Colour camera stocks with a digitized datasheet on a lux-s axis (Kodak
+  Portra 160/400/800, Ektar 100, Gold 200, UltraMax 400, Vision3 50D/250D/
+  200T/500T, CineStill 800T, Ektachrome E100, Fujifilm C200, Superia X-TRA
+  400, Pro 400H, Provia 100F): characteristic curves re-solved as dye
+  amounts inside the plotted range so that the integral Status M / A
+  densities of the spectral model equal the datasheet curves; profile curve
+  kept outside the plotted range (joined without a step); sublayers scaled
+  to keep their shares; curve model refitted.
+- Fujifilm C200, Superia X-TRA 400, Pro 400H: base density (dmin) and
+  midscale neutral lowered by a near-neutral 0.03-0.14 D so that the Status M
+  D-min equals the toe of the datasheet curves (see provenance notes).
+- log_sensitivity floored at 10 log10 units below its peak.
+- Print films and papers with a digitized sheet (Kodak 2383, 2393,
+  Ektacolor Edge, Endura Premier): curves re-solved the same way, each layer
+  keeping its own log H position (the sheet's per-layer offsets are printer
+  filtration). 2393 sheet data checked against the H-1-2393t technical sheet.
+- DIR matrices and radii fitted per stock to the datasheet MTF; halation
+  amounts, antihalation densities, base thicknesses and grain cloud sizes
+  recalibrated (see data/film/README.md "Estimates").
+- Kodak Vision3 and CineStill 800T: log H axis shifted so that 0 = the 0 of
+  the sheet's "Camera Stops" scale.
+- New stocks with spektrafilm data: kodak_kodachrome_64 (profile
+  kodak_kodachrome_64, curves re-solved to Kodak E-55); kodak_portra_400nc,
+  kodak_portra_400vc (dye spectra of profile kodak_portra_400, all other data
+  from Kodak E-4040 2006); fujifilm_pro_160ns (dye spectra of profile
+  fujifilm_pro_400h, all other data from the Fujifilm 160NS sheet).
+
+2026-10-24, negative colour fixes:
+- DIR inter-layer terms (off-diagonal of dir.matrix) scaled per stock by
+  tools/filmdata/interimage.py so the stocks follow their known saturation
+  rank (the MTF fit does not constrain them): Ektar 100 x1.35, Gold 200
+  x1.15, Portra 400VC x1.1, UltraMax 400 x0.95, Portra 800 x0.9, Portra 400
+  x0.8, Portra 400NC x0.8, Portra 160 x0.75, C200 x1.25, Superia X-TRA 400
+  x1.15, Pro 160NS x0.85. Self terms and radii unchanged; gray scales
+  unchanged (the engine inverts the pre-coupler curves). A rank, not a
+  measurement; noted in each provenance.
+- Kodak still negatives (Portra 160 / 400 / 400NC / 400VC / 800, Ektar 100,
+  Gold 200, UltraMax 400): blue-donor DIR split (fix 9): d = 0.021-0.049
+  moved from B->R to B->G in dir.matrix row 0 (row sum kept), so the blue
+  donor's net effect on the paper's G and R exposure is equal at the gray
+  card on Endura. Corrects the printing crosstalk of the yellow dye into the
+  paper G layer (dark yellows and dry grass printed orange). Gray unchanged.
+- fujifilm_crystal_archive_typeii (fix 3): B and R curves below the gray-card
+  aim (print highlights) moved half way (weight 0.5) toward the gray balance
+  of the Fuji camera negatives (tools/filmdata/ca_balance.py). No Fujifilm
+  sheet has Crystal Archive characteristic curves (the curves are the
+  spektrafilm profile), the profile curves alone are not gray balanced
+  (highlights b* +3, shadows a* -3.3) and their D-max does not match the
+  bulletin aims; the sheet's 480 nm blue band reads the Fuji negatives with
+  about 9 % low blue printing gamma. Gray card, G curve and shadow half
+  unchanged. Half weight keeps Kodak negatives on Crystal Archive neutral.
+
+2026-10-24, spatial realism fixes:
+- Kodak Vision3 50D / 250D / 200T / 500T and CineStill 800T: granularity
+  rows (rms48 per layer) mapped to net density above each layer's D-min (the
+  datasheet plot curves include D-min; the engine reads net density). Values
+  unchanged; axis now 0..1.78-1.84 (was gross 0.61-2.04, the same axis for
+  all layers). tools/filmdata/sheets.py granularity() does the same.
+- Kodak Portra 160, 400, 800 and Ektar 100: base.thickness_um 130 -> 100,
+  refractive_index 1.48 -> 1.65 (current datasheets E-4051, E-4050, E-4040,
+  E-4046, 2025 revision: 135 and 120 on 0.10 mm ESTAR Thick Base). Digitized
+  meta facts updated. Portra 400NC / VC (2006 sheet) stay acetate.
+- grain.cloud_um is kept but no longer read by the engine (see README).
+
+2026-10-24, engine interpretation (no stock file changed):
+- push_pull rows: a push of n stops is now a rated speed of EI x 2^n. The
+  engine exposes the film n stops less and shifts the push curve along
+  log H so that the gray card exposed at that EI has the normal gray
+  density (colour rows keep their gamma and fog; B&W developer-time rows
+  were already solved this way). Before, a push kept the box-speed exposure
+  and pushed the gray card about 2 stops denser at push 2.
+- Scanner presets (engine code): Frontier black 0.01 -> 0.005; the black
+  point of every preset is a soft toe instead of a clipping offset.
+
+2026-10-24, reversal and B&W fixes:
+- fujifilm_velvia_50 (our digitization, not spektrafilm): log H 0 moved from
+  the ISO 2240 speed point (-0.797 log lux s) to the gray card at Provia's
+  density + 0.1 D (G 0.80 Status A, -0.549; was G 1.16); rebuilt with
+  tools/filmdata (sheets.py reversal rule), so the DIR fit at mid gray moved
+  with it (receiver scale 0.248 -> 0.301).
+- ilford_multigrade_rc, ilford_multigrade_fb_warmtone (our digitization):
+  the sheet's grade curves touch below about D 0.9 and the digitizer gave
+  every grade the bundle centre, so the toes and ISO R of grades 00-3 were
+  the same (RC grade 3 read R 93, printed 70). Grade toes below the speed
+  point (Dmin + 0.6, kept) are now scaled in log H so each row's ISO R is the
+  printed value (sheets.py _toe_to_iso_r; RC 00/1/2/3, FB 0/1/2/3/4). The
+  source PDFs are not in the repo, so no new digitization.
+- kodak_kodachrome_64: DIR start matrix with interlayer terms (first-developer
+  interimage of K-14) fitted on the light table to a colour target (build.py
+  COLOUR_TARGET_DIR, from rbw dirfit); was self terms only. MTF fit as before.
+- fujifilm_velvia_50: DIR start matrix fitted the same way (greens near the
+  reds' boost, green hues kept); was spektrafilm's default coupler shape.
+- New data files (not stocks): common.json gains estimated Kodak Wratten
+  camera filter shapes (wratten_8 ... wratten_47, build_common.py);
+  reflectance_prior.json holds the Otsu et al. 2018 reflectance basis from
+  colour-science (BSD-3-Clause, build_prior.py) for the RGB -> spectrum step.
+
+2026-10-24, scanner rework and push data:
+- push_pull rows of the 16 colour negatives without push curves (all but
+  kodak_portra_800): full per-layer rows written by
+  tools/filmdata/push_estimates.py instead of one scalar template. C-41
+  stocks: the per-layer morph of the Portra 800 push curves (Kodak Z-131
+  gives the Portra films the same push times); Vision3: Kodak's ECN-2 push /
+  pull page (development 150 / 180 / 220 / 280 s, speed gain < 1/3 and ~1/2
+  stop, blue contrast rising less: yellow highlights, blue shadows), gamma
+  scaled from the C-41 data by the square root of the time ratio;
+  CineStill 800T: C-41 gammas with the Vision3 blue mismatch. Blue and red
+  toes are set so the gray card at the rated speed keeps its normal density
+  in every layer. Estimates; provenance notes say so.
+- cinestill_800t: new field scan_process "ECN2" (the lab scanner profile of
+  its Vision3 emulsion; the process stays C41).
+
+2026-10-24, shadow detail: no stock data
+changed. How the engine uses the data: negatives are exposed one stop over
+the scene meter and the printer / scanner calibration uses the gray card at
+that exposure (engine.md Negative rating); the gray card densities in
+REPORT.md and the wedge test stay at the datasheet exposure (the tests set
+the rating to 0). Scanner presets (engine.odin, not data): Frontier black
+0.005 -> 0.001, Noritsu 0.003 -> 0.0006.
+
+2026-10-24, print range: no stock data changed.
+How the engine prints: the printer's dodge is stronger (paper range 1.6 ->
+0.8 stops, print film stays 1.6; knee 1 -> 0.3 stop, cap 0.85 -> 0.9, soft
+cap 4 stops), large bright areas of paper prints are burned in (99 % point
+to 2.5 stops over the median, at most 1 stop), and B&W paper prints get a
+softer grade for deep shadows (one grade per 1.5 stops past 3.5 stops under
+the median, at most 1; not for frames with clipped blacks). All part of
+auto balance (develop/film.odin).
+kodak_gold_200: Kodak E-7022 (2023) publishes no MTF; the MTF copied from
+kodak_portra_400 stays (engine MTF vs that data at 80 c/mm G 0.41 [0.39],
+R 0.21 [0.21]).
+
+2026-10-24, print range 2: no stock data
+changed. How the engine prints and shows: dodged areas keep about the
+scene's own local contrast (colour paper flat 0.4, print film 0.15);
+B&W paper dodges deeper (range 0.5, cap 0.97, soft cap 6 stops); slides default to a slide scan with a gentle shadow lift (range 2,
+cap 0.6, flat 0.8), Dodge & Burn 0 = the light table; JPEG / HEIC files
+get the first-pick meter, and low-key frames meter their lit subject and
+are not dodged or burned. New edit field film.dodge (Dodge & Burn, default
+1). All in develop/film.odin, develop.metal and the frame analysis.
+
+2026-10-29, slide colour: fujifilm_provia_100f
+and kodak_ektachrome_e100 DIR matrices: the six interlayer terms refitted on
+the light table to the ColorChecker hue (tools/film_analysis/reversal_bw/
+interimage_fit.py); each receiver keeps its mid-gray inhibition of the MTF
+fit. reflectance_prior.json: new "skin" block (NIST human skin reflectance,
+mean + 3 principal components, xy statistics, weight range); the Otsu part
+is unchanged.
+
+2026-10-29, negative skin: DIR matrices of
+the 13 colour negatives and the four Vision3 stocks: the six interlayer
+terms refitted through the engine on the print path (tools/film_test/
+imfit.odin, table FIT in tools/filmdata/interimage.py, which replaces the
+rank scale and blue-donor split for these stocks); each receiver keeps the
+mid-gray inhibition of the MTF fit, fold limit 0.6. Scan profiles
+(prepare.odin SCAN_PROFILES, C-41 and ECN-2) refitted with
+`negative_analysis scanfit` on the new prior and DIR.

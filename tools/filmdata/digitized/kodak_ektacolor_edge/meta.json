@@ -1,0 +1,26 @@
+{
+  "stock_id": "kodak_ektacolor_edge",
+  "name": "Kodak Ektacolor Edge Paper",
+  "maker": "Kodak Alaris",
+  "documents": [
+    {
+      "title": "E-7020 KODAK EKTACOLOR EDGE Paper",
+      "url": "https://business.kodakmoments.com/sites/default/files/wysiwyg/pro/paper/E7020.pdf",
+      "revision": "2019-04",
+      "pages": [
+        3,
+        4
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF; axes from tick label positions snapped to tick lines",
+  "log_h_axis": "log lux-seconds (printed 'Log Exposure (lux seconds)')",
+  "log_h_ref": null,
+  "densitometry": "Status A (reflection)",
+  "facts": {
+    "process": "RA-4, 100 F (38 C), 45 s (characteristic curves); RA-4 / RA-2SM listed for use",
+    "surfaces": "E (fine lustre), F (glossy)",
+    "other": "Exposure time for the characteristic curves is not printed. Spectral sensitivity: 'Sensitivity = reciprocal of exposure (ergs/cm2) required to produce specified density'; the density is not printed."
+  },
+  "notes": "Curves p3 (Status A, log lux-s, x -4.00..1.00). Dye p3: 'Diffuse spectral density', peak-normalized to 1.0 (Y, M, C); no neutral or Dmin curve. Sensitivity p4: log sensitivity, y labels '1.0'/'2.0' below 0.0 are -1.0/-2.0 (minus drawn as a separate bar). Curve identity: the right-end order of the three curves is checked on the overlay (labels G, R, B at the right end). Sensitivity curves end where the sheet ends them (no extrapolation)."
+}

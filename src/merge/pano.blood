@@ -1,0 +1,577 @@
+/// Panorama merge. Photos are matched in pairs on preview decodes; the homographies give one focal
+/// length and one rotation per photo, chained to the middle photo. Each photo is warped to the
+/// canvas from its full decode and blended with a Laplacian pyramid whose weights fall to zero at
+/// the photo edges. The result is a linear TIFF like the HDR merge.
+namespace merge
+
+pub const PANO_MIN: u64 = 2
+pub const PANO_MAX: u64 = 20
+/// Long edge of the preview decodes used for features.
+const PANO_ANALYSIS: u64 = 2000
+/// Canvas pixels; larger canvases are scaled down.
+const PANO_MAX_PIXELS: f64 = 48000000.0
+const PANO_MAX_LEVELS: u64 = 5
+/// Samples per photo edge for the canvas bounds.
+const PANO_EDGE_STEPS: u64 = 64
+
+/// The defaults are those of the dialog.
+@derive(Copy, Eq)
+pub struct PanoOptions {
+    pub projection: Projection = Projection.Spherical
+    pub auto_crop: bool = true
+}
+
+/// Two photos that match.
+priv struct Pair {
+    a: u64
+    b: u64
+    /// a -> b
+    h: [[f64; 3]; 3]
+    /// R_{b<-a}
+    r: Option<[[f64; 3]; 3]> = Option.None
+}
+
+/// What all photos of a panorama have in common.
+@derive(Copy, Eq)
+priv struct PanoFormat {
+    transfer: core.Transfer
+    primaries: core.Primaries
+    orientation: core.Orientation
+    /// Analysis size.
+    w: u64
+    h: u64
+    /// Full size, before orientation.
+    full_w: u64
+    full_h: u64
+}
+
+/// Where photos lie on the canvas, in units of the full resolution at its center.
+@derive(Copy)
+priv struct Bounds {
+    umin: f64 = std.f64.INFINITY
+    umax: f64 = std.f64.NEG_INFINITY
+    vmin: f64 = std.f64.INFINITY
+    vmax: f64 = std.f64.NEG_INFINITY
+}
+
+/// The canvas of all photos.
+priv struct Canvas {
+    proj: Projection
+    /// Focal length in full pixels.
+    f: f64
+    umin: f64
+    vmin: f64
+    /// Canvas pixels per unit.
+    k: f64
+    /// Covered size.
+    w0: u64
+    h0: u64
+    /// Size of the sums: a multiple of 2^levels.
+    w: u64
+    h: u64
+    levels: u64
+}
+
+/// Merges 2 to 20 overlapping photos of a camera that turned to the new file `out`. tick gets the
+/// steps that are ready and all steps of each stage, at its start and after each step; false
+/// stops the merge.
+pub fn pano(paths: [str], out: str, o: PanoOptions, tick: (Stage, u64, u64) -> bool) needs { decode.Load, decode.Hooks } fails { Error } {
+    let n = paths.len()
+    if n < PANO_MIN || n > PANO_MAX { fail .Count }
+
+    // Pass 1: features on preview decodes.
+    step(.Load, 0, n, tick)?
+    let feats: Vec<Vec<Feature>> = []
+    let format: Option<PanoFormat> = .None
+    for i in 0..n {
+        let d = decode.load_sync(paths[i], .Preview, PANO_ANALYSIS, false)
+        if d.error.is_some() || d.image.pixels.is_empty() || d.metadata.full_width == 0 { fail .LoadFailed }
+        let got = PanoFormat {
+            transfer: d.image.transfer, primaries: d.image.primaries, orientation: d.metadata.orientation
+            w: d.image.width, h: d.image.height, full_w: d.metadata.full_width, full_h: d.metadata.full_height
+        }
+        if i == 0 && got.transfer is .PQ | .HLG { fail .Unsupported }
+        let first = format ?? got
+        if first != got { fail .MixedFormat }
+        format = .Some(first)
+        let gray = luma8(d.image.pixels, got.w * got.h)
+        // A local of a loop lives until the next round has its new value: free the photo now.
+        d.image = core.PixelBuffer {}
+        feats.push(pano_features(move gray, got.w, got.h))
+        step(.Load, i + 1, n, tick)?
+    }
+    let .Some(photo) = format else { fail .Count }
+
+    // Pass 2: pairs of photos, one focal length, rotations, chain to the middle photo.
+    let all = n * (n - 1) / 2
+    let done: u64 = 0
+    step(.Align, 0, all, tick)?
+    let pairs: Vec<Pair> = []
+    let rng: u64 = 0x2545F4914F6CDD1D
+    for a in 0..n {
+        for b in a + 1..n {
+            let matches = pano_match(feats[a], feats[b])
+            if matches.len() >= PAIR_MIN_INLIERS {
+                if pano_homography(feats[a], feats[b], matches, photo.w.to_f64() / 2.0, photo.h.to_f64() / 2.0, mut rng) is .Some(h) {
+                    pairs.push(Pair { a, b, h })
+                }
+            }
+            done += 1
+            step(.Align, done, all, tick)?
+        }
+    }
+    let focal = pano_focal(pairs, std.num.max(photo.w, photo.h).to_f64())
+    for p in mut pairs { p.r = rotation_from_homography(p.h, focal) }
+    let poses = pano_chain(pairs, n, n / 2)
+    if poses.len() < 2 { fail .AlignFailed }
+
+    // Canvas in full resolution units of the reference photo.
+    let f = focal * (photo.full_w.to_f64() / photo.w.to_f64())
+    let places: Vec<Bounds> = [photo_bounds(o.projection, p.rot, f, photo) for p in poses]
+    let c = pano_canvas(places, o.projection, f)?
+    let acc: Vec<Vec<f32>> = [Vec.filled((c.w >> l) * (c.h >> l) * 4, 0.0) for l in 0..c.levels + 1]
+
+    // Pass 3: warp and blend each photo.
+    let lut = linear_lut(photo.transfer)?
+    step(.Merge, 0, poses.len(), tick)?
+    for i in 0..poses.len() {
+        let at = c.box_of(places[i])
+        if at.w > 0 && at.h > 0 {
+            let d = decode.load_sync(paths[poses[i].photo], .Full, 0, false)
+            if d.error.is_some() || d.image.pixels.is_empty() || d.image.width != photo.full_w || d.image.height != photo.full_h { fail .LoadFailed }
+            let patch = warp(WarpJob {
+                src: d.image.pixels, src_w: d.image.width, src_h: d.image.height, lut
+                gain: pow2(d.image.scale_ev), rot: mat_transpose(poses[i].rot), c, at
+            })
+            d.image = core.PixelBuffer {}
+            pyr_accumulate(move patch, at, c, mut acc)
+        }
+        step(.Merge, i + 1, poses.len(), tick)?
+    }
+
+    step(.Write, 0, 1, tick)?
+    let crop = RectPx { w: c.w0, h: c.h0 }
+    if o.auto_crop {
+        crop = largest_rect(acc[0], c.w, c.w0, c.h0)
+        if crop.w == 0 || crop.h == 0 { fail .AlignFailed }
+    }
+    let coded = encode(pyr_collapse(move acc, c), 3, c.w, crop)
+    write_linear_tiff(out, crop.w, crop.h, coded.px, coded.ev, photo.primaries, photo.orientation)?
+    let _ = tick(.Write, 1, 1)
+}
+
+/// Point on a photo edge in centered full pixels. edge: 0 top, 1 bottom, 2 left, 3 right; t in
+/// [0, 1].
+priv fn photo_edge(edge: u64, t: f64, fw: f64, fh: f64) -> [f64; 2] {
+    match edge {
+        0 => [-fw / 2.0 + t * fw, -fh / 2.0]
+        1 => [-fw / 2.0 + t * fw, fh / 2.0]
+        2 => [-fw / 2.0, -fh / 2.0 + t * fh]
+        _ => [fw / 2.0, -fh / 2.0 + t * fh]
+    }
+}
+
+/// The place of a photo whose rotation into the reference frame is rot.
+priv fn photo_bounds(proj: Projection, rot: [[f64; 3]; 3], f: f64, photo: PanoFormat) -> Bounds {
+    let out = Bounds {}
+    for s in 0..PANO_EDGE_STEPS + 1 {
+        for edge in 0u64..4 {
+            let e = photo_edge(edge, s.to_f64() / PANO_EDGE_STEPS.to_f64(), photo.full_w.to_f64(), photo.full_h.to_f64())
+            if ray_canvas(proj, mat_apply(rot, [e[0], e[1], f]), f) is .Some(p) {
+                out.umin = out.umin.min(p[0])
+                out.umax = out.umax.max(p[0])
+                out.vmin = out.vmin.min(p[1])
+                out.vmax = out.vmax.max(p[1])
+            }
+        }
+    }
+    out
+}
+
+/// The canvas that holds all photos.
+priv fn pano_canvas(places: [Bounds], proj: Projection, f: f64) -> Canvas fails { Error } {
+    let all = Bounds {}
+    for p in places {
+        all.umin = all.umin.min(p.umin)
+        all.umax = all.umax.max(p.umax)
+        all.vmin = all.vmin.min(p.vmin)
+        all.vmax = all.vmax.max(p.vmax)
+    }
+    let w = all.umax - all.umin
+    let h = all.vmax - all.vmin
+    if !(w >= 2.0 && h >= 2.0) { fail .AlignFailed }
+    let k = (PANO_MAX_PIXELS / (w * h)).sqrt().min(1.0)
+    let w0 = (w * k).ceil().to_u64()
+    let h0 = (h * k).ceil().to_u64()
+    let levels: u64 = 0
+    while levels < PANO_MAX_LEVELS && std.num.min(w0, h0) >> (levels + 1) >= 16 { levels += 1 }
+    let grid = 1u64 << levels
+    Canvas { proj, f, umin: all.umin, vmin: all.vmin, k, w0, h0, w: (w0 + grid - 1) / grid * grid, h: (h0 + grid - 1) / grid * grid, levels }
+}
+
+/// Canvas box of a photo, aligned to the pyramid grid. Empty when the photo is not on the canvas.
+priv fn Canvas.box_of(c: Canvas, p: Bounds) -> RectPx {
+    let (x, w) = grid_span((p.umin - c.umin) * c.k, (p.umax - c.umin) * c.k, c.w, 1u64 << c.levels)
+    let (y, h) = grid_span((p.vmin - c.vmin) * c.k, (p.vmax - c.vmin) * c.k, c.h, 1u64 << c.levels)
+    RectPx { x, y, w, h }
+}
+
+/// Start and length of the pixels lo to hi of an axis of n pixels, in whole grid cells.
+priv fn grid_span(lo: f64, hi: f64, n: u64, grid: u64) -> (u64, u64) {
+    let from = std.num.clamp(lo.floor().to_i64(), 0, n.to_i64() - 1).to_u64() / grid * grid
+    let to = std.num.min((std.num.clamp(hi.ceil().to_i64(), 1, n.to_i64()).to_u64() + grid - 1) / grid * grid, n)
+    (from, if to > from { to - from } else { 0 })
+}
+
+/// Focal length in analysis pixels: the median of the candidates of all pairs; the long edge of
+/// the photo when there are none.
+priv fn pano_focal(pairs: [Pair], long: f64) -> f64 {
+    let all: Vec<f64> = []
+    for p in pairs { focal_candidates(p.h, mut all) }
+    all.retain { v => v >= 0.3 * long && v <= 4.0 * long }
+    if all.is_empty() { return long }
+    all.sort()
+    all[all.len() / 2]
+}
+
+/// A photo and its rotation into the reference frame.
+priv struct Pose { photo: u64, rot: [[f64; 3]; 3] }
+
+/// The photos that pairs connect to the reference photo, by breadth first search from it.
+priv fn pano_chain(pairs: [Pair], n: u64, base: u64) -> Vec<Pose> {
+    let reached: Vec<bool> = Vec.filled(n, false)
+    reached[base] = true
+    let out: Vec<Pose> = [Pose { photo: base, rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }]
+    let q: u64 = 0
+    while q < out.len() {
+        let from = out[q].photo
+        let rot = out[q].rot
+        for p in pairs {
+            let .Some(r) = p.r else { continue }
+            if p.a == from && !reached[p.b] {
+                // R_{ref<-b} = R_{ref<-a} R_{a<-b}
+                reached[p.b] = true
+                out.push(Pose { photo: p.b, rot: mat_mul(rot, mat_transpose(r)) })
+            } else if p.b == from && !reached[p.a] {
+                // R_{ref<-a} = R_{ref<-b} R_{b<-a}
+                reached[p.a] = true
+                out.push(Pose { photo: p.a, rot: mat_mul(rot, r) })
+            }
+        }
+        q += 1
+    }
+    out
+}
+
+/// Full resolution photo pixels to canvas pixels: the warp of one photo.
+priv struct WarpJob {
+    /// RGBA of the full decode.
+    src: [u16]
+    src_w: u64
+    src_h: u64
+    lut: [f32]
+    /// 2^scale_ev of the decode.
+    gain: f32
+    /// Reference ray -> camera (R transposed).
+    rot: [[f64; 3]; 3]
+    c: view Canvas
+    /// The patch on the canvas.
+    at: RectPx
+}
+
+/// The patch: the photo sampled at each canvas pixel, linear RGB and the seam weight.
+priv fn warp(j: WarpJob) -> Vec<f32> needs { std.tasks.Tasks } {
+    let columns: Vec<[f64; 2]> = [ray_column(j.c.proj, j.c.umin + ((j.at.x + x).to_f64() + 0.5) / j.c.k, j.c.f) for x in 0..j.at.w]
+    let out: Vec<f32> = Vec.filled(j.at.w * j.at.h * 4, 0.0)
+    let n = j.at.w * 4
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n * j.at.h), BAND * n) { k, mut band =>
+        for i in 0..band.len() / n {
+            let v = j.c.vmin + ((j.at.y + k * BAND + i).to_f64() + 0.5) / j.c.k
+            warp_row(j, columns, ray_row(j.c.proj, v, j.c.f), mut band[i * n..(i + 1) * n])
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn warp_row(j: WarpJob, columns: [[f64; 2]], row: [f64; 2], mut out: [f32]) {
+    let w = j.src_w.to_f64()
+    let h = j.src_h.to_f64()
+    let src = j.src
+    let lut = j.lut
+    assert out.len() == columns.len() * 4 && lut.len() == CODES && src.len() >= j.src_w * j.src_h * 4
+    for x in 0..columns.len() {
+        let r = mat_apply(j.rot, canvas_ray(columns[x], row))
+        if r[2] <= 1.0e-9 { continue }
+        let sx = j.c.f * r[0] / r[2] + w / 2.0
+        let sy = j.c.f * r[1] / r[2] + h / 2.0
+        // Distance to the photo edge is the seam weight.
+        let d = nearer(nearer(sx, w - sx), nearer(sy, h - sy))
+        if d <= 0.0 { continue }
+        let fx = sx - 0.5
+        let fy = sy - 0.5
+        let ix = fx.floor()
+        let iy = fy.floor()
+        let tx = (fx - ix).to_f32()
+        let ty = (fy - iy).to_f32()
+        // The four pixels around, inside the photo.
+        let x0 = (if ix > 0.0 { ix.to_u64() } else { 0 }) * 4
+        let x1 = std.num.min((ix + 1.0).to_u64(), j.src_w - 1) * 4
+        let y0 = (if iy > 0.0 { iy.to_u64() } else { 0 }) * j.src_w * 4
+        let y1 = std.num.min((iy + 1.0).to_u64(), j.src_h - 1) * j.src_w * 4
+        let w00 = (1.0 - tx) * (1.0 - ty)
+        let w10 = tx * (1.0 - ty)
+        let w01 = (1.0 - tx) * ty
+        let w11 = tx * ty
+        for c in 0u64..3 {
+            let sum = w00 * lut[src[y0 + x0 + c]] + w10 * lut[src[y0 + x1 + c]] + w01 * lut[src[y1 + x0 + c]] + w11 * lut[src[y1 + x1 + c]]
+            out[x * 4 + c] = sum * j.gain
+        }
+        out[x * 4 + 3] = d.to_f32()
+    }
+}
+
+@inline
+priv fn nearer(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+
+/// Half size (rounded up) of a 4 channel level: 5 tap binomial kernel.
+priv fn pyr_reduce(src: [f32], w: u64, h: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = (w + 1) / 2 * 4
+    let nh = (h + 1) / 2
+    let out: Vec<f32> = Vec.filled(n * nh, 0.0)
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n * nh), BAND * n) { k, mut band =>
+        let y0 = k * BAND
+        let rows = band.len() / n
+        // The input rows that this band needs, reduced in x.
+        let first = std.num.max(2 * y0, 2) - 2
+        let end = std.num.min(2 * (y0 + rows) + 1, h)
+        let part: Vec<f32> = Vec.filled((end - first) * n, 0.0)
+        for y in first..end { reduce_columns(src[y * w * 4..(y + 1) * w * 4], w, mut part.items.slice_mut((y - first) * n, (y - first + 1) * n)) }
+        for i in 0..rows {
+            let y = 2 * (y0 + i)
+            let near: [u64; 5] = [std.num.max(y, 2) - 2, std.num.max(y, 1) - 1, y, std.num.min(y + 1, h - 1), std.num.min(y + 2, h - 1)]
+            for at in mut near { at = (at - first) * n }
+            reduce_rows(part, near, mut band[i * n..(i + 1) * n])
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn reduce_columns(src: [f32], w: u64, mut out: [f32]) {
+    assert src.len() == w * 4
+    for x in 0..out.len() / 4 {
+        let a = (std.num.max(2 * x, 2) - 2) * 4
+        let b = (std.num.max(2 * x, 1) - 1) * 4
+        let c = 2 * x * 4
+        let d = std.num.min(2 * x + 1, w - 1) * 4
+        let e = std.num.min(2 * x + 2, w - 1) * 4
+        for i in 0u64..4 {
+            out[x * 4 + i] = 0.0625 * src[a + i] + 0.25 * src[b + i] + 0.375 * src[c + i] + 0.25 * src[d + i] + 0.0625 * src[e + i]
+        }
+    }
+}
+
+/// near: where the five rows start.
+@overflow(wrap)
+priv fn reduce_rows(part: [f32], near: [u64; 5], mut out: [f32]) {
+    let n = out.len()
+    let a = part[near[0]..near[0] + n]
+    let b = part[near[1]..near[1] + n]
+    let c = part[near[2]..near[2] + n]
+    let d = part[near[3]..near[3] + n]
+    let e = part[near[4]..near[4] + n]
+    for i in 0..n { out[i] = 0.0625 * a[i] + 0.25 * b[i] + 0.375 * c[i] + 0.25 * d[i] + 0.0625 * e[i] }
+}
+
+/// Rows y0 and below of a level (3 or 4 channels, sw x sh) that is doubled to w columns, as many
+/// as out holds. Zero insertion with gain 2 per axis.
+priv fn pyr_expand(src: [f32], sw: u64, sh: u64, w: u64, nch: u64, y0: u64, mut out: [f32]) {
+    let n = w * nch
+    let rows = out.len() / n
+    // The input rows that these rows need, doubled in x.
+    let first = std.num.max(y0 / 2, 1) - 1
+    let end = std.num.min((y0 + rows) / 2 + 1, sh)
+    let part: Vec<f32> = Vec.filled((end - first) * n, 0.0)
+    for y in first..end {
+        let row = src[y * sw * nch..(y + 1) * sw * nch]
+        let dst = part.items.slice_mut((y - first) * n, (y - first + 1) * n)
+        // A constant number of channels makes the loops fast.
+        if nch == 4 { expand_columns(row, sw, 4, mut dst) } else { expand_columns(row, sw, 3, mut dst) }
+    }
+    for i in 0..rows {
+        let s = (y0 + i) / 2
+        let up = (std.num.max(s, 1) - 1 - first) * n
+        let mid = (s - first) * n
+        let down = (std.num.min(s + 1, sh - 1) - first) * n
+        if (y0 + i) % 2 == 0 {
+            expand_even(part[up..up + n], part[mid..mid + n], part[down..down + n], mut out[i * n..(i + 1) * n])
+        } else {
+            expand_odd(part[mid..mid + n], part[down..down + n], mut out[i * n..(i + 1) * n])
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn expand_columns(src: [f32], sw: u64, nch: u64, mut out: [f32]) {
+    assert src.len() == sw * nch
+    for x in 0..out.len() / nch {
+        let s = x / 2
+        let b = s * nch
+        let c = std.num.min(s + 1, sw - 1) * nch
+        if x % 2 == 0 {
+            let a = (std.num.max(s, 1) - 1) * nch
+            for i in 0..nch { out[x * nch + i] = 0.125 * src[a + i] + 0.75 * src[b + i] + 0.125 * src[c + i] }
+        } else {
+            for i in 0..nch { out[x * nch + i] = 0.5 * src[b + i] + 0.5 * src[c + i] }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn expand_even(a: [f32], b: [f32], c: [f32], mut out: [f32]) {
+    let n = out.len()
+    assert a.len() == n && b.len() == n && c.len() == n
+    for i in 0..n { out[i] = 0.125 * a[i] + 0.75 * b[i] + 0.125 * c[i] }
+}
+
+@overflow(wrap)
+priv fn expand_odd(a: [f32], b: [f32], mut out: [f32]) {
+    let n = out.len()
+    assert a.len() == n && b.len() == n
+    for i in 0..n { out[i] = 0.5 * a[i] + 0.5 * b[i] }
+}
+
+/// Adds the Laplacian levels of one patch, weighted by its seam weight, to the canvas sums. acc[l]
+/// holds weighted RGB and the weight sum, 4 per pixel, at level l.
+priv fn pyr_accumulate(move patch: Vec<f32>, at: RectPx, c: Canvas, mut acc: Vec<Vec<f32>>) needs { std.tasks.Tasks } {
+    let level: Vec<f32> = move patch
+    let w = at.w
+    let h = at.h
+    for l in 0..c.levels {
+        let next = pyr_reduce(level, w, h)
+        add_level(level, w, h, next, at, c, l, mut acc[l])
+        level = move next
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+    }
+    add_level(level, w, h, [], at, c, c.levels, mut acc[c.levels])
+}
+
+/// One level of w x h pixels, less the next one doubled (the coarsest one has none).
+priv fn add_level(level: [f32], w: u64, h: u64, next: [f32], at: RectPx, c: Canvas, l: u64, mut acc: Vec<f32>) needs { std.tasks.Tasks } {
+    let n = (c.w >> l) * 4
+    let ox = (at.x >> l) * 4
+    let oy = at.y >> l
+    let cols = std.num.min(w * 4, n - ox)
+    let rows = std.num.min(h, (c.h >> l) - oy)
+    std.tasks.par_for_chunks_mut(mut acc.items.slice_mut(oy * n, (oy + rows) * n), BAND * n) { k, mut band =>
+        let y0 = k * BAND
+        let count = band.len() / n
+        let up: Vec<f32> = Vec.filled(count * w * 4, 0.0)
+        if !next.is_empty() { pyr_expand(next, (w + 1) / 2, (h + 1) / 2, w, 4, y0, mut up.items.slice_mut(0, count * w * 4)) }
+        for i in 0..count {
+            let from = (y0 + i) * w * 4
+            add_row(level[from..from + cols], up.view_of()[i * w * 4..i * w * 4 + cols], mut band[i * n + ox..i * n + ox + cols])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn add_row(level: [f32], up: [f32], mut acc: [f32]) {
+    let n = acc.len()
+    assert level.len() == n && up.len() == n
+    for x in 0..n / 4 {
+        let weight = level[x * 4 + 3]
+        if weight <= 0.0 { continue }
+        for c in 0u64..3 { acc[x * 4 + c] += weight * (level[x * 4 + c] - up[x * 4 + c]) }
+        acc[x * 4 + 3] += weight
+    }
+}
+
+/// RGB of the canvas: each level is sum / weight; coarser levels are doubled and added. Each level
+/// of the sums goes as soon as it is used.
+priv fn pyr_collapse(move acc: Vec<Vec<f32>>, c: Canvas) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = []
+    let l = c.levels + 1
+    while (try acc.pop()).ok() is .Some(sums) {
+        l -= 1
+        out = level_mean(move sums, c.w >> l, c.h >> l, out)
+    }
+    out
+}
+
+/// One level of w x h pixels: sum / weight and the next coarser result doubled (the coarsest level
+/// has none).
+priv fn level_mean(move sums: Vec<f32>, w: u64, h: u64, coarser: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = w * 3
+    let out: Vec<f32> = Vec.filled(n * h, 0.0)
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n * h), BAND * n) { k, mut band =>
+        if !coarser.is_empty() { pyr_expand(coarser, w / 2, h / 2, w, 3, k * BAND, mut band) }
+        for i in 0..band.len() / n {
+            let from = (k * BAND + i) * w * 4
+            add_mean(sums.view_of()[from..from + w * 4], mut band[i * n..(i + 1) * n])
+        }
+    }
+    out
+}
+
+/// Adds sum / weight of each pixel, nothing where no photo covers it.
+@overflow(wrap)
+priv fn add_mean(sums: [f32], mut out: [f32]) {
+    assert sums.len() / 4 == out.len() / 3
+    for x in 0..sums.len() / 4 {
+        let weight = sums[x * 4 + 3]
+        if weight <= 1.0e-12 { continue }
+        for c in 0u64..3 { out[x * 3 + c] = sums[x * 4 + c] / weight + out[x * 3 + c] }
+    }
+}
+
+/// Largest rectangle inside the covered pixels of the first w x h pixels (histogram method). A
+/// pixel is covered when some photo has weight there. sums: level 0, cw pixels in a row.
+priv fn largest_rect(sums: [f32], cw: u64, w: u64, h: u64) -> RectPx {
+    // heights[w] stays 0 and empties the stack.
+    let heights: Vec<u64> = Vec.filled(w + 1, 0)
+    // Height and start of the open rectangles.
+    let stack: Vec<(u64, u64)> = []
+    let best = RectPx {}
+    for y in 0..h {
+        for x in 0..w { heights[x] = if sums[(y * cw + x) * 4 + 3] > 1.0e-6 { heights[x] + 1 } else { 0 } }
+        stack.clear()
+        for x in 0..w + 1 {
+            let start = x
+            while !stack.is_empty() && stack[stack.len() - 1].0 >= heights[x] {
+                let (high, from) = stack[stack.len() - 1]
+                stack.truncate(stack.len() - 1)
+                if high * (x - from) > best.w * best.h { best = RectPx { x: from, y: y + 1 - high, w: x - from, h: high } }
+                start = from
+            }
+            stack.push((heights[x], start))
+        }
+    }
+    best
+}
+
+test "largest covered rectangle" {
+    // Weights of a 5 x 4 image with holes; the last column is not part of the canvas.
+    let map = ["11011", "11111", "11101", "01101"]
+    let sums: Vec<f32> = []
+    for row in map { for x in 0u64..5 { sums.append_copy([0.0, 0.0, 0.0, if row.byte(x) == '1' { 1.0 } else { 0.0 }]) } }
+    let r = largest_rect(sums, 5, 4, 4)
+    assert (r.x, r.y, r.w, r.h) == (0, 0, 2, 3)
+    let none: Vec<f32> = Vec.filled(4 * 4 * 4, 0.0)
+    assert largest_rect(none, 4, 4, 4).w == 0
+}
+
+test "a pyramid gives the image back" {
+    provide { std.tasks.PoolTasks } {
+        // One patch with a constant weight on a canvas of its size.
+        let c = Canvas { proj: .Perspective, f: 1.0, umin: 0.0, vmin: 0.0, k: 1.0, w0: 128, h0: 96, w: 128, h: 96, levels: 2 }
+        let patch: Vec<f32> = []
+        for i in 0u64..128 * 96 { patch.append_copy([(i * 7919 % 1000).to_f32() / 1000.0, (i % 128).to_f32() / 128.0, 0.5, 3.0]) }
+        let acc: Vec<Vec<f32>> = [Vec.filled((128u64 >> l) * (96u64 >> l) * 4, 0.0) for l in 0u64..3]
+        pyr_accumulate(patch.clone(), RectPx { w: 128, h: 96 }, c, mut acc)
+        let got = pyr_collapse(move acc, c)
+        for i in 0u64..128 * 96 { for k in 0u64..3 { assert (got[i * 3 + k] - patch[i * 4 + k]).abs() < 1.0e-5 } }
+    }
+}

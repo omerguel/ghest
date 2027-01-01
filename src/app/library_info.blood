@@ -1,0 +1,189 @@
+/// Keywords and metadata fields of the selection.
+namespace app
+
+/// Keyword list and frequent words, made again only after user edits.
+pub struct KeywordCache {
+    /// Keyword paths with counts, tree order.
+    pub all: Vec<catalog.KeywordCount> = []
+    /// Most used keyword paths.
+    priv frequent: Vec<str> = []
+    /// Catalog.user_gen of the lists.
+    priv gen: Option<u64> = .None
+}
+
+pub struct InfoPanel {
+    /// Selection and catalog state that the text was loaded for.
+    priv key: u64 = 0
+    priv fields: [str; 4] = ["", "", "", ""]
+    /// The photos of the selection have different texts.
+    priv mixed: [bool; 4] = [false; 4]
+    priv new_words: str = ""
+    /// Keywords of the selection.
+    priv words: Vec<str> = []
+}
+
+priv const INFO_LABELS: [str; 4] = ["Title", "Caption", "Copyright", "Creator"]
+priv const INFO_IDS: [str; 4] = ["Title##info", "Caption##info", "Copyright##info", "Creator##info"]
+
+priv const KEYWORD_SUGGESTIONS: u64 = 12
+priv const WORD_CHIP_H: f32 = 22.0
+priv const WORD_CHIP_PAD: f32 = 7.0
+priv const WORD_CHIP_GAP: f32 = 4.0
+
+pub fn App.keyword_cache_update(mut a: App) {
+    if a.lib.words.gen == .Some(a.cat.user_gen) { return }
+    a.lib.words.gen = .Some(a.cat.user_gen)
+    a.lib.words.all = a.cat.keyword_stats()
+    let order = Vec.from_fn(a.lib.words.all.len(), { i => i })
+    let all = a.lib.words.all.view_of()
+    order.sort_by { x, y => all[y].count.cmp(all[x].count).then(all[x].name.cmp(all[y].name)) }
+    a.lib.words.frequent = [all[order[i]].name.clone() for i in 0..std.num.min(order.len(), 8)]
+}
+
+priv fn info_text(p: catalog.Photo, f: catalog.InfoField) -> view str {
+    match f {
+        .Title => p.info.title
+        .Caption => p.info.caption
+        .Copyright => p.info.copyright
+        .Creator => p.info.creator
+    }
+}
+
+/// Value of the first photo, and whether the others differ.
+priv fn App.info_value(a: App, ids: [catalog.PhotoId], f: catalog.InfoField) -> (str, bool) {
+    let first: Option<str> = .None
+    let mixed = false
+    for id in ids {
+        let .Some(p) = a.cat.photo(id) else { continue }
+        let text = info_text(p, f)
+        if first is .Some(t) { mixed = mixed || text != t } else { first = .Some(text.to_owned()) }
+    }
+    (first ?? "", mixed)
+}
+
+/// Loads the panel text again when the selection or the catalog changed. A focused field keeps
+/// what the user typed. Call with no id on the stack.
+pub fn App.info_sync(mut a: App) {
+    let key = core.HASH_SEED
+    core.hash_mix(mut key, a.cat.generation)
+    core.hash_mix(mut key, a.current)
+    core.hash_mix(mut key, a.selected.len())
+    if key == a.lib.info.key { return }
+    a.lib.info.key = key
+    let ids = a.target_ids()
+    for f in catalog.InfoField.values() {
+        let i = f.index()
+        let (text, mixed) = a.info_value(ids, f)
+        a.lib.info.mixed[i] = mixed
+        if a.ui.id(INFO_IDS[i]) != a.ui.focus { a.lib.info.fields[i] = if mixed { "" } else { text } }
+    }
+    a.gps_sync(ids)
+    let words: Set<str> = Set.new()
+    for id in ids { if a.cat.photo(id) is .Some(p) { for w in p.info.keywords { let _ = words.insert(w.clone()) } } }
+    a.lib.info.words = words.items()
+    a.lib.info.words.sort()
+}
+
+/// Title, caption, copyright, creator and location: a change applies to every target photo.
+pub fn App.metadata_section(mut a: App) needs { AppSys } {
+    if !a.ui.section_begin("Metadata") { return }
+    for f in catalog.InfoField.values() {
+        let i = f.index()
+        let hint = if a.lib.info.mixed[i] { "Mixed" } else { INFO_LABELS[i].clone() }
+        let res = a.ui.text_field(INFO_IDS[i], mut a.lib.info.fields[i], hint)
+        if res.changed {
+            let ids = a.target_ids()
+            a.cat.set_info_text(ids, f, a.lib.info.fields[i])
+            a.lib.info.mixed[i] = false
+        }
+        a.ui.space(4.0)
+    }
+    a.gps_section()
+    a.ui.section_end()
+}
+
+/// Keywords of the selection, a field to add comma separated keywords, and chips of recent and
+/// frequent keywords.
+pub fn App.keywords_section(mut a: App) needs { AppSys } {
+    if !a.ui.section_begin("Keywords") { return }
+    let th = a.ui.theme
+    let res = a.ui.text_field("add keywords##kw", mut a.lib.info.new_words, "Add keywords")
+    if res.submitted && a.lib.info.new_words.trim() != "" {
+        let words = std.text.split(std.mem.replace(mut a.lib.info.new_words, ""), ",")
+        let ids = a.target_ids()
+        a.cat.add_keywords(ids, words)
+    }
+    a.ui.space(6.0)
+    let gone: Option<str> = .None
+    for i in 0..a.lib.info.words.len() {
+        a.ui.push_id(i)
+        a.ui.row(th.button_h, [.Fill, .Fixed(th.button_h)])
+        let r = a.ui.next_rect(th.button_h)
+        a.ui.draw_text_rect(a.lib.info.words[i], r, th.text)
+        if icon_button(mut a.ui, "remove keyword", .Close, false) { gone = .Some(a.lib.info.words[i].clone()) }
+        a.ui.pop_id()
+    }
+    if gone is .Some(word) {
+        let ids = a.target_ids()
+        a.cat.remove_keyword(ids, word)
+    }
+
+    let words = a.keyword_suggestions()
+    if !words.is_empty() {
+        a.ui.space(6.0)
+        if word_chips(mut a.ui, words) is .Some(i) {
+            let ids = a.target_ids()
+            a.cat.add_keywords(ids, [words[i].clone()])
+        }
+    }
+    a.ui.section_end()
+}
+
+/// Recent words, then frequent ones, without those of the selection.
+priv fn App.keyword_suggestions(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for list in [a.cat.recent_keywords.view_of(), a.lib.words.frequent.view_of()] {
+        for w in list {
+            if out.len() >= KEYWORD_SUGGESTIONS { return out }
+            if !out.contains(w) && !a.lib.info.words.contains(w) { out.push(w.clone()) }
+        }
+    }
+    out
+}
+
+/// A wrapping row of word chips. Gives the chip that was clicked.
+priv fn word_chips(mut u: ui.Ui, words: [str]) -> Option<u64> needs { ui.Font } {
+    let th = u.theme
+    let out: Option<u64> = .None
+    let r = u.next_rect(WORD_CHIP_H)
+    let x = r.x
+    for i in 0..words.len() {
+        let w = (u.measure(words[i], size: th.font_size_small).x + 2.0 * WORD_CHIP_PAD).min(r.w)
+        if x > r.x && x + w > r.x + r.w {
+            r = u.next_rect(WORD_CHIP_H + WORD_CHIP_GAP)
+            x = r.x
+        }
+        let c = core.rect(x, r.y, w, WORD_CHIP_H)
+        let id = u.id(words[i])
+        let ia = u.interact(id, c)
+        let h = u.hover_fade(id, ia.hovered)
+        u.draw_rect(c, th.raised.lerp(th.raised_hover, h), radius: th.radius_sm)
+        u.draw_text_rect(words[i], c, th.text_dim.lerp(th.text, h), align: .Center, size: th.font_size_small)
+        if ia.clicked { out = .Some(i) }
+        x += w + WORD_CHIP_GAP
+    }
+    out
+}
+
+/// Marks duplicates and shows them as a temporary collection.
+pub fn App.find_duplicates_command(mut a: App) needs { AppSys } {
+    let n = a.cat.find_duplicates()
+    a.lib.dup_shown = n > 0
+    if n > 0 {
+        a.show_collection(.Builtin(.Duplicates))
+        a.ui.toast("$n duplicates")
+    } else {
+        a.ui.toast("No duplicates")
+    }
+    a.redraw()
+}

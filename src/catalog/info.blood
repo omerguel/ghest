@@ -1,0 +1,228 @@
+/// Descriptive metadata of photos: title, caption, copyright, creator and keywords. Keywords
+/// are paths: "Parent|Child" ("Parent>Child" is accepted and stored with "|", as in exports
+/// of Lightroom).
+namespace catalog
+
+@derive(Copy, Eq, std.Enum)
+pub enum InfoField { Title, Caption, Copyright, Creator }
+
+/// A keyword path with the number of photos that have it or a child of it.
+pub struct KeywordCount {
+    pub name: str
+    pub count: u64
+    /// "|" separators in the path.
+    pub depth: u64
+}
+
+pub const RECENT_KEYWORDS_MAX: u64 = 12
+
+/// The text without white space (all of Unicode) at its ends.
+priv fn trim_space(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let d = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(d.c) { break }
+        from += d.len
+    }
+    let to = s.len()
+    while to > from {
+        let at = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
+        to = at
+    }
+    s[from..to].clone()
+}
+
+/// Cleans a keyword path: " Parent > Child|  Leaf " becomes "Parent|Child|Leaf".
+pub fn keyword_path(src: str) -> str {
+    let out: str = ""
+    for part in src.replace(">", "|").split("|") {
+        let word = trim_space(part)
+        if word.is_empty() { continue }
+        if !out.is_empty() { out.push("|") }
+        out.push(word)
+    }
+    out
+}
+
+priv fn has_info(p: Photo) -> bool {
+    !p.info.title.is_empty() || !p.info.caption.is_empty() || !p.info.copyright.is_empty() || !p.info.creator.is_empty() || !p.info.keywords.is_empty()
+}
+
+/// Sets a text field on each photo. An empty value clears it.
+pub fn Catalog.set_info_text(mut c: Catalog, ids: [PhotoId], field: InfoField, value: str) {
+    let v = trim_space(value)
+    let changed = false
+    for id in ids {
+        let i = c.at(id) ?? continue
+        let old = match field {
+            .Title => std.mem.replace(mut c.photos[i].info.title, v.clone())
+            .Caption => std.mem.replace(mut c.photos[i].info.caption, v.clone())
+            .Copyright => std.mem.replace(mut c.photos[i].info.copyright, v.clone())
+            .Creator => std.mem.replace(mut c.photos[i].info.creator, v.clone())
+        }
+        if old != v { changed = true }
+    }
+    if changed { c.mark_user() }
+}
+
+/// Copies IPTC text read from a file. False when the file has none.
+priv fn import_text(mut p: Photo, t: core.PhotoText) -> bool {
+    if t.title.is_empty() && t.caption.is_empty() && t.copyright.is_empty() && t.creator.is_empty() && t.keywords.is_empty() { return false }
+    p.info = PhotoInfo {
+        title: trim_space(t.title), caption: trim_space(t.caption), copyright: trim_space(t.copyright), creator: trim_space(t.creator)
+        keywords: clean_keywords(t.keywords)
+    }
+    true
+}
+
+/// The clean paths, each one time.
+priv fn clean_keywords(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        let k = keyword_path(w)
+        if !k.is_empty() && !out.contains(k) { out.push(move k) }
+    }
+    out
+}
+
+/// Adds keyword paths to each photo. A photo keeps the ones it has.
+pub fn Catalog.add_keywords(mut c: Catalog, ids: [PhotoId], words: [str]) {
+    let clean = clean_keywords(words)
+    if clean.is_empty() { return }
+    let changed = false
+    for id in ids {
+        let i = c.at(id) ?? continue
+        for k in clean {
+            if c.photos[i].info.keywords.contains(k) { continue }
+            c.photos[i].info.keywords.push(k.clone())
+            changed = true
+        }
+    }
+    touch_recent_keywords(mut c, move clean)
+    if changed { c.mark_user() }
+}
+
+/// Removes one keyword path from each photo.
+pub fn Catalog.remove_keyword(mut c: Catalog, ids: [PhotoId], word: str) {
+    let changed = false
+    for id in ids {
+        let i = c.at(id) ?? continue
+        let n = c.photos[i].info.keywords.len()
+        c.photos[i].info.keywords.retain { k => k != word }
+        if c.photos[i].info.keywords.len() != n { changed = true }
+    }
+    if changed { c.mark_user() }
+}
+
+/// recent_keywords has the newest words first.
+priv fn touch_recent_keywords(mut c: Catalog, move words: Vec<str>) {
+    for old in move std.mem.take(mut c.recent_keywords) {
+        if words.len() >= RECENT_KEYWORDS_MAX { break }
+        if !words.contains(old) { words.push(old) }
+    }
+    c.recent_keywords = move words
+}
+
+/// Keywords of the library with counts, in tree order (a parent comes before its children).
+/// Counts include photos that have a child keyword.
+pub fn Catalog.keyword_stats(c: Catalog) -> Vec<KeywordCount> {
+    // Photos counted, and the index of the last one.
+    let seen: Map<str, (u64, u64)> = Map.new()
+    for i in 0..c.photos.len() {
+        if c.photos[i].missing || !c.photos[i].master.is_none() { continue }
+        for kw in c.photos[i].info.keywords {
+            let end = kw.len()
+            loop {
+                seen.update_or_insert_str(kw[..end], { => (1, i) }, { mut s => if s.1 != i { s = (s.0 + 1, i) } })
+                end = std.bytes.rfind_byte(kw[..end], '|') ?? break
+            }
+        }
+    }
+    let out: Vec<KeywordCount> = Vec.with_capacity(seen.len())
+    seen.for_each { k, s => out.push(KeywordCount { name: k.clone(), count: s.0, depth: std.text.count(k, "|") }) }
+    out.sort_by { a, b => compare_keywords(a.name, b.name) }
+    out
+}
+
+/// "|" sorts before any letter: children follow their parent.
+priv fn compare_keywords(a: [u8], b: [u8]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let x: u8 = if a[i] == '|' { 0 } else { lower(a[i]) }
+        let y: u8 = if b[i] == '|' { 0 } else { lower(b[i]) }
+        if x != y { return x.cmp(y) }
+    }
+    a.len().cmp(b.len())
+}
+
+/// True when the photo has the keyword word or a child of it.
+pub fn Photo.has_keyword(p: Photo, word: str) -> bool {
+    for k in p.info.keywords {
+        if k.starts_with(word) && (k.len() == word.len() || k.byte(word.len()) == '|') { return true }
+    }
+    false
+}
+
+@derive(Eq, Hash)
+priv struct MetaKey { size: i64, capture: i64, camera: str }
+
+@derive(Copy, Eq, Hash)
+priv struct HeadKey { size: i64, head: u64 }
+
+/// Bytes at the start of a file that find_duplicates compares.
+priv const HEAD_BYTES: u64 = 1 << 20
+
+/// Marks photos with a duplicate: the same size, capture time and camera, or the same size and
+/// first megabyte of file data. Returns the marked count. Photo.dup is not saved; a new call
+/// replaces the marks.
+pub fn Catalog.find_duplicates(mut c: Catalog) -> u64 needs { std.sys.Fs } {
+    let same_meta: Map<MetaKey, Vec<u64>> = Map.new()
+    let same_size: Map<i64, Vec<u64>> = Map.new()
+    for i in 0..c.photos.len() {
+        c.photos[i].dup = false
+        let p: view Photo = c.photos[i]
+        if p.missing || !p.master.is_none() { continue }
+        if p.has_meta && p.meta.capture_time != 0 {
+            same_meta.push_entry(MetaKey { size: p.size, capture: p.meta.capture_time, camera: p.meta.camera_model.clone() }, i)
+        }
+        if p.size > 0 { same_size.push_entry(p.size, i) }
+    }
+    for group in same_meta.values_view() { mark_duplicates(mut c, group) }
+    // Only files that share a size with another file need a read.
+    let same_head: Map<HeadKey, Vec<u64>> = Map.new()
+    let buf = std.bytes.Bytes.with_capacity(HEAD_BYTES)
+    for group in same_size.values_view() {
+        if group.len() < 2 { continue }
+        for i in group {
+            if file_head_hash(c.photos[i].path, mut buf) is .Some(head) { same_head.push_entry(HeadKey { size: c.photos[i].size, head }, i) }
+        }
+    }
+    for group in same_head.values_view() { mark_duplicates(mut c, group) }
+    c.mark_user()
+    c.photos.count { p => p.dup }
+}
+
+priv fn mark_duplicates(mut c: Catalog, group: [u64]) { if group.len() > 1 { for i in group { c.photos[i].dup = true } } }
+
+priv fn file_head_hash(path: str, mut buf: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } {
+    read_head(path, HEAD_BYTES, mut buf)
+    if buf.is_empty() { .None } else { .Some(std.hash.fnv1a(buf.view_of())) }
+}
+
+/// buf becomes the first n bytes of a file, or less.
+priv fn read_head(path: str, n: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+    buf.clear()
+    let .Ok(f) = try std.sys.Fs.open(path, .Read) else { return }
+    read_part(f, 0, n, mut buf)
+    let _ = try std.sys.Fs.close(move f)
+}
+
+/// Appends at most n bytes from at on to buf. It stops at the end of the file and at an error.
+priv fn read_part(f: std.os.Fd, at: u64, n: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < n {
+        let .Ok(k) = try std.sys.Fs.read_at(f, at + done, n - done, mut buf) else { return }
+        if k == 0 { return }
+        done += k
+    }
+}

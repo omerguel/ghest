@@ -1,0 +1,80 @@
+namespace ui
+
+@derive(Copy)
+pub struct StepperOpts {
+    /// Double-click on the value resets to it.
+    pub default: f32 = 0.0
+    pub step: f32 = 1.0
+    /// Value tint when not at the default; alpha 0 = the text color of the theme.
+    pub color: core.Color = core.CLEAR
+    /// "+" on positive values.
+    pub signed: bool = false
+}
+
+/// Points of horizontal drag per step.
+pub const STEPPER_DRAG_PX: f32 = 6.0
+
+/// Compact integer field: "−  25  +". Click − or + to step, drag on the value
+/// to scrub, double-click the value to reset. Takes the next layout cell.
+pub fn Ui.stepper(mut u: Ui, label: str, mut value: f32, lo: f32, hi: f32, o: StepperOpts = StepperOpts {}) -> bool needs { Font } {
+    let id = u.id(label)
+    let r = u.next_rect(u.theme.row_h)
+    let step = if o.step > 0.0 { o.step } else { 1.0 }
+    let bw = (r.w / 2.5).min(16.0) // 16 pt hit for minus and plus
+    let minus = core.rect(r.x, r.y, bw, r.h)
+    let plus = core.rect(r.x + r.w - bw, r.y, bw, r.h)
+    let mid = core.rect(r.x + bw, r.y, (r.w - 2.0 * bw).max(0.0), r.h)
+
+    let ia_mid = u.interact(sub_id(id, 1), mid)
+    let ia_minus = u.interact(sub_id(id, 2), minus)
+    let ia_plus = u.interact(sub_id(id, 3), plus)
+
+    let old = value
+    let v = value
+    if ia_minus.clicked { v -= step }
+    if ia_plus.clicked { v += step }
+    if ia_mid.pressed {
+        if ia_mid.double_clicked {
+            v = o.default
+            u.drag_lock = true
+            u.reverted = true
+        }
+        u.drag_value = v
+    } else if ia_mid.active && !u.drag_lock {
+        let dx = u.input.mouse_pos.x - u.drag_start.x
+        v = u.drag_value + (dx / STEPPER_DRAG_PX).trunc() * step
+    }
+    v = clamped((v / step).round() * step, lo, hi)
+    value = v
+
+    let over = ia_mid.hovered || ia_minus.hovered || ia_plus.hovered || ia_mid.active || ia_minus.active || ia_plus.active
+    let hov = u.hover_fade(id, over)
+    u.draw_rect(inset(r, 0.0, 2.0), u.theme.inset.lerp(u.theme.raised, hov * 0.4), radius: u.theme.radius_sm)
+    let cy = r.y + r.h / 2.0
+    let mc = stepper_sign(mut u, ia_minus, sub_id(id, 2), minus, v > lo, hov)
+    let pc = stepper_sign(mut u, ia_plus, sub_id(id, 3), plus, v < hi, hov)
+    let w = u.px()
+    let mx = minus.x + bw / 2.0
+    let px = plus.x + bw / 2.0
+    u.draw_line(core.v2(mx - 3.0, cy), core.v2(mx + 3.0, cy), w, mc)
+    u.draw_line(core.v2(px - 3.0, cy), core.v2(px + 3.0, cy), w, pc)
+    u.draw_line(core.v2(px, cy - 3.0), core.v2(px, cy + 3.0), w, pc)
+
+    let at_default = (v - o.default).abs() < step * 0.5
+    let c = if at_default { u.theme.text_dim } else if o.color.a > 0.0 { o.color } else { u.theme.text }
+    // Centered on the whole control: the signs leave room for it, whatever the cell width.
+    u.draw_text_rect(format_display(v, 0, o.signed), r, c, align: .Center, size: u.theme.font_size_small)
+    u.last_item = Item { id, rect: r, hovered: r.contains(u.input.mouse_pos) }
+    v != old
+}
+
+/// Draws the hover fill of a sign and gives its color.
+priv fn stepper_sign(mut u: Ui, ia: Interaction, id: Id, cell: core.Rect, available: bool, base: f32) -> core.Color {
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    if !available { return u.theme.text_disabled }
+    if h > 0.0 {
+        let fill = u.theme.raised_hover.fade(if ia.active { 1.0 } else { h })
+        u.draw_rect(inset(cell, 1.0, 3.0), fill, radius: (u.theme.radius_sm - 1.0).max(0.0))
+    }
+    u.theme.text_dim.lerp(if ia.active { u.theme.accent } else { u.theme.text }, h.max(base * 0.4))
+}

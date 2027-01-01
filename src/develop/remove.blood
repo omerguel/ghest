@@ -1,0 +1,86 @@
+/// Generative remove patches (core.RetouchSpot of kind Remove). The app runs the inpainting model on a square crop of
+/// the source (package ai) and gives the result here, by core.RetouchSpot.remove_key. A patch covers rect at w x h
+/// texels. Source.encode_retouch blends it in with the weight of the spot. The patches live with their source, so an
+/// export gets them too.
+namespace develop
+
+pub struct RemovePatch {
+    /// Min x, min y, max x, max y, normalized.
+    pub rect: [f32; 4] = [0.0; 4]
+    /// Texels.
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// Linear Rec.2020 RGBA, 4 values per texel.
+    pub pix: Vec<f32> = []
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct RegionUniforms {
+    /// Texels.
+    origin: [u32; 2]
+    size: [u32; 2]
+    /// Size of the source texture in texels.
+    src_size: [f32; 2]
+    pad: [f32; 2] = [0.0; 2]
+}
+
+/// Gives source id the patch of key (core.RetouchSpot.remove_key). False when the source is gone.
+pub fn Develop.set_remove(mut d: Develop, id: SourceId, key: u64, move patch: RemovePatch) -> bool {
+    if d.sources.index_of_opt(id) is .Some(i) {
+        let vs = d.sources.values_view_mut()
+        vs[i].put_remove(key, move patch)
+        d.target.invalidate(mut vs[i], true)
+        return true
+    }
+    false
+}
+
+priv fn Source.put_remove(mut s: Source, key: u64, move patch: RemovePatch) { s.removes.insert(key, move patch) }
+
+/// True when source id has the patch of key.
+pub fn Develop.has_remove(d: Develop, id: SourceId, key: u64) -> bool { if d.source(id) is .Some(s) { s.removes.contains(key) } else { false } }
+
+/// True when the pixels of source id are on the GPU: its upload command buffer has completed. A
+/// read before that gives zeros (black patches).
+pub fn Develop.source_ready(d: Develop, id: SourceId) -> bool needs { mtl.Gpu } {
+    if d.source(id) is .Some(s) { s.staging_cmd.is_none() || s.staging_cmd.status() is .Done } else { false }
+}
+
+/// Waits until the pixels of source id are on the GPU. The upload command buffer must be committed.
+pub fn Develop.source_wait(d: Develop, id: SourceId) needs { mtl.Gpu } {
+    if d.source(id) is .Some(s) && !s.staging_cmd.is_none() { s.staging_cmd.wait() }
+}
+
+/// Reads a region of the source texture (texels origin .. origin + size, mip 0) as linear
+/// Rec.2020 RGB, 3 floats per texel, and waits for the GPU.
+pub fn Develop.read_region(d: Develop, id: SourceId, origin: [u64; 2], size: [u64; 2]) -> Option<Vec<f32>> needs { mtl.Gpu } {
+    if size[0] == 0 || size[1] == 0 { return .None }
+    if d.source(id) is .Some(s) {
+        let n = size[0] * size[1]
+        let out = mtl.Gpu.new_buffer(n * 16, .Shared)
+        let cmd = d.queue.commands()
+        let enc = cmd.compute()
+        enc.texture(s.tex, 0)
+        enc.buffer(out, 0)
+        enc.sampler(d.passes.kernels.sampler, 0)
+        enc.value(RegionUniforms { origin: [origin[0].to_u32(), origin[1].to_u32()], size: [size[0].to_u32(), size[1].to_u32()], src_size: [s.tex_w.to_f32(), s.tex_h.to_f32()] }, 1)
+        d.passes.kernels.dispatch(enc, .RegionRead, size[0], size[1])
+        enc.end()
+        cmd.commit()
+        cmd.wait()
+        cmd.release()
+        let px = out.to_f32(0, n * 4)
+        out.release_large()
+        let rgb: Vec<f32> = Vec.filled(n * 3, 0.0)
+        let to = rgb.items.slice_mut(0, n * 3)
+        let from = px.items.slice(0, n * 4)
+        for i in 0..n {
+            to[3 * i] = from[4 * i]
+            to[3 * i + 1] = from[4 * i + 1]
+            to[3 * i + 2] = from[4 * i + 2]
+        }
+        return .Some(rgb)
+    }
+    .None
+}

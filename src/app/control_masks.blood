@@ -1,0 +1,570 @@
+/// Control request "mask": adds a mask to the edit.
+///
+///   photo     path or id, default: the current photo
+///   kind      subject, sky, people, background, object (AI models), linear, radial or luminance. Default: object with a
+///             point or a box, else subject
+///   point     [x, y] (object)
+///   box       [x, y, w, h] (object)
+///   from, to  [x, y] (linear: full effect at from, none at to)
+///   center    [x, y] (radial)
+///   radius    [rx, ry] as parts of the frame width and height (radial, default 0.25, 0.25); angle in degrees
+///   range     [lo, hi] 0..100 display luma (luminance)
+///   name      name of the mask, default: the name of its kind
+///   adjust    local adjustments (core.Local)
+///   revision  the revision that the edit must have
+///   opts      op, invert, feather (0..100), expand (tile px, -64..64), group (index of the mask that gets the component),
+///             amount, group_amount, new (add it also when an equal mask exists), allow_empty (keep a mask that selects
+///             nothing)
+///
+/// Coordinates are parts of the final cropped frame, as in a preview. Gradient points may be outside of it (-1..2).
+///
+/// A model runs as the work of the request. Its raw mask goes to the AI cache, and develop applies soften, expand and the
+/// inversion in each render. A model mask that selects nothing is an error. A component that the edit has already comes
+/// back as "existing", so a request that is sent again adds nothing. No model is downloaded here.
+namespace app
+
+// Request
+
+/// The prompt of an object: a point, or a box x, y, w, h.
+@derive(Copy)
+priv enum MaskPrompt { Point([f32; 2]), Box([f32; 4]) }
+
+priv struct MaskRequest {
+    kind: core.MaskKind = core.MaskKind.Subject
+    prompt: Option<MaskPrompt> = .None
+    /// Linear: from and to. Radial: center and radius. Frame coordinates.
+    a: [f32; 2] = [0.0; 2]
+    b: [f32; 2] = [0.25; 2]
+    angle: f32 = 0.0
+    /// Luminance.
+    range: [f32; 2] = [0.0; 2]
+    /// "": the name of the kind.
+    name: str = ""
+    adjust: LocalPatch = LocalPatch {}
+    op: core.MaskOp = core.MaskOp.Add
+    invert: bool = false
+    feather: Option<f32> = .None
+    expand: f32 = 0.0
+    group: Option<u64> = .None
+    amount: f32 = 100.0
+    group_amount: Option<f32> = .None
+    force_new: bool = false
+    allow_empty: bool = false
+}
+
+/// Local adjustments of a request.
+@derive(Copy)
+struct LocalPatch {
+    values: core.LocalAdjust = core.LocalAdjust {}
+    /// By Local: the ones that the request has.
+    has: [bool; 18] = [false; 18]
+}
+
+fn LocalPatch.apply(l: LocalPatch, mut to: core.LocalAdjust) { for i in 0..l.has.len() { if l.has[i] { to.v[i] = l.values.v[i] } } }
+
+/// The parameter "adjust".
+fn adjust_in(p: std.json.Value) -> LocalPatch fails { Refused } {
+    let out = LocalPatch {}
+    let .Some(v) = object_in(p, "adjust", "adjust must be an object")? else { return out }
+    match try catalog.patch_local_adjust(mut out.values, v) {
+        .Ok(has) => { out.has = has }
+        .Err(e) => fail Refused { text: e.text }
+    }
+    out
+}
+
+/// "add", "subtract" or "intersect".
+fn blend_op(name: str) -> core.MaskOp fails { Refused } {
+    match plain_name(name) {
+        "add" => .Add
+        "subtract" => .Subtract
+        "intersect" => .Intersect
+        _ => fail Refused { text: "unknown blend op: $name (use add, subtract or intersect)" }
+    }
+}
+
+fn blend_key(op: core.MaskOp) -> str {
+    match op {
+        .Add => "add"
+        .Subtract => "subtract"
+        .Intersect => "intersect"
+    }
+}
+
+/// A pair [x, y] with both values in lo..=hi. None: no such key.
+priv fn pair_in(p: std.json.Value, key: str, lo: f32, hi: f32) -> Option<[f32; 2]> fails { Refused } {
+    let .Some(v) = p.get_view(key) else { return .None }
+    let items = json_items(v) ?? []
+    if items.len() != 2 { fail Refused { text: "$key must be [x, y]" } }
+    let .Some(x) = json_finite(items[0]) else { fail Refused { text: "$key values must be numbers" } }
+    let .Some(y) = json_finite(items[1]) else { fail Refused { text: "$key values must be numbers" } }
+    let at = [x.to_f32(), y.to_f32()]
+    for n in at { if n < lo || n > hi { fail Refused { text: "$key values must be ${catalog.f32_text(lo)}..${catalog.f32_text(hi)}" } } }
+    .Some(at)
+}
+
+/// The number under key of label ("opts."), in lo..=hi. None: no such key.
+priv fn number_in(p: std.json.Value, label: str, key: str, lo: f32, hi: f32) -> Option<f32> fails { Refused } {
+    let .Some(v) = p.get_view(key) else { return .None }
+    let .Some(x) = json_finite(v) else { fail Refused { text: "$label$key must be a number" } }
+    let n = x.to_f32()
+    if n < lo || n > hi { fail Refused { text: "$label$key must be ${catalog.f32_text(lo)}..${catalog.f32_text(hi)}" } }
+    .Some(n)
+}
+
+priv fn mask_kind(name: str) -> core.MaskKind fails { Refused } {
+    match plain_name(name) {
+        "subject" => .Subject
+        "sky" => .Sky
+        "people" | "person" => .People
+        "background" => .Background
+        "object" | "objects" => .Objects
+        "linear" | "linear_gradient" | "gradient" => .LinearGradient
+        "radial" | "radial_gradient" => .RadialGradient
+        "luminance" | "luminance_range" => .LuminanceRange
+        _ => fail Refused { text: "unknown mask kind: $name (use subject, sky, people, background, object, linear, radial or luminance)" }
+    }
+}
+
+priv fn mask_kind_key(k: core.MaskKind) -> str {
+    match k {
+        .Sky => "sky"
+        .People => "people"
+        .Background => "background"
+        .Objects => "objects"
+        .LinearGradient => "linear"
+        .RadialGradient => "radial"
+        .LuminanceRange => "luminance"
+        .Subject | .Brush | .ColorRange => "subject"
+    }
+}
+
+/// The name of the kind: "kind", or "kind" or "type" of opts. None: the request has none.
+priv fn kind_name_in(p: std.json.Value, opts: std.json.Value) -> Option<str> fails { Refused } {
+    let name = text_in(p, "kind", "kind must be a string")?
+    for key in ["kind", "type"] {
+        let .Some(s) = text_in(opts, key, "opts.$key must be a string")? else { continue }
+        if name is .Some(n) && plain_name(n) != plain_name(s) { fail Refused { text: "conflicting kind values" } }
+        if name.is_none() { name = .Some(s) }
+    }
+    name
+}
+
+priv fn box_in(p: std.json.Value) -> Option<[f32; 4]> fails { Refused } {
+    let .Some(v) = p.get_view("box") else { return .None }
+    let items = json_items(v) ?? []
+    if items.len() != 4 { fail Refused { text: "box must be [x, y, w, h]" } }
+    let b: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let .Some(x) = json_finite(items[i]) else { fail Refused { text: "box values must be numbers" } }
+        b[i] = x.to_f32()
+    }
+    if b[0] < 0.0 || b[1] < 0.0 || b[2] <= 0.0 || b[3] <= 0.0 { fail Refused { text: "box must have x, y >= 0 and w, h > 0" } }
+    if b[0] + b[2] > 1.0001 || b[1] + b[3] > 1.0001 { fail Refused { text: "box must stay inside the normalized 0..1 image" } }
+    .Some([b[0], b[1], (b[0] + b[2]).min(1.0) - b[0], (b[1] + b[3]).min(1.0) - b[1]])
+}
+
+priv fn mask_request(p: std.json.Value) -> MaskRequest fails { Refused } {
+    let none = std.json.Value.Null
+    let opts = object_in(p, "opts", "opts must be an object")? ?? none
+    let name = kind_name_in(p, opts)?
+    let kind: Option<core.MaskKind> = if name is .Some(n) { .Some(mask_kind(n)?) } else { .None }
+    let point = pair_in(p, "point", 0.0, 1.0)?
+    let box = box_in(p)?
+    if point.is_some() && box.is_some() { fail Refused { text: "give point or box, not both" } }
+    let prompt: Option<MaskPrompt> = if point is .Some(at) { .Some(.Point(at)) } else if box is .Some(b) { .Some(.Box(b)) } else { .None }
+    let r = MaskRequest { kind: kind ?? (if prompt.is_some() { core.MaskKind.Objects } else { core.MaskKind.Subject }), prompt }
+    if r.kind == .Objects {
+        if prompt.is_none() { fail Refused { text: "object mask needs point [x, y] or box [x, y, w, h]" } }
+    } else if prompt.is_some() {
+        fail Refused { text: "point and box prompts are only for kind object" }
+    }
+    mask_geometry(p, mut r)?
+
+    r.name = text_in(p, "name", "name must be a string")? ?? ""
+    if r.name.len() >= core.MASK_NAME_LEN { fail Refused { text: "mask name exceeds 23 bytes" } }
+    r.adjust = adjust_in(p)?
+    if text_in(opts, "op", "opts.op must be a string")? is .Some(op) { r.op = blend_op(op)? }
+    r.invert = flag_in(opts, "invert", "opts.invert must be a boolean")? ?? false
+    r.force_new = flag_in(opts, "new", "opts.new must be a boolean")? ?? false
+    r.allow_empty = flag_in(opts, "allow_empty", "opts.allow_empty must be a boolean")? ?? false
+    r.feather = number_in(opts, "opts.", "feather", 0.0, 100.0)?
+    r.expand = number_in(opts, "opts.", "expand", -64.0, 64.0)? ?? 0.0
+    if opts.get_view("group").is_some() {
+        let .Some(g) = param_int(opts, "group") else { fail Refused { text: "opts.group must be an integer" } }
+        if g < 0 { fail Refused { text: "opts.group must be >= 0" } }
+        r.group = .Some(g.to_u64())
+    }
+    r.amount = number_in(opts, "opts.", "amount", 0.0, 100.0)? ?? 100.0
+    r.group_amount = number_in(opts, "opts.", "group_amount", 0.0, 100.0)?
+    r
+}
+
+/// The geometry of a gradient or a range.
+priv fn mask_geometry(p: std.json.Value, mut r: MaskRequest) fails { Refused } {
+    match r.kind {
+        .LinearGradient => {
+            let from = pair_in(p, "from", -1.0, 2.0)?
+            let to = pair_in(p, "to", -1.0, 2.0)?
+            let (.Some(x), .Some(y)) = (from, to) else { fail Refused { text: "linear mask needs from [x, y] (full effect) and to [x, y] (no effect)" } }
+            if (x[0] - y[0]).abs() < 0.0001 && (x[1] - y[1]).abs() < 0.0001 { fail Refused { text: "from and to must differ" } }
+            r.a = x
+            r.b = y
+        }
+        .RadialGradient => {
+            let .Some(center) = pair_in(p, "center", -1.0, 2.0)? else { fail Refused { text: "radial mask needs center [x, y]" } }
+            r.a = center
+            if pair_in(p, "radius", 0.001, 4.0)? is .Some(radius) { r.b = radius }
+            r.angle = number_in(p, "", "angle", -360.0, 360.0)? ?? 0.0
+        }
+        .LuminanceRange => {
+            let .Some(range) = pair_in(p, "range", 0.0, 100.0)? else { fail Refused { text: "luminance mask needs range [lo, hi] in 0..100" } }
+            if range[0] > range[1] { fail Refused { text: "range: lo must be <= hi" } }
+            r.range = range
+        }
+        .Subject | .Background | .People | .Sky | .Objects | .Brush | .ColorRange => {}
+    }
+}
+
+// Coverage
+
+/// What a client must know of a mask tile to judge it without a render.
+@derive(Copy)
+struct MaskStats {
+    /// Mean value, percent of the photo.
+    coverage: f32 = 0.0
+    /// Texels of one half or more.
+    solid: u64 = 0
+    /// x, y, w, h in the final cropped frame.
+    box: Option<[f32; 4]> = .None
+}
+
+/// The mask selects nothing: no solid texel and almost no weight.
+fn MaskStats.is_empty(s: MaskStats) -> bool { s.solid == 0 && s.coverage < 0.05 }
+
+/// The members of the result, with their comma.
+fn MaskStats.members(s: MaskStats) -> str {
+    let box = if s.box is .Some(b) { "[${decimal(b[0], 4)}, ${decimal(b[1], 4)}, ${decimal(b[2], 4)}, ${decimal(b[3], 4)}]" } else { "null" }
+    ", \"coverage\": ${decimal(s.coverage, 2)}, \"box\": $box"
+}
+
+/// The texels from lo to hi, empty when hi is before lo.
+@derive(Copy)
+priv struct TexelBox { lo: [u64; 2], hi: [u64; 2] = [0; 2], any: bool = false }
+
+priv fn TexelBox.add(mut b: TexelBox, x: u64, y: u64) {
+    b.lo = [std.num.min(b.lo[0], x), std.num.min(b.lo[1], y)]
+    b.hi = [std.num.max(b.hi[0], x), std.num.max(b.hi[1], y)]
+    b.any = true
+}
+
+/// The stats of a tile of cw x ch texels in stored rows. The box holds the solid texels, or the faint ones (from 1/8) when
+/// no texel is solid.
+fn App.mask_stats(a: App, src: develop.SourceId, p: core.EditParams, tile: [u8], cw: u64, ch: u64, invert: bool = false) -> MaskStats needs { lens.Profiles } {
+    let out = MaskStats {}
+    if cw == 0 || ch == 0 || tile.len() < cw * ch { return out }
+    let sum: u64 = 0
+    let solid = TexelBox { lo: [cw, ch] }
+    let faint = solid
+    for y in 0..ch {
+        let row = tile[y * cw..(y + 1) * cw]
+        for x in 0..cw {
+            let v = if invert { 255 - row[x] } else { row[x] }
+            sum += v.to_u64()
+            if v < 32 { continue }
+            faint.add(x, y)
+            if v < 128 { continue }
+            out.solid += 1
+            solid.add(x, y)
+        }
+    }
+    out.coverage = (sum.to_f64() / (255.0 * (cw * ch).to_f64()) * 100.0).to_f32()
+    let b = if solid.any { solid } else { faint }
+    if !b.any { return out }
+    // Stored box -> frame: the corners and the edge centers bound it under a turn or a warp.
+    let size = core.v2(cw.to_f32(), ch.to_f32())
+    let from = core.v2(b.lo[0].to_f32(), b.lo[1].to_f32()).div(size)
+    let to = core.v2((b.hi[0] + 1).to_f32(), (b.hi[1] + 1).to_f32()).div(size)
+    let mid = from.add(to).scale(0.5)
+    let lo = core.v2(2.0, 2.0)
+    let hi = core.v2(-1.0, -1.0)
+    for n in [from, core.v2(to.x, from.y), to, core.v2(from.x, to.y), core.v2(mid.x, from.y), core.v2(to.x, mid.y), core.v2(mid.x, to.y), core.v2(from.x, mid.y)] {
+        let u = a.dev.mask_to_frame_unit(src, p, n)
+        lo = lo.min(u)
+        hi = hi.max(u)
+    }
+    let x0 = lo.x.clamp(0.0, 1.0)
+    let y0 = lo.y.clamp(0.0, 1.0)
+    let w = hi.x.clamp(0.0, 1.0) - x0
+    let h = hi.y.clamp(0.0, 1.0) - y0
+    if w > 0.0 && h > 0.0 { out.box = .Some([x0, y0, w, h]) }
+    out
+}
+
+// Pixels
+
+/// The raw mask of an AI component (not inverted for Background). error is not empty when there is none.
+pub struct MaskPixels { pub px: Vec<u8> = [], pub cached: bool = false, pub error: str = "" }
+
+/// One model run: all that it needs, for a worker.
+pub struct MaskInfer {
+    path: str
+    /// The mask goes to this file.
+    cache: str
+    model: ai.Kind
+    turn: core.Orientation
+    prompt: Option<AiPrompt>
+    cw: u64
+    ch: u64
+}
+
+fn MaskInfer.run(j: MaskInfer) needs { JobSys } fails { Refused } {
+    let photo = decode.load_sync(j.path, .Preview, 1024, false)
+    if photo.image.width == 0 || photo.image.pixels.is_empty() { fail Refused { text: "cannot decode the photo preview" } }
+    let tile = ai_infer(photo.image, j.turn, j.model, j.cw, j.ch, j.prompt) ?? []
+    if tile.is_empty() || tile.len() != j.cw * j.ch { fail Refused { text: "inference failed (model or runtime error)" } }
+    if (try std.sys.Fs.write_atomic(j.cache, tile)).is_err() { fail Refused { text: "cannot write the mask cache" } }
+}
+
+/// The run that makes the raw mask of a component.
+priv fn App.mask_infer(a: App, src: develop.SourceId, id: catalog.PhotoId, mk: core.Mask, cw: u64, ch: u64) -> MaskInfer needs { AppSys } fails { Refused } {
+    let .Some(photo) = a.cat.photo(id) else { fail Refused { text: "photo not found" } }
+    let .Some(s) = a.dev.source(src) else { fail Refused { text: "photo source is not ready; try again" } }
+    let model = ai_model_of(mk.kind) ?? .Subject
+    let prompt: Option<AiPrompt> = .None
+    let name = model.name()
+    if mk.kind == .Objects {
+        let .Some((at, file)) = a.ai_objects_prompt(mk, src) else { fail Refused { text: "object prompt is outside the photo or too small" } }
+        prompt = .Some(at)
+        name = file
+    }
+    MaskInfer { path: photo.path.clone(), cache: a.cat.ai_mask_path(photo, name), model, turn: s.orientation, prompt, cw, ch }
+}
+
+/// Fails when the runtime or a model of the run is not there.
+priv fn models_ready(kind: core.MaskKind, model: ai.Kind) needs { ai.Models } fails { Refused } {
+    if !ai.Models.available() { fail Refused { text: "AI inference is not available (ONNX Runtime is missing)" } }
+    let missing: Option<ai.Kind> = if !ai.Models.present(model) { .Some(model) } else if kind == .Objects && !ai.Models.present(.SamDecoder) { .Some(.SamDecoder) } else { .None }
+    if missing is .Some(k) { fail Refused { text: "model not installed: ${k.name()} (the models method downloads it, or the Masks panel)" } }
+}
+
+/// The raw mask of a component from the AI cache, else (not with cache_only) from a model run that blocks the caller:
+/// exports and other sources that are not on screen use it.
+pub fn App.ai_mask_pixels(mut a: App, src: develop.SourceId, id: catalog.PhotoId, mk: core.Mask, cw: u64, ch: u64, cache_only: bool = false) -> MaskPixels needs { AppSys } {
+    let made: Result<MaskPixels, Refused> = try {
+        let j = a.mask_infer(src, id, mk, cw, ch)?
+        if read_mask_tile(j.cache, j.cw * j.ch) is .Some(px) { return MaskPixels { px, cached: true } }
+        if cache_only { fail Refused { text: "mask is not cached" } }
+        models_ready(mk.kind, j.model)?
+        j.run()?
+        let .Some(px) = read_mask_tile(j.cache, j.cw * j.ch) else { fail Refused { text: "the mask cache cannot be read" } }
+        MaskPixels { px }
+    }
+    match move made {
+        .Ok(m) => move m
+        .Err(e) => MaskPixels { error: e.text }
+    }
+}
+
+/// The raw mask of a component for the request in hand: from the AI cache, else from a model run as its work. None: the
+/// model runs.
+priv fn App.control_mask_pixels(mut a: App, src: develop.SourceId, id: catalog.PhotoId, mk: core.Mask, cw: u64, ch: u64) -> Option<MaskPixels> needs { AppSys } fails { Refused } {
+    let j = a.mask_infer(src, id, mk, cw, ch)?
+    let ran = match a.control_take_work()? {
+        .Running => return .None
+        .Done(_) => true
+        .Idle => false
+    }
+    if read_mask_tile(j.cache, j.cw * j.ch) is .Some(px) { return .Some(MaskPixels { px, cached: !ran }) }
+    if ran { fail Refused { text: "the mask cache cannot be read" } }
+    models_ready(mk.kind, j.model)?
+    a.control_start_work(.Infer(move j))
+    .None
+}
+
+// The request
+
+priv fn near(x: [f32; 2], y: [f32; 2]) -> bool { (x[0] - y[0]).abs() < 0.0001 && (x[1] - y[1]).abs() < 0.0001 }
+
+/// The place of a component that is equal to mk (kind, blend mode, inversion, geometry): in the mask only, else in any mask
+/// that has just this component.
+priv fn find_component(p: core.EditParams, mk: core.Mask, only: Option<u64>) -> Option<(u64, u64)> {
+    for i in 0..p.mask_count {
+        let g = p.mask_groups[i]
+        if only is .Some(o) && i != o || only.is_none() && g.count != 1 { continue }
+        for k in 0..g.count {
+            let m = g.masks[k]
+            if m.kind != mk.kind || m.op != mk.op || m.invert != mk.invert { continue }
+            let same = match m.kind {
+                .Objects | .LinearGradient => near(m.a, mk.a) && near(m.b, mk.b)
+                .RadialGradient => near(m.a, mk.a) && near(m.b, mk.b) && (m.angle - mk.angle).abs() <= 0.01
+                .LuminanceRange => near(m.range, mk.range)
+                .Subject | .Background | .People | .Sky | .Brush | .ColorRange => true
+            }
+            if same { return .Some((i, k)) }
+        }
+    }
+    .None
+}
+
+/// Name, amount and adjustments of the request for a mask that the edit has.
+priv fn MaskRequest.apply(r: MaskRequest, mut g: core.MaskGroup) {
+    if !r.name.is_empty() { g.set_title(r.name) }
+    if r.group_amount is .Some(x) { g.amount = x }
+    r.adjust.apply(mut g.adjust)
+}
+
+/// A point of the frame in the stored coordinates of the photo.
+priv fn App.stored_at(a: App, src: develop.SourceId, p: core.EditParams, x: f32, y: f32) -> core.Vec2 needs { lens.Profiles } { a.dev.mask_from_frame_unit(src, p, core.v2(x, y)) }
+
+/// The component of the request in the stored coordinates of the photo.
+priv fn App.request_component(a: App, r: MaskRequest, src: develop.SourceId, p: core.EditParams, uid: u32, cw: u64, ch: u64) -> core.Mask needs { lens.Profiles } fails { Refused } {
+    let m = core.Mask { kind: r.kind, op: r.op, invert: r.invert, visible: true, amount: r.amount, uid }
+    match r.kind {
+        .LinearGradient => {
+            m.a = a.stored_at(src, p, r.a[0], r.a[1]).to_array()
+            m.b = a.stored_at(src, p, r.b[0], r.b[1]).to_array()
+        }
+        .RadialGradient => {
+            let .Some(at) = a.dev.mask_radial_from_frame(src, p, core.v2(r.a[0], r.a[1]), core.v2(r.b[0], r.b[1]), r.angle) else { fail Refused { text: "radius is too small" } }
+            m.a = at.a
+            m.b = at.b
+            m.angle = at.angle
+            m.feather = r.feather ?? 50.0
+        }
+        .LuminanceRange => {
+            m.range = r.range
+            m.feather = r.feather ?? 40.0
+        }
+        .Subject | .Background | .People | .Sky | .Objects | .Brush | .ColorRange => {
+            m.ai_soften = r.feather ?? 0.0
+            m.ai_expand = r.expand
+        }
+    }
+    if r.prompt is .Some(.Point(at)) {
+        m.a = a.stored_at(src, p, at[0], at[1]).to_array()
+        m.b = m.a
+    } else if r.prompt is .Some(.Box(b)) {
+        // The box of the four corners: the frame can be turned.
+        let lo = a.stored_at(src, p, b[0], b[1])
+        let hi = lo
+        for c in [a.stored_at(src, p, b[0] + b[2], b[1]), a.stored_at(src, p, b[0] + b[2], b[1] + b[3]), a.stored_at(src, p, b[0], b[1] + b[3])] {
+            lo = lo.min(c)
+            hi = hi.max(c)
+        }
+        if (hi.x - lo.x).abs() * cw.to_f32() < 4.0 || (hi.y - lo.y).abs() * ch.to_f32() < 4.0 { fail Refused { text: "box is too small (needs at least 4 pixels on each side)" } }
+        m.a = lo.to_array()
+        m.b = hi.to_array()
+    }
+    m
+}
+
+/// What the result says of the mask.
+@derive(Copy)
+priv struct MaskMade {
+    group: u64
+    comp: u64
+    mask: core.Mask
+    cached: bool = false
+    existing: bool = false
+    changed: bool = true
+    stats: Option<MaskStats> = .None
+}
+
+/// Selects a component in the Masks panel.
+fn App.select_component(mut a: App, group: u64, comp: u64) {
+    a.masks.group = group
+    a.masks.comp = comp
+}
+
+fn App.control_mask(mut a: App, p: std.json.Value) -> Option<str> needs { AppSys } fails { Refused } {
+    if a.control_working() { return .None }
+    let r = mask_request(p)?
+    let t = a.control_target(p)?
+    a.control_activate(t)?
+    let id = t.id
+    let src = a.viewer.src
+    if src.is_none() || a.viewer.photo != id { return a.control_loading()? }
+    if a.cat.photo(id).is_none() { fail Refused { text: "photo not found" } }
+    let is_model = r.kind.is_ai()
+    let (cw, ch): (u64, u64) = if a.dev.source(src) is .Some(s) { s.brush_content_size() } else { (0, 0) }
+    if is_model && cw == 0 { return a.control_loading("photo source is not ready; try again")? }
+
+    let old = t.cur
+    let _ = a.cat.brush_ensure(id)
+    let uid = (if a.cat.brush(id) is .Some(s) { s.next } else { 0 }) + 1
+    let mk = a.request_component(r, src, old, uid, cw, ch)?
+    if r.group is .Some(g) && g >= old.mask_count { fail Refused { text: "mask group $g not found" } }
+
+    // An equal component is given back, not added a second time.
+    if !r.force_new && find_component(old, mk, r.group) is .Some((gi, ki)) {
+        let np = old
+        r.apply(mut np.mask_groups[gi])
+        let changed = np != old
+        if changed { a.control_commit(id, np, "Adjust ${np.mask_groups[gi].title()}") }
+        let m = np.mask_groups[gi].masks[ki]
+        let made = MaskMade { group: gi, comp: ki, mask: m, cached: true, existing: true, changed }
+        if is_model {
+            let raw = a.ai_mask_pixels(src, id, m, cw, ch, true)
+            // The cache has the subject mask for Background too.
+            if raw.error.is_empty() { made.stats = .Some(a.mask_stats(src, np, raw.px, cw, ch, (m.kind == .Background) != m.invert)) }
+        }
+        a.select_component(gi, ki)
+        return .Some(a.mask_result(id, old, made, cw, ch))
+    }
+
+    let made = MaskMade { group: r.group ?? old.mask_count, comp: 0, mask: mk }
+    let tile: Vec<u8> = []
+    if is_model {
+        let .Some(raw) = a.control_mask_pixels(src, id, mk, cw, ch)? else { return .None }
+        made.cached = raw.cached
+        tile = if mk.kind == .Background { [255 - v for v in raw.px] } else { move raw.px }
+        let stats = a.mask_stats(src, old, tile, cw, ch, r.invert)
+        if stats.is_empty() && !r.allow_empty {
+            fail Refused { text: "no ${mask_kind_key(r.kind)} found in this photo: the mask selects nothing (coverage ${decimal(stats.coverage, 2)} %)" }
+        }
+        made.stats = .Some(stats)
+    }
+
+    let np = old
+    let g = core.MaskGroup { visible: true, amount: 100.0 }
+    if r.group is .Some(i) {
+        g = old.mask_groups[i]
+        if g.count >= core.MAX_MASK_COMPONENTS { fail Refused { text: "mask group $i is full" } }
+    } else {
+        if old.mask_count >= core.MAX_MASK_GROUPS { fail Refused { text: "too many masks" } }
+        np.mask_count += 1
+        g.set_title(mask_kind_name(r.kind))
+    }
+    r.apply(mut g)
+    made.comp = g.count
+    g.masks[g.count] = mk
+    g.count += 1
+    np.mask_groups[made.group] = g
+
+    let _ = a.cat.brushes.modify(id) { mut s => { let _ = s.new_id() } }
+    if is_model { a.dev.set_ai_mask(src, uid, move tile) }
+    a.select_component(made.group, made.comp)
+    a.masks.collapsed[made.group] = false
+    a.control_commit(id, np, "Add ${g.title()}")
+    .Some(a.mask_result(id, old, made, cw, ch))
+}
+
+priv fn App.mask_result(mut a: App, id: catalog.PhotoId, before: core.EditParams, r: MaskMade, cw: u64, ch: u64) -> str needs { AppSys } {
+    let m = r.mask
+    let b = "{\"mask\": {\"group\": ${r.group}, \"component\": ${r.comp}, \"kind\": \"${mask_kind_key(m.kind)}\", \"name\": ${json_text(a.edit.params.mask_groups[r.group].title())}"
+    b.push(", \"uid\": ${m.uid}, \"op\": \"${blend_key(m.op)}\", \"invert\": ${m.invert}, \"existing\": ${r.existing}")
+    if m.kind.is_ai() {
+        b.push(", \"feather\": ${catalog.f32_text(m.ai_soften)}, \"expand\": ${catalog.f32_text(m.ai_expand)}, \"cached\": ${r.cached}, \"width\": $cw, \"height\": $ch")
+    } else {
+        b.push(", \"feather\": ${catalog.f32_text(m.feather)}")
+    }
+    if m.kind is .Objects | .LinearGradient | .RadialGradient { b.push(", \"a\": ${json_pair(m.a)}, \"b\": ${json_pair(m.b)}") }
+    if m.kind == .RadialGradient { b.push(", \"angle\": ${catalog.f32_text(m.angle)}") }
+    if m.kind == .LuminanceRange { b.push(", \"range\": ${json_pair(m.range)}") }
+    if r.stats is .Some(s) { b.push(s.members()) }
+    let detail = a.control.detail
+    b.push("}, ")
+    b.push(a.state_members(id, r.changed, detail, .Some(before)))
+    b
+}

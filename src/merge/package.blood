@@ -1,0 +1,6 @@
+/// HDR and panorama merges: aligns photos, blends them in linear light and writes a linear TIFF.
+Package {
+    name: "merge"
+    deps: [Dep { name: "core" }, Dep { name: "decode", allow_ffi: true }]
+    test_caps: [.Fs, .Clock, .Env, .Stdio, .Process, .Random, .Scheduler]
+}

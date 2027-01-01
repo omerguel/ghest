@@ -1,0 +1,81 @@
+/// Soft proof (S in Develop): the preview shows the photo as an output profile renders it. The profiles are sRGB, Display P3,
+/// Adobe RGB, and the display and printer profiles in <support>/icc.
+namespace app
+
+pub const PROOF_POPUP: str = "proof popup"
+priv const PROOF_ICC_MAX: u64 = 16
+priv const PROOF_SPACES: [(str, core.Primaries); 3] = [("sRGB", core.Primaries.SRGB), ("Display P3", core.Primaries.DisplayP3), ("Adobe RGB", core.Primaries.AdobeRGB)]
+
+/// A profile of the icc folder. The name is the file name without the extension.
+struct ProofIcc { name: str, icc: profile.IccProfile }
+
+/// Not saved.
+pub struct ProofState {
+    pub on: bool = false
+    /// Index into PROOF_SPACES, then into icc.
+    priv choice: u64 = 0
+    /// 0 perceptual, 1 relative.
+    priv intent: u64 = 0
+    /// Shows the white of the paper and the black of the ink.
+    priv paper: bool = false
+    /// Shows the colors that the profile cannot hold in magenta.
+    priv warn: bool = false
+    priv icc: Vec<ProofIcc> = []
+    priv scanned: bool = false
+}
+
+pub fn App.proof_toggle(mut a: App) {
+    a.proof.on = !a.proof.on
+    a.redraw()
+}
+
+/// What develop shows.
+pub fn App.proof_view(a: App) -> develop.Proof {
+    if !a.proof.on { return develop.Proof {} }
+    let p = develop.Proof { mode: .Space, intent: profile.Intent.at(a.proof.intent) ?? .Perceptual, paper: a.proof.paper, warn: a.proof.warn }
+    if a.proof.choice < PROOF_SPACES.len() {
+        p.space = PROOF_SPACES[a.proof.choice].1
+    } else {
+        p.mode = .Icc
+        p.icc_id = a.proof.choice.to_u32()
+    }
+    p
+}
+
+/// The popup of the toolbar button.
+pub fn App.proof_popup(mut a: App) needs { AppSys } {
+    if !a.ui.popup_begin(PROOF_POPUP) { return }
+    a.ui.push_id("proof")
+    a.ui.layout_push(a.ui.layout_remaining(), pad: core.v2(6.0, 2.0))
+    let names: Vec<str> = [s.0.clone() for s in PROOF_SPACES]
+    for p in a.proof.icc { names.push(p.name.clone()) }
+    if a.ui.dropdown_row("Profile", names, mut a.proof.choice) { a.proof_choose() }
+    if a.ui.dropdown_row("Intent", ["Perceptual", "Relative"], mut a.proof.intent) { a.redraw() }
+    if a.ui.toggle("Paper", mut a.proof.paper) { a.redraw() }
+    if a.ui.toggle("Gamut", mut a.proof.warn) { a.redraw() }
+    let h = a.ui.layout_pop()
+    let _ = a.ui.next_rect(h)
+    a.ui.pop_id()
+    a.ui.popup_end()
+}
+
+/// Develop holds one profile of the folder: the one in use.
+priv fn App.proof_choose(mut a: App) {
+    a.redraw()
+    let i = a.proof.choice
+    if i >= PROOF_SPACES.len() { a.dev.set_proof_icc(i.to_u32(), .Some(a.proof.icc[i - PROOF_SPACES.len()].icc.clone())) }
+}
+
+/// Reads the display and printer profiles of the icc folder, once.
+pub fn App.proof_scan(mut a: App) needs { AppSys } {
+    if a.proof.scanned { return }
+    a.proof.scanned = true
+    let dir = core.join_path(a.cat.dirs.support, "icc")
+    let names = files_of_type(dir, [".icc", ".icm"])
+    for name in names {
+        if a.proof.icc.len() == PROOF_ICC_MAX { return }
+        let .Ok(data) = try std.sys.Fs.read(core.join_path(dir, name)) else { continue }
+        let .Some(icc) = profile.IccProfile.parse(data) else { continue }
+        if icc.class is .Display | .Output { a.proof.icc.push(ProofIcc { name: file_stem(name), icc: move icc }) }
+    }
+}

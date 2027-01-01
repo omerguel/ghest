@@ -1,0 +1,589 @@
+/// Sony lossless compressed ARW: 512 x 512 tiles, each a lossless JPEG (4 components, predictor
+/// 1) that holds 2 x 2 blocks. LibRaw decodes them on one core, byte by byte (1.1 s for 61 MP);
+/// the tiles are independent, so here they decode in parallel, two at a time on each core, while
+/// the rest of the file is read. The values are the ones of LibRaw (sony_ljpeg_load_raw); any
+/// other layout is refused and LibRaw decodes the file.
+namespace decode
+
+@derive(Copy)
+priv struct SonyTiles {
+    raw_w: u64 = 0
+    raw_h: u64 = 0
+    tile_w: u64 = 0
+    tile_h: u64 = 0
+    cols: u64 = 0
+    count: u64 = 0
+    big: bool = false
+    /// File offsets of the two u32 arrays.
+    offsets: u64 = 0
+    sizes: u64 = 0
+    /// ARW2: file offset and bytes of the one strip.
+    strip: u64 = 0
+    strip_size: u64 = 0
+}
+
+/// 0 outside of the data.
+priv fn rd16(d: [u8], at: u64, big: bool) -> u64 {
+    if at + 2 > d.len() { return 0 }
+    (if big { std.bytes.load_u16_be(d, at) } else { std.bytes.load_u16_le(d, at) }).to_u64()
+}
+
+priv fn rd32(d: [u8], at: u64, big: bool) -> u64 {
+    if big { rd16(d, at, big) << 16 | rd16(d, at + 2, big) } else { rd16(d, at + 2, big) << 16 | rd16(d, at, big) }
+}
+
+/// TIFF compression of the raw IFD.
+const SONY_TILES: u64 = 7
+const SONY_ARW2: u64 = 32767
+
+/// Finds the raw IFD (IFD0 -> SubIFDs) with JPEG tiles that cover raw_w x raw_h, or with one
+/// strip of ARW2 rows. raw_w 0: tiles of any size.
+priv fn sony_tiles_find(file: [u8], raw_w: u64, raw_h: u64, want: u64) -> Option<SonyTiles> {
+    if file.len() < 16 { return .None }
+    let big = file[0] == 'M' && file[1] == 'M'
+    if !big && !(file[0] == 'I' && file[1] == 'I') { return .None }
+    if rd16(file, 2, big) != 42 { return .None }
+    let sub: Vec<u64> = []
+    if sony_ifd(file, rd32(file, 4, big), big, raw_w, raw_h, want, mut sub) is .Some(t) { return .Some(t) }
+    let none: Vec<u64> = []
+    for ifd in sub {
+        if sony_ifd(file, ifd, big, raw_w, raw_h, want, mut none) is .Some(t) { return .Some(t) }
+    }
+    .None
+}
+
+const SUB_IFDS_MAX: u64 = 8
+
+/// The tiles or the strip of one IFD. Its SubIFDs go into sub.
+priv fn sony_ifd(file: [u8], ifd: u64, big: bool, raw_w: u64, raw_h: u64, want: u64, mut sub: Vec<u64>) -> Option<SonyTiles> {
+    if ifd == 0 || ifd + 2 > file.len() { return .None }
+    let t = SonyTiles { raw_w, raw_h, big }
+    let w: u64 = 0
+    let h: u64 = 0
+    let comp: u64 = 0
+    let n_off: u64 = 0
+    let n_size: u64 = 0
+    let n_strip: u64 = 0
+    for i in 0..std.num.min(rd16(file, ifd, big), 512) {
+        let e = ifd + 2 + i * 12
+        if e + 12 > file.len() { return .None }
+        let kind = rd16(file, e + 2, big)
+        let count = rd32(file, e + 4, big)
+        let v = if kind == 3 { rd16(file, e + 8, big) } else { rd32(file, e + 8, big) }
+        match rd16(file, e, big) {
+            0x100 => { w = v }
+            0x101 => { h = v }
+            0x103 => { comp = v }
+            0x111 => {
+                t.strip = v
+                n_strip = count
+            }
+            0x117 => { t.strip_size = v }
+            0x142 => { t.tile_w = v }
+            0x143 => { t.tile_h = v }
+            0x144 => {
+                t.offsets = v
+                n_off = if kind == 4 { count } else { 0 }
+            }
+            0x145 => {
+                t.sizes = v
+                n_size = if kind == 4 { count } else { 0 }
+            }
+            0x14A => {
+                sub.clear()
+                for k in 0..std.num.min(count, SUB_IFDS_MAX) { sub.push(if count == 1 { v } else { rd32(file, v + 4 * k, big) }) }
+            }
+            _ => {}
+        }
+    }
+    if raw_w == 0 && want == SONY_TILES {
+        t.raw_w = w
+        t.raw_h = h
+    }
+    if comp != want || w != t.raw_w { return .None }
+    if want == SONY_ARW2 {
+        let ok = n_strip == 1 && t.strip > 0 && t.strip_size >= raw_w && t.strip + t.strip_size <= file.len()
+        return if ok { .Some(t) } else { .None }
+    }
+    if h != t.raw_h || t.tile_w == 0 || t.tile_h == 0 { return .None }
+    t.cols = chunks_of(w, t.tile_w)
+    t.count = t.cols * chunks_of(h, t.tile_h)
+    if t.count < 2 || n_off != t.count || n_size != t.count { return .None }
+    if t.offsets + 4 * t.count > file.len() || t.sizes + 4 * t.count > file.len() { return .None }
+    .Some(t)
+}
+
+/// File offset and size of a tile.
+priv fn sony_tile_data(file: [u8], t: SonyTiles, i: u64) -> (u64, u64) {
+    (rd32(file, t.offsets + 4 * i, t.big), rd32(file, t.sizes + 4 * i, t.big))
+}
+
+const HUFF_SIZE: u64 = 65536
+
+/// The Huffman tables of the 4 components and the buffers of a tile, used again for the next one.
+priv struct TileState {
+    /// 4 x HUFF_SIZE: the next max bits -> length << 8 | value.
+    table: Vec<u16>
+    /// Longest code of each table.
+    max: [u64; 4] = [0; 4]
+    /// The code table of the last tile, and its codes for tile_pairs. The camera uses one for all
+    /// components of all tiles.
+    dht: Vec<u8> = []
+    codes: Vec<u64> = []
+    /// The entropy data of two tiles.
+    scratch: [Vec<u8>; 2] = [[], []]
+}
+
+priv fn tile_state() -> TileState { TileState { table: Vec.filled(4 * HUFF_SIZE, 0) } }
+
+/// Two values with codes up to this length fit in one fill of the bit buffer.
+const PAIR_BITS: u64 = 12
+
+/// Table 0 for tile_pairs: the next PAIR_BITS bits -> bits of code and value | bits of the code
+/// << 8 | bits of the value << 16 | (1 - 2 ^ bits of the value) << 32. Empty when it does not fit.
+priv fn pair_codes(mut s: TileState) {
+    s.codes.clear()
+    let max = s.max[0]
+    if max == 0 || max > PAIR_BITS { return }
+    for i in 0u64..1 << PAIR_BITS {
+        let e = s.table[i >> (PAIR_BITS - max)].to_u64()
+        let code = e >> 8
+        let size = e & 0xFF
+        if size > 15 {
+            s.codes.clear()
+            return
+        }
+        s.codes.push(code + size | code << 8 | size << 16 | ((0x1_0000_0001 - (1u64 << size)) & 0xFFFF_FFFF) << 32)
+    }
+}
+
+/// Code table c from a DHT body (16 counts, values). Returns the bytes it used, 0 for a broken one.
+priv fn huff_make(mut s: TileState, c: u64, seg: [u8]) -> u64 {
+    let max: u64 = 0
+    for i in 0..16 { if seg[i] != 0 { max = i + 1 } }
+    s.max[c] = max
+    if max == 0 { return 0 }
+    let used: u64 = 16
+    let at: u64 = 0
+    let size = 1u64 << max
+    let table = c * HUFF_SIZE
+    for len in 1..max + 1 {
+        for _ in 0..seg[len - 1] {
+            if used >= seg.len() { return 0 }
+            let v = seg[used].to_u16()
+            used += 1
+            let span = 1u64 << (max - len)
+            if v > 16 || at + span > size { return 0 }
+            for k in at..at + span { s.table[table + k] = len.to_u16() << 8 | v }
+            at += span
+        }
+    }
+    // Codes that do not exist: length 16 of value 0, so bad data ends soon.
+    for k in at..size { s.table[table + k] = 16 << 8 }
+    used
+}
+
+/// The entropy data without its stuffed zero bytes, zeros after the end. Returns its size.
+priv fn unstuff(src: [u8], mut out: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    let end = src.len()
+    assert out.len() >= end + 16
+    while i < end {
+        // With its 0xFF. A marker is the end.
+        let ff = std.bytes.find_byte(src, i, end, 0xFF)
+        let more = ff + 1 < end && src[ff + 1] == 0
+        let k = ff + (if more { 1 } else { 0 }) - i
+        let _ = std.slice.copy_bytes(mut out[n..n + k], src[i..i + k])
+        n += k
+        if !more { break }
+        i = ff + 2
+    }
+    std.slice.fill(mut out[n..n + 16], 0)
+    n
+}
+
+/// The start of a tile: where its entropy data begins, its size in blocks and what its tables are.
+@derive(Copy)
+priv struct TileHead {
+    at: u64 = 0
+    wide: u64 = 0
+    high: u64 = 0
+    bits: u64 = 0
+    /// Table of each component.
+    table: [u64; 4] = [0; 4]
+}
+
+/// Reads the head of a tile (the JPEG in d), its code tables go into s. None for a broken tile and
+/// for a layout that is not Sony's.
+priv fn tile_head(t: SonyTiles, d: [u8], mut s: TileState) -> Option<TileHead> {
+    if d.len() < 2 || d[0] != 0xFF || d[1] != 0xD8 { return .None }
+    let h = TileHead { at: 2 }
+    let have: [bool; 4] = [false; 4]
+    let scan = false
+    while !scan {
+        if h.at + 4 > d.len() || d[h.at] != 0xFF { return .None }
+        let tag = d[h.at + 1]
+        let n = rd16(d, h.at + 2, true)
+        if n < 2 || h.at + 2 + n > d.len() { return .None }
+        let seg = d[h.at + 4..h.at + 2 + n]
+        if tag == 0xC3 {
+            if seg.len() < 18 { return .None }
+            h.bits = seg[0].to_u64()
+            h.high = rd16(seg, 1, true)
+            h.wide = rd16(seg, 3, true)
+            if seg[5] != 4 || h.bits < 2 || h.bits > 16 { return .None }
+            for c in 0..4 { if seg[7 + c * 3] != 0x11 { return .None } }
+        } else if tag == 0xC4 {
+            if !s.codes.is_empty() && std.bytes.eq(seg, s.dht) {
+                have[0] = true
+            } else {
+                s.codes.clear()
+                let p: u64 = 0
+                while p < seg.len() {
+                    let c = seg[p].to_u64()
+                    if c > 3 || p + 17 > seg.len() { return .None }
+                    let used = huff_make(mut s, c, seg[p + 1..])
+                    if used == 0 { return .None }
+                    have[c] = true
+                    p += 1 + used
+                }
+                if have[0] && !have[1] && !have[2] && !have[3] {
+                    pair_codes(mut s)
+                    s.dht = seg.to_vec()
+                }
+            }
+        } else if tag == 0xDA {
+            // Only predictor 1 without a point transform.
+            if seg.len() < 12 || seg[0] != 4 || seg[9] != 1 || seg[11] != 0 { return .None }
+            scan = true
+        } else if tag == 0xDD {
+            // Restart intervals.
+            return .None
+        }
+        h.at += 2 + n
+    }
+    if h.wide * 2 != t.tile_w || h.high * 2 != t.tile_h || !have[0] { return .None }
+    // A component without a table uses the one before it.
+    for c in 1..4 { h.table[c] = if have[c] { c } else { h.table[c - 1] } }
+    .Some(h)
+}
+
+/// The entropy data of a tile into buffer k of s. Returns its size.
+priv fn tile_data(mut s: TileState, k: u64, d: [u8]) -> u64 {
+    if s.scratch[k].len() < d.len() + 16 { s.scratch[k] = Vec.filled(d.len() + d.len() / 4 + 16, 0) }
+    let room = s.scratch[k].len()
+    unstuff(d, mut s.scratch[k].items.slice_mut(0, room))
+}
+
+/// Decodes one tile (the JPEG in d) into out, tile_w x tile_h values. False for a broken tile
+/// and for a layout that is not Sony's.
+priv fn tile_decode(t: SonyTiles, d: [u8], mut s: TileState, mut out: [u16]) -> bool {
+    let .Some(h) = tile_head(t, d, mut s) else { return false }
+    let n = tile_data(mut s, 0, d[h.at..])
+    tile_values(s, h.table, n, h.wide, h.high, 1i64 << h.bits.to_i64(), mut out)
+}
+
+/// Decodes two tiles at the same time: a core waits for the bits of one while it works on the
+/// other.
+priv fn tiles_decode(t: SonyTiles, d0: [u8], d1: [u8], mut s: TileState, mut out0: [u16], mut out1: [u16]) -> bool {
+    let h0 = tile_head(t, d0, mut s) ?? TileHead {}
+    let h1 = tile_head(t, d1, mut s) ?? TileHead {}
+    // The table of the first one can be gone.
+    let same = h0.at > 0 && h1.at > 0 && h0.bits == h1.bits && !s.codes.is_empty() && std.bytes.find(d0, 0, h0.at, s.dht) < h0.at
+    if !same || h0.table != h1.table { return tile_decode(t, d0, mut s, mut out0) && tile_decode(t, d1, mut s, mut out1) }
+    let n0 = tile_data(mut s, 0, d0[h0.at..])
+    let n1 = tile_data(mut s, 1, d1[h1.at..])
+    tile_pairs(s.codes, s.scratch[0].view_of()[0..n0 + 16], s.scratch[1].view_of()[0..n1 + 16], h0.wide, h0.high, 1i64 << h0.bits.to_i64(), mut out0, mut out1)
+}
+
+/// tile_values for two tiles with one short table. The entropy data ends with 16 zeros.
+@overflow(wrap)
+priv fn tile_pairs(codes: [u64], data0: [u8], data1: [u8], wide: u64, high: u64, limit: i64, mut out0: [u16], mut out1: [u16]) -> bool {
+    let first0: [i64; 4] = [limit >> 1; 4]
+    let first1: [i64; 4] = [limit >> 1; 4]
+    let bad: i64 = 0
+    let row = wide * 2
+    assert codes.len() == 1 << PAIR_BITS && data0.len() >= 16 && data1.len() >= 16
+    let a = PairBits { data: data0, end: data0.len() - 8 }
+    let b = PairBits { data: data1, end: data1.len() - 8 }
+    for y in 0..high {
+        if a.pos > a.end || b.pos > b.end { return false }
+        let p = first0
+        let q = first1
+        let up = y * 2 * row
+        for x in 0..wide {
+            a.fill()
+            b.fill()
+            p[0] += a.next(codes)
+            q[0] += b.next(codes)
+            p[1] += a.next(codes)
+            q[1] += b.next(codes)
+            a.fill()
+            b.fill()
+            p[2] += a.next(codes)
+            q[2] += b.next(codes)
+            p[3] += a.next(codes)
+            q[3] += b.next(codes)
+            bad |= p[0] | p[1] | p[2] | p[3] | q[0] | q[1] | q[2] | q[3]
+            if x == 0 {
+                first0 = p
+                first1 = q
+            }
+            out0[up + x * 2] = p[0].to_u16()
+            out0[up + x * 2 + 1] = p[1].to_u16()
+            out0[up + row + x * 2] = p[2].to_u16()
+            out0[up + row + x * 2 + 1] = p[3].to_u16()
+            out1[up + x * 2] = q[0].to_u16()
+            out1[up + x * 2 + 1] = q[1].to_u16()
+            out1[up + row + x * 2] = q[2].to_u16()
+            out1[up + row + x * 2 + 1] = q[3].to_u16()
+        }
+    }
+    bad >= 0 && bad < limit
+}
+
+/// The bit buffer of tile_pairs, without a branch: the next `have` bits are the highest of buf, and
+/// the last 8 bytes from end on are 0.
+priv struct PairBits { data: [u8], end: u64, buf: u64 = 0, have: u64 = 0, pos: u64 = 0 }
+
+/// 56 bits or more.
+@inline(always)
+@overflow(wrap)
+priv fn PairBits.fill(mut b: PairBits) {
+    b.buf |= std.bytes.load_u64_be(b.data, std.num.min(b.pos, b.end)) >> b.have
+    b.pos += (63 - b.have) >> 3
+    b.have |= 56
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn PairBits.next(mut b: PairBits, codes: [u64]) -> i64 {
+    let e = codes[b.buf >> (64 - PAIR_BITS)]
+    let v = b.buf << (e >> 8 & 0xFF)
+    b.buf <<= e & 0xFF
+    b.have -= e & 0xFF
+    // A value whose first bit is 0 is negative.
+    let low = (e.to_i64() >> 32) & ((v >> 63).to_i64() - 1)
+    (v >> 1 >> (63 - (e >> 16 & 0xFF))).to_i64() + low
+}
+
+/// The differences of the entropy data (n bytes in s.scratch[0]) as values.
+@overflow(wrap)
+priv fn tile_values(s: TileState, table: [u64; 4], n: u64, wide: u64, high: u64, limit: i64, mut out: [u16]) -> bool {
+    let data = s.scratch[0].view_of()
+    let t0 = s.table.view_of()[table[0] * HUFF_SIZE..table[0] * HUFF_SIZE + HUFF_SIZE]
+    let t1 = s.table.view_of()[table[1] * HUFF_SIZE..table[1] * HUFF_SIZE + HUFF_SIZE]
+    let t2 = s.table.view_of()[table[2] * HUFF_SIZE..table[2] * HUFF_SIZE + HUFF_SIZE]
+    let t3 = s.table.view_of()[table[3] * HUFF_SIZE..table[3] * HUFF_SIZE + HUFF_SIZE]
+    let down: [u64; 4] = [64 - s.max[table[0]], 64 - s.max[table[1]], 64 - s.max[table[2]], 64 - s.max[table[3]]]
+    let row = wide * 2
+    let b = TileBits { data, end: n + 12 }
+    let first: [i64; 4] = [limit >> 1; 4]
+    let bad: i64 = 0
+    assert data.len() >= n + 16
+    for y in 0..high {
+        if b.pos > n + 8 { return false }
+        let p0 = first[0]
+        let p1 = first[1]
+        let p2 = first[2]
+        let p3 = first[3]
+        let up = y * 2 * row
+        for x in 0..wide {
+            p0 += b.next(t0, down[0])
+            p1 += b.next(t1, down[1])
+            p2 += b.next(t2, down[2])
+            p3 += b.next(t3, down[3])
+            bad |= p0 | p1 | p2 | p3
+            if x == 0 { first = [p0, p1, p2, p3] }
+            out[up + x * 2] = p0.to_u16()
+            out[up + x * 2 + 1] = p1.to_u16()
+            out[up + row + x * 2] = p2.to_u16()
+            out[up + row + x * 2 + 1] = p3.to_u16()
+        }
+    }
+    bad >= 0 && bad < limit
+}
+
+/// The bit buffer: the next `have` bits are the highest of buf.
+priv struct TileBits { data: [u8], end: u64, buf: u64 = 0, have: u64 = 0, pos: u64 = 0 }
+
+/// The next difference. down: 64 - the longest code of the table.
+@inline(always)
+@overflow(wrap)
+priv fn TileBits.next(mut b: TileBits, table: [u16], down: u64) -> i64 {
+    if b.have <= 32 {
+        b.buf |= std.bytes.load_u32_be(b.data, b.pos).to_u64() << (32 - b.have)
+        b.have += 32
+        b.pos = std.num.min(b.pos + 4, b.end)
+    }
+    let e = table[(b.buf >> down) & 0xFFFF].to_u64()
+    let code = e >> 8
+    let size = e & 0xFF
+    b.buf <<= code
+    if size == 16 {
+        b.have -= code
+        return -32768
+    }
+    if size == 0 {
+        b.have -= code
+        return 0
+    }
+    let v = (b.buf >> (64 - size)).to_i64()
+    b.buf <<= size
+    b.have -= code + size
+    if v < 1i64 << (size - 1).to_i64() { v - (1i64 << size.to_i64()) + 1 } else { v }
+}
+
+/// Tiles that lie together in the file, in the order of the file.
+priv struct TileBlock {
+    tiles: Vec<u64> = []
+    /// File offset of data.
+    at: u64
+    size: u64 = 0
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Bytes that a job reads before other threads decode them.
+const TILE_READ: u64 = 3 << 20
+/// Bytes between two tiles that are read too.
+const TILE_GAP: u64 = 64 << 10
+
+/// All tiles, without their data. Empty when one is not in the file. head: the start of the file.
+priv fn tile_blocks(t: SonyTiles, head: [u8], file_size: u64) -> Vec<TileBlock> {
+    let places: Vec<(u64, u64, u64)> = []
+    for i in 0..t.count {
+        let (at, size) = sony_tile_data(head, t, i)
+        if at == 0 || size < 16 || at + size > file_size { return [] }
+        places.push((at, size, i))
+    }
+    places.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<TileBlock> = []
+    for (at, size, i) in places {
+        let k = out.len()
+        if k > 0 && at <= out[k - 1].at + out[k - 1].size + TILE_GAP && at + size <= out[k - 1].at + TILE_READ {
+            out[k - 1].size = std.num.max(out[k - 1].size, at + size - out[k - 1].at)
+            out[k - 1].tiles.push(i)
+        } else {
+            out.push(TileBlock { tiles: [i], at, size })
+        }
+    }
+    out
+}
+
+/// What the threads that decode the tiles of a file share.
+priv struct TileWork {
+    tiles: SonyTiles
+    /// Offset and size of each tile.
+    places: Vec<(u64, u64)>
+    lr: RawHandle
+    /// Values from row to row of the frame of LibRaw.
+    pitch: u64
+    job: Flags
+}
+
+/// Decodes blocks of the queue until it is empty, at most `most`. Their buffers go to spare.
+priv fn TileWork.run(w: TileWork, queue: std.sync.Channel<TileBlock>, spare: std.sync.Channel<std.bytes.Bytes>, failed: std.sync.Atomic<bool>, most: u64) needs { Plat, Raw } {
+    let s = tile_state()
+    let size = w.tiles.tile_w * w.tiles.tile_h
+    let out0: Vec<u16> = Vec.filled(size, 0)
+    let out1: Vec<u16> = Vec.filled(size, 0)
+    for _ in 0..most {
+        let .Ok(b) = queue.try_recv() else { return }
+        let i: u64 = 0
+        while i < b.tiles.len() && !failed.load(.Relaxed) {
+            let two = i + 1 < b.tiles.len()
+            let ok = Plat.canceled(w.job) == 0 && if two {
+                tiles_decode(w.tiles, w.bytes(b, i), w.bytes(b, i + 1), mut s, mut out0.items.slice_mut(0, size), mut out1.items.slice_mut(0, size))
+            } else { tile_decode(w.tiles, w.bytes(b, i), mut s, mut out0.items.slice_mut(0, size)) }
+            if !ok {
+                failed.store(true, .Relaxed)
+                break
+            }
+            tile_store(w.tiles, b.tiles[i], w.lr, w.pitch, out0)
+            if two { tile_store(w.tiles, b.tiles[i + 1], w.lr, w.pitch, out1) }
+            i += 2
+        }
+        let _ = spare.try_send(move b.data)
+    }
+}
+
+/// The JPEG of tile i of a block.
+priv fn TileWork.bytes(w: TileWork, b: TileBlock, i: u64) -> [u8] from { b } {
+    let (at, size) = w.places[b.tiles[i]]
+    b.data.view_of()[at - b.at..at - b.at + size]
+}
+
+/// Reads the tiles of a file and decodes them on up to `threads` threads into the frame of LibRaw.
+priv fn tiles_load(f: std.os.Fd, device: u64, w: TileWork, move blocks: Vec<TileBlock>, threads: u64) -> bool needs { Load } {
+    // The blocks that are read and not decoded yet, and buffers to use again.
+    let queue: std.sync.Channel<TileBlock> = std.sync.Channel.new(0)
+    let spare: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.new(0)
+    let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    // Threads that decode beside this one.
+    let helpers: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let s = core.Trace.part_as(.Files, "Read")
+        for b in move blocks {
+            if failed.load(.Relaxed) { break }
+            b.data = spare.try_recv().ok() ?? std.bytes.Bytes.new()
+            b.data.clear()
+            if !read_blocks(f, b.at, b.size, device, mut b.data, .Some(w.job)) {
+                failed.store(true, .Relaxed)
+                break
+            }
+            core.Trace.bytes(b.size)
+            let _ = queue.try_send(move b)
+            if helpers.load(.Acquire) + 1 < threads {
+                let _ = helpers.fetch_add(1, .AcqRel)
+                tasks.push_linear(fork {
+                    w.run(queue, spare, failed, std.u64.MAX)
+                    let _ = helpers.fetch_sub(1, .AcqRel)
+                })
+            } else {
+                w.run(queue, spare, failed, 1)
+            }
+        }
+        core.Trace.end(s)
+        let p = core.Trace.part("Unpack")
+        w.run(queue, spare, failed, std.u64.MAX)
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        core.Trace.end(p)
+    }
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move spare)
+    !failed.load(.Relaxed)
+}
+
+/// A decoded tile into the frame of LibRaw, which leaves out what does not fit in it.
+priv fn tile_store(t: SonyTiles, i: u64, lr: RawHandle, pitch: u64, out: [u16]) needs { Raw } {
+    let left = i % t.cols * t.tile_w
+    let top = i / t.cols * t.tile_h
+    let n = std.num.min((t.raw_w - left) / 2 * 2, t.tile_w)
+    for y in 0..t.tile_h / 2 * 2 {
+        if top + (y | 1) >= t.raw_h { break }
+        Raw.store(lr, (top + y) * pitch + left, out[y * t.tile_w..y * t.tile_w + n])
+    }
+}
+
+test "blocks of tiles" {
+    // Four tiles, two of them far from the others, not in the order of the file.
+    let file = std.bytes.Bytes.new()
+    for v in [9_000_000u32, 1000, 5000, 9_000_100] { file.push_u32_le(v) }
+    for v in [100u32, 3000, 2000, 50] { file.push_u32_le(v) }
+    let t = SonyTiles { count: 4, sizes: 16 }
+    let b = tile_blocks(t, file, 9_000_150)
+    assert b.len() == 2 && b[0].tiles == [1, 2] && b[0].at == 1000 && b[0].size == 6000
+    assert b[1].tiles == [0, 3] && b[1].at == 9_000_000 && b[1].size == 150
+    // A file that is cut.
+    assert tile_blocks(t, file, 9_000_149).is_empty()
+}
+
+test "stuffed bytes" {
+    let out: [u8; 24] = [7; 24]
+    assert unstuff(b"\x01\xff\x00\x02\xff\x00", mut out) == 4 && out[0..6] == b"\x01\xff\x02\xff\x00\x00"
+    // A marker is not data.
+    assert unstuff(b"\x05\xff\xd9\x06", mut out) == 1 && out[0..2] == b"\x05\x00"
+    assert unstuff(b"\x05\xff", mut out) == 1 && unstuff(b"", mut out) == 0
+}

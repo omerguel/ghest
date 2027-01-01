@@ -1,0 +1,24 @@
+/// Decodes photos on worker tasks: JPEG with libjpeg-turbo, RAW and DNG with LibRaw and our own
+/// Sony decoders, everything else with the decoders of macOS (Windows: FFmpeg). Also metadata and the preview files.
+Package {
+    name: "decode"
+    deps: [Dep { name: "core" }]
+    test_caps: [.Fs, .Clock, .Env, .Stdio, .Process, .Random]
+    ffi: Ffi {
+        symbols: ["ghd_*", "tj3*", "memcpy"]
+        macos: Link {
+            c_sources: ["native.c", "imageio.c"]
+            c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-I/opt/homebrew/include"]
+            libs: ["raw_r", "turbojpeg"]
+            frameworks: ["ImageIO", "CoreGraphics", "CoreFoundation", "Accelerate"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+        // A path must stay inside the package, so the build sets INCLUDE and LIB to the headers
+        // and libraries in build/deps.
+        windows: Link {
+            c_sources: ["native.c"]
+            c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"]
+            libs: ["raw_r", "turbojpeg", "avformat", "avcodec", "avutil", "swscale"]
+        }
+    }
+}

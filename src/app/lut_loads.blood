@@ -1,0 +1,83 @@
+/// The main thread side of the LUT files: results of the LUT tasks of Io, tables that load
+/// early, and the thumbnails of the photos that use a LUT that changed.
+namespace app
+
+pub struct LutLoads {
+    /// LUT loads on a worker: id -> live (false: the table changed since the task went).
+    priv loads: Map<u64, bool> = Map.new()
+    /// LUTs whose photos get a new thumbnail. One task at a time; ids that come while it runs go
+    /// with the next one.
+    priv stale: Vec<u64> = []
+    priv stale_busy: bool = false
+}
+
+pub fn App.lut_on_import(mut a: App, path: str, move lut: Result<catalog.LutEntry, cubelut.ParseError>) needs { AppSys } {
+    let r: Result<catalog.LutImported, cubelut.ParseError> = match move lut {
+        .Ok(e) => try a.cat.lut_import_finish(move e)
+        .Err(e) => .Err(e)
+    }
+    if r is .Ok(done) {
+        let id = done.id
+        let changed = done.changed
+        a.folders_update()
+        // A table that a photo waited for has come.
+        a.lut_table_changed(id)
+        if changed { a.lut_thumbs_stale(id) }
+    }
+    a.lut_on_imported(path, move r)
+}
+
+pub fn App.lut_on_load(mut a: App, id: u64, table: Option<cubelut.Table>) needs { AppSys } {
+    let live = a.luts.loads.remove(id) ?? true
+    // Not live: the table changed while it loaded.
+    if live && !a.dev.cube_loaded(id) {
+        let there = if table is .Some(t) { a.dev.cube_put(id, t) } else { false }
+        if !there { a.dev.cube_set_missing(id) }
+    }
+    a.redraw()
+}
+
+pub fn App.lut_on_photos(mut a: App, ids: [catalog.PhotoId], luts: [u64], stale: bool) needs { AppSys } {
+    if stale {
+        for id in ids { a.thumb_stale(id) }
+        a.lut_thumbs_flush()
+    } else {
+        a.lut_on_refs(ids, luts)
+    }
+}
+
+/// True when a render of this LUT needs no load on the main thread. Else starts the load on a
+/// worker; renders that can wait (tile and hover previews) wait for it. A render that cannot wait
+/// still loads on the main thread.
+pub fn App.lut_table_ready(mut a: App, id: u64) -> bool needs { AppSys } {
+    if id == 0 || a.dev.cube_loaded(id) || a.dev.cube_is_missing(id) { return true }
+    // Nothing to load.
+    let there = a.cat.lut_find(id) is .Some(e) && !e.missing
+    if !there { return true }
+    if a.luts.loads.contains(id) { return false }
+    a.luts.loads.insert(id, true)
+    Io.submit(.LutLoad { lut: id, dirs: a.cat.dirs.clone() })
+    false
+}
+
+/// Starts the load early, for a render that comes later.
+pub fn App.lut_prefetch(mut a: App, ref: core.LutRef) needs { AppSys } { let _ = a.lut_table_ready(ref.id) }
+
+/// A table came or went: develop drops it, and a load that runs now is dropped.
+pub fn App.lut_table_changed(mut a: App, id: u64) needs { AppSys } {
+    a.dev.cube_changed(id)
+    if a.luts.loads.contains(id) { a.luts.loads.insert(id, false) }
+}
+
+/// The photos whose sidecar names this LUT get a new thumbnail.
+pub fn App.lut_thumbs_stale(mut a: App, id: u64) needs { AppSys } {
+    a.luts.stale.push(id)
+    if !a.luts.stale_busy { a.lut_thumbs_flush() }
+}
+
+priv fn App.lut_thumbs_flush(mut a: App) needs { AppSys } {
+    a.luts.stale_busy = !a.luts.stale.is_empty()
+    if !a.luts.stale_busy { return }
+    let luts = std.mem.take(mut a.luts.stale)
+    Io.submit(.LutRefs { ids: a.cat.lut_edit_ids(), luts, stale: true, dirs: a.cat.dirs.clone() })
+}

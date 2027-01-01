@@ -1,0 +1,1216 @@
+/// The edit sidecar (<edits>/<id>.json), and what two edits have in common: setting groups,
+/// history names, copy and paste.
+namespace catalog
+
+pub fn all_groups() -> std.Flags<EditGroup> { std.Flags.all() }
+
+/// Default for copy, paste and sync: every group except crop, rotation, transform, masks and spots.
+pub fn copy_groups_default() -> std.Flags<EditGroup> {
+    all_groups().without(.Geometry).without(.Transform).without(.Masks).without(.Retouch)
+}
+
+/// For the user. The JSON name of a group is its name().
+pub fn EditGroup.label(g: EditGroup) -> str {
+    match g {
+        .WhiteBalance => "White Balance"
+        .Tone => "Tone"
+        .Presence => "Presence"
+        .Curve => "Tone Curve"
+        .HSL => "Color Mixer"
+        .Grading => "Color Grading"
+        .Calibration => "Calibration"
+        .Detail => "Detail"
+        .Effects => "Effects"
+        .Geometry => "Crop"
+        .Film => "Film"
+        .Lens => "Lens Corrections"
+        .Transform => "Transform"
+        .Masks => "Masks"
+        .Retouch => "Spot Removal"
+        .Lut => "LUT"
+        .Nodes => "Nodes"
+    }
+}
+
+/// For the user. The JSON name of a stage is its name().
+pub fn stage_label(s: core.Stage) -> str {
+    match s {
+        .Detail => "Detail"
+        .Basic => "Basic"
+        .Lut => "LUT"
+        .Curve => "Curve"
+        .Color => "Color"
+        .Wheels => "Wheels"
+        .Effects => "Effects"
+    }
+}
+
+/// The group that carries the bypass of a stage in copy, paste and presets.
+pub fn stage_group(s: core.Stage) -> EditGroup {
+    match s {
+        .Detail => .Detail
+        .Basic => .Tone
+        .Lut => .Lut
+        .Curve => .Curve
+        .Color => .HSL
+        .Wheels => .Grading
+        .Effects => .Effects
+    }
+}
+
+/// The mask groups of nodes other than 0.
+priv fn masks_other(p: core.EditParams) -> Vec<core.MaskGroup> {
+    [p.mask_groups[i] for i in 0..p.mask_count if p.mask_groups[i].node != 0]
+}
+
+/// Copies the settings of groups from src to dst. Groups without Nodes change the active node of
+/// dst; when dst has a graph they go to node 0 (dst is whole there).
+pub fn apply_groups(mut dst: core.EditParams, src: core.EditParams, groups: std.Flags<EditGroup>) {
+    if groups.contains(.Nodes) { dst.select_node(0) }
+    for (f, _, group, _, _) in SCALARS { if groups.contains(group) { f.set(mut dst, f.get(src)) } }
+    if groups.contains(.Curve) { for i in 0..CURVE_KEYS.len() { set_curve(mut dst, i, curve_at(src, i)) } }
+    if groups.contains(.HSL) {
+        dst.hsl = src.hsl
+        dst.color_curves = src.color_curves
+        dst.points = src.points
+        dst.point_count = src.point_count
+    }
+    if groups.contains(.Tone) {
+        dst.profile_look = src.profile_look
+        dst.camera_profile_id = src.camera_profile_id
+    }
+    if groups.contains(.Grading) { for i in 0..WHEEL_KEYS.len() { set_wheel(mut dst, i, wheel_at(src, i)) } }
+    if groups.contains(.Geometry) {
+        dst.crop = src.crop
+        dst.rotate_quarters = src.rotate_quarters
+        dst.flip_h = src.flip_h
+    }
+    if groups.contains(.Film) { dst.film = src.film }
+    if groups.contains(.Lens) {
+        for i in 0..PAIR_KEYS.len() { set_pair(mut dst, i, pair_at(src, i)) }
+        dst.lens_profile_enable = src.lens_profile_enable
+        dst.lens_profile_ca = src.lens_profile_ca
+        dst.lens_profile_id = src.lens_profile_id
+    }
+    if groups.contains(.Transform) { dst.tf_constrain = src.tf_constrain }
+    if groups.contains(.Masks) {
+        dst.mask_groups = src.mask_groups
+        dst.mask_count = src.mask_count
+    }
+    if groups.contains(.Retouch) {
+        dst.spots = src.spots
+        dst.spot_count = src.spot_count
+    }
+    if groups.contains(.Lut) { dst.lut = src.lut }
+    for s in core.Stage.values() {
+        if !groups.contains(stage_group(s)) { continue }
+        if src.bypass.contains(s) { dst.bypass.insert(s) } else { dst.bypass.remove(s) }
+    }
+    if groups.contains(.Nodes) {
+        let s = src.whole()
+        dst.graph = s.graph
+        if !groups.contains(.Masks) {
+            // The masks of node 0 stay; the others come from src.
+            let kept: [core.MaskGroup; 16] = [core.MaskGroup {}; 16]
+            let n: u64 = 0
+            for i in 0..dst.mask_count {
+                if dst.mask_groups[i].node == 0 && n < core.MAX_MASK_GROUPS { kept[n] = dst.mask_groups[i]; n += 1 }
+            }
+            for i in 0..s.mask_count {
+                if s.mask_groups[i].node != 0 && n < core.MAX_MASK_GROUPS { kept[n] = s.mask_groups[i]; n += 1 }
+            }
+            dst.mask_groups = kept
+            dst.mask_count = n
+        }
+    }
+}
+
+/// Amount and space without a table are bookkeeping.
+priv fn lut_edited(a: core.LutRef, b: core.LutRef) -> bool { (a.id != 0 || b.id != 0) && a != b }
+
+/// The lens profile switches and the matched lens (the profile sliders are scalars).
+priv fn lens_profile_edited(a: core.EditParams, b: core.EditParams) -> bool {
+    a.lens_profile_enable != b.lens_profile_enable || a.lens_profile_ca != b.lens_profile_ca || a.lens_profile_id != b.lens_profile_id
+}
+
+/// Groups where a and b differ.
+pub fn changed_groups(a: core.EditParams, b: core.EditParams) -> std.Flags<EditGroup> {
+    let g: std.Flags<EditGroup> = std.Flags.empty()
+    for (f, _, group, _, _) in SCALARS { if f.get(a) != f.get(b) { g.insert(group) } }
+    for i in 0..CURVE_KEYS.len() { if curve_at(a, i) != curve_at(b, i) { g.insert(.Curve) } }
+    if a.hsl != b.hsl || a.color_curves != b.color_curves || a.points != b.points || a.point_count != b.point_count { g.insert(.HSL) }
+    if a.profile_look != b.profile_look || a.camera_profile_id != b.camera_profile_id { g.insert(.Tone) }
+    for i in 0..WHEEL_KEYS.len() { if wheel_at(a, i) != wheel_at(b, i) { g.insert(.Grading) } }
+    if a.crop != b.crop || a.rotate_quarters != b.rotate_quarters || a.flip_h != b.flip_h { g.insert(.Geometry) }
+    if film_edited(a.film, b.film) { g.insert(.Film) }
+    for i in 0..PAIR_KEYS.len() { if pair_at(a, i) != pair_at(b, i) { g.insert(.Lens) } }
+    if lens_profile_edited(a, b) { g.insert(.Lens) }
+    if a.tf_constrain != b.tf_constrain { g.insert(.Transform) }
+    if a.mask_count != b.mask_count || a.mask_groups != b.mask_groups || a.brush_rev != b.brush_rev { g.insert(.Masks) }
+    if a.spot_count != b.spot_count || a.spots != b.spots { g.insert(.Retouch) }
+    if lut_edited(a.lut, b.lut) { g.insert(.Lut) }
+    let bypass = a.bypass.symmetric_difference(b.bypass)
+    for s in core.Stage.values() { if bypass.contains(s) { g.insert(stage_group(s)) } }
+    if a.graph != b.graph || masks_other(a) != masks_other(b) { g.insert(.Nodes) }
+    g
+}
+
+/// The name of a change of one node grade.
+priv fn grade_change_name(ga: core.Grade, gb: core.Grade) -> str {
+    let a = core.EditParams {}
+    let b = core.EditParams {}
+    a.set_grade(ga)
+    b.set_grade(gb)
+    base_change_name(a, b)
+}
+
+/// Short name of the change from a to b for the history panel: the label of the slider when one
+/// slider changed, else the label of the group, else "Multiple". A change of another node has
+/// the number of the node in front ("Node 2 Exposure").
+pub fn change_name(a: core.EditParams, b: core.EditParams) -> str {
+    let added = (b.graph.used & ~a.graph.used) != 0
+    let removed = (a.graph.used & ~b.graph.used) != 0
+    if added && removed { return "Multiple" }
+    if added { return "Add Node" }
+    if removed { return "Delete Node" }
+    let wiring = a.graph.out != b.graph.out
+    let renamed = false
+    let moved = false
+    let amount = false
+    let toggled: Option<bool> = .None
+    for k in 0..core.MAX_NODES {
+        if !(a.graph.has(k) && b.graph.has(k)) { continue }
+        let x = a.graph.nodes[k]
+        let y = b.graph.nodes[k]
+        if x.name != y.name { renamed = true }
+        if x.at != y.at { moved = true }
+        if x.off != y.off { toggled = .Some(!y.off) }
+        if x.amount != y.amount { amount = true }
+        if x.kind != y.kind || x.count != y.count || x.inputs != y.inputs || x.blend != y.blend || x.key != y.key || x.key_invert != y.key_invert { wiring = true }
+    }
+    let nodes: Vec<u64> = []
+    if a.grade() != b.grade() { nodes.push(0) }
+    for k in 1..core.MAX_NODES {
+        if a.graph.has(k) && b.graph.has(k) && a.graph.nodes[k].grade != b.graph.nodes[k].grade { nodes.push(k) }
+    }
+    let meta = wiring || renamed || moved || amount || toggled.is_some()
+    if meta {
+        if !nodes.is_empty() { return "Multiple" }
+        let count: u64 = (if wiring { 1 } else { 0 }) + (if renamed { 1 } else { 0 }) + (if moved { 1 } else { 0 }) + (if amount { 1 } else { 0 }) + (if toggled.is_some() { 1 } else { 0 })
+        if count > 1 { return "Multiple" }
+        if renamed { return "Rename Node" }
+        if moved { return "Move Node" }
+        if amount { return "Amount" }
+        if toggled is .Some(on) { return if on { "Enable Node" } else { "Bypass Node" } }
+        return "Node Graph"
+    }
+    if nodes.len() == 1 {
+        let k = nodes[0]
+        let name = grade_change_name(a.node_grade(k), b.node_grade(k))
+        if k == 0 { return name }
+        let number = if b.graph.order().find_index({ x => x == k }) is .Some(i) { i + 1 } else { k + 1 }
+        return if name.is_empty() { "Node $number" } else { "Node $number $name" }
+    }
+    if nodes.len() > 1 { return "Multiple" }
+    base_change_name(a, b)
+}
+
+priv fn base_change_name(a: core.EditParams, b: core.EditParams) -> str {
+    let groups = changed_groups(a, b)
+    if groups.is_empty() { return "" }
+    if a.bypass != b.bypass {
+        let bypass = a.bypass.symmetric_difference(b.bypass)
+        let rest = b
+        rest.bypass = a.bypass
+        if bypass.count() != 1 || !changed_groups(a, rest).is_empty() { return "Multiple" }
+        for s in core.Stage.values() {
+            if bypass.contains(s) { return "${if b.bypass.contains(s) { "Bypass" } else { "Enable" }} ${stage_label(s)}" }
+        }
+    }
+    if groups.count() > 1 { return "Multiple" }
+    if groups.contains(.Film) { return film_change_name(a.film, b.film) }
+    if groups.contains(.Masks) { return mask_change_name(a, b) }
+    if groups.contains(.Retouch) { return spots_change_name(a, b) }
+    if groups.contains(.Lut) { return if a.lut.id != b.lut.id { "LUT" } else if a.lut.amount != b.lut.amount { "LUT Amount" } else { "LUT Input" } }
+
+    let names: Vec<str> = []
+    for i in 0..CURVE_KEYS.len() { if curve_at(a, i) != curve_at(b, i) { names.push(CURVE_LABELS[i].clone()) } }
+    for i in 0..COLOR_CURVE_KEYS.len() { if a.color_curves[i] != b.color_curves[i] { names.push(COLOR_CURVE_LABELS[i].clone()) } }
+    for band in core.HslBand.values() {
+        let (x, y) = (a.hsl[band.index()], b.hsl[band.index()])
+        if x.hue != y.hue { names.push("${hsl_label(band)} Hue") }
+        if x.saturation != y.saturation { names.push("${hsl_label(band)} Saturation") }
+        if x.luminance != y.luminance { names.push("${hsl_label(band)} Luminance") }
+    }
+    for (f, label, _, _, _) in SCALARS { if f.get(a) != f.get(b) { names.push(label.clone()) } }
+    for i in 0..WHEEL_KEYS.len() { if wheel_at(a, i) != wheel_at(b, i) { names.push(WHEEL_LABELS[i].clone()) } }
+    for i in 0..PAIR_KEYS.len() { if pair_at(a, i) != pair_at(b, i) { names.push(PAIR_LABELS[i].clone()) } }
+    if a.tf_constrain != b.tf_constrain { names.push("Constrain") }
+    if a.lens_profile_enable != b.lens_profile_enable { names.push("Profile Corrections") }
+    if a.lens_profile_ca != b.lens_profile_ca { names.push("Remove Chromatic Aberration") }
+    if a.lens_profile_id != b.lens_profile_id { names.push("Lens Profile") }
+    if a.camera_profile_id != b.camera_profile_id { names.push("Camera Profile") }
+    if names.len() == 1 { return names[0].clone() }
+    // A drag of the focus on the photo changes more than one value.
+    if names.len() > 1 && names.all({ n => n.starts_with("Lens Blur") }) { return "Lens Blur" }
+    for g in EditGroup.values() { if groups.contains(g) { return g.label() } }
+    ""
+}
+
+/// What a grade changes, for the card of its node: the name of each slider of Basic, then the
+/// other panels.
+pub fn grade_labels(g: core.Grade) -> Vec<str> {
+    let a = core.EditParams {}
+    let b = core.EditParams {}
+    b.set_grade(g)
+    let out: Vec<str> = []
+    if b.lut.id != 0 { out.push("LUT") }
+    let groups = changed_groups(a, b)
+    for (f, label, group, _, _) in SCALARS {
+        if group is .WhiteBalance | .Tone | .Presence && f.get(a) != f.get(b) { out.push(label.clone()) }
+    }
+    if b.curve_rgb != a.curve_rgb || b.curve_r != a.curve_r || b.curve_g != a.curve_g || b.curve_b != a.curve_b { out.push("Curve") }
+    if groups.contains(.Grading) { out.push("Wheels") }
+    if b.hsl != a.hsl || b.color_curves != a.color_curves { out.push("Mixer") }
+    if b.point_count > 0 { out.push("Point Color") }
+    if groups.contains(.Calibration) { out.push("Calibration") }
+    if b.vignette_amount != 0.0 { out.push("Vignette") }
+    if b.grain_amount != 0.0 { out.push("Grain") }
+    out
+}
+
+priv fn hsl_label(b: core.HslBand) -> str {
+    match b {
+        .Red => "Red"
+        .Orange => "Orange"
+        .Yellow => "Yellow"
+        .Green => "Green"
+        .Aqua => "Aqua"
+        .Blue => "Blue"
+        .Purple => "Purple"
+        .Magenta => "Magenta"
+    }
+}
+
+/// History name of a change to the mask groups: a group added or removed, a component added
+/// ("Add Linear Gradient"), or the slider of a group ("Mask 1 Exposure").
+priv fn mask_change_name(a: core.EditParams, b: core.EditParams) -> str {
+    if a.brush_rev != b.brush_rev && a.mask_groups == b.mask_groups { return "Brush Stroke" }
+    if b.mask_count < a.mask_count { return "Delete Mask" }
+    if b.mask_count > a.mask_count {
+        // A new mask has the name of its first component.
+        let g = b.mask_groups[b.mask_count - 1]
+        if g.count == 0 { return if g.whole { "Add Node" } else { "Add Mask" } }
+        return "Add ${mask_kind_label(g.masks[0].kind)}"
+    }
+    for i in 0..a.mask_count {
+        let (x, y) = (a.mask_groups[i], b.mask_groups[i])
+        if x == y { continue }
+        let name = y.title()
+        if y.count > x.count { return "Add ${mask_kind_label(y.masks[y.count - 1].kind)}" }
+        if y.count < x.count { return "Delete Mask Component" }
+        if x.amount != y.amount { return "$name Amount" }
+        for (l, label, _, _) in LOCALS { if x.adjust.get(l) != y.adjust.get(l) { return "$name $label" } }
+        for k in 0..x.count {
+            let (m, n) = (x.masks[k], y.masks[k])
+            if m == n { continue }
+            if m.amount != n.amount { return "$name Amount" }
+            if m.feather != n.feather { return "$name Feather" }
+            if m.invert != n.invert { return "$name Invert" }
+            if m.op != n.op { return "$name Blend" }
+            if m.range != n.range { return "$name Range" }
+            if m.ncolors != n.ncolors { return "$name Color" }
+            if m.visible != n.visible { return if y.visible { "Show $name" } else { "Hide $name" } }
+            return "$name Move"
+        }
+        if x.name != y.name { return "Rename Mask" }
+        if x.visible != y.visible { return if y.visible { "Show Mask" } else { "Hide Mask" } }
+        return "Mask"
+    }
+    "Mask"
+}
+
+priv fn mask_kind_label(k: core.MaskKind) -> str {
+    match k {
+        .LinearGradient => "Linear Gradient"
+        .RadialGradient => "Radial Gradient"
+        .Brush => "Brush Stroke"
+        .LuminanceRange => "Luminance Range"
+        .ColorRange => "Color Range"
+        .Subject => "Subject"
+        .Background => "Background"
+        .People => "People"
+        .Sky => "Sky"
+        .Objects => "Objects"
+    }
+}
+
+priv const MASK_KIND_KEYS: [str; 10] = [
+    "linear", "radial", "brush", "luminance", "color", "subject", "background", "people", "sky", "objects",
+]
+
+priv const LUT_SPACE_KEYS: [str; 10] = [
+    "srgb", "rec709_24", "p3", "rec2020", "logc3", "slog3", "vlog", "clog3", "flog", "rec709_scene",
+]
+
+/// The JSON name of a LUT input space.
+pub fn lut_space_key(s: core.LutSpace) -> str { LUT_SPACE_KEYS[s.index()].clone() }
+
+/// The LUT input space with exactly that JSON name.
+priv fn lut_space_from(key: str) -> Option<core.LutSpace> {
+    for i in 0..LUT_SPACE_KEYS.len() { if LUT_SPACE_KEYS[i] == key { return core.LutSpace.at(i) } }
+    .None
+}
+
+/// 2: lens blur Near and Far are offsets from the subject depth (format 1: absolute depth, see
+/// blur_band_offsets).
+pub const EDIT_FORMAT_VERSION: u64 = 2
+
+/// The subject depth that a lens blur band of format 1 is converted with: the center of the old
+/// default band (45, 75).
+const LENS_BLUR_V1_SUBJECT: f32 = 0.6
+
+/// Format 1 stored the sharp band as absolute depth, [min, max] / 100. Format 2 stores how far
+/// nearer and farther than the subject depth stays sharp, so the subject is taken at
+/// LENS_BLUR_V1_SUBJECT. The old default band becomes the new default (30, 30); a band away from
+/// the subject is clamped to it.
+priv fn blur_band_offsets(near: f32, far: f32) -> (f32, f32) {
+    let lo = near.min(far) / 100.0
+    let hi = near.max(far) / 100.0
+    let n = ((LENS_BLUR_V1_SUBJECT - lo) / core.LENS_BLUR_RANGE * 100.0).clamp(0.0, 100.0)
+    let f = ((hi - LENS_BLUR_V1_SUBJECT) / core.LENS_BLUR_RANGE * 100.0).clamp(0.0, 100.0)
+    ((n * 10.0).round() / 10.0, (f * 10.0).round() / 10.0)
+}
+
+/// Starts the next line of a sidecar.
+priv fn push_key(mut b: str, key: str) { b.push(",\n\t\"$key\": ") }
+
+/// The values of groups that differ from the defaults, one key per line, in a stable order: the
+/// hash of the text is the key of cached thumbnails.
+pub fn Catalog.edit_to_json(
+    c: Catalog, p: core.EditParams, is_raw: bool, groups: std.Flags<EditGroup>, brush: Option<view core.BrushStore>
+) -> str {
+    let d = core.EditParams.defaults(is_raw)
+    let b: str = "{\n\t\"ghest_edit\": $EDIT_FORMAT_VERSION"
+    for (f, _, group, _, _) in SCALARS {
+        let x = f.get(p)
+        if groups.contains(group) && x != f.get(d) {
+            push_key(mut b, f.name())
+            write_num(mut b, x)
+        }
+    }
+    if groups.contains(.Curve) {
+        for i in 0..CURVE_KEYS.len() {
+            if curve_at(p, i) == curve_at(d, i) { continue }
+            push_key(mut b, CURVE_KEYS[i])
+            write_curve(mut b, curve_at(p, i))
+        }
+    }
+    if groups.contains(.HSL) && p.hsl != d.hsl {
+        push_key(mut b, "hsl")
+        b.push("{")
+        for band in core.HslBand.values() {
+            let h = p.hsl[band.index()]
+            if h == (core.HslAdjust {}) { continue }
+            push_member(mut b, band.name())
+            write_obj(mut b, [], [("hue", h.hue), ("saturation", h.saturation), ("luminance", h.luminance)])
+        }
+        b.push("}")
+    }
+    if groups.contains(.HSL) {
+        for i in 0..COLOR_CURVE_KEYS.len() {
+            if p.color_curves[i] == d.color_curves[i] { continue }
+            push_key(mut b, COLOR_CURVE_KEYS[i])
+            write_curve(mut b, p.color_curves[i])
+        }
+    }
+    if groups.contains(.Grading) {
+        for i in 0..WHEEL_KEYS.len() {
+            let w = wheel_at(p, i)
+            if w == wheel_at(d, i) { continue }
+            push_key(mut b, WHEEL_KEYS[i])
+            write_obj(mut b, [], [("hue", w.hue), ("saturation", w.saturation), ("luminance", w.luminance)])
+        }
+    }
+    if groups.contains(.Tone) && p.profile_look != d.profile_look {
+        push_key(mut b, "profile_look")
+        b.push_u64(p.profile_look.index())
+    }
+    if groups.contains(.Tone) && p.camera_profile_id != d.camera_profile_id {
+        push_key(mut b, "camera_profile_id")
+        write_hex(mut b, p.camera_profile_id, 1)
+    }
+    if groups.contains(.HSL) && p.point_count > 0 {
+        push_key(mut b, "points")
+        b.push("[")
+        for i in 0..std.num.min(p.point_count, core.MAX_POINT_SAMPLES) {
+            let s = p.points[i]
+            push_sep(mut b)
+            write_obj(mut b, [("l", s.lab[0]), ("a", s.lab[1]), ("b", s.lab[2])], [
+                ("hue", s.shift[0]), ("sat", s.shift[1]), ("lum", s.shift[2]), ("range_hue", s.range[0]),
+                ("range_sat", s.range[1]), ("range_lum", s.range[2]), ("variance", s.variance),
+            ])
+        }
+        b.push("]")
+    }
+    if groups.contains(.Geometry) {
+        if p.crop != d.crop {
+            push_key(mut b, "crop")
+            let r = p.crop.rect
+            write_obj(mut b, [("x", r.x), ("y", r.y), ("w", r.w), ("h", r.h)], [("angle", p.crop.angle_deg), ("aspect", p.crop.aspect)])
+        }
+        if p.rotate_quarters != d.rotate_quarters {
+            push_key(mut b, "rotate_quarters")
+            b.push_u64(p.rotate_quarters)
+        }
+        if p.flip_h != d.flip_h {
+            push_key(mut b, "flip_h")
+            b.push("${p.flip_h}")
+        }
+    }
+    if groups.contains(.Lens) {
+        for i in 0..PAIR_KEYS.len() {
+            if pair_at(p, i) == pair_at(d, i) { continue }
+            push_key(mut b, PAIR_KEYS[i])
+            write_pair(mut b, pair_at(p, i))
+        }
+        if p.lens_profile_enable != d.lens_profile_enable {
+            push_key(mut b, "lens_profile_enable")
+            b.push("${p.lens_profile_enable}")
+        }
+        if p.lens_profile_ca != d.lens_profile_ca {
+            push_key(mut b, "lens_profile_ca")
+            b.push("${p.lens_profile_ca}")
+        }
+        if p.lens_profile_id != d.lens_profile_id {
+            push_key(mut b, "lens_profile_id")
+            write_hex(mut b, p.lens_profile_id, 1)
+        }
+    }
+    if groups.contains(.Transform) && p.tf_constrain != d.tf_constrain {
+        push_key(mut b, "tf_constrain")
+        b.push("${p.tf_constrain}")
+    }
+    if groups.contains(.Film) && film_edited(p.film, d.film) {
+        push_key(mut b, "film")
+        write_film(mut b, c, p.film, false)
+    }
+    if groups.contains(.Lut) && p.lut.id != 0 {
+        push_key(mut b, "lut")
+        b.push("{\"id\": ")
+        write_hex(mut b, p.lut.id, 16)
+        if p.lut.amount != 100.0 { b.push(", \"amount\": ${num_text(p.lut.amount)}") }
+        if p.lut.space != .SRGB { b.push(", \"space\": \"${lut_space_key(p.lut.space)}\"") }
+        b.push("}")
+    }
+    let bypass = p.bypass
+    for s in core.Stage.values() { if !groups.contains(stage_group(s)) { bypass.remove(s) } }
+    if !bypass.is_empty() {
+        push_key(mut b, "bypass")
+        write_stages(mut b, bypass)
+    }
+    write_graph(mut b, p, groups, true)
+    if (groups.contains(.Masks) || groups.contains(.Nodes)) && p.mask_count > 0 {
+        push_key(mut b, "masks")
+        write_masks(mut b, p)
+    }
+    if groups.contains(.Masks) && p.brush_rev != 0 {
+        push_key(mut b, "brush_rev")
+        b.push("${p.brush_rev}")
+    }
+    if groups.contains(.Retouch) && p.spot_count > 0 {
+        push_key(mut b, "spots")
+        write_spots(mut b, p)
+    }
+    if brush is .Some(s) && (!s.strokes.is_empty() || s.next > 0) {
+        push_key(mut b, "brush")
+        brush_write(mut b, s, .Some(p))
+    }
+    b.push("\n}\n")
+    b
+}
+
+/// The edit of a JSON text. Missing keys keep the defaults, unknown keys are ignored, and only
+/// the keys of groups are read. None when the text is not a JSON object.
+pub fn Catalog.edit_from_json(mut c: Catalog, data: [u8], is_raw: bool, groups: std.Flags<EditGroup>) -> Option<core.EditParams> {
+    let root = parse_json5(data)?
+    if !(root is .Object { .. }) { return .None }
+    let p = core.EditParams.defaults(is_raw)
+    read_params(mut c, mut p, root, groups)
+    .Some(p)
+}
+
+// Nodes.
+
+/// The groups that the grade of a node holds.
+priv fn grade_groups() -> std.Flags<EditGroup> {
+    std.Flags.of(EditGroup.WhiteBalance).with(.Tone).with(.Presence).with(.Curve).with(.HSL).with(.Grading).with(.Calibration).with(.Effects).with(.Lut)
+}
+
+priv fn write_wire(mut b: str, w: core.Wire) {
+    match w {
+        .None => b.push("null")
+        .Source => b.push("\"source\"")
+        .Node(k) => b.push("$k")
+    }
+}
+
+priv fn read_wire(v: std.json.Value) -> core.Wire {
+    match v {
+        .Str { value } => if value == "source" { .Source } else { .None }
+        .Number { .. } => {
+            let n = value_int(v) ?? -1
+            if n >= 0 && n < core.MAX_NODES.to_i64() { .Node(n.to_u64()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn node_kind_from(s: str) -> Option<core.NodeKind> {
+    for k in core.NodeKind.values() { if std.text.eq_ignore_ascii_case(k.name(), s) { return .Some(k) } }
+    .None
+}
+
+priv fn blend_from(s: str) -> Option<core.Blend> {
+    for k in core.Blend.values() { if std.text.eq_ignore_ascii_case(k.name(), s) { return .Some(k) } }
+    .None
+}
+
+/// The grade as an object with the keys of an edit that differ from Grade {}.
+priv fn grade_json(g: core.Grade, groups: std.Flags<EditGroup>) -> str {
+    let b: str = "{"
+    let p = core.EditParams {}
+    let d = core.EditParams {}
+    p.set_grade(g)
+    for (f, _, group, _, _) in SCALARS {
+        if !groups.contains(group) { continue }
+        let x = f.get(p)
+        if x != f.get(d) {
+            push_member(mut b, f.name())
+            write_num(mut b, x)
+        }
+    }
+    if groups.contains(.Curve) {
+        for i in 0..CURVE_KEYS.len() {
+            if curve_at(p, i) == curve_at(d, i) { continue }
+            push_member(mut b, CURVE_KEYS[i])
+            write_curve(mut b, curve_at(p, i))
+        }
+    }
+    if groups.contains(.HSL) && g.hsl != d.hsl {
+        push_member(mut b, "hsl")
+        b.push("{")
+        for band in core.HslBand.values() {
+            let h = g.hsl[band.index()]
+            if h == (core.HslAdjust {}) { continue }
+            push_member(mut b, band.name())
+            write_obj(mut b, [], [("hue", h.hue), ("saturation", h.saturation), ("luminance", h.luminance)])
+        }
+        b.push("}")
+    }
+    if groups.contains(.Grading) {
+        for i in 0..WHEEL_KEYS.len() {
+            if wheel_at(p, i) == wheel_at(d, i) { continue }
+            let w = wheel_at(p, i)
+            push_member(mut b, WHEEL_KEYS[i])
+            write_obj(mut b, [], [("hue", w.hue), ("saturation", w.saturation), ("luminance", w.luminance)])
+        }
+    }
+    if groups.contains(.Lut) && g.lut.id != 0 {
+        push_member(mut b, "lut")
+        b.push("{\"id\": ")
+        write_hex(mut b, g.lut.id, 16)
+        if g.lut.amount != 100.0 { b.push(", \"amount\": ${num_text(g.lut.amount)}") }
+        if g.lut.space != .SRGB { b.push(", \"space\": \"${lut_space_key(g.lut.space)}\"") }
+        b.push("}")
+    }
+    let bypass = g.bypass
+    for s in core.Stage.values() { if !groups.contains(stage_group(s)) { bypass.remove(s) } }
+    if !bypass.is_empty() {
+        push_member(mut b, "bypass")
+        write_stages(mut b, bypass)
+    }
+    b.push("}")
+    b
+}
+
+/// The grade under the key "grade".
+priv fn read_grade(v: std.json.Value) -> core.Grade {
+    let c = Catalog {}
+    let t = core.EditParams {}
+    read_params(mut c, mut t, v, grade_groups())
+    t.grade()
+}
+
+/// The nodes and the output wire, when they differ from Graph {}. Writes only what differs from
+/// the defaults.
+priv fn write_graph(mut b: str, p: core.EditParams, groups: std.Flags<EditGroup>, pretty: bool) {
+    if !groups.contains(.Nodes) || p.graph == (core.Graph {}) { return }
+    if pretty { push_key(mut b, "nodes") } else { push_member(mut b, "nodes") }
+    b.push("[")
+    for k in p.graph.list() {
+        let n = p.graph.nodes[k]
+        push_sep(mut b)
+        b.push("{\"slot\": $k")
+        if n.kind != .Grade { b.push(", \"kind\": \"${n.kind.name()}\"") }
+        let title = n.title()
+        if !title.is_empty() {
+            b.push(", \"name\": ")
+            json_write_string(mut b, title)
+        }
+        if n.off { b.push(", \"off\": true") }
+        if n.at.x != 0.0 { b.push(", \"x\": ${num_text(n.at.x)}") }
+        if n.at.y != 0.0 { b.push(", \"y\": ${num_text(n.at.y)}") }
+        let default_in = if n.kind == .Grade { n.inputs[0] == .Source } else { n.count == 2 && n.inputs[0] == .None && n.inputs[1] == .None }
+        if !default_in {
+            b.push(", \"in\": [")
+            for i in 0..n.count {
+                if i > 0 { b.push(", ") }
+                write_wire(mut b, n.inputs[i])
+            }
+            b.push("]")
+        }
+        if n.kind == .Layer {
+            let changed = false
+            for i in 0..n.count { if n.blend[i] != .Normal { changed = true } }
+            if changed {
+                b.push(", \"blend\": [")
+                for i in 0..n.count {
+                    if i > 0 { b.push(", ") }
+                    b.push("\"${n.blend[i].name()}\"")
+                }
+                b.push("]")
+            }
+        }
+        if n.key != .None {
+            b.push(", \"key\": ")
+            write_wire(mut b, n.key)
+        }
+        if n.key_invert { b.push(", \"key_invert\": true") }
+        if n.amount != 100.0 { b.push(", \"amount\": ${num_text(n.amount)}") }
+        if k != p.node && n.grade != (core.Grade {}) {
+            let text = grade_json(n.grade, groups)
+            if text != "{}" { b.push(", \"grade\": $text") }
+        }
+        b.push("}")
+    }
+    b.push("]")
+    if pretty { push_key(mut b, "node_out") } else { push_member(mut b, "node_out") }
+    write_wire(mut b, p.graph.out)
+}
+
+/// The nodes of a graph from its JSON list. Wires that are not possible and loops are dropped; a
+/// graph that is not valid gives None.
+priv fn read_nodes(v: std.json.Value, active_grade: core.Grade, active: u64) -> Option<core.Graph> {
+    let .Some(items) = as_list(v) else { return .None }
+    let g = core.Graph { used: 0, out: .None }
+    let want: [[core.Wire; 6]; 12] = [[core.Wire.None; 6]; 12]
+    let want_key: [core.Wire; 12] = [core.Wire.None; 12]
+    let key_given: [bool; 12] = [false; 12]
+    for item in items {
+        if !(item is .Object { .. }) { continue }
+        let slot_n: i64 = -1
+        if item.get_view("slot") is .Some(sv) { slot_n = value_int(sv) ?? -1 }
+        if slot_n < 0 || slot_n >= core.MAX_NODES.to_i64() { continue }
+        let slot = slot_n.to_u64()
+        if g.has(slot) { continue }
+        let n = core.GraphNode { inputs: [core.Wire.None; 6], count: 1 }
+        n.kind = node_kind_from(get_str(item, "kind")) ?? .Grade
+        n.set_title(get_str(item, "name"))
+        n.off = get_bool(item, "off", false)
+        n.at = core.v2(get_num(item, "x", 0.0), get_num(item, "y", 0.0))
+        n.amount = clamped(get_num(item, "amount", 100.0), 0.0, 100.0)
+        n.key_invert = get_bool(item, "key_invert", false)
+        if n.kind == .Grade {
+            n.count = 1
+            want[slot][0] = .Source
+        } else {
+            n.count = 2
+        }
+        if item.get_view("in") is .Some(iv) {
+            if as_list(iv) is .Some(ins) && ins.len() > 0 {
+                n.count = std.num.clamp(ins.len(), 1, core.MAX_NODE_INPUTS)
+                if n.kind == .Grade { n.count = 1 }
+                for i in 0..n.count { want[slot][i] = read_wire(ins[i]) }
+            }
+        }
+        if n.kind == .Layer && item.get_view("blend") is .Some(bv) {
+            if as_list(bv) is .Some(bs) {
+                for i in 0..std.num.min(n.count, bs.len()) {
+                    if bs[i].as_str_view() is .Some(name) { n.blend[i] = blend_from(name) ?? .Normal }
+                }
+            }
+        }
+        if item.get_view("key") is .Some(kv) {
+            want_key[slot] = read_wire(kv)
+            key_given[slot] = true
+        }
+        if slot != active && item.get_view("grade") is .Some(gv) && gv is .Object { n.grade = read_grade(gv) }
+        g.nodes[slot] = n
+        g.used |= 1u32 << slot.to_u32()
+    }
+    if g.used == 0 { return .None }
+    for k in g.list() {
+        for i in 0..g.nodes[k].count {
+            let w = want[k][i]
+            if w != .None { let _ = g.connect(w, .Image(k, i)) }
+        }
+        if key_given[k] && want_key[k] != .None && g.connect(want_key[k], .Key(k)) {
+            // kept
+        } else {
+            g.nodes[k].key = .None
+            g.nodes[k].key_invert = false
+        }
+    }
+    if active == 0 && active_grade != (core.Grade {}) && g.has(0) {
+        // The grade of the first node stays in EditParams.
+        g.nodes[0].grade = core.Grade {}
+    }
+    .Some(g)
+}
+
+/// Sets the output wire of a graph from JSON; an output that is not possible falls back to the
+/// first node.
+priv fn read_node_out(mut g: core.Graph, v: std.json.Value) {
+    let w = read_wire(v)
+    if g.can_connect(w, .Output) { g.out = w; return }
+    if g.has(0) { g.out = .Node(0) } else { g.out = .Node(g.list()[0]) }
+}
+
+/// The default output of a graph without "node_out".
+priv fn default_out(mut g: core.Graph) {
+    if g.has(0) && g.nodes[0].kind == .Grade { g.out = .Node(0); return }
+    for k in g.list() { if g.nodes[k].kind == .Grade { g.out = .Node(k); return } }
+    g.out = .Node(g.list()[0])
+}
+
+// The active node.
+
+pub fn EditParams.has_node(p: core.EditParams, k: u64) -> bool { p.graph.has(k) }
+
+priv fn write_stages(mut b: str, stages: std.Flags<core.Stage>) {
+    write_names(mut b, [s.name() for s in core.Stage.values() if stages.contains(s)])
+}
+
+/// The stages that the array under key names; unknown names are skipped.
+priv fn read_stages(obj: std.json.Value, key: str) -> std.Flags<core.Stage> {
+    let out: std.Flags<core.Stage> = std.Flags.empty()
+    let .Some(items) = get_list(obj, key) else { return out }
+    for item in items { if item.as_str_view() is .Some(name) && core.Stage.from_name(name) is .Some(s) { out.insert(s) } }
+    out
+}
+
+/// The points of a curve, clamped to 0..1. What is not a point is left out.
+priv fn read_curve(items: [std.json.Value]) -> core.ToneCurve {
+    let c = core.ToneCurve {}
+    for item in items {
+        let .Some(pt) = as_list(item) else { continue }
+        if pt.len() != 2 || c.count >= core.MAX_CURVE_POINTS { continue }
+        if num(pt[0]) is .Some(x) && num(pt[1]) is .Some(y) {
+            c.points[c.count] = core.Vec2 { x: clamped(x, 0.0, 1.0), y: clamped(y, 0.0, 1.0) }
+            c.count += 1
+        }
+    }
+    c
+}
+
+/// Reads the keys of groups into p.
+priv fn read_params(mut c: Catalog, mut p: core.EditParams, obj: std.json.Value, groups: std.Flags<EditGroup>) {
+    for (f, _, group, _, _) in SCALARS { if groups.contains(group) { f.set(mut p, get_num(obj, f.name(), f.get(p))) } }
+    // Format 1 sidecars without the Near or Far keys had the old defaults (45, 75).
+    if groups.contains(.Effects) && get_num(obj, "ghest_edit", 1.0) < 2.0 {
+        let (near, far) = blur_band_offsets(get_num(obj, "lens_blur_near", 45.0), get_num(obj, "lens_blur_far", 75.0))
+        p.lens_blur_near = near
+        p.lens_blur_far = far
+    }
+    if groups.contains(.Curve) {
+        for i in 0..CURVE_KEYS.len() {
+            let .Some(items) = get_list(obj, CURVE_KEYS[i]) else { continue }
+            let curve = read_curve(items)
+            if curve.count >= 2 { set_curve(mut p, i, curve) }
+        }
+    }
+    if groups.contains(.HSL) && obj.get_view("hsl") is .Some(hsl) {
+        for band in core.HslBand.values() {
+            if hsl.get_view(band.name()) is .Some(h) && h is .Object { .. } {
+                p.hsl[band.index()] = core.HslAdjust {
+                    hue: get_num(h, "hue", 0.0), saturation: get_num(h, "saturation", 0.0), luminance: get_num(h, "luminance", 0.0)
+                }
+            }
+        }
+    }
+    if groups.contains(.HSL) {
+        for i in 0..COLOR_CURVE_KEYS.len() {
+            let .Some(items) = get_list(obj, COLOR_CURVE_KEYS[i]) else { continue }
+            p.color_curves[i] = read_curve(items)
+        }
+    }
+    if groups.contains(.Grading) {
+        for i in 0..WHEEL_KEYS.len() {
+            if obj.get_view(WHEEL_KEYS[i]) is .Some(w) && w is .Object { .. } {
+                set_wheel(mut p, i, core.GradeWheel {
+                    hue: get_num(w, "hue", 0.0), saturation: get_num(w, "saturation", 0.0), luminance: get_num(w, "luminance", 0.0)
+                })
+            }
+        }
+    }
+    if groups.contains(.Tone) {
+        if obj.get_view("profile_look") is .Some(v) && num(v) is .Some(x) {
+            let last = core.ProfileLook.count() - 1
+            p.profile_look = core.ProfileLook.at(std.num.min(x.to_u64(), last)) ?? .Standard
+        }
+        p.camera_profile_id = get_hex(obj, "camera_profile_id") ?? p.camera_profile_id
+    }
+    if groups.contains(.HSL) && get_list(obj, "points") is .Some(items) {
+        p.point_count = 0
+        for s in items {
+            if !(s is .Object { .. }) || p.point_count >= core.MAX_POINT_SAMPLES { continue }
+            p.points[p.point_count] = core.PointSample {
+                lab: [get_num(s, "l", 0.0), get_num(s, "a", 0.0), get_num(s, "b", 0.0)]
+                shift: [get_num(s, "hue", 0.0), get_num(s, "sat", 0.0), get_num(s, "lum", 0.0)]
+                range: [get_num(s, "range_hue", 0.0), get_num(s, "range_sat", 0.0), get_num(s, "range_lum", 0.0)]
+                variance: get_num(s, "variance", 0.0)
+            }
+            p.point_count += 1
+        }
+    }
+    if groups.contains(.Geometry) {
+        if obj.get_view("crop") is .Some(v) && v is .Object { .. } {
+            p.crop = core.Crop {
+                rect: core.Rect { x: get_num(v, "x", 0.0), y: get_num(v, "y", 0.0), w: get_num(v, "w", 1.0), h: get_num(v, "h", 1.0) }
+                angle_deg: get_num(v, "angle", 0.0)
+                aspect: get_num(v, "aspect", 0.0)
+            }
+        }
+        if obj.get_view("rotate_quarters") is .Some(v) && num(v) is .Some(x) { p.rotate_quarters = (x.to_i64() & 3).to_u64() }
+        p.flip_h = get_bool(obj, "flip_h", p.flip_h)
+    }
+    if groups.contains(.Film) && obj.get_view("film") is .Some(f) && f is .Object { .. } { read_film(mut c, mut p.film, f) }
+    if groups.contains(.Lut) && obj.get_view("lut") is .Some(l) && get_hex(l, "id") is .Some(id) && id != 0 {
+        p.lut.id = id
+        p.lut.amount = clamped(get_num(l, "amount", 100.0), 0.0, 100.0)
+        p.lut.space = lut_space_from(get_str(l, "space")) ?? p.lut.space
+    }
+    let bypass = read_stages(obj, "bypass")
+    for s in core.Stage.values() { if bypass.contains(s) && groups.contains(stage_group(s)) { p.bypass.insert(s) } }
+    if groups.contains(.Nodes) && obj.get_view("nodes") is .Some(nv) {
+        if read_nodes(nv, p.grade(), p.node) is .Some(g) {
+            p.graph = g
+            if obj.get_view("node_out") is .Some(ov) {
+                read_node_out(mut p.graph, ov)
+            } else {
+                default_out(mut p.graph)
+            }
+        }
+    }
+    if get_list(obj, "masks") is .Some(items) {
+        if groups.contains(.Masks) {
+            read_masks(mut p, items)
+            p.brush_rev = get_num(obj, "brush_rev", 0.0).to_u32()
+        } else if groups.contains(.Nodes) {
+            // The masks of nodes other than 0 join those of the preset.
+            let part = core.EditParams {}
+            read_masks(mut part, items)
+            for i in 0..part.mask_count {
+                if part.mask_groups[i].node != 0 && p.mask_count < core.MAX_MASK_GROUPS {
+                    p.mask_groups[p.mask_count] = part.mask_groups[i]
+                    p.mask_count += 1
+                }
+            }
+        }
+    }
+    if groups.contains(.Retouch) && get_list(obj, "spots") is .Some(items) { read_spots(mut p, items) }
+    if groups.contains(.Lens) {
+        for i in 0..PAIR_KEYS.len() {
+            let .Some(xs) = get_list(obj, PAIR_KEYS[i]) else { continue }
+            if xs.len() == 2 && num(xs[0]) is .Some(x) && num(xs[1]) is .Some(y) { set_pair(mut p, i, [x, y]) }
+        }
+        p.lens_profile_enable = get_bool(obj, "lens_profile_enable", p.lens_profile_enable)
+        p.lens_profile_ca = get_bool(obj, "lens_profile_ca", p.lens_profile_ca)
+        p.lens_profile_id = get_hex(obj, "lens_profile_id") ?? p.lens_profile_id
+    }
+    if groups.contains(.Transform) { p.tf_constrain = get_bool(obj, "tf_constrain", p.tf_constrain) }
+}
+
+/// Mask groups: an array of {name, visible, adjust, components}. Adjust values that are 0 are
+/// not written.
+priv fn write_masks(mut b: str, p: core.EditParams) {
+    b.push("[")
+    for i in 0..p.mask_count {
+        let g = p.mask_groups[i]
+        push_sep(mut b)
+        b.push("{\"name\": ")
+        write_json_string(mut b, g.title())
+        if g.node != 0 { b.push(", \"node\": ${g.node}") }
+        if g.whole { b.push(", \"whole\": true") }
+        b.push(", \"visible\": ${g.visible}, \"amount\": ${num_text(g.amount)}, \"adjust\": ")
+        write_obj(mut b, [], [(l.name(), g.adjust.get(l)) for l in core.Local.values()])
+        if g.curve.count >= 2 {
+            b.push(", \"curve\": ")
+            write_curve(mut b, g.curve)
+        }
+        b.push(", \"components\": [")
+        for k in 0..g.count {
+            push_sep(mut b)
+            write_mask(mut b, g.masks[k])
+        }
+        b.push("]}")
+    }
+    b.push("]")
+}
+
+priv fn write_mask(mut b: str, m: core.Mask) {
+    b.push("{\"kind\": \"${MASK_KIND_KEYS[m.kind.index()]}\", \"op\": \"${m.op.name()}\", \"invert\": ${m.invert}")
+    b.push(", \"visible\": ${m.visible}, \"uid\": ${m.uid}")
+    b.push(", \"amount\": ${num_text(m.amount)}, \"feather\": ${num_text(m.feather)}, \"a\": ")
+    write_pair(mut b, m.a)
+    b.push(", \"b\": ")
+    write_pair(mut b, m.b)
+    b.push(", \"angle\": ${num_text(m.angle)}")
+    if m.ai_soften != 0.0 { b.push(", \"ai_soften\": ${num_text(m.ai_soften)}") }
+    if m.ai_expand != 0.0 { b.push(", \"ai_expand\": ${num_text(m.ai_expand)}") }
+    if m.kind is .LuminanceRange | .ColorRange {
+        b.push(", \"range\": ")
+        write_pair(mut b, m.range)
+    }
+    if m.kind is .ColorRange {
+        b.push(", \"colors\": [")
+        for i in 0..m.ncolors.to_u64() {
+            let rgb = m.colors[i]
+            push_sep(mut b)
+            b.push("[${rgb[0]}, ${rgb[1]}, ${rgb[2]}]")
+        }
+        b.push("]")
+    }
+    b.push("}")
+}
+
+priv fn read_masks(mut p: core.EditParams, items: [std.json.Value]) {
+    p.mask_count = 0
+    for v in items {
+        if !(v is .Object { .. }) || p.mask_count >= core.MAX_MASK_GROUPS { continue }
+        let g = core.MaskGroup {}
+        let name = get_str(v, "name")
+        g.set_title(if name.is_empty() { "Mask ${p.mask_count + 1}" } else { name })
+        g.node = std.num.min(get_num(v, "node", 0.0).max(0.0).to_u64(), core.MAX_NODES - 1)
+        g.visible = get_bool(v, "visible", true)
+        g.whole = get_bool(v, "whole", false)
+        // Sidecars before the group amount: full.
+        g.amount = get_num(v, "amount", 100.0)
+        if v.get_view("adjust") is .Some(a) { for l in core.Local.values() { g.adjust.set(l, get_num(a, l.name(), 0.0)) } }
+        if get_list(v, "curve") is .Some(points) {
+            g.curve = read_curve(points)
+            if g.curve.count < 2 { g.curve = core.ToneCurve {} }
+        }
+        if get_list(v, "components") is .Some(parts) {
+            for m in parts {
+                if !(m is .Object { .. }) || g.count >= core.MAX_MASK_COMPONENTS { continue }
+                g.masks[g.count] = read_mask(m)
+                g.count += 1
+            }
+        }
+        p.mask_groups[p.mask_count] = g
+        p.mask_count += 1
+    }
+}
+
+priv fn read_mask(v: std.json.Value) -> core.Mask {
+    let kind = get_str(v, "kind")
+    let m = core.Mask {
+        op: core.MaskOp.from_name(get_str(v, "op")) ?? .Add
+        invert: get_bool(v, "invert", false)
+        visible: get_bool(v, "visible", true)
+        amount: get_num(v, "amount", 100.0)
+        feather: get_num(v, "feather", 100.0)
+        angle: get_num(v, "angle", 0.0)
+        ai_soften: get_num(v, "ai_soften", 0.0)
+        ai_expand: get_num(v, "ai_expand", 0.0)
+        a: read_pair(v, "a")
+        b: read_pair(v, "b")
+        range: read_pair(v, "range")
+        uid: get_num(v, "uid", 0.0).to_u32()
+    }
+    for i in 0..MASK_KIND_KEYS.len() { if MASK_KIND_KEYS[i] == kind { m.kind = core.MaskKind.at(i) ?? m.kind } }
+    if get_list(v, "colors") is .Some(colors) {
+        for item in colors {
+            if m.ncolors.to_u64() >= core.MAX_RANGE_COLORS { break }
+            let .Some(rgb) = as_list(item) else { continue }
+            if rgb.len() != 3 { continue }
+            for i in 0..3u64 { m.colors[m.ncolors.to_u64()][i] = any_num(rgb[i]).clamp(0.0, 255.0).to_u8() }
+            m.ncolors += 1
+        }
+    }
+    m
+}
+
+/// The two numbers under key, zero when there is no such array.
+priv fn read_pair(obj: std.json.Value, key: str) -> [f32; 2] {
+    let .Some(xs) = get_list(obj, key) else { return [0.0; 2] }
+    if xs.len() != 2 { return [0.0; 2] }
+    [any_num(xs[0]), any_num(xs[1])]
+}
+
+pub fn Catalog.edit_sidecar_path(c: Catalog, id: PhotoId) -> str { "${c.dirs.edits}/${std.text.fmt_hex_u64(id.raw, 16)}.json" }
+
+/// The edit of a photo without a sidecar. The lens profile is on when the database knows the
+/// lens (see lens_profile_new); a sidecar keeps its own value.
+pub fn Catalog.photo_defaults(c: Catalog, id: PhotoId) -> core.EditParams needs { lens.Profiles } {
+    let .Some(p) = c.photo(id) else { return core.EditParams.defaults(false) }
+    let d = core.EditParams.defaults(p.kind.is_raw())
+    if c.lens_profile_new && p.has_meta {
+        d.lens_profile_enable = lens.read { db =>
+            db.match_shot(p.meta.camera_make, p.meta.camera_model, p.meta.lens, p.meta.focal_mm, p.meta.aperture, 0.0).0.is_some()
+        }
+    }
+    d
+}
+
+/// The edit of the photo. The defaults and false when it has no sidecar, or a damaged one.
+pub fn Catalog.load_edit(mut c: Catalog, id: PhotoId) -> (core.EditParams, bool) needs { std.sys.Fs, Writer, lens.Profiles } {
+    let path = c.edit_sidecar_path(id)
+    let found: Option<Vec<u8>> = match Writer.pending(path) {
+        .Data(d) => .Some(d)
+        .Removed => .None
+        .None => (try std.sys.Fs.read(path)).ok()
+    }
+    let .Some(data) = found else { return (c.photo_defaults(id), false) }
+    let is_raw = c.photo(id) is .Some(p) && p.kind.is_raw()
+    match c.edit_from_json(data, is_raw, all_groups()) {
+        .Some(p) => (p, true)
+        .None => (core.EditParams.defaults(is_raw), false)
+    }
+}
+
+/// Queues the sidecar of the photo, or its removal when params are the defaults.
+pub fn Catalog.save_edit(mut c: Catalog, id: PhotoId, params: core.EditParams) needs { std.sys.Fs, Writer, lens.Profiles } {
+    let path = c.edit_sidecar_path(id)
+    let d = c.photo_defaults(id)
+    let p = params
+    // Bookkeeping alone (film switched off after a load) is no edit.
+    if !film_edited(p.film, d.film) { p.film = d.film }
+    if p.lut.id == 0 { p.lut = d.lut }
+    let edited = p != d
+    let hash: u64 = 0
+    if edited {
+        let is_raw = c.photo(id) is .Some(photo) && photo.kind.is_raw()
+        let text = if p.brush_rev != 0 || p.mask_count > 0 {
+            let i = c.brush_ensure(id)
+            brush_encode_tiles(mut c, id)
+            c.edit_to_json(p, is_raw, all_groups(), .Some(c.brushes.values_view()[i]))
+        } else {
+            c.edit_to_json(p, is_raw, all_groups(), .None)
+        }
+        Writer.write(path, text)
+        hash = std.hash.fnv1a(text)
+    } else {
+        Writer.remove(path)
+    }
+    let .Some(i) = c.at(id) else { return }
+    if c.photos[i].has_edits == edited && (!edited || c.photos[i].edit_hash == hash) { return }
+    c.photos[i].has_edits = edited
+    c.photos[i].edit_hash = hash
+    c.mark_dirty()
+}
+
+/// Settings that were copied from a photo.
+pub struct SettingsClipboard {
+    pub params: core.EditParams = core.EditParams {}
+    pub groups: std.Flags<EditGroup> = std.Flags.empty()
+    pub valid: bool = false
+    /// Brush strokes of the mask groups with their points, and the base tiles.
+    pub strokes: Vec<core.BrushStroke> = []
+    pub points: Vec<[f32; 2]> = []
+    pub tiles: Vec<core.BrushTile> = []
+}
+
+/// brush: the store of the photo that the params come from (strokes of the masks).
+pub fn copy_settings(params: core.EditParams, groups: std.Flags<EditGroup>, brush: Option<view core.BrushStore>) -> SettingsClipboard {
+    let p = params.whole()
+    let clip = SettingsClipboard { params: p, groups, valid: true }
+    if brush is .Some(s) && groups.contains(.Masks) {
+        let (strokes, points) = brush_clip_copy(s, p.brush_rev)
+        clip.strokes = move strokes
+        clip.points = move points
+        clip.tiles = s.tiles.clone()
+    }
+    clip
+}
+
+/// The rect after a quarter turn of the photo.
+pub fn turn_rect(r: core.Rect, cw: bool) -> core.Rect { if cw { core.rect(1.0 - r.y - r.h, r.x, r.h, r.w) } else { core.rect(r.y, 1.0 - r.x - r.w, r.h, r.w) } }
+
+/// A quarter turn; the crop stays on the same part of the photo.
+pub fn turn_quarter(mut p: core.EditParams, cw: bool) {
+    p.rotate_quarters = (p.rotate_quarters + if cw { 1 } else { 3 }) % 4
+    if p.crop.rect != core.UNIT_RECT { p.crop.rect = turn_rect(p.crop.rect, cw) }
+    if p.crop.aspect != 0.0 { p.crop.aspect = 1.0 / p.crop.aspect }
+}
+
+/// A change that many photos can get at once. Its label is the name of the history step.
+@derive(Copy, Eq)
+pub enum EditChange { Reset, RotateLeft, RotateRight }
+
+pub fn EditChange.label(e: EditChange) -> str {
+    match e {
+        .Reset => "Reset"
+        .RotateLeft => "Rotate Left"
+        .RotateRight => "Rotate Right"
+    }
+}
+
+/// Changes the edit of each photo and saves it. Returns the number of photos that changed.
+pub fn Catalog.change_edits(mut c: Catalog, ids: [PhotoId], change: EditChange) -> u64 needs { std.sys.Fs, Writer, lens.Profiles } {
+    let changed: u64 = 0
+    for id in ids {
+        let (before, _) = c.load_edit(id)
+        let params = before
+        match change {
+            .Reset => { params = c.photo_defaults(id) }
+            .RotateLeft => turn_quarter(mut params, false)
+            .RotateRight => turn_quarter(mut params, true)
+        }
+        if params == before { continue }
+        c.save_step(id, change.label(), params)
+        changed += 1
+    }
+    changed
+}
+
+/// Saves an edit. The history of the photo gets a step.
+fn Catalog.save_step(mut c: Catalog, id: PhotoId, name: str, params: core.EditParams) needs { std.sys.Fs, Writer, lens.Profiles } {
+    if c.histories.index_of_opt(id).is_none() && path_exists(c.history_path(id)) { let _ = c.history(id) }
+    c.save_edit(id, params)
+    if c.histories.index_of_opt(id) is .Some(i) {
+        let histories = c.histories.values_view_mut()
+        histories[i].push(name, params)
+    }
+    c.history_save(id)
+}
+
+/// Merges the clipboard into the edit of each photo and saves it. Open histories get a "Paste
+/// Settings" step. Returns the number of photos that changed.
+pub fn Catalog.paste_settings(mut c: Catalog, clip: SettingsClipboard, ids: [PhotoId]) -> u64 needs { std.sys.Fs, Writer, lens.Profiles } {
+    if !clip.valid { return 0 }
+    let changed: u64 = 0
+    for id in ids {
+        let (before, _) = c.load_edit(id)
+        let params = before
+        let src = clip.params
+        if clip.groups.contains(.Masks) || clip.groups.contains(.Nodes) { c.brush_paste_masks(id, mut params, mut src, clip.strokes, clip.points, clip.tiles) }
+        apply_groups(mut params, src, clip.groups)
+        if params == before { continue }
+        c.save_step(id, "Paste Settings", params)
+        changed += 1
+    }
+    changed
+}
+
+/// Copies the groups of the edit of source to the targets.
+pub fn Catalog.sync_settings(
+    mut c: Catalog, source: PhotoId, targets: [PhotoId], groups: std.Flags<EditGroup>
+) -> u64 needs { std.sys.Fs, Writer, lens.Profiles } {
+    let (params, _) = c.load_edit(source)
+    let i = c.brush_ensure(source)
+    let clip = copy_settings(params, groups, .Some(c.brushes.values_view()[i]))
+    c.paste_settings(clip, targets)
+}

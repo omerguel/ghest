@@ -1,0 +1,125 @@
+namespace core
+
+/// A point, a size or an offset. Logical points unless a name says px.
+@derive(Copy, Eq, Hash, Default)
+pub struct Vec2 { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+@inline
+pub fn v2(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+
+@inline
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+
+@inline
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+
+/// Component product.
+@inline
+pub fn Vec2.mul(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x * b.x, y: a.y * b.y } }
+
+/// Component quotient.
+@inline
+pub fn Vec2.div(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x / b.x, y: a.y / b.y } }
+
+@inline
+pub fn Vec2.scale(a: Vec2, k: f32) -> Vec2 { Vec2 { x: a.x * k, y: a.y * k } }
+
+@inline
+pub fn Vec2.neg(a: Vec2) -> Vec2 { Vec2 { x: -a.x, y: -a.y } }
+
+@inline
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+
+@inline
+pub fn Vec2.length(a: Vec2) -> f32 { (a.x * a.x + a.y * a.y).sqrt() }
+
+@inline
+pub fn Vec2.distance(a: Vec2, b: Vec2) -> f32 { a.sub(b).length() }
+
+@inline
+pub fn Vec2.lerp(a: Vec2, b: Vec2, t: f32) -> Vec2 { Vec2 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+@inline
+pub fn Vec2.min(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x.min(b.x), y: a.y.min(b.y) } }
+
+@inline
+pub fn Vec2.max(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x.max(b.x), y: a.y.max(b.y) } }
+
+@inline
+pub fn Vec2.to_array(a: Vec2) -> [f32; 2] { [a.x, a.y] }
+
+@derive(Copy, Eq, Hash, Default)
+pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// The full texture as a uv rect.
+pub const UNIT_RECT: Rect = Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+
+@inline
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x, y, w, h } }
+
+@inline
+pub fn Rect.contains(r: Rect, p: Vec2) -> bool {
+    p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x)
+    let y0 = a.y.max(b.y)
+    let x1 = (a.x + a.w).min(b.x + b.w)
+    let y1 = (a.y + a.h).min(b.y + b.h)
+    Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
+}
+
+pub fn Rect.inset(r: Rect, d: f32) -> Rect {
+    Rect { x: r.x + d, y: r.y + d, w: (r.w - 2.0 * d).max(0.0), h: (r.h - 2.0 * d).max(0.0) }
+}
+
+@inline
+pub fn Rect.pos(r: Rect) -> Vec2 { Vec2 { x: r.x, y: r.y } }
+
+@inline
+pub fn Rect.size(r: Rect) -> Vec2 { Vec2 { x: r.w, y: r.h } }
+
+@inline
+pub fn Rect.center(r: Rect) -> Vec2 { Vec2 { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 } }
+
+@inline
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+
+@inline
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+
+/// Straight-alpha sRGB color in 0..1. The renderer converts it to the output space.
+@derive(Copy, Eq, Hash, Default)
+pub struct Color { pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0, pub a: f32 = 0.0 }
+
+pub const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+pub const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+pub const CLEAR: Color = Color {}
+
+@inline
+pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color { Color { r, g, b, a } }
+
+/// The color with its alpha times k.
+@inline
+pub fn Color.fade(c: Color, k: f32) -> Color { Color { a: c.a * k, ..c } }
+
+@inline
+pub fn Color.lerp(a: Color, b: Color, t: f32) -> Color {
+    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+@inline
+pub fn Color.to_array(c: Color) -> [f32; 4] { [c.r, c.g, c.b, c.a] }
+
+/// Folds v into the running hash h.
+@inline
+pub fn hash_mix<T: Hash>(mut h: u64, v: T) { h = std.hash.wymix(h ^ v.hash(), 0x9e37_79b9_7f4a_7c15) }
+
+pub const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325
+
+/// Appends a copy of xs to v.
+pub fn append<T: std.Copy>(mut v: Vec<T>, xs: [T]) {
+    v.reserve(xs.len())
+    for x in xs { let y: T = x; v.push(move y) }
+}

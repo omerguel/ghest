@@ -1,0 +1,354 @@
+namespace build
+
+test "every Windows download is complete in the table" {
+    let files: Set<str> = Set.new()
+    let libs: Vec<str> = []
+    for d in windows_deps() {
+        assert files.insert(d.file.clone())
+        assert d.file.contains(d.version)
+        assert d.url.starts_with("https://") && d.source.starts_with("https://")
+        assert d.sha256.len() == 64 && std.enc.is_lower_hex(d.sha256)
+        assert d.license != "" && !d.take.is_empty()
+        for t in d.take { if t.to == "lib/" { libs.push(file_name(t.from)) } }
+    }
+    // The libraries that the packages link. LibRaw is built from its source.
+    for name in ["SDL3", "avformat", "avcodec", "avutil", "swscale", "turbojpeg"] { assert libs.contains("$name.lib") }
+}
+
+test "a change in the table makes the Windows libraries again" {
+    let deps = windows_deps()
+    let stamp = deps_stamp(deps)
+    assert deps_stamp(windows_deps()) == stamp
+    deps[1].version = "9.9"
+    assert deps_stamp(deps) != stamp
+}
+
+test "the notices name each library with its license and source" {
+    let text = notices(windows_deps(), "\nAI models\n")
+    assert text.starts_with("Ghest Windows dependencies\n\nSDL 3.4.18: zlib license.\nSource: https://github.com/libsdl-org/SDL/")
+    for d in windows_deps() { assert text.contains("${d.name} ${d.version}: ${d.license}.\nSource: ${d.source}\n") }
+    assert text.ends_with("\nAI models\n")
+}
+
+test "the LibRaw sources come from the lines that compile the library" {
+    let makefile = "COPT=/EHsc /MP /MD /I. /DWIN32\n"
+    makefile.push("object\\crx.obj: src\\decoders\\crx.cpp\n")
+    makefile.push("\t$$(CC) $$(COPT) /DLIBRAW_BUILDLIB /Fo\"object\\\\crx.obj\" /c src\\decoders\\crx.cpp\r\n")
+    makefile.push("\t$$(CC) $$(COPT) /DLIBRAW_BUILDLIB /Fo\"object\\\\wf.obj\" /c src\\write\\wf.cpp\n")
+    makefile.push("\t$$(CC) $$(COPT) /DLIBRAW_BUILDLIB /Fo\"object\\\\wf.obj\" /c src\\write\\wf.cpp\n")
+    makefile.push("\t$$(CC) $$(COPT) $$(CFLAGS2) /Fe\"bin\\\\raw-identify.exe\" samples\\raw-identify.cpp $$(LINKLIB)\n")
+    assert libraw_sources(makefile) == ["src/decoders/crx.cpp", "src/write/wf.cpp"]
+}
+
+priv const OTOOL: str = """
+/opt/homebrew/Cellar/a/1/lib/liba.1.dylib:
+Load command 0
+      cmd LC_SEGMENT_64
+  cmdsize 712
+  segname __TEXT
+Load command 4
+          cmd LC_ID_DYLIB
+      cmdsize 80
+         name /opt/homebrew/opt/a/lib/liba.1.dylib (offset 24)
+   time stamp 1 Thu Jan  1 01:00:01 1970
+Load command 11
+          cmd LC_LOAD_DYLIB
+      cmdsize 72
+         name @rpath/libb (new).dylib (offset 24)
+   time stamp 2 Thu Jan  1 01:00:02 1970
+Load command 12
+          cmd LC_LOAD_WEAK_DYLIB
+      cmdsize 56
+         name /usr/lib/libSystem.B.dylib (offset 24)
+Load command 13
+          cmd LC_RPATH
+      cmdsize 32
+         path @loader_path/../lib (offset 12)
+build/ghest:
+Load command 1
+          cmd LC_LOAD_DYLINKER
+      cmdsize 32
+         name /usr/lib/dyld (offset 12)
+Load command 2
+          cmd LC_RPATH
+      cmdsize 32
+         path /opt/homebrew/lib (offset 12)
+"""
+
+test "the load commands of each file are read from the text of otool" {
+    assert parse_load_commands(OTOOL) == [
+        MachO {
+            path: "/opt/homebrew/Cellar/a/1/lib/liba.1.dylib", id: "/opt/homebrew/opt/a/lib/liba.1.dylib",
+            deps: ["@rpath/libb (new).dylib", "/usr/lib/libSystem.B.dylib"], rpaths: ["@loader_path/../lib"],
+        },
+        MachO { path: "build/ghest", rpaths: ["/opt/homebrew/lib"] },
+    ]
+    assert parse_load_commands("").is_empty()
+}
+
+test "a library is searched beside the file, in its rpaths and in Homebrew" {
+    let lib = parse_load_commands(OTOOL)[0].clone()
+    assert places(lib, "@rpath/libb.dylib") == ["/opt/homebrew/Cellar/a/1/lib/../lib/libb.dylib", "/opt/homebrew/lib/libb.dylib"]
+    assert places(lib, "@loader_path/libc.dylib") == ["/opt/homebrew/Cellar/a/1/lib/libc.dylib"]
+    assert places(lib, "/opt/homebrew/lib/libd.dylib") == ["/opt/homebrew/lib/libd.dylib"]
+    assert is_system("/usr/lib/libz.1.dylib") && is_system("/System/Library/Frameworks/Metal.framework/Metal")
+    assert !is_system("/usr/local/lib/libz.dylib") && !is_system("@rpath/libz.dylib")
+}
+
+test "load commands change to the bundle and fixed rpaths go away" {
+    let names: Map<str, str> = Map.new()
+    names.insert("/opt/homebrew/Cellar/b/1/lib/libb.2.dylib", "libb.dylib")
+    let refs: Vec<Ref> = [Ref { dep: "@rpath/libb.dylib", real: "/opt/homebrew/Cellar/b/1/lib/libb.2.dylib" }]
+    let lib = Lib { real: "/x/liba.dylib", name: "liba.dylib", refs: refs.clone(), rpaths: ["/opt/homebrew/lib", "@loader_path"] }
+    let .Some(cmd) = rewrite(lib, "out/liba.dylib", names) else { assert false; return }
+    assert cmd.program == "install_name_tool"
+    assert cmd.args == [
+        "-change", "@rpath/libb.dylib", "@executable_path/../Frameworks/libb.dylib",
+        "-id", "@executable_path/../Frameworks/liba.dylib", "-delete_rpath", "/opt/homebrew/lib", "out/liba.dylib",
+    ]
+    // The program has no install name. Without libraries of Homebrew there is nothing to change.
+    let .Some(program) = rewrite(Lib { real: "ghest", name: "", refs, rpaths: [] }, "ghest", names) else { assert false; return }
+    assert !program.args.contains("-id")
+    assert rewrite(Lib { real: "ghest-cli", name: "", refs: [], rpaths: [] }, "ghest-cli", names) is .None
+}
+
+test "a path of Homebrew in the bundle is found" {
+    let good = MachO { path: "Ghest", id: "", deps: ["@executable_path/../Frameworks/liba.dylib", "/usr/lib/libz.dylib"], rpaths: [] }
+    assert outside([good.clone()]) == ""
+    let bad = MachO { path: "libb.dylib", id: "", deps: ["/opt/homebrew/lib/liba.dylib"], rpaths: ["/opt/homebrew/lib"] }
+    assert outside([good, bad]) == "libb.dylib loads /opt/homebrew/lib/liba.dylib\nlibb.dylib has the rpath /opt/homebrew/lib\n"
+}
+
+test "the library cache is good until a library or the program changes" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/brew/my lib")?
+        std.sys.Fs.write("/brew/my lib/liba.1.dylib", b"one")?
+        let refs: Vec<Ref> = [Ref { dep: "/brew/liba.dylib", real: "/brew/my lib/liba.1.dylib" }]
+        let head = stamp_head(Signing { identity: "-", name: "" }, refs, "/brew/ort.dylib")
+        let lib = Lib { real: "/brew/my lib/liba.1.dylib", name: "liba.dylib", refs: [], rpaths: [] }
+        let stamp = stamp_text(head, [lib])?
+
+        let names = cached_names(stamp, head)
+        assert names.len() == 1 && names.get_cloned("/brew/my lib/liba.1.dylib") == .Some("liba.dylib")
+        assert cached_names("", head).is_empty()
+        assert cached_names(stamp, stamp_head(Signing { identity: "other", name: "" }, refs, "/brew/ort.dylib")).is_empty()
+        assert cached_names(stamp, stamp_head(Signing { identity: "-", name: "", timestamp: true }, refs, "/brew/ort.dylib")).is_empty()
+        std.sys.Fs.write("/brew/my lib/liba.1.dylib", b"three")?
+        assert cached_names(stamp, head).is_empty()
+        std.sys.Fs.remove("/brew/my lib/liba.1.dylib")?
+        assert cached_names(stamp, head).is_empty()
+    }
+}
+
+test "the licenses of a library are in its package" {
+    assert keg_of("/opt/homebrew/Cellar/re2/2025-11-05_2/lib/libre2.11.dylib") is .Some((name, keg))
+        && name == "re2" && keg == "/opt/homebrew/Cellar/re2/2025-11-05_2"
+    assert keg_of("/tmp/libonnxruntime.dylib") is .None
+    assert is_license("LICENSE.LGPL") && is_license("COPYRIGHT") && !is_license("README.md")
+}
+
+test "the first certificate of a kind signs the app" {
+    let list = """
+      1) 0A1B "Developer ID Application: Jörg (TEAM1)"
+      2) 2C3D "Apple Development: someone@example.com (TEAM2)"
+      3) 4E5F "Apple Development: Other (TEAM3)"
+         3 valid identities found
+    """
+    let .Some(daily) = parse_identity(list, "Apple Development") else { assert false; return }
+    assert daily.identity == "2C3D" && daily.name == "Apple Development: someone@example.com (TEAM2)"
+    let .Some(other_macs) = parse_identity(list, DEVELOPER_ID) else { assert false; return }
+    assert other_macs.identity == "0A1B" && other_macs.name == "Developer ID Application: Jörg (TEAM1)"
+    assert parse_identity("     0 valid identities found\n", DEVELOPER_ID) is .None
+}
+
+test "the reply of the notary service has an id and a status" {
+    let reply = "{\"id\":\"2efe2717-52ef\",\"status\":\"Invalid\",\"message\":\"Processing complete\"}\n"
+    assert notary_reply(reply)? == ("2efe2717-52ef", "Invalid")
+    let bad = try { notary_reply("Error: no network")?; "" } catch { Stop { output, .. } => output }
+    assert bad == "Error: no network"
+}
+
+test "the Info.plist has the version and the file types" {
+    let v = Version { number: "812", revision: "ab12cd3-dirty", date: "2026.12.24" }
+    let text = info_plist(v, "27.0")
+    assert text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist")
+    assert text.trim_end().ends_with("</dict>\n</plist>")
+    for (key, value) in [
+        ("CFBundleIdentifier", "dev.ghest.Ghest"), ("CFBundleExecutable", "Ghest"), ("CFBundleIconFile", "AppIcon"),
+        ("CFBundleIconName", "AppIcon"),
+        ("CFBundleShortVersionString", "2026.12.24"), ("CFBundleVersion", "812"), ("GhestRevision", "ab12cd3-dirty"),
+        ("LSMinimumSystemVersion", "27.0"), ("NSRemovableVolumesUsageDescription", "Ghest shows and edits your photos."),
+        ("NSDownloadsFolderUsageDescription", "Ghest shows and edits your photos."),
+    ] {
+        assert text.contains("\t<key>$key</key><string>$value</string>\n")
+    }
+    assert text.contains("<string>com.sony.arw-raw-image</string>") && text.contains("<string>public.folder</string>")
+}
+
+test "an output is stale without a file or with a newer input" {
+    assert is_stale(.None, [.Some(1)])
+    assert is_stale(.Some(5), [.Some(4), .Some(6)])
+    assert is_stale(.Some(5), [.None])
+    assert !is_stale(.Some(5), [.Some(4), .Some(5)])
+    assert !is_stale(.Some(5), [])
+}
+
+test "a pattern has at most one star" {
+    assert matches("*.dll", "SDL3.dll") && !matches("*.dll", "SDL3.lib")
+    assert matches("avcodec-*.dll", "avcodec-63.dll") && !matches("avcodec-*.dll", "avformat-63.dll")
+    assert matches("LICENSE", "LICENSE") && !matches("LICENSE", "LICENSE.txt")
+    // The parts before and after the star must not use the same letters.
+    assert !matches("aba*ba", "aba")
+}
+
+test "sync copies only changes and removes what is gone" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("from/film")?
+        std.sys.Fs.write("from/a.json", b"1")?
+        std.sys.Fs.write("from/film/b.json", b"2")?
+        std.sys.Fs.write("from/.DS_Store", b"x")?
+        std.sys.Fs.make_dir_all("to/shaders")?
+        std.sys.Fs.make_dir_all("to/old")?
+        std.sys.Fs.write("to/shaders/mtl.hlsl", b"s")?
+        std.sys.Fs.write("to/old/c.json", b"3")?
+
+        assert sync("from", "to", ["shaders"])? == 3
+        assert [e.name.clone() for e in entries("to")?].len() == 3
+        assert std.sys.Fs.read("to/film/b.json")? == b"2" && std.sys.Fs.read("to/shaders/mtl.hlsl")? == b"s"
+        assert !exists("to/old") && !exists("to/.DS_Store")
+        assert sync("from", "to", ["shaders"])? == 0
+
+        std.sys.Fs.write("from/film/b.json", b"22")?
+        std.sys.Fs.remove("from/a.json")?
+        assert sync("from", "to", ["shaders"])? == 2
+        assert std.sys.Fs.read("to/film/b.json")? == b"22" && !exists("to/a.json")
+    }
+}
+
+test "a shader has the files that it includes" {
+    assert includes("#include <metal_stdlib>\n#include \"lab.h\"\n  #include \"../b/wb.h\" // x\n// #include \"no.h\"\n") == ["lab.h", "../b/wb.h"]
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("src/film/shaders")?
+        std.sys.Fs.make_dir_all("src/core")?
+        std.sys.Fs.write("src/film/shaders/film.metal", b"#include \"lab.h\"\n#include \"look.h\"\n")?
+        std.sys.Fs.write("src/film/shaders/film.hlsl", b"// no includes")?
+        std.sys.Fs.write("src/film/shaders/lab.h", b"#include \"look.h\"\n")?
+        std.sys.Fs.write("src/film/shaders/look.h", b"")?
+        let all = find_shaders(".metal")?
+        assert all.len() == 1 && all[0].name == "film" && all[0].path == "src/film/shaders/film.metal"
+        assert all[0].inputs == ["src/film/shaders/film.metal", "src/film/shaders/lab.h", "src/film/shaders/look.h"]
+
+        // The app finds a shader by its name only.
+        std.sys.Fs.make_dir_all("src/gpu/shaders")?
+        std.sys.Fs.write("src/gpu/shaders/film.metal", b"")?
+        let why = try { let _ = find_shaders(".metal")?; "" } catch { Stop { why, .. } => why, _ => "" }
+        assert why == "two shaders have the name film: src/film/shaders/film.metal and src/gpu/shaders/film.metal"
+    }
+}
+
+test "the Windows assets are data, HLSL files and version.txt" {
+    provide { std.sys.MemFs(), std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("data/film")?
+        std.sys.Fs.make_dir_all("src/film/shaders")?
+        std.sys.Fs.make_dir_all("out/shaders")?
+        std.sys.Fs.write("data/film/x.json", b"{}")?
+        std.sys.Fs.write("src/film/shaders/film.hlsl", b"#include \"lab.h\"\n")?
+        std.sys.Fs.write("src/film/shaders/lab.h", b"")?
+        std.sys.Fs.write("src/film/shaders/film.metal", b"")?
+        std.sys.Fs.write("out/shaders/gone.hlsl", b"")?
+        let c = Console.open()
+        build_assets(mut c, "out", true, Version { number: "12", revision: "ab12cd3-dirty" })?
+        assert std.sys.Fs.read_text("out/version.txt")? == "12\nab12cd3-dirty\ntrue\n"
+        assert exists("out/film/x.json") && exists("out/shaders/film.hlsl") && exists("out/shaders/lab.h")
+        assert entries("out/shaders")?.len() == 2
+    }
+}
+
+test "the build number goes on after the older builds" {
+    assert build_number("1") == "758"
+}
+
+test "version.txt has the number, the revision and the dirty flag" {
+    assert version_text(Version {}) == "0\nlocal\nfalse\n"
+    assert version_text(Version { number: "812", revision: "ab12cd3" }) == "812\nab12cd3\nfalse\n"
+}
+
+test "changes take the place of old variables" {
+    let base = [("Path", "C:\\bin"), ("LIB", "old"), ("HOME", "h")]
+    let changes = [("PATH", "new"), ("LIB", "deps")]
+    assert merge_env(base, changes, true) == ["HOME=h", "PATH=new", "LIB=deps"]
+    assert merge_env(base, changes, false) == ["Path=C:\\bin", "HOME=h", "PATH=new", "LIB=deps"]
+}
+
+test "the variables of vcvars64.bat are read" {
+    let vars = parse_env("INCLUDE=C:\\VC\\include;C:\\SDK\r\nPath=C:\\VC\\bin\r\nX=a=b\r\n=C:=C:\\\r\nno value\r\n")
+    assert vars == [("INCLUDE", "C:\\VC\\include;C:\\SDK"), ("Path", "C:\\VC\\bin"), ("X", "a=b")]
+    assert value_of(vars, "PATH") == "C:\\VC\\bin" && value_of(vars, "LIB") == ""
+    assert compiler_vars(vars) == [("INCLUDE", "C:\\VC\\include;C:\\SDK")]
+}
+
+/// A Windows machine with the Visual Studio Build Tools.
+priv layer BuildTools: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let text = if cmd.program == "X86\\Microsoft Visual Studio\\Installer\\vswhere.exe" {
+            "C:\\Studio\r\n"
+        } else if cmd.raw_win_args == .Some("/d /s /c \"\"C:\\Studio\\VC\\Auxiliary\\Build\\vcvars64.bat\" >nul && set\"") {
+            "INCLUDE=C:\\VC\\include;C:\\not there\r\nLIB=C:\\VC\\lib\r\nPath=C:\\VC\\bin\r\nWindowsSdkVerBinPath=C:\\SDK\\bin\\\r\n"
+        } else { "" }
+        std.sys.Output { status: .Code(0), stdout: text, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+priv fn why_no_tools() -> str needs { Host } {
+    try { let _ = tools_on_windows("inc", "lib")?; "" } catch { Stop { why, .. } => why, std.sys.IoError { path, .. } => path }
+}
+
+test "on Windows the tools come from the Build Tools and LLVM" {
+    let vars = std.sys.EnvMap.from([
+        ("ProgramFiles", "Programs"), ("ProgramFiles(x86)", "X86"), ("ComSpec", "cmd.exe"), ("PATH", "C:\\Windows"),
+    ])?
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars), std.sys.Stdio.Null, std.sys.Clock.Live } {
+        let no_studio = "Visual Studio Build Tools with \"Desktop development with C++\" are not installed"
+        provide { BuildTools } { assert why_no_tools() == no_studio }
+        for dir in ["X86\\Microsoft Visual Studio\\Installer", "Programs\\LLVM\\bin", "C:\\SDK\\bin\\x64", "C:\\VC\\include"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.Fs.write("X86\\Microsoft Visual Studio\\Installer\\vswhere.exe", b"")?
+        provide { BuildTools } { assert why_no_tools() == "LLVM is not installed; run: winget install LLVM.LLVM" }
+        for file in ["Programs\\LLVM\\bin/clang-cl.exe", "Programs\\LLVM\\bin/lld-link.exe", "C:\\SDK\\bin\\x64/rc.exe"] {
+            std.sys.Fs.write(file, b"")?
+        }
+
+        let w = provide { BuildTools } { tools_on_windows("inc", "lib")? }
+        assert w.clang_cl == "Programs\\LLVM\\bin/clang-cl.exe" && w.rc == "C:\\SDK\\bin\\x64/rc.exe"
+        assert w.env.view_of()[1..] == [
+            ("PATH", "Programs\\LLVM\\bin;Programs\\LLVM\\bin;C:\\Windows"), ("INCLUDE", "inc;C:\\VC\\include"), ("LIB", "lib;C:\\VC\\lib"),
+        ]
+        // The next start uses the cache: this Process has no answers.
+        provide { std.sys.Process.Test } {
+            assert why_no_tools() == ""
+            std.sys.Fs.remove_tree("C:\\VC\\include")?
+            assert why_no_tools() == no_studio
+        }
+    }
+}
+
+test "the linker gets the resources of the app and no console" {
+    assert link_options("/a b/windows.res") == "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /FORCE:MULTIPLERES \"/a b/windows.res\""
+}
+
+test "only the expected linker warnings are hidden" {
+    let expected = "lld-link: warning: duplicate resource: type MANIFEST (ID 24)/name ID 1/language 1033, in a.res and in b.res\n"
+    assert unexpected(expected) == ""
+    assert unexpected("a.c:1:2: warning: unused\n${expected}note: x\n") == "a.c:1:2: warning: unused\nnote: x\n"
+}
+
+test "sizes and times are short" {
+    assert size_text(205_400_000) == "205M" && size_text(1_460_000_000) == "1.4G" && size_text(10) == "0M"
+    assert seconds(1_290_000_000) == "1.2s" && seconds(40_000_000) == "0.0s" && seconds(83_100_000_000) == "83.1s"
+}

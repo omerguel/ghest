@@ -1,0 +1,6 @@
+/// Compares two PNG files: `blood run imgdiff.main -- A.png B.png`.
+Package {
+    name: "imgdiff"
+    entry: "imgdiff.main"
+    deps: [Dep { name: "image", source: .Blood }]
+}

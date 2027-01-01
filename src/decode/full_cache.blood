@@ -1,0 +1,315 @@
+/// Full resolution files: all that a Full decode needs, on the disk of the system and ready for
+/// use. A photo disk can take two seconds for one raw file; this file is there after some tens of
+/// milliseconds.
+///
+/// Raw: the scaled Bayer values that the GPU demosaics (RawGpu), without the work of the unpack.
+/// JPEG: the photo cut into horizontal strips without a new compression (the same DCT values), so
+/// the strips decode on parallel threads. Each strip has one more row of blocks on both sides,
+/// because the chroma of 4:2:0 is interpolated across the cut: the pixels are those of a decode of
+/// the original.
+namespace decode
+
+/// "GFL1"
+const FULL_MAGIC: u32 = 0x314C4647
+const FULL_HEADER: u64 = 512
+const FULL_STRIPS: u64 = 16
+/// Values that a thread reads at a time.
+const FULL_READ: u64 = 2 << 20
+/// JPEG files below this many pixels decode fast enough.
+const FULL_JPEG_PIXELS: u64 = 12000000
+
+@derive(Copy, Eq)
+priv struct FullHeader {
+    width: u32
+    height: u32
+    /// 0: JPEG strips.
+    filters: u32 = 0
+    orientation: u8 = 0
+    primaries: u8 = 0
+    pre_mul: [f32; 3] = [0.0; 3]
+    rgb_cam: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    scale_ev: f32 = 0.0
+    baseline_ev: f32 = 0.0
+    /// JPEG: rows of a strip, and of the overlap above and below it.
+    rows: u32 = 0
+    overlap: u32 = 0
+    /// JPEG: end of each strip after the header.
+    ends: [u32; 16] = [0; 16]
+}
+
+priv fn FullHeader.write(h: FullHeader) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(FULL_HEADER)
+    for v in [FULL_MAGIC, h.width, h.height, h.filters, h.orientation.to_u32(), h.primaries.to_u32(), h.rows, h.overlap] { out.push_u32_le(v) }
+    for v in h.pre_mul { out.push_u32_le(v.to_bits()) }
+    for row in h.rgb_cam { for v in row { out.push_u32_le(v.to_bits()) } }
+    for v in [h.scale_ev, h.baseline_ev] { out.push_u32_le(v.to_bits()) }
+    for v in h.ends { out.push_u32_le(v) }
+    while out.len() < FULL_HEADER { out.push_byte(0) }
+    out
+}
+
+priv fn u32_at(d: [u8], i: u64) -> u32 { std.bytes.load_u32_le(d, i * 4) }
+
+priv fn f32_at(d: [u8], i: u64) -> f32 { std.f32.from_bits(u32_at(d, i)) }
+
+/// None: not a file that we can read.
+priv fn full_header(d: [u8]) -> Option<FullHeader> {
+    if d.len() < FULL_HEADER || std.bytes.load_u32_le(d, 0) != FULL_MAGIC { return .None }
+    let h = FullHeader {
+        width: u32_at(d, 1), height: u32_at(d, 2), filters: u32_at(d, 3), orientation: u32_at(d, 4).to_u8(), primaries: u32_at(d, 5).to_u8(), rows: u32_at(d, 6), overlap: u32_at(d, 7)
+        scale_ev: f32_at(d, 20), baseline_ev: f32_at(d, 21)
+    }
+    for i in 0..3 {
+        h.pre_mul[i] = f32_at(d, 8 + i)
+        for j in 0..3 { h.rgb_cam[i][j] = f32_at(d, 11 + i * 3 + j) }
+    }
+    for i in 0..16 { h.ends[i] = u32_at(d, 22 + i) }
+    if h.width == 0 || h.height == 0 || h.width > 65535 || h.height > 65535 { return .None }
+    if h.orientation.to_u64() >= core.Orientation.values().len() || h.primaries.to_u64() >= core.Primaries.values().len() { return .None }
+    .Some(h)
+}
+
+/// What a full resolution file is made of, without the pixels of the photo.
+pub struct FullData {
+    priv head: FullHeader
+    priv bayer: Vec<u16> = []
+    priv jpeg: Vec<u8> = []
+}
+
+/// Bytes of its file, about.
+pub fn FullData.bytes(d: FullData) -> u64 { FULL_HEADER + d.bayer.len() * 2 + d.jpeg.len() }
+
+/// The result of a Full decode can go to a file (full_data).
+pub fn full_cacheable(r: Decoded) -> bool { r.error.is_none() && r.cache != .Hit && (r.gpu_raw || !r.original.is_empty()) }
+
+/// None: see full_cacheable.
+pub fn full_data(move r: Decoded) -> Option<FullData> {
+    if !full_cacheable(r) { return .None }
+    let head = FullHeader { width: r.image.width.to_u32(), height: r.image.height.to_u32(), orientation: r.metadata.orientation.index().to_u8(), primaries: r.image.primaries.index().to_u8() }
+    if r.gpu_raw {
+        head.filters = r.raw.filters
+        head.pre_mul = r.raw.pre_mul
+        head.rgb_cam = r.raw.rgb_cam
+        head.scale_ev = r.image.scale_ev
+        head.baseline_ev = r.metadata.baseline_exposure
+    }
+    .Some(FullData { head, bayer: std.mem.take(mut r.raw.bayer), jpeg: std.mem.take(mut r.original) })
+}
+
+/// Any thread.
+pub fn write_full(path: str, d: FullData) -> bool needs { std.sys.Fs, Native } {
+    let tmp = "${path}.tmp"
+    let made = if d.head.filters != 0 {
+        d.bayer.len() == d.head.width.to_u64() * d.head.height.to_u64() && Plat.file_write(tmp, d.head.write(), d.bayer) == 1
+    } else if jpeg_strips(d) is .Some(data) { Plat.file_write(tmp, data, []) == 1 } else { false }
+    if made && (try std.sys.Fs.rename(tmp, path)).is_ok() { return true }
+    let _ = try std.sys.Fs.remove(tmp)
+    false
+}
+
+/// The file with the strips of a JPEG.
+priv fn jpeg_strips(d: FullData) -> Option<std.bytes.Bytes> needs { Native } {
+    let tj = Turbo.new(TJINIT_TRANSFORM)
+    if tj.raw == 0 { return .None }
+    defer Turbo.destroy(tj)
+    if Turbo.header(tj, d.jpeg) != 0 { return .None }
+    let w = d.head.width.to_u64()
+    let h = d.head.height.to_u64()
+    // Rows of blocks that belong together: 16 for 4:2:0 and 4:4:0, 32 for 4:1:0.
+    let unit: u64 = 32
+    let rows = std.num.max((chunks_of(h, FULL_STRIPS) + unit - 1) / unit * unit, unit * 2)
+    let n = chunks_of(h, rows)
+    let parts: Vec<Transform> = []
+    for i in 0..n {
+        let from = if i == 0 { 0 } else { i * rows - unit }
+        let end = std.num.min((i + 1) * rows + unit, h)
+        parts.push(Transform { part: Region { y: from.to_i32(), w: w.to_i32(), h: (end - from).to_i32() }, options: TJXOPT_CROP | TJXOPT_COPYNONE })
+    }
+    let at: Vec<u64> = Vec.filled(n, 0)
+    let size: Vec<u64> = Vec.filled(n, 0)
+    let res = Turbo.transform(tj, d.jpeg, n.to_i32(), mut at.items.slice_mut(0, n), mut size.items.slice_mut(0, n), parts)
+    let ok = tj_usable(tj, res)
+    let head = d.head
+    head.rows = rows.to_u32()
+    head.overlap = unit.to_u32()
+    let body = std.bytes.Bytes.with_capacity(d.jpeg.len() + d.jpeg.len() / 8)
+    for i in 0..n {
+        let strip = take_jpeg(at[i], size[i])
+        if strip.is_empty() { ok = false }
+        body.push_bytes(strip)
+        head.ends[i] = body.len().to_u32()
+    }
+    if !ok { return .None }
+    let out = head.write()
+    out.push_bytes(body)
+    .Some(out)
+}
+
+/// Reads a full resolution file into r, for a Preview or Thumbnail job scaled down as from the
+/// original. False: there is none, or the job cannot use it.
+priv fn decode_full_file(t: Job, path: str, mut w: Worker, mut r: Decoded) -> bool needs { Load } {
+    let .Ok(f) = try std.sys.Fs.open(path, .Read) else { return false }
+    let size = if (try std.sys.Fs.stat_fd(f)) is .Ok(st) { st.len } else { 0 }
+    let first = try std.sys.Fs.read_exact_at(f, 0, std.num.min(size, FULL_HEADER))
+    std.sys.Fs.close_quiet(move f)
+    let .Ok(d) = first else { return false }
+    let .Some(head) = full_header(d) else { return false }
+    let ok = if head.filters == 0 {
+        full_jpeg(t, path, head, mut w, mut r)
+    } else if size != FULL_HEADER + head.width.to_u64() * head.height.to_u64() * 2 {
+        false
+    } else if t.kind == .Full {
+        t.gpu_raw && full_raw(t, path, head, mut r)
+    } else {
+        Demosaic.available() && full_raw(t, path, head, mut r) && full_raw_small(t, mut r)
+    }
+    if !ok || is_canceled(t.flags) { return false }
+    r.metadata.orientation = core.Orientation.values()[head.orientation.to_u64()]
+    r.metadata.full_width = head.width.to_u64()
+    r.metadata.full_height = head.height.to_u64()
+    r.metadata.baseline_exposure = head.baseline_ev
+    r.image.primaries = core.Primaries.values()[head.primaries.to_u64()]
+    core.cache_file_used(path)
+    true
+}
+
+priv fn full_raw(t: Job, path: str, head: FullHeader, mut r: Decoded) -> bool needs { Load } {
+    let s = core.Trace.part("Read")
+    defer core.Trace.end(s)
+    let w = head.width.to_u64()
+    let h = head.height.to_u64()
+    let bayer: Vec<u16> = Vec.filled(w * h, 0)
+    let bad: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let job = t.flags
+    provide { Narrow(8) } {
+        std.tasks.par_for_chunks_mut(mut bayer.items.slice_mut(0, w * h), FULL_READ) { k, mut part =>
+            if is_canceled(job) || Plat.file_read(path, FULL_HEADER + k * FULL_READ * 2, mut part) != 1 { bad.store(true, .Relaxed) }
+        }
+    }
+    if bad.load(.Relaxed) { return false }
+    core.Trace.bytes(w * h * 2)
+    r.raw = RawGpu { bayer: move bayer, width: w, height: h, filters: head.filters, pre_mul: head.pre_mul, rgb_cam: head.rgb_cam }
+    r.gpu_raw = true
+    r.image = core.PixelBuffer { width: w, height: h, transfer: .Linear, primaries: .ProPhoto, is_raw: true, scale_ev: head.scale_ev }
+    true
+}
+
+/// Bayer values to the pixels of a preview.
+priv fn full_raw_small(t: Job, mut r: Decoded) -> bool needs { Load } {
+    let s = core.Trace.part("Demosaic")
+    defer core.Trace.end(s)
+    let (w, h) = (r.raw.width, r.raw.height)
+    let px: Vec<u16> = Vec.filled(w * h * 4, 0)
+    if !Demosaic.run(r.raw, mut px.items.slice_mut(0, w * h * 4)) { return false }
+    r.raw = RawGpu {}
+    r.gpu_raw = false
+    scale_to(t, mut r.image, move px, output_size(t, w, h))
+}
+
+/// The pixels, of the size of img, go into img in another size. False: the job is canceled.
+priv fn scale_to(t: Job, mut img: core.PixelBuffer, move px: Vec<u16>, size: (u64, u64)) -> bool needs { std.tasks.Tasks, Plat, Raw } {
+    let (w, h) = size
+    if w != img.width || h != img.height {
+        let small: Vec<u16> = Vec.filled(w * h * 4, 0)
+        if !box_resize(.U16(px), img.width, img.height, mut small.items.slice_mut(0, w * h * 4), w, h, .Some(t.flags), raw_threads(t)) { return false }
+        set_opaque(mut small.items.slice_mut(0, w * h * 4))
+        px = move small
+    }
+    img.width = w
+    img.height = h
+    img.pixels = move px
+    true
+}
+
+priv fn full_jpeg(t: Job, path: str, head: FullHeader, mut w: Worker, mut r: Decoded) -> bool needs { Load } {
+    if (try read_file_reuse(mut w.file, path, .None)).is_err() { return false }
+    let body = w.file.view_of()[FULL_HEADER..]
+    let wide = head.width.to_u64()
+    let high = head.height.to_u64()
+    let rows = head.rows.to_u64()
+    let overlap = head.overlap.to_u64()
+    if rows == 0 || chunks_of(high, rows) > FULL_STRIPS { return false }
+    let start: u32 = 0
+    for i in 0..chunks_of(high, rows) {
+        if head.ends[i] <= start || head.ends[i].to_u64() > body.len() { return false }
+        start = head.ends[i]
+    }
+    let s = core.Trace.part("JPEG")
+    defer core.Trace.end(s)
+    // Strips start at a multiple of 32 rows, so each of them scales to whole rows.
+    if rows % 32 != 0 || overlap % 32 != 0 { return false }
+    let (out_w, out_h) = output_size(t, wide, high)
+    let factor = if out_w == wide || t.best { Scale {} } else { tj_factor(wide, high, out_w, out_h) }
+    wide = tj_scaled(wide, factor)
+    high = tj_scaled(high, factor)
+    let n = wide * high * 4
+    let pixels: Vec<u16> = Vec.filled(n, 0)
+    let bad: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let job = t.flags
+    provide { Narrow(FULL_STRIPS) } {
+        std.tasks.par_for_chunks_mut(mut pixels.items.slice_mut(0, n), tj_scaled(rows, factor) * wide * 4) { i, mut band =>
+            let from: u64 = if i == 0 { 0 } else { head.ends[i - 1].to_u64() }
+            if is_canceled(job) || !full_strip(body[from..head.ends[i].to_u64()], if i == 0 { 0 } else { tj_scaled(overlap, factor) }, factor, wide, mut band) { bad.store(true, .Relaxed) }
+        }
+    }
+    if bad.load(.Relaxed) { return false }
+    r.image.width = wide
+    r.image.height = high
+    r.image.transfer = .SRGB
+    if t.kind == .Full {
+        r.image.pixels = move pixels
+        return true
+    }
+    scale_to(t, mut r.image, move pixels, (out_w, out_h))
+}
+
+/// The rows of a strip after the first `skip` ones, both after the scale.
+priv fn full_strip(jpeg: [u8], skip: u64, factor: Scale, w: u64, mut dst: [u16]) -> bool needs { Turbo } {
+    let tj = Turbo.new(TJINIT_DECOMPRESS)
+    if tj.raw == 0 { return false }
+    defer Turbo.destroy(tj)
+    let n = dst.len()
+    let h = n / (w * 4)
+    let _ = Turbo.set(tj, TJPARAM_STOPONWARNING, 0)
+    if Turbo.header(tj, jpeg) != 0 { return false }
+    if Turbo.set_scale(tj, factor) != 0 { return false }
+    let high = tj_scaled(Turbo.get(tj, TJPARAM_JPEGHEIGHT).to_u64(), factor)
+    if tj_scaled(Turbo.get(tj, TJPARAM_JPEGWIDTH).to_u64(), factor) != w || high < skip + h { return false }
+    if high != h && Turbo.set_crop(tj, Region { y: skip.to_i32(), w: w.to_i32(), h: h.to_i32() }) != 0 { return false }
+    // Into the upper half of the values, then widen in place.
+    let res = Turbo.decompress8_into(tj, jpeg, mut dst[n / 2..n], (w * 4).to_i32(), TJPF_RGBA)
+    if !tj_usable(tj, res) { return false }
+    expand_u8_tail(mut dst[0..n], 0, n)
+    true
+}
+
+/// A Full job with RequestOptions.fill: the file and the size of the photo, no pixels.
+priv fn fill_jpeg(tj: TurboHandle, mut w: Worker, mut r: Decoded) needs { Turbo } fails { DecodeError } {
+    let ok = Turbo.header(tj, w.file) == 0
+    let cs = Turbo.get(tj, TJPARAM_COLORSPACE)
+    let wide = std.num.max(Turbo.get(tj, TJPARAM_JPEGWIDTH), 0).to_u64()
+    let high = std.num.max(Turbo.get(tj, TJPARAM_JPEGHEIGHT), 0).to_u64()
+    if !ok || cs == TJCS_CMYK || cs == TJCS_YCCK || Turbo.get(tj, TJPARAM_PRECISION) != 8 || Turbo.get(tj, TJPARAM_LOSSLESS) == 1 || wide * high < FULL_JPEG_PIXELS { fail .Unsupported }
+    r.image.width = wide
+    r.image.height = high
+    keep_original(mut r, mut w)
+}
+
+/// Takes the file of a JPEG from the worker, which has no use for it any more.
+priv fn keep_original(mut r: Decoded, mut w: Worker) {
+    r.original = std.bytes.Bytes.into_vec(std.mem.replace(mut w.file, std.bytes.Bytes.with_capacity(0)))
+}
+
+/// Bytes that are free on the disk of a folder, 0 = not known.
+pub fn disk_free(dir: str) -> u64 needs { Native } { Plat.disk_free(dir) }
+
+test "full header" {
+    let h = FullHeader {
+        width: 9566, height: 6374, filters: 0x94949494, orientation: 5, primaries: 3, pre_mul: [1.0, 0.5, 0.75], scale_ev: 1.25, baseline_ev: -0.5
+        rgb_cam: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.5]], rows: 400, overlap: 32
+    }
+    for i in 0..16 { h.ends[i] = i.to_u32() * 100 }
+    let out = h.write()
+    assert out.len() == FULL_HEADER && full_header(out) == .Some(h)
+    assert full_header(b"GFL1").is_none()
+}

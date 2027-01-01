@@ -1,0 +1,7 @@
+/// Film simulation: the stock data, the spectral calibration, the tables of the
+/// colour engine and its GPU passes. See docs/film/DESIGN.md.
+Package {
+    name: "film"
+    deps: [Dep { name: "core" }, Dep { name: "mtl", allow_ffi: true }]
+    test_caps: [.Fs]
+}

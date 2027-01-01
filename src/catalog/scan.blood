@@ -1,0 +1,308 @@
+/// The folder scan. A worker reads the folders of the sources, and the main thread merges the
+/// results into the catalog.
+namespace catalog
+
+/// Ends of folder names that are packages, not folders of loose photos.
+priv const SKIP_DIR_SUFFIXES: [str; 16] = [
+    ".photoslibrary", ".app", ".bundle", ".framework", ".plugin", ".lrdata", ".imovielibrary", ".musiclibrary",
+    ".tvlibrary", ".fcpbundle", ".xcodeproj", ".xcworkspace", ".photolibrary", ".aplibrary", ".cosessiondb", ".noindex",
+]
+
+/// A folder with more entries is opened for the metadata of its files (stat_in). To open it
+/// takes about as long as 20 lookups of a full path.
+priv const OPEN_FOLDER_ENTRIES: u64 = 20
+
+pub struct ScanJob {
+    /// Index of the source.
+    source: u64
+    root: str
+    recursive: bool
+}
+
+/// A file, or a folder of which only the path and mtime count.
+pub struct ScanEntry { path: str, mtime: i64, size: i64 = 0, kind: FileType = FileType.JPEG }
+
+pub struct ScanResult {
+    job: ScanJob
+    entries: Vec<ScanEntry> = []
+    folders: Vec<ScanEntry> = []
+    /// Nanoseconds.
+    duration: i64 = 0
+    /// The root folder could be read.
+    ok: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct ScanStatus {
+    pub busy: bool
+    /// In the running scan.
+    pub files_found: u64
+    /// Nanoseconds, of the last merged scan.
+    pub last_duration: i64
+    pub last_count: u64
+}
+
+/// The queue of scan_worker.
+pub shareable service Scanner {
+    /// Queues a scan, unless the source has one in the queue.
+    fn queue(source: u64, root: str, recursive: bool)
+    /// Scans are queued, run or wait for the merge.
+    fn busy() -> bool
+    /// Files found by the running scan.
+    fn files_found() -> u64
+    /// The results since the last call.
+    fn take() -> Vec<ScanResult>
+    /// Drops the queue and all results, also the result of the running scan, which stops.
+    fn clear()
+    /// Ends scan_worker. The running scan stops, and later calls of queue do nothing.
+    fn stop()
+    /// Worker: waits for the next scan, .None at the end of the app.
+    fn next() -> Option<ScanJob>
+    /// Worker: the running scan must stop.
+    fn canceled() -> bool
+    /// Worker: the number of files found by now.
+    fn found(files: u64)
+    /// Worker: the scan ended.
+    fn done(move r: ScanResult)
+}
+
+priv struct ScanState {
+    jobs: Vec<ScanJob> = []
+    results: Vec<ScanResult> = []
+    running: bool = false
+    stopped: bool = false
+}
+
+pub layer Scanner.Live: Scanner {
+    let state: std.sync.Mutex<ScanState> = std.sync.Mutex.new(ScanState {})
+    /// The worker sleeps here.
+    let gate: core.Gate = core.Gate.new()
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    defer core.drop_bell(move bell)
+    let files: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let cancel: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn queue(source: u64, root: str, recursive: bool) {
+        state.with { mut s =>
+            if s.stopped || s.jobs.any({ j => j.source == source }) { return }
+            s.jobs.push(ScanJob { source, root: root.clone(), recursive })
+            gate.wake(bell)
+        }
+    }
+    fn busy() -> bool { state.with { mut s => s.running || !s.jobs.is_empty() || !s.results.is_empty() } }
+    fn files_found() -> u64 { files.load(.Relaxed) }
+    fn take() -> Vec<ScanResult> { state.with { mut s => std.mem.take(mut s.results) } }
+    fn clear() {
+        state.with { mut s =>
+            s.jobs = []
+            s.results = []
+            if s.running { cancel.store(true, .Release) }
+        }
+    }
+    fn stop() {
+        state.with { mut s =>
+            s.stopped = true
+            s.jobs = []
+            cancel.store(true, .Release)
+            gate.wake(bell)
+        }
+    }
+    fn next() -> Option<ScanJob> {
+        loop {
+            let (job, stopped) = state.with { mut s =>
+                let job: Option<ScanJob> = if s.stopped { .None } else { s.jobs.try_remove(0) }
+                s.running = job.is_some()
+                if s.running { files.store(0, .Relaxed) } else if !s.stopped { gate.enter() }
+                (move job, s.stopped)
+            }
+            if stopped || job.is_some() { return move job }
+            gate.sleep(bell)
+        }
+    }
+    fn canceled() -> bool { cancel.load(.Acquire) }
+    fn found(n: u64) { files.store(n, .Relaxed) }
+    fn done(move r: ScanResult) {
+        let r: Option<ScanResult> = .Some(move r)
+        state.with { mut s =>
+            s.running = false
+            if !cancel.load(.Acquire) {
+                if std.mem.take(mut r) is .Some(x) { s.results.push(move x) }
+            } else if !s.stopped {
+                cancel.store(false, .Release)
+            }
+        }
+    }
+}
+
+/// Runs the queued scans until Scanner.stop. The app forks it once.
+pub fn scan_worker() needs { Scanner, std.sys.Fs, Native } { while Scanner.next() is .Some(job) { Scanner.done(scan_folder(job)) } }
+
+priv fn scan_folder(job: ScanJob) -> ScanResult needs { Scanner, std.sys.Fs, Native } {
+    let start = core.now()
+    let r = ScanResult { job: job.clone() }
+    let stack: Vec<str> = [job.root.clone()]
+    let first = true
+    while !Scanner.canceled() {
+        let dir = stack.try_pop() ?? break
+        let root = std.mem.replace(mut first, false)
+        let mtime = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))).ok().map { move s => s.modified.ns }
+        let entries = list_folder(dir) ?? continue
+        if root { r.ok = true }
+        let folder: Option<std.os.Fd> = if entries.len() > OPEN_FOLDER_ENTRIES { open_folder(dir) } else { .None }
+        for e in entries {
+            if e.name.is_empty() || e.name.byte(0) == '.' { continue }
+            let path = core.join_path(dir, e.name)
+            if e.kind == .Dir {
+                if job.recursive && !is_package_dir(e.name) { stack.push(move path) }
+                continue
+            }
+            let kind = file_type_from_path(e.name) ?? continue
+            // A link to a photo counts as the photo; links to folders are not followed (no loops).
+            let st = if e.kind == .File && e.stat is .Some(s) { s } else { stat_in(folder, e.name, path) ?? continue }
+            if st.kind != .File { continue }
+            r.entries.push(ScanEntry { path: move path, mtime: st.modified.ns, size: st.len.to_i64(), kind })
+            Scanner.found(r.entries.len())
+        }
+        if move folder is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+        if mtime is .Some(t) { r.folders.push(ScanEntry { path: move dir, mtime: t }) }
+    }
+    r.duration = core.now() - start
+    r
+}
+
+priv fn is_package_dir(name: str) -> bool {
+    for suffix in SKIP_DIR_SUFFIXES {
+        if name.len() <= suffix.len() { continue }
+        let at = name.len() - suffix.len()
+        if name.is_char_boundary(at) && name[at..].eq_ignore_ascii_case(suffix) { return true }
+    }
+    false
+}
+
+pub fn Catalog.scan_status(c: Catalog) -> ScanStatus needs { Scanner } {
+    ScanStatus { busy: Scanner.busy(), files_found: Scanner.files_found(), last_duration: c.last_scan_ns, last_count: c.last_scan_count }
+}
+
+/// Queues a scan of one source.
+pub fn Catalog.rescan(c: Catalog, source: u64) needs { Scanner } {
+    if c.sources.get_view(source) is .Some(s) { Scanner.queue(source, s.path, s.recursive) }
+}
+
+pub fn Catalog.rescan_all(c: Catalog) needs { Scanner } { for i in 0..c.sources.len() { c.rescan(i) } }
+
+/// Cheap check for changes when the app gets the focus: reads the mtime of each known folder
+/// and scans the sources where one changed (files added, removed or renamed). Returns the
+/// number of sources queued.
+pub fn Catalog.rescan_if_changed(c: Catalog) -> u64 needs { Scanner, std.sys.Fs } {
+    let queued: u64 = 0
+    for i in 0..c.sources.len() {
+        if folders_changed(c.sources[i]) {
+            c.rescan(i)
+            queued += 1
+        }
+    }
+    queued
+}
+
+priv fn folders_changed(s: Source) -> bool needs { std.sys.Fs } {
+    if s.folders.is_empty() { return true }
+    let times = s.folders.values_view()
+    let paths = s.folders.keys_view()
+    for i in 0..times.len() {
+        let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(paths[i])) else { return true }
+        if st.modified.ns != times[i] { return true }
+    }
+    false
+}
+
+/// Waits until all queued scans are done and merged. For tests and tools.
+pub fn Catalog.wait_scans(mut c: Catalog) needs { Scanner, std.sys.Clock, std.sys.Fs, Writer } {
+    loop {
+        merge_scan_results(mut c)
+        if !Scanner.busy() { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+    }
+}
+
+/// Applies the finished scans to the catalog.
+priv fn merge_scan_results(mut c: Catalog) needs { Scanner, std.sys.Clock, std.sys.Fs, Writer } { for r in move Scanner.take() { merge_scan(mut c, move r) } }
+
+priv fn merge_scan(mut c: Catalog, move r: ScanResult) needs { std.sys.Clock, std.sys.Fs, Writer } {
+    let si = r.job.source
+    // The source was removed while the scan ran.
+    if si >= c.sources.len() || c.sources[si].path != r.job.root { return }
+    c.last_scan_ns = r.duration
+    c.last_scan_count = r.entries.len()
+    // The folder cannot be read (drive not mounted): the photos stay as they are.
+    if !r.ok { return }
+    let source = si.to_i64()
+    follow_moved_files(mut c, r.entries)
+    let seen: Set<PhotoId> = Set.with_capacity(r.entries.len())
+    let added = false
+    for e in move r.entries {
+        let id = photo_id_from_path(e.path)
+        if c.excluded.contains(id) { continue }
+        seen.insert(id)
+        if c.at(id) is .Some(i) {
+            if c.photos[i].size != e.size || c.photos[i].mtime != e.mtime {
+                // The file changed: read the metadata again; thumb_key does not match now.
+                file_changed(mut c.photos[i], e.size, e.mtime)
+            }
+            c.photos[i].missing = false
+            c.photos[i].source = source
+            continue
+        }
+        if !added {
+            c.import_seq += 1
+            added = true
+        }
+        let p = Photo { id, path: e.path, size: e.size, mtime: e.mtime, kind: e.kind, source, import_seq: c.import_seq }
+        let _ = insert_photo(mut c, move p)
+    }
+    for p in mut c.photos {
+        if p.source == source && p.master.is_none() && !p.missing && !seen.contains(p.id) { p.missing = true }
+    }
+    sync_copies(mut c)
+    let folders: Map<str, i64> = Map.with_capacity(r.folders.len())
+    for f in move r.folders { folders.insert(f.path, f.mtime) }
+    c.sources[si].folders = move folders
+    c.sources[si].last_scan = std.sys.Clock.wall().ns
+    c.mark_dirty()
+}
+
+/// A new file with the name, size and time of a photo whose file is gone is that photo, in
+/// another folder: the photo keeps its edit, rating and collections.
+priv fn follow_moved_files(mut c: Catalog, entries: [ScanEntry]) needs { std.sys.Fs, Writer } {
+    let fresh = [i for i in 0..entries.len() if is_new_file(c, entries[i].path)]
+    if fresh.is_empty() { return }
+    let times: Set<i64> = Set.new()
+    for i in fresh { times.insert(entries[i].mtime) }
+    let gone: Map<str, PhotoId> = Map.new()
+    for p in c.photos {
+        if !p.master.is_none() || !times.contains(p.mtime) || path_exists(p.path) { continue }
+        // Without its source folder (a drive that is off) the photo did not move.
+        if p.source < 0 || !path_exists(c.sources[p.source.to_u64()].path) { continue }
+        gone.insert(file_mark(p.path, p.size, p.mtime), p.id)
+    }
+    if gone.is_empty() { return }
+    for i in fresh {
+        let .Some(old) = gone.remove(file_mark(entries[i].path, entries[i].size, entries[i].mtime)) else { continue }
+        if c.relink_photo(old, entries[i].path) is .Some(new) { c.moved.push((old, new)) }
+    }
+}
+
+priv fn is_new_file(c: Catalog, path: str) -> bool {
+    let id = photo_id_from_path(path)
+    c.at(id).is_none() && !c.excluded.contains(id)
+}
+
+priv fn file_mark(path: str, size: i64, mtime: i64) -> str { "${core.file_name(path)}/$size/$mtime" }
+
+/// Forgets what came from the content of the file.
+priv fn file_changed(mut p: Photo, size: i64, mtime: i64) {
+    p.size = size
+    p.mtime = mtime
+    p.has_meta = false
+    p.has_look = false
+    p.has_scene = false
+}

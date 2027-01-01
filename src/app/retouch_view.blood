@@ -1,0 +1,296 @@
+/// The spots of the retouch tool on the photo: their outlines, the circle of the brush at the mouse, and the drags that make
+/// and move them. With Heal and Remove a drag on the photo paints a stroke; a click makes a circle. The source of a spot has
+/// the shape of the spot.
+namespace app
+
+/// Points around a spot that still hit it.
+priv const SPOT_HIT: f32 = 6.0
+/// Radii from one point of a stroke to the next.
+priv const STROKE_STEP: f32 = 0.25
+/// Least distance of a new source, fraction of the photo width: the source of a tiny spot would lie on the spot.
+priv const MIN_SOURCE: f32 = 0.05
+/// Smallest radius of a red eye, fraction of the long edge.
+priv const RED_EYE_MIN: f32 = 0.002
+/// The dark edge of all lines, which shows on a bright sky.
+priv const SPOT_EDGE: core.Color = core.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.35 }
+
+/// What a drag changes.
+@derive(Copy, Eq)
+enum RetouchDrag {
+    /// The place of the spot.
+    Spot
+    /// The place of the source.
+    Source
+    /// Red eye: the circle grows from the press.
+    Radius
+    /// Heal and Remove: the path grows.
+    Stroke
+}
+
+fn to_vec2(p: [f32; 2]) -> core.Vec2 { core.v2(p[0], p[1]) }
+
+/// The path of a stroke, or the center of a circle, stored normalized.
+fn spot_path(spot: core.RetouchSpot) -> Vec<core.Vec2> { if spot.path_n < 2 { [to_vec2(spot.center)] } else { [to_vec2(p) for p in spot.path[..spot.path_n]] } }
+
+/// The mean point of the path.
+fn spot_centroid(spot: core.RetouchSpot) -> core.Vec2 {
+    let path = spot_path(spot)
+    let sum = core.Vec2 {}
+    for p in path { sum = sum.add(p) }
+    let n = path.len().to_f32()
+    sum.div(core.v2(n, n))
+}
+
+/// A radius, fraction of the long edge, as a stored normalized length in x and in y.
+priv fn MaskSpace.stored_radius(s: MaskSpace, radius: f32) -> core.Vec2 {
+    let size = s.placed.mask.w
+    let long = size.x.max(size.y)
+    core.v2(radius * long / size.x, radius * long / size.y)
+}
+
+/// A radius at the stored point n, in points of the window.
+priv fn MaskSpace.window_radius(s: MaskSpace, n: core.Vec2, radius: f32) -> f32 {
+    s.to_view(n.add(core.v2(s.stored_radius(radius).x, 0.0))).distance(s.to_view(n))
+}
+
+/// The path of a spot in the window, moved by offset (stored normalized).
+priv fn MaskSpace.window_path(s: MaskSpace, spot: core.RetouchSpot, offset: core.Vec2) -> Vec<core.Vec2> { [s.to_view(p.add(offset)) for p in spot_path(spot)] }
+
+/// The part of the photo in area, stored normalized: min x, min y, max x, max y.
+fn MaskSpace.visible_part(s: MaskSpace, area: core.Rect) -> [f32; 4] {
+    let lo = s.to_stored(area.pos())
+    let hi = lo
+    for c in [core.v2(area.right(), area.y), core.v2(area.x, area.bottom()), core.v2(area.right(), area.bottom())] {
+        let n = s.to_stored(c)
+        lo = lo.min(n)
+        hi = hi.max(n)
+    }
+    [lo.x.clamp(0.0, 1.0), lo.y.clamp(0.0, 1.0), hi.x.clamp(0.0, 1.0), hi.y.clamp(0.0, 1.0)]
+}
+
+/// The first source of a spot: about three radii beside it, on the side with room. The heal search then finds a better one.
+priv fn MaskSpace.new_source(s: MaskSpace, center: core.Vec2, radius: f32) -> core.Vec2 {
+    let d = (3.0 * s.stored_radius(radius).x).max(MIN_SOURCE)
+    core.v2(if center.x - d >= 0.0 { -d } else { d }, 0.0)
+}
+
+/// Draws the spots and takes the mouse. True while a drag runs (the caller then skips navigation).
+pub fn App.retouch_view(mut a: App, area: core.Rect) -> bool needs { AppSys } {
+    if a.edit.photo.is_none() { return false }
+    let .Some(s) = a.mask_space() else { return false }
+    // The selection and the heal search belong to one photo.
+    if a.retouch.photo != a.edit.photo {
+        a.retouch.photo = a.edit.photo
+        a.retouch.selected = .None
+        a.retouch.dragging = false
+        a.retouch.heal = HealSearch {}
+    }
+    if !a.retouch.hidden { a.retouch_draw(area, s) }
+    let mouse = a.ui.input.mouse_pos
+    let at = s.to_stored(mouse)
+    if a.retouch.dragging { return a.retouch_drag(at, s) }
+    if area.contains(mouse) { a.retouch_cursor(mouse, at, s) }
+    if !a.photo_pressed(area) { return false }
+    if a.retouch_hit(mouse, s) is .Some((i, drag)) {
+        let spot = a.edit.params.spots[i]
+        a.retouch.load(spot)
+        a.retouch.selected = .Some(i)
+        a.retouch.drag = drag
+        a.retouch.grab = at.sub(to_vec2(spot.center))
+    } else if !a.retouch_add(mouse, at, s) {
+        return false
+    }
+    a.retouch.dragging = true
+    a.redraw()
+    true
+}
+
+/// The spot under the mouse and what a drag there moves. The last spot is on top.
+priv fn App.retouch_hit(a: App, mouse: core.Vec2, s: MaskSpace) -> Option<(u64, RetouchDrag)> {
+    let n = a.edit.params.spot_count
+    for k in 0..n {
+        let i = n - 1 - k
+        let spot = a.edit.params.spots[i]
+        let reach = s.window_radius(to_vec2(spot.center), spot.radius).max(SPOT_HIT)
+        if has_source(spot.kind) && path_distance(mouse, s.window_path(spot, to_vec2(spot.source))) <= reach { return .Some((i, .Source)) }
+        if path_distance(mouse, s.window_path(spot, core.Vec2 {})) <= reach { return .Some((i, .Spot)) }
+    }
+    .None
+}
+
+/// Distance from p to the path through points.
+priv fn path_distance(p: core.Vec2, points: [core.Vec2]) -> f32 {
+    let best = p.distance(points[0])
+    for i in 1..points.len() { best = best.min(segment_distance(p, points[i - 1], points[i])) }
+    best
+}
+
+/// A new spot at the mouse, and its drag. False outside the photo, or when the photo has all its spots.
+priv fn App.retouch_add(mut a: App, mouse: core.Vec2, at: core.Vec2, s: MaskSpace) -> bool {
+    let i = a.edit.params.spot_count
+    if !a.viewer.image_rect.contains(mouse) || i >= core.MAX_SPOTS { return false }
+    let spot = core.RetouchSpot { kind: a.retouch.mode.kind(), center: at.to_array() }
+    a.retouch.apply(mut spot)
+    if spot.kind == .RedEye { spot.radius = RED_EYE_MIN } else { spot.source = s.new_source(at, spot.radius).to_array() }
+    a.retouch.drag = match spot.kind { .RedEye => .Radius, .Heal | .Remove => .Stroke, .Clone => .Spot }
+    if a.retouch.drag == .Stroke {
+        spot.path[0] = spot.center
+        spot.path_n = 1
+    }
+    a.edit.params.spots[i] = spot
+    a.edit.params.spot_count = i + 1
+    a.retouch.selected = .Some(i)
+    true
+}
+
+/// The drag follows the mouse until the release. True while it runs. The history has it as one step (edit_track).
+priv fn App.retouch_drag(mut a: App, at: core.Vec2, s: MaskSpace) -> bool needs { AppSys } {
+    let held = a.ui.input.mouse_down.contains(.Left)
+    a.retouch.dragging = held
+    let .Some(i) = a.retouch_selected() else { return held }
+    let spot = a.edit.params.spots[i]
+    // An undo during the drag can bring back a circle.
+    if a.retouch.drag == .Stroke && spot.path_n == 0 { return held }
+    if held {
+        a.retouch.drag_to(mut spot, at, s)
+        a.edit.params.spots[i] = spot
+        a.redraw()
+    } else if a.retouch.drag == .Stroke {
+        a.retouch_stroke_end(i, s)
+    }
+    held
+}
+
+/// at: the mouse, stored normalized.
+priv fn RetouchState.drag_to(mut r: RetouchState, mut spot: core.RetouchSpot, at: core.Vec2, s: MaskSpace) {
+    let center = to_vec2(spot.center)
+    match r.drag {
+        .Spot => {
+            if spot.path_n < 2 {
+                spot.center = [at.x.clamp(0.0, 1.0), at.y.clamp(0.0, 1.0)]
+                return
+            }
+            // A stroke keeps the point of the press under the mouse.
+            let to = at.sub(r.grab)
+            let by = to.sub(center)
+            for j in 0..spot.path_n { spot.path[j] = to_vec2(spot.path[j]).add(by).to_array() }
+            spot.center = to.to_array()
+        }
+        .Source => { spot.source = at.sub(center).to_array() }
+        .Radius => {
+            spot.radius = at.sub(center).div(s.stored_radius(1.0)).length().max(RED_EYE_MIN)
+            r.set_radius(spot.radius)
+        }
+        .Stroke => s.paint(mut spot, at)
+    }
+}
+
+/// A stroke gets a point at the mouse when it is a step away from the last point. Closer, or with a full path, the last
+/// point moves.
+priv fn MaskSpace.paint(s: MaskSpace, mut spot: core.RetouchSpot, at: core.Vec2) {
+    let n = spot.path_n
+    let step = (s.window_radius(to_vec2(spot.center), spot.radius) * STROKE_STEP).max(2.0)
+    let far = s.to_view(to_vec2(spot.path[n - 1])).distance(s.to_view(at)) >= step
+    if far && n < core.STROKE_POINTS {
+        spot.path[n] = at.to_array()
+        spot.path_n = n + 1
+    } else if far || n > 1 {
+        spot.path[n - 1] = at.to_array()
+    }
+    spot.center = spot_centroid(spot).to_array()
+}
+
+/// A stroke that is shorter than its radius becomes a circle at the press. Heal looks for its source.
+priv fn App.retouch_stroke_end(mut a: App, i: u64, s: MaskSpace) needs { AppSys } {
+    let p = a.edit.params
+    let spot = p.spots[i]
+    let points = s.window_path(spot, core.Vec2 {})
+    let length: f32 = 0.0
+    for j in 1..points.len() { length += points[j - 1].distance(points[j]) }
+    if length < s.window_radius(to_vec2(spot.center), spot.radius) {
+        p.spots[i] = core.RetouchSpot { center: spot.path[0], path: core.RetouchSpot {}.path, path_n: 0, ..spot }
+    }
+    if spot.kind == .Heal && a.heal_source(p, i, false) is .Some(source) { p.spots[i].source = source }
+    a.edit_set(p, "Add Spot")
+}
+
+/// The circle of the brush at the mouse. The inner circle is the part without feather.
+priv fn App.retouch_cursor(mut a: App, mouse: core.Vec2, at: core.Vec2, s: MaskSpace) {
+    let radius = s.window_radius(at, a.retouch.radius())
+    spot_ring(mut a.ui, mouse, radius, core.WHITE.fade(0.9))
+    let inner = radius * (1.0 - a.retouch.feather / 100.0)
+    if inner >= 1.0 { spot_ring(mut a.ui, mouse, inner, core.WHITE.fade(0.5)) }
+}
+
+/// The spots: the outline and the center of each one, the outline of its source and an arrow from there to the spot. When
+/// the source is not in the view, an arrow goes to the side of the view where it is.
+priv fn App.retouch_draw(mut a: App, area: core.Rect, s: MaskSpace) {
+    let th = a.ui.theme
+    a.ui.push_clip(area)
+    for i in 0..a.edit.params.spot_count {
+        let spot = a.edit.params.spots[i]
+        let color = if a.retouch.selected == .Some(i) { th.accent } else { th.text.fade(0.85) }
+        let radius = s.window_radius(to_vec2(spot.center), spot.radius)
+        let center = s.to_view(to_vec2(spot.center))
+        spot_outline(mut a.ui, s.window_path(spot, core.Vec2 {}), radius, color)
+        a.ui.draw_circle(center, 4.0, color, border: 1.5, border_color: th.panel)
+        if !has_source(spot.kind) { continue }
+        let offset = to_vec2(spot.source)
+        let source = s.to_view(to_vec2(spot.center).add(offset))
+        let dim = color.fade(0.6)
+        if area.contains(source) {
+            spot_outline(mut a.ui, s.window_path(spot, offset), radius, dim)
+            spot_line(mut a.ui, center, source, dim)
+            let dir = direction(source, center)
+            spot_arrow(mut a.ui, center.sub(dir.scale(radius)), dir, dim)
+        } else if area.contains(center) {
+            let dir = direction(center, source)
+            let edge = ray_exit(center, dir, area)
+            spot_line(mut a.ui, center, edge, dim)
+            spot_arrow(mut a.ui, edge, dir, dim)
+        }
+    }
+    a.ui.pop_clip()
+}
+
+/// A circle, or the path of a stroke.
+priv fn spot_outline(mut u: ui.Ui, points: [core.Vec2], radius: f32, color: core.Color) {
+    if points.len() == 1 { spot_ring(mut u, points[0], radius, color) }
+    for i in 1..points.len() { spot_line(mut u, points[i - 1], points[i], color) }
+}
+
+priv fn spot_ring(mut u: ui.Ui, center: core.Vec2, radius: f32, color: core.Color) {
+    u.draw_circle(center, radius, core.CLEAR, border: 3.0, border_color: SPOT_EDGE)
+    u.draw_circle(center, radius, core.CLEAR, border: 1.2, border_color: color)
+}
+
+priv fn spot_line(mut u: ui.Ui, from: core.Vec2, to: core.Vec2, color: core.Color) {
+    u.draw_line(from, to, 3.0, SPOT_EDGE)
+    u.draw_line(from, to, 1.2, color)
+}
+
+/// The head of an arrow along dir (unit).
+priv fn spot_arrow(mut u: ui.Ui, tip: core.Vec2, dir: core.Vec2, color: core.Color) {
+    let base = tip.sub(dir.scale(9.0))
+    let side = core.v2(-dir.y, dir.x).scale(5.0)
+    spot_line(mut u, tip, base.add(side), color)
+    spot_line(mut u, tip, base.sub(side), color)
+}
+
+/// Unit direction, zero when the points are the same.
+priv fn direction(from: core.Vec2, to: core.Vec2) -> core.Vec2 {
+    let d = to.sub(from)
+    let len = d.length()
+    if len > 1.0e-6 { d.div(core.v2(len, len)) } else { core.Vec2 {} }
+}
+
+/// Where a ray from a point in area along dir (unit) leaves it, 8 points inside its edge.
+priv fn ray_exit(from: core.Vec2, dir: core.Vec2, area: core.Rect) -> core.Vec2 {
+    let r = area.inset(8.0)
+    let t = std.f32.MAX
+    if dir.x > 1.0e-6 { t = t.min((r.right() - from.x) / dir.x) }
+    if dir.x < -1.0e-6 { t = t.min((r.x - from.x) / dir.x) }
+    if dir.y > 1.0e-6 { t = t.min((r.bottom() - from.y) / dir.y) }
+    if dir.y < -1.0e-6 { t = t.min((r.y - from.y) / dir.y) }
+    from.add(dir.scale(t.max(0.0)))
+}

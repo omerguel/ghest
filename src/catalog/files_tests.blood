@@ -1,0 +1,156 @@
+/// The background writer, renames, paths and local time.
+namespace catalog
+
+priv fn file_is(path: str, text: str) -> bool needs { std.sys.Fs } { (try text_file(path)).ok() == .Some(text.clone()) }
+
+test "files: the background writer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks, Writer.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = core.join_path(dir.path(), "a.json")
+        let b = core.join_path(dir.path(), "b.json")
+        let old = core.join_path(dir.path(), "old.json")
+        put_file(old, "old")?
+
+        // Without the worker the jobs stay in the queue. A newer write replaces the queued one.
+        Writer.write(a, std.bytes.of_str("one"))
+        Writer.write(b, std.bytes.of_str("two"))
+        Writer.write(a, std.bytes.of_str("three"))
+        Writer.remove(old)
+        assert Writer.pending(a) is .Data(d) && d == std.bytes.of_str("three")
+        assert Writer.pending(old) is .Removed && Writer.pending("/none") is .None
+        assert !path_exists(a) && path_exists(old)
+        scope {
+            let w = fork { writer_worker() }
+            Writer.wait()
+            assert file_is(a, "three") && file_is(b, "two") && !path_exists(old) && Writer.pending(a) is .None
+            Writer.write(a, std.bytes.of_str("four"))
+            Writer.stop()
+            std.tasks.Task.join_ok(move w)
+        }
+        // The stop writes the queue first. After it a write goes to the disk at once.
+        assert file_is(a, "four")
+        Writer.write(b, std.bytes.of_str("five"))
+        assert file_is(b, "five")
+        Writer.remove(b)
+        assert !path_exists(b)
+    }
+}
+
+test "files: renames and links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Native } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = absolute_path(dir.path()) ?? ""
+        let a = core.join_path(root, "a.txt")
+        let b = core.join_path(root, "b.txt")
+        let c = core.join_path(root, "c.txt")
+        put_file(a, "1")?
+        put_file(b, "2")?
+        assert rename_new(a, b) == .Exists && file_is(a, "1") && file_is(b, "2")
+        assert rename_new(a, c) == .Done && !path_exists(a) && file_is(c, "1")
+        assert rename_new(a, core.join_path(root, "d.txt")) == .Failed
+        assert rename_replace(c, b) && file_is(b, "1") && !path_exists(c)
+        assert same_file(b, b) && !same_file(b, a) && !same_file(a, a)
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink(b, a)?
+            assert same_file(a, b) && absolute_path(a) == .Some(b.clone())
+        }
+        assert write_file_atomic(b, std.bytes.of_str("3")) && file_is(b, "3") && !write_file_atomic("$root/none/x", [])
+    }
+}
+
+test "files: the budget of a cache folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        // The names are not in the order of the times.
+        for (name, seconds) in [("a", 30i64), ("b", 10), ("c", 40), ("d", 20)] {
+            let path = core.join_path(dir.path(), name)
+            put_file(path, "0123456789")?
+            let at = std.time.Timestamp { ns: seconds * 1_000_000_000 }
+            std.sys.Fs.set_times(path, .At(at), .At(at))?
+        }
+        assert prune_previews(dir.path(), 40) == 0
+        // Over the budget it goes down to 90 % of it, the oldest files first.
+        assert prune_previews(dir.path(), 35) == 1 && !path_exists(core.join_path(dir.path(), "b"))
+        assert prune_previews(dir.path(), 22) == 2 && path_exists(core.join_path(dir.path(), "c"))
+    }
+}
+
+test "files: the budget of the full resolution files" {
+    let gb: u64 = 1 << 30
+    assert full_cache_budget(0, 40 * gb) == 10 * gb && full_cache_budget(10 * gb, 30 * gb) == 10 * gb
+    // Other files took the space: ours give a part back.
+    assert full_cache_budget(10 * gb, 2 * gb) == 3 * gb && full_cache_budget(0, 900 * gb) == 24 * gb
+}
+
+priv fn parts(path: str) -> (str, str, str) {
+    let p = Photo { path: path.clone() }
+    (p.folder().to_owned(), p.name().to_owned(), ext_of(path).to_owned())
+}
+
+test "files: paths" {
+    assert parts("/a/b.jpg") == ("/a", "b.jpg", ".jpg") && parts("/b.tar.gz") == ("/", "b.tar.gz", ".gz") && parts("/a.b/c") == ("/a.b", "c", "")
+    assert under("/lib/d1/x.jpg", "/lib/d1") && under("/lib/d1", "/lib/d1") && !under("/lib/d10", "/lib/d1")
+    // Only the root of a volume has a separator at its end.
+    assert under("/lib", "/") && under("/", "/")
+    assert file_type_from_path("/a/x.Arw") == .Some(.ARW) && file_type_from_path("/a/x.jpgx").is_none() && is_supported("/a/x.heif")
+    assert raw_types().contains(.DNG) && raw_types().contains(.ORF) && raw_types().count() == 8
+    // The volume of a Windows path.
+    for (path, n) in [("C:/a", 2u64), ("c:", 2), ("1:/a", 0), ("/a/b", 0), ("//host/share/a", 12), ("//host/share", 12), ("//host", 0), ("//?/C:/a", 6)] {
+        assert volume_len(path) == n
+    }
+    // Names that Windows refuses.
+    for (name, safe) in [("IMG_1", "IMG_1"), ("a. .", "a"), (" . ", "export"), ("nul", "_nul"), ("CON.jpg", "_CON.jpg"), ("Com7", "_Com7"), ("COM0", "COM0"), ("COM10", "COM10")] {
+        assert safe_export_stem(name) == safe
+    }
+    // Numbers in names sort by value.
+    assert compare_natural("IMG_9.jpg", "IMG_10.jpg") == .Less && compare_natural("img_2.JPG", "IMG_2.jpg") != .Greater
+    // A search ignores the case of ASCII letters only.
+    assert contains_fold("Straße ÜBER", "ßE Üb") && !contains_fold("ÜBER", "über") && !contains_fold("a", "ab")
+}
+
+/// WIN32_FIND_DATAW of a file.
+priv fn find_data(name: str, attrs: u32, tag: u32) -> std.sys.WinFindDataW {
+    let d = NO_FIND_DATA
+    d.attrs = attrs
+    d.reserved0 = tag
+    d.size_hi = 1
+    d.size_lo = 5
+    // 2024-01-01 00:00:00 UTC and 700 ns.
+    let t: u64 = 133_485_408_000_000_007
+    d.write_lo = (t & 0xFFFF_FFFF).to_u32()
+    d.write_hi = (t >> 32).to_u32()
+    for i in 0..name.len() { d.file_name[i] = name.byte(i).to_u16() }
+    d
+}
+
+test "files: an entry of a windows folder" {
+    let .Some(e) = find_entry(find_data("DSC1.ARW", 0x20, 0)) else { assert false; return }
+    let .Some(s) = e.stat else { assert false; return }
+    assert e.name == "DSC1.ARW" && e.kind == .File && s.len == 0x1_0000_0005 && s.modified.ns == 1_704_067_200_000_000_700
+    for name in [".", "..", "$$RECYCLE.BIN", "$$Recycle.Bin"] { assert find_entry(find_data(name, 0x10, 0)).is_none() }
+    assert find_entry(find_data("$$RECYCLE", 0x10, 0)).is_some()
+    // A folder, a OneDrive folder, a junction and a link to a file.
+    for (attrs, tag, kind) in [(0x10u32, 0u32, std.sys.FileKind.Dir), (0x410, 0x9000_601A, .Dir), (0x410, 0xA000_0003, .Symlink), (0x420, 0xA000_000C, .Symlink)] {
+        assert find_entry(find_data("x", attrs, tag)) is .Some(f) && f.kind == kind
+    }
+    let d = find_data("x", 0x20, 0)
+    d.file_name[0] = 0xD800
+    assert find_entry(d).is_none()
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+test "files: local time" {
+    provide { std.sys.Clock.Live } {
+        for t in [0i64, 1711846799, 1711846800, 1729990800, -2208988800, 951782400] {
+            let l = local_time(t) ?? LocalTime { year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, offset_minutes: 0 }
+            let day = backup_day("${l.year}-${two(l.month)}-${two(l.day)}") ?? 0
+            let utc = day * 86400 + l.hour * 3600 + l.minute * 60 + l.second - l.offset_minutes * 60
+            // Zones before 1900 can have an offset with seconds.
+            assert (utc - t).abs() < 60
+        }
+    }
+}

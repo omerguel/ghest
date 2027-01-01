@@ -1,0 +1,284 @@
+/// Textures and samplers of the Direct3D 11 layer.
+namespace mtl
+
+/// One upload is at most this large, so other threads get the lock in between.
+priv const DX_BAND: u64 = 4194304
+
+priv fn dx_new_texture(mut s: DxState, d: TextureDesc) -> u64 needs { Dx, std.sys.Stdio } {
+    if s.dev == 0 { return 0 }
+    let f = dx_format(d.format)
+    let t = DxTexture {
+        format: d.format
+        kind: d.kind
+        w: std.num.max(d.width, 1)
+        h: std.num.max(d.height, 1)
+        d: if d.kind == .D3 { std.num.max(d.depth, 1) } else { 1 }
+        layers: if d.kind == .D2Array { std.num.max(d.layers, 1) } else { 1 }
+        levels: std.num.max(d.levels, 1)
+    }
+    t.res_levels = t.levels
+    let can_target = dx_support(s, f.target) & DX_CAN_TARGET != 0
+    let bind = DX_BIND_READ
+    if d.write {
+        if dx_support(s, f.write) & DX_CAN_WRITE != 0 { bind |= DX_BIND_WRITE } else { dx_log("kernels cannot write this format, ${f.write}") }
+    }
+    // GenerateMips draws the levels.
+    t.can_mips = t.levels > 1 && d.kind != .D3 && can_target && dx_support(s, f.read) & DX_CAN_MIPS != 0
+    if can_target && (d.target || t.can_mips) { bind |= DX_BIND_TARGET }
+    let misc = if t.can_mips { DX_MISC_MIPS } else { 0 }
+    let hr: i32 = 0
+    if d.kind == .D3 {
+        let td = DxTex3Desc { w: t.w.to_u32(), h: t.h.to_u32(), d: t.d.to_u32(), levels: t.levels.to_u32(), format: f.res, bind, misc }
+        hr = Dx.create_tex3(dx_fn(s.dev, DX_CREATE_TEX3), s.dev, td, 0, mut t.res)
+    } else {
+        let td = DxTex2Desc { w: t.w.to_u32(), h: t.h.to_u32(), levels: t.levels.to_u32(), layers: t.layers.to_u32(), format: f.res, bind, misc }
+        hr = Dx.create_tex2(dx_fn(s.dev, DX_CREATE_TEX2), s.dev, td, 0, mut t.res)
+    }
+    if hr < 0 {
+        dx_log("no texture of ${t.w} x ${t.h} x ${t.d}, format ${f.res}, ${dx_hr(hr)}")
+        return 0
+    }
+    dx_make_views(s, mut t, bind & DX_BIND_WRITE != 0, bind & DX_BIND_TARGET != 0)
+    t.size = dx_texture_bytes(t)
+    s.allocated += t.size
+    dx_put(mut s.textures, t)
+}
+
+priv fn dx_texture_info(s: DxState, id: u64) -> TextureInfo {
+    let .Some(i) = dx_at(s.textures, id) else { return TextureInfo { format: .RGBA8Unorm, width: 0, height: 0, depth: 0, layers: 0, levels: 0, kind: .D2 } }
+    let t = s.textures.items[i]
+    TextureInfo { format: t.format, width: t.w, height: t.h, depth: t.d, layers: t.layers, levels: t.levels, kind: t.kind }
+}
+
+/// Bytes of all levels and slices.
+priv fn dx_texture_bytes(t: DxTexture) -> u64 {
+    let n: u64 = 0
+    for l in 0..t.levels { n += dx_level(t.w, l) * dx_level(t.h, l) * dx_level(t.d, l) }
+    n * t.layers * t.format.size()
+}
+
+/// The size of a side in a mip level.
+@inline
+priv fn dx_level(side: u64, level: u64) -> u64 { std.num.max(side >> std.num.min(level, 63), 1) }
+
+/// Makes the views of a texture or of a range of one.
+priv fn dx_make_views(s: DxState, mut t: DxTexture, write: bool, target: bool) needs { Dx, std.sys.Stdio } {
+    let f = dx_format(t.format)
+    let r = dx_read_desc(t, f.read)
+    if Dx.create_read(dx_fn(s.dev, DX_CREATE_SRV), s.dev, t.res, r, mut t.read) < 0 {
+        t.read = 0
+        dx_log("no read view of a texture, format ${f.read}")
+    }
+    if write {
+        let w = dx_write_desc(t, f.write)
+        if Dx.create_write(dx_fn(s.dev, DX_CREATE_UAV), s.dev, t.res, w, mut t.write) < 0 {
+            t.write = 0
+            dx_log("no write view of a texture, format ${f.write}")
+        }
+    }
+    if target && t.kind == .D2 {
+        let d = DxTargetDesc { format: f.target, kind: DX_RTV_2D, level: t.level.to_u32() }
+        if Dx.create_target(dx_fn(s.dev, DX_CREATE_RTV), s.dev, t.res, d, mut t.target) < 0 {
+            t.target = 0
+            dx_log("no render target view, format ${f.target}")
+        }
+    }
+}
+
+priv fn dx_read_desc(t: DxTexture, format: u32) -> DxReadDesc {
+    let a = t.level.to_u32()
+    let b = t.levels.to_u32()
+    match t.kind {
+        .D3 => DxReadDesc { format, kind: DX_SRV_3D, a, b }
+        .D2Array => DxReadDesc { format, kind: DX_SRV_2D_ARRAY, a, b, c: t.slice.to_u32(), d: t.layers.to_u32() }
+        // A slice of an array has only an array view (Texture2DArray in the shader).
+        .D2 => if t.slice > 0 { DxReadDesc { format, kind: DX_SRV_2D_ARRAY, a, b, c: t.slice.to_u32(), d: 1 } } else { DxReadDesc { format, kind: DX_SRV_2D, a, b } }
+    }
+}
+
+priv fn dx_write_desc(t: DxTexture, format: u32) -> DxWriteDesc {
+    let a = t.level.to_u32()
+    match t.kind {
+        .D3 => DxWriteDesc { format, kind: DX_UAV_3D, a, b: 0, c: t.d.to_u32() }
+        .D2Array => DxWriteDesc { format, kind: DX_UAV_2D_ARRAY, a, b: t.slice.to_u32(), c: t.layers.to_u32() }
+        .D2 => if t.slice > 0 { DxWriteDesc { format, kind: DX_UAV_2D_ARRAY, a, b: t.slice.to_u32(), c: 1 } } else { DxWriteDesc { format, kind: DX_UAV_2D, a } }
+    }
+}
+
+/// A texture that shows a range of levels and slices of another one.
+priv fn dx_new_view(mut s: DxState, id: u64, format: PixelFormat, kind: TextureKind, level: u64, levels: u64, slice: u64, slices: u64) -> u64 needs { Dx, std.sys.Stdio } {
+    let .Some(i) = dx_at(s.textures, id) else { return 0 }
+    let v = dx_view_of(s.textures.items[i], format, kind, level, levels, slice, slices)
+    if v.res_levels == 0 {
+        dx_log("a window has no texture views")
+        return 0
+    }
+    if v.parent == 0 { v.parent = id }
+    dx_make_views(s, mut v, s.textures.items[i].write != 0, s.textures.items[i].target != 0)
+    if v.read == 0 {
+        dx_free_views(v)
+        return 0
+    }
+    let _ = dx_retain(mut s, v.parent)
+    dx_put(mut s.textures, v)
+}
+
+/// The fields of a view of t without native views. Ranges are cut to those of t.
+priv fn dx_view_of(t: DxTexture, format: PixelFormat, kind: TextureKind, level: u64, levels: u64, slice: u64, slices: u64) -> DxTexture {
+    let l = std.num.min(level, t.levels - 1)
+    let k = std.num.min(slice, t.layers - 1)
+    DxTexture {
+        res: t.res
+        format
+        kind
+        w: dx_level(t.w, l)
+        h: dx_level(t.h, l)
+        d: dx_level(t.d, l)
+        layers: if kind == .D2Array { std.num.clamp(slices, 1, t.layers - k) } else { 1 }
+        levels: std.num.clamp(levels, 1, t.levels - l)
+        level: t.level + l
+        slice: t.slice + k
+        res_levels: t.res_levels
+        parent: t.parent
+    }
+}
+
+/// The D3D index of a level and slice of a texture or view.
+@inline
+priv fn dx_sub(t: DxTexture, level: u64, slice: u64) -> u32 { (t.level + level + (t.slice + slice) * t.res_levels).to_u32() }
+
+/// The box of a region in the texture: 2D textures have one plane.
+priv fn dx_box(t: DxTexture, r: Region) -> DxBox {
+    let z = if t.kind == .D3 { r.z } else { 0 }
+    let d = if t.kind == .D3 { std.num.max(r.d, 1) } else { 1 }
+    DxBox { x0: r.x.to_u32(), y0: r.y.to_u32(), z0: z.to_u32(), x1: (r.x + r.w).to_u32(), y1: (r.y + r.h).to_u32(), z1: (z + d).to_u32() }
+}
+
+/// Whether a region is inside of a level. Direct3D does not check it.
+priv fn dx_inside(t: DxTexture, level: u64, slice: u64, r: Region) -> bool {
+    if level >= t.levels || slice >= t.layers || r.w == 0 || r.h == 0 || r.d == 0 { return false }
+    r.x + r.w <= dx_level(t.w, level) && r.y + r.h <= dx_level(t.h, level) && (t.kind != .D3 || r.z + r.d <= dx_level(t.d, level))
+}
+
+/// An upload in parts.
+@derive(Copy, Eq)
+priv struct DxBands { res: u64 = 0, sub: u32 = 0, box: DxBox = DxBox { x0: 0, x1: 0 }, row: u64 = 0, image: u64 = 0, rows: u64 = 0, n: u64 = 0 }
+
+/// Checks an upload and cuts it. bytes_: the length of the source. The texture gets a
+/// reference, for the time between the parts: the last part gives it back.
+priv fn dx_bands(mut s: DxState, id: u64, r: Region, level: u64, slice: u64, row: u64, bytes_: u64) -> DxBands needs { std.sys.Stdio } {
+    let .Some(i) = dx_at(s.textures, id) else { return DxBands {} }
+    let t = s.textures.items[i]
+    if !dx_inside(t, level, slice, r) {
+        dx_log("a texture write is outside of the texture")
+        return DxBands {}
+    }
+    let d = if t.kind == .D3 { r.d } else { 1 }
+    let used = r.w * t.format.size()
+    assert row >= used && bytes_ >= row * (r.h * d - 1) + used
+    let _ = dx_retain(mut s, id)
+    // Direct3D ignores the bytes of a plane for 2D textures.
+    let image = std.num.min(row * r.h, 0xffffffff)
+    dx_cut(DxBands { res: t.res, sub: dx_sub(t, level, slice), box: dx_box(t, r), row, image }, r.h, d)
+}
+
+/// One part when it is small, else parts of whole rows in one plane.
+priv fn dx_cut(b: DxBands, h: u64, d: u64) -> DxBands {
+    if b.image * d <= DX_BAND { return DxBands { rows: h, n: 1, ..b } }
+    let rows = std.num.clamp(DX_BAND / b.row, 1, h)
+    DxBands { rows, n: d * ((h + rows - 1) / rows), ..b }
+}
+
+/// Part k: its box and the byte offset of its first row in the source.
+priv fn dx_band(b: DxBands, k: u64) -> (DxBox, u64) {
+    if b.n == 1 { return (b.box, 0) }
+    let h = (b.box.y1 - b.box.y0).to_u64()
+    let per = (h + b.rows - 1) / b.rows
+    let z = k / per
+    let y = k % per * b.rows
+    let end = std.num.min(y + b.rows, h)
+    let z0 = b.box.z0 + z.to_u32()
+    (DxBox { y0: b.box.y0 + y.to_u32(), y1: b.box.y0 + end.to_u32(), z0, z1: z0 + 1, ..b.box }, z * b.image + y * b.row)
+}
+
+priv fn dx_new_sampler(mut s: DxState, d: SamplerDesc) -> u64 needs { Dx, std.sys.Stdio } {
+    if s.dev == 0 { return 0 }
+    let filter = if d.filter == .Linear { DX_LINEAR } else { DX_POINT }
+    if d.mips is .Some(m) && m == .Linear { filter |= DX_LINEAR_MIP }
+    let address = match d.address { .ClampToEdge => DX_CLAMP, .Repeat => DX_WRAP, .ClampToZero => DX_BORDER }
+    // Without mips only the first level counts.
+    let x = dx_make_sampler(s, filter, address, if d.mips.is_none() { 0.0 } else { 1000.0 })
+    if x == 0 {
+        dx_log("no sampler")
+        return 0
+    }
+    dx_put(mut s.filters, x)
+}
+
+/// A texture that the CPU can read, from the free ones or a new one. 0 = no memory.
+priv fn dx_take_staging(mut s: DxState, key: DxStagingKey) -> u64 needs { Dx, std.sys.Stdio } {
+    for i in 0..s.staging.len() {
+        if s.staging[i].key == key {
+            let res = s.staging[i].res
+            let _ = try s.staging.swap_remove(i)
+            return res
+        }
+    }
+    let out: u64 = 0
+    let format = dx_format(key.format).res
+    let hr: i32 = 0
+    if key.d > 0 {
+        let d = DxTex3Desc { w: key.w.to_u32(), h: key.h.to_u32(), d: key.d.to_u32(), format, usage: DX_USAGE_STAGING, cpu: DX_CPU_READ }
+        hr = Dx.create_tex3(dx_fn(s.dev, DX_CREATE_TEX3), s.dev, d, 0, mut out)
+    } else {
+        let d = DxTex2Desc { w: key.w.to_u32(), h: key.h.to_u32(), format, usage: DX_USAGE_STAGING, cpu: DX_CPU_READ }
+        hr = Dx.create_tex2(dx_fn(s.dev, DX_CREATE_TEX2), s.dev, d, 0, mut out)
+    }
+    if hr < 0 {
+        dx_log("no staging texture of ${key.w} x ${key.h}, ${dx_hr(hr)}")
+        return 0
+    }
+    out
+}
+
+/// Keeps a few small staging textures for the next copy: probes read the same size again.
+priv fn dx_give_staging(mut s: DxState, res: u64, key: DxStagingKey) needs { Dx } {
+    if s.staging.len() < 8 && key.w * key.h * std.num.max(key.d, 1) * key.format.size() <= 1048576 {
+        s.staging.push(DxStaging { res, key })
+    } else {
+        dx_free(res)
+    }
+}
+
+/// A read view of a copy of the texture, for a kernel that also writes it: Direct3D
+/// does not bind the same level for reads and writes at the same time.
+priv fn dx_shadow_texture(mut s: DxState, i: u64) -> u64 needs { Dx, std.sys.Stdio } {
+    if s.textures.items[i].shadow == 0 {
+        // The shadow has only the range of the view.
+        let t = s.textures.items[i]
+        let c = DxTexture { format: t.format, kind: t.kind, w: t.w, h: t.h, d: t.d, layers: t.layers, levels: t.levels, res_levels: t.levels }
+        let f = dx_format(t.format).res
+        let hr: i32 = 0
+        if t.kind == .D3 {
+            let d = DxTex3Desc { w: t.w.to_u32(), h: t.h.to_u32(), d: t.d.to_u32(), levels: t.levels.to_u32(), format: f, bind: DX_BIND_READ }
+            hr = Dx.create_tex3(dx_fn(s.dev, DX_CREATE_TEX3), s.dev, d, 0, mut c.res)
+        } else {
+            let d = DxTex2Desc { w: t.w.to_u32(), h: t.h.to_u32(), levels: t.levels.to_u32(), layers: t.layers.to_u32(), format: f, bind: DX_BIND_READ }
+            hr = Dx.create_tex2(dx_fn(s.dev, DX_CREATE_TEX2), s.dev, d, 0, mut c.res)
+        }
+        if hr < 0 {
+            dx_log("no copy of a texture that a kernel reads and writes, ${dx_hr(hr)}")
+            return 0
+        }
+        dx_make_views(s, mut c, false, false)
+        s.textures.items[i].shadow = c.res
+        s.textures.items[i].shadow_read = c.read
+    }
+    let t = s.textures.items[i]
+    for slice in 0..t.layers {
+        for level in 0..t.levels {
+            Dx.copy_level(dx_fn(s.ctx, DX_COPY_REGION), s.ctx, t.shadow, (level + slice * t.levels).to_u32(), 0, 0, 0, t.res, dx_sub(t, level, slice), 0)
+        }
+    }
+    t.shadow_read
+}

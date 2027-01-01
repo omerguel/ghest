@@ -1,0 +1,190 @@
+/// Cost numbers of the frames with GHEST_PERF=1. Offscreen runs print them at each script command
+/// "stats", windows every two seconds of frames.
+namespace app
+
+/// Milliseconds.
+@derive(Copy)
+pub struct PerfFrame {
+    pub total: f32 = 0.0
+    pub wait: f32 = 0.0
+    pub before_ui: f32 = 0.0
+    pub ui: f32 = 0.0
+    pub track: f32 = 0.0
+    pub paint: f32 = 0.0
+    /// Display wait before the input.
+    pub pace: f32 = 0.0
+    pub draw_cmds: u64 = 0
+}
+
+pub struct Perf {
+    pub on: bool = false
+    priv frames: Vec<PerfFrame> = []
+    /// The counters at the last print.
+    priv text: text.Counts = text.Counts {}
+    priv uploads: gpu.UploadCounts = gpu.UploadCounts {}
+    priv last_print: i64 = 0
+    /// GHEST_PACE_LOG: a line per presented frame goes to this file.
+    priv pace_log: str = ""
+}
+
+pub fn App.perf_init(mut a: App) needs { AppSys } {
+    if !env_on("GHEST_PERF") { return }
+    a.perf.on = true
+    a.gpu.keep_finished_stats(true)
+    // Every frame repaints all tiles: painter cost of the whole window. Every frame presents
+    // (tinted dirty tiles): compositor cost of the window.
+    a.gpu.set_debug(gpu.Debug { force_full_repaint: env_on("GHEST_FULL_REPAINT"), show_dirty_tiles: env_on("GHEST_PRESENT_ALL") })
+    a.perf.pace_log = std.sys.Env.var_non_empty("GHEST_PACE_LOG") ?? ""
+    a.perf_restart()
+}
+
+/// The next numbers count from here.
+priv fn App.perf_restart(mut a: App) needs { AppSys } {
+    a.perf.frames.clear()
+    a.perf.text = Texts.counts()
+    a.perf.uploads = a.gpu.upload_counts()
+    a.perf.last_print = core.now()
+}
+
+pub fn App.perf_frame(mut a: App, f: PerfFrame) needs { AppSys } {
+    a.perf.frames.push(f)
+    if !a.headless && !a.live && ms_since(a.perf.last_print) > 2000.0 { a.perf_print("window") }
+}
+
+/// Median, 95 percent and maximum.
+@derive(Copy)
+priv struct Spread { p50: f32 = 0.0, p95: f32 = 0.0, max: f32 = 0.0 }
+
+pub fn sort_numbers(mut v: Vec<f32>) { v.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } } }
+
+priv fn Spread.of(move v: Vec<f32>) -> Spread {
+    let n = v.len()
+    if n == 0 { return Spread {} }
+    sort_numbers(mut v)
+    Spread { p50: v[n / 2], p95: v[std.num.min(n * 95 / 100, n - 1)], max: v[n - 1] }
+}
+
+priv fn Spread.text(s: Spread) -> str { "${decimal(s.p50, 2)}/${decimal(s.p95, 2)}/${decimal(s.max, 2)}" }
+priv fn Spread.words(s: Spread) -> str { "ms p50 ${decimal(s.p50, 2)} p95 ${decimal(s.p95, 2)} max ${decimal(s.max, 2)}" }
+
+/// Prints the numbers since the last print and starts again.
+pub fn App.perf_print(mut a: App, label: str) needs { AppSys } {
+    if !a.perf.on { return }
+    let painted = a.gpu.take_finished_stats()
+    if !a.perf.frames.is_empty() {
+        a.perf.print_frames(label)
+        a.perf_print_display(label, painted)
+        a.perf_print_painter(painted)
+        let (now, peak) = platform.memory_footprint()
+        say("  memory: footprint ${now >> 20} MB  peak ${peak >> 20} MB  gpu ${mtl.Gpu.allocated_bytes() >> 20} MB")
+    }
+    a.perf_restart()
+}
+
+priv fn Perf.print_frames(p: Perf, label: str) needs { std.sys.Stdio } {
+    let n = p.frames.len()
+    let over8: u64 = 0
+    let over16: u64 = 0
+    let cmds: u64 = 0
+    for f in p.frames {
+        if f.total > 8.0 { over8 += 1 }
+        if f.total > 16.0 { over16 += 1 }
+        cmds += f.draw_cmds
+    }
+    let total = Spread.of([f.total for f in p.frames])
+    let wait = Spread.of([f.wait for f in p.frames])
+    let line = "perf $label: frames $n  ${total.words()}  >8 $over8 >16 $over16  ui ${Spread.of([f.ui for f in p.frames]).text()}"
+    line.push("  track ${Spread.of([f.track for f in p.frames]).text()}  paint ${Spread.of([f.paint for f in p.frames]).text()}")
+    line.push("  pre ${Spread.of([f.before_ui for f in p.frames]).text()}  wait p95 ${decimal(wait.p95, 2)} max ${decimal(wait.max, 2)}  draw cmds ${cmds / n}")
+    say(line)
+}
+
+/// GPU time of the frames and what the display showed.
+priv fn App.perf_print_display(mut a: App, label: str, painted: [gpu.Stats]) needs { AppSys } {
+    let frame_gpu = Spread.of([st.frame_gpu_ms.to_f32() for st in painted if !st.skipped])
+    if frame_gpu.max > 0.0 { say("  frame gpu ms ${frame_gpu.text()}  display wait ms ${Spread.of([f.pace for f in a.perf.frames]).text()}") }
+    let shown = a.gpu.take_presents()
+    if !shown.is_empty() {
+        if a.perf.pace_log != "" { log_presents(a.perf.pace_log, label, shown, painted) }
+        print_presents(shown, a.win.refresh_rate().to_f64())
+    }
+    let late = a.gpu.take_latencies()
+    let n = late.len()
+    if n > 0 { say("  input to display: frames $n  ${Spread.of(move late).words()}") }
+}
+
+/// Display intervals of frames that presented one after another (a drag, an animation). A missed
+/// refresh is an interval longer than one refresh period.
+priv fn print_presents(shown: [gpu.Present], hz: f64) needs { std.sys.Stdio } {
+    let period = if hz > 0.0 { 1.0 / hz } else { 1.0 / 60.0 }
+    let intervals: Vec<f32> = []
+    let dropped: u64 = 0
+    let missed: u64 = 0
+    let prev = gpu.Present {}
+    for p in shown {
+        if p.time <= 0.0 {
+            dropped += 1
+            continue
+        }
+        if prev.time > 0.0 && p.frame == prev.frame + 1 {
+            intervals.push(((p.time - prev.time) * 1000.0).to_f32())
+            missed += missed_refreshes(p.time - prev.time, period)
+        }
+        prev = p
+    }
+    let n = intervals.len()
+    let share = if n > 0 { missed.to_f32() * 100.0 / n.to_f32() } else { 0.0 }
+    say("  display: presents ${shown.len()}  dropped $dropped  interval ${Spread.of(move intervals).words()} over $n  missed refreshes $missed (${decimal(share, 1)} per 100 frames at ${decimal(hz.to_f32(), 0)} Hz)")
+}
+
+/// Refreshes without a new frame in the interval between two frames.
+pub fn missed_refreshes(interval: f64, period: f64) -> u64 { ((interval / period + 0.5).floor() - 1.0).max(0.0).to_u64() }
+
+/// Adds one line per presented frame to a CSV file, times in ms from the input read: label, frame,
+/// GPU time, GPU end, display, renderer, interval to the frame before.
+priv fn log_presents(path: str, label: str, shown: [gpu.Present], painted: [gpu.Stats]) needs { std.sys.Fs } {
+    let stats: Map<u64, gpu.Stats> = Map.new()
+    for st in painted { stats.insert(st.frame, st) }
+    let out = ""
+    let prev = gpu.Present {}
+    for p in shown {
+        let st = stats.lookup(p.frame) ?? gpu.Stats {}
+        let end = if st.gpu_end > 0.0 { (st.gpu_end - p.input) * 1000.0 } else { -1.0 }
+        let display = if p.time > 0.0 { (p.time - p.input) * 1000.0 } else { -1.0 }
+        let interval = if prev.time > 0.0 && p.time > 0.0 && p.frame == prev.frame + 1 { (p.time - prev.time) * 1000.0 } else { -1.0 }
+        let times = [three_digits(v) for v in [st.frame_gpu_ms, end, display, (p.seen - p.input) * 1000.0, interval]]
+        out.push("$label,${p.frame},${std.text.join(times, ",")}\n")
+        prev = p
+    }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Append) else { return }
+    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(out))
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+priv fn three_digits(v: f64) -> str { std.text.fmt_f64_fixed(v, 3) }
+
+priv fn App.perf_print_painter(a: App, painted: [gpu.Stats]) needs { AppSys } {
+    let done = [st for st in painted if !st.skipped]
+    let tiles = Spread.of([st.tiles_painted.to_f32() for st in done])
+    let total: u64 = 0
+    for st in done { total += st.tiles_painted }
+    let cmds: u64 = 0
+    for st in painted { cmds += st.commands }
+    let n = painted.len()
+    let texts = Texts.counts()
+    let up = a.gpu.upload_counts()
+    let line = "  painter: frames $n skipped ${n - done.len()}  tiles/frame p50 ${decimal(tiles.p50, 0)} p95 ${decimal(tiles.p95, 0)} max ${decimal(tiles.max, 0)} total $total"
+    line.push("  gpu ms ${Spread.of([st.gpu_ms.to_f32() for st in done]).text()}  gpu cmds ${if n > 0 { cmds / n } else { 0 }}")
+    line.push("  shaped ${texts.shaped - a.perf.text.shaped}  glyphs ${texts.rasterized - a.perf.text.rasterized}")
+    line.push("  uploads ${up.count - a.perf.uploads.count} (${decimal((up.bytes - a.perf.uploads.bytes).to_f32() / 1.0e6, 1)} MB)")
+    say(line)
+}
+
+test "spread and missed refreshes" {
+    let s = Spread.of([5.0, 1.0, 3.0, 2.0, 4.0])
+    assert s.p50 == 3.0 && s.p95 == 5.0 && s.max == 5.0
+    assert Spread.of([]).max == 0.0
+    assert missed_refreshes(1.0 / 60.0, 1.0 / 60.0) == 0
+    assert missed_refreshes(3.1 / 60.0, 1.0 / 60.0) == 2
+    assert missed_refreshes(0.1 / 60.0, 1.0 / 60.0) == 0
+}

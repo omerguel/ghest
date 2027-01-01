@@ -1,0 +1,46 @@
+/// A second view of a photo beside the main one: the 1:1 view of the panels. It is the render of the main view
+/// (render_step) into a target and a histogram of its own, so it has the same pixels and the caches of the main view stay.
+///
+/// The film tables, the analysis and the coarse field do not depend on the zoom: both views share them. Render the edit that
+/// the main view shows, after the main view. Another edit builds them again, for the main view too.
+namespace develop
+
+pub struct SideView {
+    priv target: ViewTarget = ViewTarget {}
+    priv hist: HistogramState = HistogramState {}
+    /// The state of the source that the stages in target are made from.
+    priv gen: u64 = 0
+}
+
+/// Empty: the first render makes its textures.
+pub fn SideView.new() -> SideView { SideView {} }
+
+pub fn SideView.is_empty(s: SideView) -> bool { s.gen == 0 }
+
+pub fn SideView.release(mut s: SideView) needs { mtl.Gpu } {
+    s.target.release()
+    s.hist.release()
+    s.gen = 0
+}
+
+/// Renders a part of the photo (view.zoom above 0). The texture is as in Develop.render and belongs to s. Unchanged inputs
+/// give it again without GPU work.
+pub fn Develop.render_side(mut d: Develop, mut cmd: mtl.CommandBuffer, mut s: SideView, id: SourceId, p: core.EditParams, strokes: Option<view core.BrushStore>, view: View) -> mtl.Texture needs { Host } {
+    let .Some(src) = d.source(id) else { return mtl.Texture.none() }
+    let gen = core.HASH_SEED
+    core.hash_mix(mut gen, (id, src.view_gen, d.view_gen))
+    if s.gen != gen {
+        // ViewTarget.invalidate reaches only the main view.
+        s.gen = gen
+        s.target.output_key = 0
+        s.target.canvas.resample_key = 0
+        if !s.target.node_cache.entries.is_empty() { s.target.node_cache.drop(mut s.target.pool) }
+    }
+    if s.hist.buffer[0].is_none() { s.hist = HistogramState.new() }
+    std.mem.swap(mut d.target, mut s.target)
+    std.mem.swap(mut d.hist, mut s.hist)
+    let tex = d.render_step(mut cmd, id, p, strokes, view, false).tex
+    std.mem.swap(mut d.target, mut s.target)
+    std.mem.swap(mut d.hist, mut s.hist)
+    tex
+}

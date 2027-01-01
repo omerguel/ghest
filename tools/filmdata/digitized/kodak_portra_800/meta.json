@@ -1,0 +1,160 @@
+{
+  "stock_id": "kodak_portra_800",
+  "name": "Kodak Professional Portra 800",
+  "maker": "Kodak",
+  "documents": [
+    {
+      "title": "E-4040",
+      "url": "https://imaging.kodakalaris.com/sites/default/files/files/products/e4040_portra_800.pdf",
+      "revision": "2016-02 (Revised 2-16)",
+      "pages": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF (pymupdf get_drawings), axes fitted to tick marks; tools/filmdata/digitize_color.py",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": -1.74,
+  "facts": {
+    "iso": 800,
+    "iso_filtered": [
+      {
+        "light": "photolamp 3400 K",
+        "filter": "WRATTEN 80B",
+        "iso": 250
+      },
+      {
+        "light": "tungsten 3200 K",
+        "filter": "WRATTEN 80A",
+        "iso": 200
+      }
+    ],
+    "base_thickness_um": {
+      "135": 100,
+      "120": 100
+    },
+    "base_type": {
+      "135": "ESTAR Thick",
+      "120": "ESTAR Thick"
+    },
+    "antihalation": null,
+    "process": "C-41",
+    "densitometry": "Status M",
+    "gray_card_density": [
+      0.75,
+      0.95
+    ],
+    "gray_scale_lightest_step_density": [
+      1.0,
+      1.2
+    ],
+    "forehead_density": {
+      "light": [
+        0.95,
+        1.25
+      ],
+      "dark": [
+        0.75,
+        1.1
+      ]
+    },
+    "reciprocity": [
+      {
+        "t_s": 0.0001,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 1,
+        "stops": 0,
+        "filter": ""
+      }
+    ],
+    "push": {
+      "curves_push1.csv": {
+        "ei": 1600,
+        "stops": 1,
+        "log_h_ref": -1.74,
+        "gray_card_density": [
+          0.85,
+          1.05
+        ],
+        "gray_scale_lightest_step_density": [
+          1.2,
+          1.4
+        ],
+        "forehead_density": {
+          "light": [
+            1.1,
+            1.4
+          ],
+          "dark": [
+            0.9,
+            1.25
+          ]
+        }
+      },
+      "curves_push2.csv": {
+        "ei": 3200,
+        "stops": 2,
+        "log_h_ref": -1.74,
+        "gray_card_density": [
+          0.95,
+          1.15
+        ],
+        "gray_scale_lightest_step_density": [
+          1.4,
+          1.6
+        ],
+        "forehead_density": {
+          "light": [
+            1.25,
+            1.55
+          ],
+          "dark": [
+            1.0,
+            1.35
+          ]
+        }
+      }
+    },
+    "pgi": {
+      "scale": "Kodak Print Grain Index",
+      "viewing_distance_in": 14,
+      "by_format": {
+        "135": {
+          "4x6": 48,
+          "8x10": 70,
+          "16x20": 99,
+          "magnification": [
+            4.4,
+            8.8,
+            17.8
+          ]
+        },
+        "120 (6x6)": {
+          "4x6": 36,
+          "8x10": 48,
+          "16x20": 70,
+          "magnification": [
+            2.6,
+            4.4,
+            8.8
+          ]
+        }
+      }
+    },
+    "rms48_at_1": null,
+    "other": "Reciprocity: no correction from 1/10000 s to 1 s. The sheet gives no push process times (only 'Process: 1 Stop Push' / '2 Stop Push' on the plots). High-speed film: sensitive to environmental radiation.",
+    "base_note": "Kodak E-4040 (2025 revision) prints 0.10 mm ESTAR Thick Base for 135 and 120; older revisions printed acetate"
+  },
+  "rms_x": null,
+  "pgi_note": "Kodak Print Grain Index: diffuse-printing illumination, 14 in viewing distance for all print sizes, 4 units = 1 JND for 90 % of observers, 25 = visual threshold; not comparable to rms granularity",
+  "mtf_note": "response in percent vs cycles/mm, as printed (log-log plot); daylight exposure",
+  "sensitivity_note": "log10 sensitivity, sensitivity = 1/(exposure in erg/cm^2) to reach the stated density",
+  "notes": "p1: ISO, base; p2: reciprocity; p3: exposure aims for EI 800/1600/3200, PGI; p4: characteristic curves (EI 800, push 1, push 2) and spectral sensitivity; p5: dye density, MTF. EI 800 plot: x tick labels are misprinted (-4.0, -2.0, -3.0, -1.0, 0.0, 1.0 in order); ticks are uniform, so the axis was set from the ticks as -4..1 (manual pairs in the spec). Figure number printed 'E40440E'. All three plots share Log H Ref -1.74 and the same x range (-3.74 .. 0.26 = ref +/- 2.0); the push curves are therefore drawn against the same exposure axis (exposed at EI 1600/3200 means 1/2 stops less light at the same density aim). Midscale-neutral dye curve is drawn dashed; gaps between dashes are bridged linearly. Spectral sensitivity: density 0.2 above D-min, effective exposure 1/200 s."
+}

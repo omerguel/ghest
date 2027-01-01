@@ -1,0 +1,218 @@
+/// The Presets panel and the History panel of Develop. Snapshots are above the history steps.
+namespace app
+
+/// Space at the left of a row in a category.
+priv const PRESET_INDENT: f32 = 16.0
+
+pub struct SideState {
+    /// Categories that show their presets.
+    priv open: Set<str> = Set.new()
+    /// The open file dialog picks presets.
+    priv dialog: bool = false
+}
+
+/// What the mouse did on a row of a list.
+@derive(Copy)
+priv struct SideRow {
+    r: core.Rect
+    hovered: bool
+    clicked: bool
+    /// The delete icon was clicked.
+    deleted: bool
+    right_clicked: bool
+}
+
+pub fn App.side_panel(mut a: App, p: Panel, r: core.Rect) needs { AppSys } {
+    a.ui.scroll_begin("list", r, core.v2(a.ui.theme.pad - 6.0, 6.0))
+    if p == .Presets {
+        if side_new_row(mut a.ui, "New Preset") {
+            a.preset_name = ""
+            a.request_modal(MODAL_PRESET)
+        }
+        a.presets_list()
+    } else {
+        if side_new_row(mut a.ui, "New Snapshot") {
+            let p = a.edit.params.whole()
+            a.cat.histories.modify(a.edit.photo) { mut h => h.snapshot_add("Snapshot ${h.snapshots.len() + 1}", p) }
+        }
+        a.snapshots_list()
+        a.history_list()
+        a.compare_menu()
+    }
+    a.ui.scroll_end()
+}
+
+/// The first row. True on a click.
+priv fn side_new_row(mut u: ui.Ui, label: str) -> bool needs { ui.Host } {
+    let th = u.theme
+    let r = u.next_rect(th.row_h)
+    let id = u.id(label)
+    let ia = u.interact(id, r)
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    if h > 0.0 { u.draw_rect(r, th.raised.fade(h), radius: th.radius_sm) }
+    let c = th.text_faint.lerp(th.text, h)
+    u.draw_icon(.Plus, core.rect(r.x + 6.0, r.y + (r.h - 12.0) / 2.0, 12.0, 12.0), c)
+    u.draw_text_rect(label, core.rect(r.x + 24.0, r.y, r.w - 24.0, r.h), c)
+    ia.clicked
+}
+
+/// A row of a list. The caller pushes an id of its own. A row that can go shows its delete icon on hover.
+priv fn side_row(mut u: ui.Ui, label: str, indent: f32, selected: bool, can_delete: bool) -> SideRow needs { ui.Host } {
+    let th = u.theme
+    let full = u.next_rect(th.row_h)
+    let id = u.id("row")
+    let h = u.hover_fade(id, u.hoverable(full))
+    let delete_id = u.id("delete")
+    let icon = core.rect(full.x + full.w - 22.0, full.y + 2.0, 20.0, full.h - 4.0)
+    let r = full
+    let delete = ui.Interaction {}
+    if can_delete {
+        // Before the row, so it gets the press.
+        delete = u.interact(delete_id, icon)
+        r.w -= 24.0
+    }
+    let ia = u.interact(id, r)
+
+    if selected {
+        u.draw_rect(core.rect(full.x, full.y + 4.0, 2.0, (full.h - 8.0).max(0.0)), th.text_strong)
+    } else if h > 0.0 {
+        u.draw_rect(full, th.raised.fade(h), radius: th.radius_sm)
+    }
+    if can_delete {
+        let dh = u.hover_fade(delete_id, delete.hovered)
+        if h.max(dh) > 0.0 { u.draw_icon(.Close, ui.inset(icon, 4.0, 4.0), th.text_faint.lerp(th.text, dh).fade(h.max(dh))) }
+    }
+    let c = if selected { th.text_strong } else { th.text_dim.lerp(th.text, h) }
+    u.draw_text_rect(label, core.rect(r.x + 6.0 + indent, r.y, (r.w - 6.0 - indent).max(0.0), r.h), c)
+    SideRow { r: full, hovered: ia.hovered, clicked: ia.clicked, deleted: delete.clicked, right_clicked: u.right_clicked(full) }
+}
+
+// Presets
+
+/// Presets without a category first, then one row per category that opens and closes.
+priv fn App.presets_list(mut a: App) needs { AppSys } {
+    // The row that does not preview until the mouse leaves it (after a click).
+    let held = a.edit.hover_hold
+    a.edit.hover_hold = .None
+    let delete: Option<u64> = .None
+    a.preset_rows("", 0.0, held, mut delete)
+
+    let categories: Vec<str> = []
+    for p in a.cat.presets { if p.category != "" && !categories.contains(p.category) { categories.push(p.category.clone()) } }
+    for name in categories {
+        a.ui.push_id(name)
+        let row = side_row(mut a.ui, name, PRESET_INDENT, false, false)
+        if row.clicked && !a.side.open.remove(name) { let _ = a.side.open.insert(name.clone()) }
+        let open = a.side.open.contains(name)
+        let t = a.ui.animate("open", if open { 1.0 } else { 0.0 }, a.ui.theme.expand_speed)
+        a.ui.draw_chevron(core.v2(row.r.x + 12.0, row.r.y + row.r.h / 2.0), 12.0, t * 90.0, a.ui.theme.text_faint)
+        a.ui.pop_id()
+        if open { a.preset_rows(name, PRESET_INDENT, held, mut delete) }
+    }
+    if delete is .Some(i) {
+        a.edit.hover_preset = .None
+        a.edit.hover_hold = .None
+        let name = a.cat.presets[i].name.clone()
+        let _ = a.cat.preset_delete(name)
+    }
+}
+
+/// The presets of a category. The main view shows the one below the mouse.
+priv fn App.preset_rows(mut a: App, category: str, indent: f32, held: Option<u64>, mut delete: Option<u64>) needs { AppSys } {
+    for i in 0..a.cat.presets.len() {
+        if a.cat.presets[i].category != category { continue }
+        let mine = !a.cat.presets[i].builtin
+        a.ui.push_id(i)
+        let row = side_row(mut a.ui, a.cat.presets[i].name, indent, false, mine)
+        a.ui.pop_id()
+        if row.hovered && a.ui.active.is_none() { if held == .Some(i) { a.edit.hover_hold = held } else { a.edit.hover_preset = .Some(i) } }
+        if row.clicked {
+            let p = a.edit.params
+            catalog.preset_apply(a.cat.presets[i], mut p)
+            let name = a.cat.presets[i].name.clone()
+            a.edit_set(p, name)
+            a.edit.hover_preset = .None
+            a.edit.hover_hold = .Some(i)
+        }
+        if mine && (row.deleted || row.right_clicked) { delete = .Some(i) }
+    }
+}
+
+pub fn App.preset_import_dialog(mut a: App) needs { AppSys } {
+    if a.win.open_files_dialog(location: home_dir(), filter_name: "Lightroom Preset", filter_pattern: "xmp") { a.side.dialog = true }
+}
+
+/// Takes the files of a finished dialog when it picks presets.
+pub fn App.preset_dialog_result(mut a: App, res: platform.DialogResult) -> bool needs { AppSys } {
+    if !a.side.dialog { return false }
+    a.side.dialog = false
+    if !res.canceled && !res.error { a.presets_import(res.paths) }
+    true
+}
+
+/// Lightroom presets become presets of the user, and the list shows them.
+fn App.presets_import(mut a: App, paths: [str]) needs { AppSys } {
+    if paths.is_empty() { return }
+    let n = a.cat.lr_presets_import(paths)
+    if n == 0 {
+        a.ui.toast("No presets")
+        return
+    }
+    a.ui.toast(if n == 1 { "1 preset" } else { "$n presets" })
+    a.dock_open(.Presets)
+    for p in a.cat.presets { if p.category != "" && !p.builtin { let _ = a.side.open.insert(p.category.clone()) } }
+}
+
+// History
+
+priv fn App.snapshots_list(mut a: App) needs { AppSys } {
+    let .Some(at) = a.cat.histories.index_of_opt(a.edit.photo) else { return }
+    let n = a.cat.histories.values_view()[at].snapshots.len()
+    if n == 0 { return }
+    let delete: Option<u64> = .None
+    a.ui.push_id("snapshots")
+    for i in 0..n {
+        a.ui.push_id(i)
+        let row = side_row(mut a.ui, a.cat.histories.values_view()[at].snapshots[i].name, 0.0, false, true)
+        a.ui.pop_id()
+        if row.right_clicked {
+            let p = a.cat.histories.values_view()[at].snapshots[i].params
+            a.compare_menu_request(p)
+        }
+        if row.clicked { a.snapshot_restore(i) }
+        if row.deleted { delete = .Some(i) }
+    }
+    a.ui.pop_id()
+    if delete is .Some(i) { a.cat.histories.modify(a.edit.photo) { mut h => h.snapshot_remove(i) } }
+
+    a.ui.space(5.0)
+    let line = a.ui.next_rect(a.ui.px())
+    a.ui.draw_hline(line.x, line.x + line.w, line.y, a.ui.theme.separator)
+    a.ui.space(5.0)
+}
+
+/// The snapshot becomes a new step of the history.
+priv fn App.snapshot_restore(mut a: App, i: u64) {
+    a.cat.histories.modify(a.edit.photo) { mut h => h.snapshot_apply(i) }
+    let active = a.edit.params.node
+    a.edit_take_step(.Some(active))
+    a.edit.changed_at = a.ui.input.time
+}
+
+/// The steps, newest first.
+priv fn App.history_list(mut a: App) needs { AppSys } {
+    let .Some(at) = a.cat.histories.index_of_opt(a.edit.photo) else { return }
+    let n = a.cat.histories.values_view()[at].steps.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        let h: view catalog.History = a.cat.histories.values_view()[at]
+        a.ui.push_id(i)
+        let row = side_row(mut a.ui, h.steps[i].name, 0.0, i == h.cursor, false)
+        a.ui.pop_id()
+        if row.right_clicked {
+            let p = h.steps[i].params
+            a.compare_menu_request(p)
+        }
+        if row.clicked { a.edit_goto(i) }
+    }
+}

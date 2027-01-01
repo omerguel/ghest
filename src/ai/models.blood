@@ -1,0 +1,269 @@
+/// Model registry (the asset ai_models.json) and the first-use download. curl fetches into
+/// <file>.part, the worker checks the size and the SHA-256, then renames it into place.
+/// Each URL names one revision of its file, so a change at the source cannot break the
+/// download. A transfer that stops is continued (a few tries), and the part file of a
+/// download that failed stays for the next download to continue.
+namespace ai
+
+@derive(std.Json, Eq)
+pub struct ModelInfo {
+    pub id: str = ""
+    pub file: str = ""
+    pub url: str = ""
+    pub sha256: str = ""
+    pub bytes: u64 = 0
+    pub license: str = ""
+    pub source: str = ""
+    pub use: str = ""
+}
+
+@derive(std.Json)
+priv struct Registry { models: Vec<ModelInfo> = [] }
+
+/// The entries of ai_models.json, none when it does not read.
+priv fn load_registry() -> Vec<ModelInfo> needs { core.Assets, std.sys.Stdio } {
+    try {
+        let text = std.text.from_utf8(core.Assets.read("ai_models.json")?)?
+        let r: Registry = std.json.decode(text)?
+        r.models
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("ai: cannot read $path")
+            []
+        }
+        std.Malformed { .. } | std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("ai: ai_models.json is not valid")
+            []
+        }
+    }
+}
+
+priv fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok().map { move s => s.len } }
+
+/// True when the file has the registry size and SHA-256.
+pub fn file_matches(path: str, info: ModelInfo) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.read(path)).ok() is .Some(data) { bytes_match(data, info) } else { false }
+}
+
+/// True when the bytes have the registry size and SHA-256.
+pub fn bytes_match(data: [u8], info: ModelInfo) -> bool {
+    if data.len() != info.bytes { return false }
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    std.enc.hex_32(h.finish()) == info.sha256
+}
+
+@derive(Copy, Eq)
+pub enum DownloadError {
+    Canceled
+    NoCurl
+    Write
+    Checksum
+    /// The transfer stopped. The part file is kept: the next download continues it.
+    Stopped
+}
+
+impl std.Show for DownloadError {
+    fn show(e: DownloadError, mut out: str) {
+        out.push(match e {
+            .Canceled => "canceled"
+            .NoCurl => "curl is not available"
+            .Write => "cannot write model file"
+            .Checksum => "checksum mismatch"
+            .Stopped => "download failed"
+        })
+    }
+}
+
+/// The end of a download.
+@derive(Copy, Eq)
+pub struct DownloadEnd {
+    pub kind: Kind
+    /// .None: the model is in place.
+    pub error: Option<DownloadError>
+}
+
+/// A download for the worker.
+pub struct Download {
+    pub kind: Kind
+    pub info: ModelInfo
+    pub dest: str
+}
+
+/// The downloads of models, one at a time. The app forks download_worker once.
+pub shareable service Downloads {
+    /// Starts the download of a model. False when one runs or its end was not taken yet,
+    /// the registry has no entry, the file is in place, or the folder is not set.
+    fn start(k: Kind) -> bool
+    /// The model that downloads now.
+    fn current() -> Option<Kind>
+    /// Progress 0..1 of the download.
+    fn progress() -> f32
+    /// Asks the download to stop. It ends with the error Canceled.
+    fn cancel()
+    /// The end of the download, one time.
+    fn poll() -> Option<DownloadEnd>
+    /// Ends the worker. A download that runs stops, and its part file is kept.
+    fn stop()
+    /// Worker: waits for the next download, .None at the end of the app.
+    fn next() -> Option<Download>
+    /// Worker: why the download must end now.
+    fn stopped() -> Option<DownloadError>
+    /// Worker: the bytes in the part file.
+    fn received(bytes: u64)
+    /// Worker: the download ended.
+    fn finish(end: DownloadEnd)
+}
+
+@derive(Copy)
+priv struct DownloadState {
+    kind: Option<Kind> = .None
+    bytes: u64 = 0
+    end: Option<DownloadEnd> = .None
+}
+
+priv fn drop_jobs(move c: std.sync.Channel<Download>) { std.sync.Channel.release(move c) }
+
+pub layer Downloads.Live: Downloads needs { Models, std.sys.Fs } {
+    let jobs: std.sync.Channel<Download> = std.sync.Channel.new(0)
+    let state: std.sync.Mutex<DownloadState> = std.sync.Mutex.new(DownloadState {})
+    let bytes: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let canceled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let closed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    defer drop_jobs(move jobs)
+
+    fn start(k: Kind) -> bool {
+        let dest = Models.path(k)
+        let .Some(info) = Models.info(k) else { return false }
+        if dest.is_empty() || Models.present(k) || closed.load(.Acquire) { return false }
+        let size = info.bytes
+        let free = state.with { mut s =>
+            if s.kind.is_some() || s.end.is_some() { false } else {
+                s.kind = .Some(k)
+                s.bytes = size
+                true
+            }
+        }
+        if !free { return false }
+        canceled.store(false, .Release)
+        bytes.store(0, .Release)
+        // A short or stale file under the final name would block the download.
+        let _ = try std.sys.Fs.remove(dest)
+        let _ = try std.sys.Fs.make_dir_all(core.parent_path(dest))
+        let _ = jobs.send(Download { kind: k, info: move info, dest: move dest })
+        true
+    }
+    fn current() -> Option<Kind> { state.with { mut s => s.kind } }
+    fn progress() -> f32 {
+        let size = state.with { mut s => s.bytes }
+        if size == 0 { return 0.0 }
+        (bytes.load(.Relaxed).to_f32() / size.to_f32()).clamp(0.0, 1.0)
+    }
+    fn cancel() { canceled.store(true, .Release) }
+    fn poll() -> Option<DownloadEnd> { state.with { mut s => std.mem.take(mut s.end) } }
+    fn stop() {
+        closed.store(true, .Release)
+        std.sync.Channel.close(jobs)
+    }
+    fn next() -> Option<Download> { (try jobs.recv()).ok() }
+    fn stopped() -> Option<DownloadError> {
+        if closed.load(.Acquire) { return .Some(.Stopped) }
+        if canceled.load(.Acquire) { return .Some(.Canceled) }
+        .None
+    }
+    fn received(n: u64) { bytes.store(n, .Relaxed) }
+    fn finish(end: DownloadEnd) {
+        state.with { mut s =>
+            s.kind = .None
+            s.end = .Some(end)
+        }
+    }
+}
+
+/// Fetches the models that Downloads.start asks for, until Downloads.stop.
+pub fn download_worker() needs { Downloads, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    while Downloads.next() is .Some(d) {
+        let error = (try download_run(d)).err()
+        if error is .Some(e) {
+            std.sys.Stdio.eprintln("ai: ${d.info.id} model download failed: $e")
+            if e != .Stopped { let _ = try std.sys.Fs.remove(part_path(d)) }
+        }
+        Downloads.finish(DownloadEnd { kind: d.kind, error })
+    }
+}
+
+priv const DOWNLOAD_TRIES: u64 = 4
+
+priv fn part_path(d: Download) -> str { "${d.dest}.part" }
+
+/// Size of the part file, 0 when there is none.
+priv fn part_size(d: Download) -> u64 needs { std.sys.Fs } { file_size(part_path(d)) ?? 0 }
+
+/// Waits for the given number of seconds, or until the download must end.
+priv fn download_wait(seconds: u64) needs { Downloads, std.sys.Clock } fails { DownloadError } {
+    for _ in 0..seconds * 10 {
+        if Downloads.stopped() is .Some(e) { fail e }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if Downloads.stopped() is .Some(e) { fail e }
+}
+
+/// One curl run into the part file. Returns the exit code of curl.
+priv fn download_fetch(d: Download) -> u8 needs { Downloads, std.sys.Fs, std.sys.Process } fails { DownloadError } {
+    let cmd = std.sys.command("curl")
+    // --continue-at -: the transfer starts at the end of the part file.
+    // --speed-limit: a transfer under 1 kB/s for a minute is a failure.
+    // No --retry: curl would discard the data of the run, the caller continues it.
+    for a in ["--location", "--fail", "--silent", "--show-error", "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60", "--continue-at", "-", "--output"] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, part_path(d))
+    std.sys.arg(mut cmd, d.info.url)
+    let quiet = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, quiet)? } catch { std.sys.IoError { .. } => fail .NoCurl }
+    loop {
+        let exit = (try child.wait_within(100_000_000)).ok() ?? .Some(std.sys.Exit.Unknown)
+        if Downloads.stopped() is .Some(e) {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+        Downloads.received(part_size(d))
+        if exit is .Some(x) {
+            std.sys.IoChild.abort(move child)
+            return if x is .Code(code) { code } else { std.u8.MAX }
+        }
+    }
+}
+
+priv fn download_run(d: Download) needs { Downloads, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DownloadError } {
+    let part = part_path(d)
+    // A part file that is larger than the model is not a part of it.
+    if part_size(d) > d.info.bytes { let _ = try std.sys.Fs.remove(part) }
+    for i in 0..DOWNLOAD_TRIES {
+        // Time for a network that stopped to come back.
+        download_wait(i * 2)?
+        let start = part_size(d)
+        Downloads.received(start)
+        if start < d.info.bytes {
+            match download_fetch(d)? {
+                0 => {}
+                // An HTTP error, or the server did not continue the part file: the next
+                // try gets all of the file.
+                22 | 33 | 36 => {
+                    let _ = try std.sys.Fs.remove(part)
+                    continue
+                }
+                // The next try continues the part file.
+                _ => continue
+            }
+        }
+        if file_matches(part, d.info) {
+            try { std.sys.Fs.rename(part, d.dest)? } catch { std.sys.IoError { .. } => fail .Write }
+            return
+        }
+        // A continued file can have a bad first part: one more download, all of it.
+        let _ = try std.sys.Fs.remove(part)
+        if start == 0 { fail .Checksum }
+    }
+    fail .Stopped
+}

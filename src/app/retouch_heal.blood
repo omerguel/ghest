@@ -1,0 +1,55 @@
+/// The source of a heal spot: develop searches the photo for places that look like the spot (heal_search.blood). A new spot
+/// gets the best place, / takes the next one.
+namespace app
+
+/// Long edge of the copy of the photo that the search reads.
+priv const HEAL_EDGE: u64 = 1024
+
+struct HealSearch {
+    /// A small copy of the source src.
+    proxy: develop.Proxy = develop.Proxy {}
+    src: develop.SourceId = develop.SourceId {}
+    /// The place in use, 0 is the best one.
+    choice: u64 = 0
+}
+
+fn has_source(kind: core.RetouchKind) -> bool { kind == .Heal || kind == .Clone }
+
+/// /: the selected heal spot takes its next source.
+pub fn App.retouch_next_source(mut a: App) needs { AppSys } {
+    let .Some(i) = a.retouch_selected() else { return }
+    let p = a.edit.params
+    if p.spots[i].kind != .Heal { return }
+    let .Some(source) = a.heal_source(p, i, true) else { return }
+    if source == p.spots[i].source { return }
+    p.spots[i].source = source
+    a.edit_set(p, "Move Spot")
+}
+
+/// The source of the heal spot i of p: the best place, or the one after the place in use. None when the photo has no place
+/// for it.
+fn App.heal_source(mut a: App, p: core.EditParams, i: u64, next: bool) -> Option<[f32; 2]> needs { AppSys } {
+    let visible = a.mask_space()?.visible_part(a.viewer.view_rect)
+    if a.retouch.heal.src != a.viewer.src {
+        let proxy = a.dev.source(a.viewer.src)?.read_proxy(a.dev.passes.kernels, a.dev.queue, HEAL_EDGE)
+        a.retouch.heal.proxy = move proxy
+        a.retouch.heal.src = a.viewer.src
+    }
+    let size = core.v2(a.retouch.heal.proxy.w.to_f32(), a.retouch.heal.proxy.h.to_f32())
+    let long = size.x.max(size.y)
+    let spot = p.spots[i]
+    let shape = [q.mul(size) for q in spot_path(spot)]
+    let avoid: Vec<develop.Disk> = []
+    for j in 0..p.spot_count {
+        if j == i { continue }
+        let other = p.spots[j]
+        let c = spot_centroid(other)
+        avoid.push(develop.Disk { c: c.mul(size), r: other.radius * long })
+        if has_source(other.kind) { avoid.push(develop.Disk { c: c.add(to_vec2(other.source)).mul(size), r: other.radius * long }) }
+    }
+    let part = [visible[0] * size.x, visible[1] * size.y, visible[2] * size.x, visible[3] * size.y]
+    let found = develop.heal_search(a.retouch.heal.proxy, shape, spot.radius * long, avoid, part, develop.HEAL_CANDIDATES)
+    if found.is_empty() { return .None }
+    a.retouch.heal.choice = if next { (a.retouch.heal.choice + 1) % found.len() } else { 0 }
+    .Some(found[a.retouch.heal.choice].c.div(size).sub(to_vec2(spot.center)).to_array())
+}

@@ -1,0 +1,265 @@
+/// Face data: the faces found in each photo, their embeddings and person (the app fills it).
+/// It is kept in <support>/faces.json, apart from the catalog, so it can be deleted on its own
+/// (Settings > Delete face data). Only the main thread uses it.
+namespace catalog
+
+pub fn Catalog.faces_file_path(c: Catalog) -> str { core.join_path(c.dirs.support, "faces.json") }
+
+/// Reads the file. The store stays empty when there is none or it is damaged. Call it one time
+/// after open.
+pub fn Catalog.faces_load(mut c: Catalog) needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read(c.faces_file_path()) else { return }
+    if (try read_faces(plain_escapes(data) ?? data)) is .Ok(store) { c.faces = move store }
+}
+
+/// Writes the file when the data changed. False when the write fails.
+pub fn Catalog.faces_save(mut c: Catalog) -> bool needs { std.sys.Fs } {
+    if !c.faces.dirty { return true }
+    if !write_file(c.faces_file_path(), write_faces(c.faces)) { return false }
+    c.faces.dirty = false
+    true
+}
+
+/// Deletes all face data: the file and the store.
+pub fn Catalog.faces_delete_all(mut c: Catalog) needs { std.sys.Fs } {
+    c.faces = FaceStore {}
+    let _ = try std.sys.Fs.remove(c.faces_file_path())
+}
+
+/// The faces of the photo at path, if it was scanned at this size and mtime.
+pub fn FaceStore.photo(s: FaceStore, path: str, size: i64, mtime: i64) -> Option<view FacePhoto> {
+    let found = s.photos.get_view(path)
+    if found is .Some(p) && p.size == size && p.mtime == mtime { found } else { .None }
+}
+
+/// Stores the faces of a photo in place of the old ones.
+pub fn FaceStore.set_photo(mut s: FaceStore, path: str, size: i64, mtime: i64, move faces: Vec<FaceEntry>) {
+    s.photos.insert(path.clone(), FacePhoto { size, mtime, faces: move faces })
+    s.dirty = true
+}
+
+/// True when a face of the photo at path is in the person.
+pub fn FaceStore.photo_has_person(s: FaceStore, path: str, person: u32) -> bool {
+    s.photos.get_view(path) is .Some(p) && p.faces.any({ f => f.person == person && !f.removed })
+}
+
+/// A new person with the next id.
+pub fn FaceStore.person_new(mut s: FaceStore) -> u32 {
+    s.next_person += 1
+    s.persons.push(Person { id: s.next_person })
+    s.dirty = true
+    s.next_person
+}
+
+pub fn FaceStore.person_index(s: FaceStore, id: u32) -> Option<u64> { s.persons.find_index { p => p.id == id } }
+
+pub fn FaceStore.person_rename(mut s: FaceStore, id: u32, name: str) {
+    let i = s.person_index(id) ?? return
+    s.persons[i].name = name.clone()
+    s.dirty = true
+}
+
+/// Moves every face of from into to and drops from.
+pub fn FaceStore.person_merge(mut s: FaceStore, from: u32, to: u32) {
+    if from == to { return }
+    s.photos.for_each_mut { _, mut p => for f in mut p.faces { if f.person == from { f.person = to } } }
+    s.person_drop(from)
+    s.dirty = true
+}
+
+/// Removes the person from the list. Its faces do not change.
+priv fn FaceStore.person_drop(mut s: FaceStore, id: u32) { if s.person_index(id) is .Some(i) { let _ = s.persons.try_remove(i) } }
+
+/// True when a face of any photo is in the person.
+pub fn FaceStore.person_has_faces(s: FaceStore, id: u32) -> bool {
+    for p in s.photos.values_view() { for f in p.faces { if f.person == id { return true } } }
+    false
+}
+
+/// Removes a face from its person; it is not grouped again. A person left without faces is
+/// removed.
+pub fn FaceStore.face_remove(mut s: FaceStore, path: str, index: u64) {
+    let person: u32 = 0
+    let found = s.photos.modify(path) { mut p =>
+        if index < p.faces.len() {
+            person = std.mem.replace(mut p.faces[index].person, 0)
+            p.faces[index].removed = true
+        }
+    }
+    if found { s.dirty = true }
+    if person != 0 && !s.person_has_faces(person) { s.person_drop(person) }
+}
+
+/// {"photos":{path:{"size":n,"mtime":n,"faces":[{"box":[4],"emb":[128],"person":n,"removed":b}]}},
+///  "persons":[{"id":n,"name":s}],"next_person":n}
+priv fn write_faces(s: FaceStore) -> str {
+    let b: str = "{\"photos\":{"
+    let photos = s.photos.values_view()
+    for i in 0..photos.len() {
+        if i > 0 { b.push(",") }
+        write_escaped(mut b, s.photos.keys_view()[i], false)
+        b.push(":{\"size\":")
+        b.push_i64(photos[i].size)
+        b.push(",\"mtime\":")
+        b.push_i64(photos[i].mtime)
+        b.push(",\"faces\":[")
+        for k in 0..photos[i].faces.len() {
+            let f: view FaceEntry = photos[i].faces[k]
+            b.push(if k > 0 { ",{\"box\":" } else { "{\"box\":" })
+            write_fixed(mut b, f.box)
+            b.push(",\"emb\":")
+            write_fixed(mut b, f.emb)
+            b.push(",\"person\":")
+            b.push_u64(f.person.to_u64())
+            b.push(if f.removed { ",\"removed\":true}" } else { ",\"removed\":false}" })
+        }
+        b.push("]}")
+    }
+    b.push("},\"persons\":[")
+    for i in 0..s.persons.len() {
+        b.push(if i > 0 { ",{\"id\":" } else { "{\"id\":" })
+        b.push_u64(s.persons[i].id.to_u64())
+        b.push(",\"name\":")
+        write_escaped(mut b, s.persons[i].name, true)
+        b.push("}")
+    }
+    b.push("],\"next_person\":")
+    b.push_u64(s.next_person.to_u64())
+    b.push("}")
+    b
+}
+
+/// 8 decimals. NaN and infinity would make the file unreadable: they become 0.
+priv fn write_fixed(mut b: str, xs: [f32]) {
+    b.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { b.push(",") }
+        std.text.push_f32_ties_even(mut b, if xs[i].is_finite() { xs[i] } else { 0.0 }, 8)
+    }
+    b.push("]")
+}
+
+/// s in quotes with the escapes of the Odin writer, which had two sets: that of JSON for
+/// values, and that of Odin source text ("\a", "\x01", "\U0001f600") for keys.
+priv fn write_escaped(mut b: str, s: str, json: bool) {
+    b.push("\"")
+    for r in s.chars() {
+        if r == '"' || r == '\\' {
+            b.push("\\")
+            std.text.push_scalar(mut b, r)
+            continue
+        }
+        if (r >= ' ' && r < 0x7f) || (r > 0xa0 && r <= 0xff && r != 0xad) {
+            std.text.push_scalar(mut b, r)
+            continue
+        }
+        match r {
+            8 => b.push("\\b")
+            9 => b.push("\\t")
+            10 => b.push("\\n")
+            12 => b.push("\\f")
+            13 => b.push("\\r")
+            7 if !json => b.push("\\a")
+            11 if !json => b.push("\\v")
+            27 if !json => b.push("\\e")
+            _ => {
+                if r >= 0x10000 && json {
+                    push_escape(mut b, "\\u", (0xd7c0 + (r >> 10)).to_u64(), 4)
+                    push_escape(mut b, "\\u", (0xdc00 + (r & 0x3ff)).to_u64(), 4)
+                } else if r >= 0x10000 {
+                    push_escape(mut b, "\\U", r.to_u64(), 8)
+                } else if r < ' ' && !json {
+                    push_escape(mut b, "\\x", r.to_u64(), 2)
+                } else {
+                    push_escape(mut b, "\\u", r.to_u64(), 4)
+                }
+            }
+        }
+    }
+    b.push("\"")
+}
+
+priv fn push_escape(mut b: str, mark: str, x: u64, width: u64) {
+    b.push(mark)
+    std.text.push_hex_u64(mut b, x, width)
+}
+
+/// The text with escapes of JSON in place of "\a", "\v", "\e", "\x01" and "\U0001f600". .None
+/// when it has none of them.
+priv fn plain_escapes(data: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while std.bytes.find_byte_opt(data[i..], '\\') is .Some(n) {
+        let at = i + n
+        if at + 1 >= data.len() { break }
+        i = at + 2
+        let digits: u64 = match data[at + 1] {
+            'a' | 'v' | 'e' => 0
+            'x' => 2
+            'U' => 8
+            _ => continue
+        }
+        if at + 2 + digits > data.len() { break }
+        let r: u64 = match data[at + 1] {
+            'a' => 7
+            'v' => 11
+            'e' => 27
+            _ => hex_value(data[at + 2..at + 2 + digits]) ?? 0xfffd
+        }
+        out.push_bytes(data[from..at])
+        let text: str = ""
+        if r >= 0x10000 && r < 0x110000 {
+            push_escape(mut text, "\\u", 0xd7c0 + (r >> 10), 4)
+            push_escape(mut text, "\\u", 0xdc00 + (r & 0x3ff), 4)
+        } else {
+            push_escape(mut text, "\\u", std.num.min(r, 0xffff), 4)
+        }
+        out.push_str(text)
+        i = at + 2 + digits
+        from = i
+    }
+    if from == 0 { return .None }
+    out.push_bytes(data[from..])
+    .Some(move out)
+}
+
+priv fn hex_value(digits: [u8]) -> Option<u64> {
+    let x: Option<u64> = try std.num.parse_u64_radix(text_of(digits), 16)
+    x
+}
+
+priv fn read_faces(data: [u8]) -> FaceStore fails { std.json.Bad } {
+    let s = FaceStore {}
+    let root = std.json.Cursor.new(data)
+    while root.next_field()? is .Some(f) {
+        if f.key_eq("photos") {
+            let photos = f.value
+            while photos.next_field()? is .Some(p) { s.photos.insert(p.key_str()?, read_face_photo(p.value)?) }
+        } else if f.key_eq("persons") {
+            let persons = f.value
+            while persons.next_elem()? is .Some(p) {
+                s.persons.push(Person { id: p.u64_or("id", 0)?.to_u32(), name: p.str_or("name", "")? })
+            }
+        } else if f.key_eq("next_person") {
+            s.next_person = f.value.as_u64()?.to_u32()
+        }
+    }
+    s
+}
+
+priv fn read_face_photo(c: std.json.Cursor) -> FacePhoto fails { std.json.Bad } {
+    let p = FacePhoto { size: c.i64_or("size", 0)?, mtime: c.i64_or("mtime", 0)? }
+    let faces = c.opt_field("faces")? ?? return p
+    while faces.next_elem()? is .Some(f) {
+        let e = FaceEntry { box: [0.0; 4], emb: [0.0; 128], person: f.u64_or("person", 0)?.to_u32(), removed: f.bool_or("removed", false)? }
+        if f.opt_field("box")? is .Some(xs) { read_floats(xs, mut e.box)? }
+        if f.opt_field("emb")? is .Some(xs) { read_floats(xs, mut e.emb)? }
+        p.faces.push(e)
+    }
+    p
+}
+
+priv fn read_floats(c: std.json.Cursor, mut out: [f32]) fails { std.json.Bad } {
+    let _ = std.slice.copy_from(mut out, c.decode<Vec<f32>>()?)
+}

@@ -1,0 +1,912 @@
+/// The node graph in the renderer: serial nodes, keys, amount, off, mixers, view, thumb, export.
+namespace develop
+
+priv bundle GraphTest = {
+    std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemProcess,
+    std.tasks.PoolTasks, core.Trace.Live, NoGraphLenses, film.Films.Live, CubeFiles.Off, StageHook.Off,
+}
+
+/// The assets with only the film stocks of these tests.
+priv layer GraphFilmAssets: core.Assets needs { std.sys.Fs } {
+    fn path(name: str) -> str { "build/assets/$name" }
+    fn read(name: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read("build/assets/$name")? }
+    fn list(dir: str) -> Vec<str> fails { std.sys.IoError } {
+        ["${s}.json" for s in ["cinestill_800t", "kodak_ektachrome_e100", "kodak_endura_premier", "kodak_portra_400", "kodak_tri_x_400"]]
+    }
+}
+
+priv layer NoGraphLenses: lens.Profiles { fn share() -> std.sync.Shared<lens.Database> { std.sync.Shared.new(lens.Database {}) } }
+
+priv fn graph_picture(w: u64, h: u64) -> core.PixelBuffer {
+    let px: Vec<u16> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let u = x.to_f32() / (w - 1).to_f32()
+            let v = y.to_f32() / (h - 1).to_f32()
+            for c in [u, v, 1.0 - u * 0.5 - v * 0.5] { px.push((c.clamp(0.0, 1.0) * 65535.0 + 0.5).to_u16()) }
+            px.push(65535)
+        }
+    }
+    core.PixelBuffer { width: w, height: h, pixels: move px, transfer: .SRGB, primaries: .SRGB }
+}
+
+priv fn raw_picture(w: u64, h: u64) -> core.PixelBuffer {
+    let px: Vec<u16> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let u = x.to_f32() / (w - 1).to_f32()
+            let v = y.to_f32() / (h - 1).to_f32()
+            for c in [0.02 + 0.5 * u, 0.05 + 0.4 * v, 0.1 + 0.3 * (1.0 - u * 0.5 - v * 0.5)] {
+                px.push((c.clamp(0.0, 1.0) * 65535.0 + 0.5).to_u16())
+            }
+            px.push(65535)
+        }
+    }
+    core.PixelBuffer { width: w, height: h, pixels: move px, transfer: .Linear, primaries: .Rec2020, is_raw: true }
+}
+
+priv fn upload_graph(mut d: Develop, img: core.PixelBuffer) -> SourceId needs { Host } {
+    let cmd = d.queue.commands()
+    let id = d.set_source(cmd, img, core.PhotoMetadata {}, SourceOptions { brush_colors: false })
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    assert !id.is_none()
+    id
+}
+
+priv fn export_codes(mut d: Develop, id: SourceId, p: core.EditParams, space: core.Primaries) -> Vec<u16> needs { Host } {
+    let img = d.export(id, p, .None, ExportOptions { space })
+    move img.pixels
+}
+
+priv fn g_plain_render(mut d: Develop, id: SourceId, p: core.EditParams, v: View) -> mtl.Texture needs { Host } {
+    let cmd = d.queue.commands()
+    let tex = d.render(mut cmd, id, p, .None, v)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    tex
+}
+
+priv fn g_texels_in(d: Develop, t: mtl.Texture, lo: [i64; 2], hi: [i64; 2]) -> Vec<u16> needs { mtl.Gpu } {
+    let (w, h) = ((hi[0] - lo[0]).to_u64(), (hi[1] - lo[1]).to_u64())
+    let row = (w * 8 + 255) / 256 * 256
+    let buf = mtl.Gpu.new_buffer(row * h, .Shared)
+    let cmd = d.queue.commands()
+    let blit = cmd.blit()
+    blit.to_buffer(t, mtl.Region { x: lo[0].to_u64(), y: lo[1].to_u64(), w, h }, buf, 0, row)
+    blit.end()
+    cmd.fetch(buf)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    let out: Vec<u16> = Vec.with_capacity(w * h * 4)
+    if row == w * 8 { out = buf.to_u16(0, w * h * 4) } else { for y in 0..h { out.append_copy(buf.to_u16(y * row, w * 4)) } }
+    buf.release_large()
+    out
+}
+
+priv fn g_codes(d: Develop, t: mtl.Texture) -> Vec<u16> needs { mtl.Gpu } {
+    let curve: Vec<u16> = [(cubelut.encode(std.f16.from_bits(i).to_f32().max(0.0).min(1.0), .SRGB) * 65535.0 + 0.5).to_u16() for i in 0..=65535u16]
+    let px = g_texels_in(d, t, [0, 0], [t.width().to_i64(), t.height().to_i64()])
+    for i in 0..px.len() { px[i] = if i % 4 == 3 { 65535 } else { curve[px[i].to_u64()] } }
+    px
+}
+
+priv fn worst_diff(a: [u16], b: [u16]) -> i64 {
+    assert a.len() == b.len()
+    if a == b { return 0 }
+    let worst: i64 = 0
+    for i in 0..a.len() { if i % 4 != 3 { worst = std.num.max(worst, (a[i].to_i64() - b[i].to_i64()).abs()) } }
+    worst
+}
+
+priv fn srgb_linear(code: u16) -> f32 {
+    let x = code.to_f32() / 65535.0
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+
+priv fn linear_error(a: [u16], b: [u16]) -> f32 {
+    let worst: f32 = 0.0
+    for i in 0..a.len() { if i % 4 != 3 { worst = worst.max((srgb_linear(a[i]) - srgb_linear(b[i])).abs()) } }
+    worst
+}
+
+priv fn safe_add(p: core.EditParams, k: u64) -> core.EditParams { p }
+
+/// Adds a Grade node reading from and makes it the output.
+priv fn add_grade(mut p: core.EditParams, from: core.Wire) -> u64 {
+    let .Some(k) = p.graph.add(.Grade, core.v2(1.0, 0.0)) else { return 0 }
+    p.graph.nodes[k].inputs[0] = from
+    p.graph.out = .Node(k)
+    k
+}
+
+/// Adds a Grade node that reads Source and is not the output.
+priv fn add_side_grade(mut p: core.EditParams) -> u64 {
+    let .Some(k) = p.graph.add(.Grade, core.v2(0.0, 1.0)) else { return 0 }
+    p.graph.nodes[k].inputs[0] = .Source
+    p.graph.out = .Node(0)
+    k
+}
+
+priv fn add_mixer(mut p: core.EditParams, kind: core.NodeKind, a: core.Wire, b: core.Wire) -> u64 {
+    let .Some(m) = p.graph.add(kind, core.v2(2.0, 0.0)) else { return 0 }
+    p.graph.nodes[m].inputs[0] = a
+    p.graph.nodes[m].inputs[1] = b
+    p.graph.nodes[m].count = 2
+    p.graph.out = .Node(m)
+    m
+}
+
+/// Adds a mask group to node with a linear mask that covers the left quarter of the photo fully and
+/// fades out by its middle.
+priv fn add_left_mask(mut p: core.EditParams, node: u64) -> u64 {
+    let gi = p.mask_count
+    p.mask_count += 1
+    p.mask_groups[gi] = core.MaskGroup { visible: true, node, amount: 100.0, count: 1 }
+    p.mask_groups[gi].masks[0] = core.Mask { kind: .LinearGradient, op: .Add, visible: true, amount: 100.0, a: [0.2, 0.5], b: [0.4, 0.5] }
+    gi
+}
+
+/// Adds a mask group to node with a hard radial mask around the left part of the photo.
+priv fn add_circle_mask(mut p: core.EditParams, node: u64) -> u64 {
+    let gi = p.mask_count
+    p.mask_count += 1
+    p.mask_groups[gi] = core.MaskGroup { visible: true, node, amount: 100.0, count: 1 }
+    p.mask_groups[gi].masks[0] = core.Mask { kind: .RadialGradient, op: .Add, visible: true, amount: 100.0, a: [0.35, 0.5], b: [0.15, 0.15], angle: 0.0, feather: 0.0 }
+    gi
+}
+
+priv fn px_code(c: [u16], w: u64, x: u64, y: u64) -> i64 { c[(y * w + x) * 4].to_i64() }
+
+priv fn cached_key(c: NodeImageCache, node: u64, layer: bool) -> u64 {
+    for e in c.entries { if e.node == node && e.layer == layer { return e.key } }
+    0
+}
+
+priv fn cached_tex(c: NodeImageCache, node: u64, layer: bool) -> mtl.Texture {
+    for e in c.entries { if e.node == node && e.layer == layer { return e.tex } }
+    mtl.Texture.none()
+}
+
+@target(os: "macos")
+test "graph: a neutral serial node is the same picture" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(160, 120))
+        let p = core.EditParams.defaults(false)
+        let base = export_codes(mut d, id, p, .SRGB)
+        let p1 = p
+        let k = add_grade(mut p1, .Node(0))
+        assert p1.has_graph()
+        let got = export_codes(mut d, id, p1, .SRGB)
+        assert worst_diff(base, got) <= 2
+        assert linear_error(base, got) < 0.001
+        // A node with exposure +1 changes it.
+        p1.graph.nodes[k].grade.exposure = 1.0
+        assert worst_diff(base, export_codes(mut d, id, p1, .SRGB)) > 1000
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: raw and jpeg neutral serial nodes" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        for img in [graph_picture(128, 96), raw_picture(128, 96)] {
+            let id = upload_graph(mut d, img)
+            let p = core.EditParams.defaults(false)
+            let base = export_codes(mut d, id, p, .SRGB)
+            let q = p
+            let k = add_grade(mut q, .Node(0))
+            assert linear_error(base, export_codes(mut d, id, q, .SRGB)) < 0.001
+            q.graph.nodes[k].grade.exposure = 1.0
+            assert worst_diff(base, export_codes(mut d, id, q, .SRGB)) > 1000
+            q.graph.nodes[k].grade.bypass = std.Flags.of(.Basic)
+            assert linear_error(base, export_codes(mut d, id, q, .SRGB)) < 0.001
+            d.release_source(id)
+        }
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: density, roll-off and color curves in a node" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        let base = export_codes(mut d, id, p, .SRGB)
+        for i in 0..4u64 {
+            let flat = p
+            match i {
+                0 => { flat.density = 60.0 }
+                1 => { flat.rolloff_highlights = 80.0; flat.rolloff_shadows = 80.0 }
+                2 => { flat.contrast = 40.0; flat.contrast_pivot = 50.0 }
+                _ => { flat.color_curves[1].count = 2; flat.color_curves[1].points[0] = core.v2(0.0, 0.8); flat.color_curves[1].points[1] = core.v2(0.5, 0.3) }
+            }
+            let q = p
+            let k = add_grade(mut q, .Node(0))
+            q.graph.nodes[k].grade = flat.grade()
+            let want = export_codes(mut d, id, flat, .SRGB)
+            assert worst_diff(base, want) > 1000
+            assert linear_error(want, export_codes(mut d, id, q, .SRGB)) < 0.002
+        }
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: order matters, off and amount" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        let base = export_codes(mut d, id, p, .SRGB)
+        // A: exposure +1, then contrast. B: contrast, then exposure +1.
+        let a = p
+        let ka = add_grade(mut a, .Node(0))
+        a.graph.nodes[ka].grade.exposure = 1.0
+        let kb = add_grade(mut a, .Node(ka))
+        a.graph.nodes[kb].grade.contrast = 60.0
+        let b = p
+        let kc = add_grade(mut b, .Node(0))
+        b.graph.nodes[kc].grade.contrast = 60.0
+        let kd = add_grade(mut b, .Node(kc))
+        b.graph.nodes[kd].grade.exposure = 1.0
+        let ca = export_codes(mut d, id, a, .SRGB)
+        let cb = export_codes(mut d, id, b, .SRGB)
+        assert worst_diff(ca, cb) > 300
+        assert worst_diff(ca, base) > 300
+        // Off node: its input goes through.
+        let off = p
+        let ko = add_grade(mut off, .Node(0))
+        off.graph.nodes[ko].grade.exposure = 2.0
+        off.graph.nodes[ko].off = true
+        assert worst_diff(base, export_codes(mut d, id, off, .SRGB)) <= 2
+        // Amount 0: the input goes through.
+        let zero = p
+        let kz = add_grade(mut zero, .Node(0))
+        zero.graph.nodes[kz].grade.exposure = 2.0
+        zero.graph.nodes[kz].amount = 0.0
+        assert linear_error(base, export_codes(mut d, id, zero, .SRGB)) < 0.001
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: parallel adds the branch changes" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        let base = export_codes(mut d, id, p, .Rec2020)
+        // Two branches with exposure +0.3 each over Source.
+        let s = p
+        let g1 = add_side_grade(mut s)
+        s.graph.nodes[g1].grade.exposure = -0.3
+        let g2 = add_side_grade(mut s)
+        s.graph.nodes[g2].grade.exposure = -0.3
+        let par = s
+        let m = add_mixer(mut par, .Parallel, .Node(g1), .Node(g2))
+        assert par.graph.nodes[m].kind == .Parallel
+        let par_codes = export_codes(mut d, id, par, .Rec2020)
+        let one = s
+        one.graph.out = .Node(g1)
+        let one_codes = export_codes(mut d, id, one, .Rec2020)
+        // The sum in encoded values: g1 + g2 - base = one + one - base.
+        let worst: i64 = 0
+        for i in 0..par_codes.len() {
+            if i % 4 == 3 { continue }
+            let want = std.num.min(std.num.max(one_codes[i].to_i64() + one_codes[i].to_i64() - base[i].to_i64(), 0), 65535)
+            worst = std.num.max(worst, (par_codes[i].to_i64() - want).abs())
+        }
+        assert worst <= 40
+        // A neutral branch adds nothing.
+        let neutral = p
+        let h1 = add_side_grade(mut neutral)
+        neutral.graph.nodes[h1].grade.exposure = -0.3
+        let h2 = add_side_grade(mut neutral)
+        let par2 = neutral
+        let _ = add_mixer(mut par2, .Parallel, .Node(h1), .Node(h2))
+        let got = export_codes(mut d, id, par2, .Rec2020)
+        let want = export_codes(mut d, id, one, .Rec2020)
+        assert worst_diff(got, want) <= 3
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: layer Normal with a mask covers only the mask" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        let base = export_codes(mut d, id, p, .SRGB)
+        let s = p
+        let g = add_side_grade(mut s)
+        s.graph.nodes[g].grade.exposure = 1.5
+        let _ = add_circle_mask(mut s, g)
+        let lay = s
+        let m = add_mixer(mut lay, .Layer, .Node(0), .Node(g))
+        assert lay.graph.nodes[m].kind == .Layer
+        lay.graph.nodes[m].blend[1] = .Normal
+        let got = export_codes(mut d, id, lay, .SRGB)
+        // Inside the circle (left center) changes, far right stays.
+        assert (px_code(got, 128, 28, 48) - px_code(base, 128, 28, 48)).abs() > 500
+        assert worst_diff(base, got) > 500
+        let worst_right: i64 = 0
+        for y in 0..96 { worst_right = std.num.max(worst_right, (px_code(got, 128, 120, y) - px_code(base, 128, 120, y)).abs()) }
+        assert worst_right <= 3
+        // Blend Multiply darkens inside only.
+        let lay2 = s
+        let m2 = add_mixer(mut lay2, .Layer, .Node(0), .Node(g))
+        lay2.graph.nodes[m2].blend[1] = .Multiply
+        let mul = export_codes(mut d, id, lay2, .SRGB)
+        assert (px_code(mul, 128, 28, 48) - px_code(got, 128, 28, 48)).abs() > 500
+        assert (px_code(mul, 128, 120, 48) - px_code(base, 128, 120, 48)).abs() <= 3
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: outside and inside make the whole picture" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        let inside = p
+        let k = add_grade(mut inside, .Node(0))
+        inside.graph.nodes[k].grade.exposure = 1.0
+        let _ = add_circle_mask(mut inside, k)
+        let both = inside
+        let .Some(out) = outside_graph_node(mut both, k) else { return }
+        let full = p
+        let kf = add_grade(mut full, .Node(0))
+        full.graph.nodes[kf].grade.exposure = 1.0
+        assert linear_error(export_codes(mut d, id, both, .SRGB), export_codes(mut d, id, full, .SRGB)) < 0.001
+        d.release()
+    }
+}
+
+priv fn outside_graph_node(mut p: core.EditParams, k: u64) -> Option<u64> {
+    let .Some(n) = p.graph.add_outside(k) else { return .None }
+    p.graph.nodes[n].grade.exposure = 1.0
+    .Some(n)
+}
+
+@target(os: "macos")
+test "graph: key chain" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        let base = export_codes(mut d, id, p, .SRGB)
+        // Node 0 has a mask on the left; node 1 reads its key.
+        let q = p
+        let g1 = add_grade(mut q, .Node(0))
+        q.graph.nodes[g1].grade.exposure = 1.0
+        q.graph.nodes[g1].key = .Node(0)
+        let _ = add_left_mask(mut q, 0)
+        let keyed = export_codes(mut d, id, q, .SRGB)
+        assert (px_code(keyed, 128, 10, 48) - px_code(base, 128, 10, 48)).abs() > 500
+        let worst_right: i64 = 0
+        for y in 0..96 { worst_right = std.num.max(worst_right, (px_code(keyed, 128, 120, y) - px_code(base, 128, 120, y)).abs()) }
+        assert worst_right <= 3
+        // Inverted key: the outside of node 0's mask.
+        let inv = q
+        inv.graph.nodes[g1].key_invert = true
+        let outside = export_codes(mut d, id, inv, .SRGB)
+        let worst_left: i64 = 0
+        for y in 0..96 { worst_left = std.num.max(worst_left, (px_code(outside, 128, 10, y) - px_code(base, 128, 10, y)).abs()) }
+        assert worst_left <= 3
+        assert (px_code(outside, 128, 120, 48) - px_code(base, 128, 120, 48)).abs() > 500
+        // Chain: node 2 reads node 1's key (node 1 is inverted), so node 2 acts only on the right.
+        let chain = q
+        chain.graph.nodes[g1].key_invert = true
+        chain.graph.nodes[g1].grade.exposure = 0.0
+        let g2 = add_grade(mut chain, .Node(g1))
+        chain.graph.nodes[g2].grade.exposure = 1.0
+        chain.graph.nodes[g2].key = .Node(g1)
+        let chained = export_codes(mut d, id, chain, .SRGB)
+        assert (px_code(chained, 128, 120, 48) - px_code(base, 128, 120, 48)).abs() > 500
+        let worst_left2: i64 = 0
+        for y in 0..96 { worst_left2 = std.num.max(worst_left2, (px_code(chained, 128, 10, y) - px_code(base, 128, 10, y)).abs()) }
+        assert worst_left2 <= 3
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: view, zoom, thumb and export agree" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        let k = add_grade(mut p, .Node(0))
+        p.graph.nodes[k].grade.exposure = 0.5
+        p.graph.nodes[k].grade.saturation = 30.0
+        let _ = add_left_mask(mut p, k)
+        let v = View { size: [128, 96], hdr_headroom: 1.0 }
+        let view_codes = g_codes(d, g_plain_render(mut d, id, p, v))
+        let exp = export_codes(mut d, id, p, .DisplayP3)
+        assert worst_diff(view_codes, exp) <= 3
+        // The export with a size limit (resampled) runs too.
+        let small = d.export(id, p, .None, ExportOptions { width: 64, height: 48, space: .DisplayP3 })
+        assert small.width == 64 && small.height == 48
+        // Thumbnail.
+        let thumbs = ThumbRenderer {}
+        let tex = mtl.Texture.none()
+        let cmd = d.queue.commands()
+        assert d.render_thumb(mut cmd, mut thumbs, id, p, .None, [128, 96], mut tex)
+        cmd.commit()
+        cmd.wait()
+        cmd.release()
+        assert worst_diff(g_codes(d, tex), view_codes) <= 3
+        thumbs.release()
+        tex.release()
+        // Zoomed view (cache) equals the plain render of the same zoomed view.
+        let zv = View { size: [64, 48], zoom: 2.0, pan: [0.45, 0.52], hdr_headroom: 1.0 }
+        let cmd2 = d.queue.commands()
+        let r = d.render_view(mut cmd2, id, p, .None, zv, false)
+        cmd2.commit()
+        cmd2.wait()
+        cmd2.release()
+        let .Some(pl) = d.placed(id, p, zv) else { return }
+        let l = pl.l
+        let lo = [l.origin[0] + l.visible[0][0], l.origin[1] + l.visible[0][1]]
+        let hi = [l.origin[0] + l.visible[1][0], l.origin[1] + l.visible[1][1]]
+        let plain = g_plain_render(mut d, id, p, zv)
+        let a = g_texels_in(d, r.tex, [lo[0] + r.offset[0], lo[1] + r.offset[1]], [hi[0] + r.offset[0], hi[1] + r.offset[1]])
+        let b = g_texels_in(d, plain, lo, hi)
+        assert a == b
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: has_graph false is the bytes of only node 0" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        p.exposure = 0.4
+        p.clarity = 15.0
+        p.vignette_amount = 20.0
+        let a = g_plain_render(mut d, id, p, View { size: [128, 96], hdr_headroom: 1.0 })
+        // Unused node data: used has only node 0, so has_graph() is false.
+        let q = p
+        q.graph.nodes[1].grade.exposure = 2.0
+        q.graph.nodes[1].amount = 40.0
+        assert !q.has_graph() && !p.has_graph()
+        let b = g_plain_render(mut d, id, q, View { size: [128, 96], hdr_headroom: 1.0 })
+        assert g_texels_in(d, a, [0, 0], [128, 96]) == g_texels_in(d, b, [0, 0], [128, 96])
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: film on" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        d.passes.film = film.Engine.new()?
+        let id = upload_graph(mut d, raw_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        p.film.enabled = true
+        p.film.stock = core.stock_ref("kodak_portra_400")
+        p.film.print = core.stock_ref("kodak_endura_premier")
+        p.film.grain = 0.0
+        assert d.film_active(p, true)
+        let base = export_codes(mut d, id, p, .SRGB)
+        let q = p
+        let k = add_grade(mut q, .Node(0))
+        assert worst_diff(base, export_codes(mut d, id, q, .SRGB)) <= 4
+        q.graph.nodes[k].grade.exposure = 1.0
+        assert worst_diff(base, export_codes(mut d, id, q, .SRGB)) > 300
+        // Film Amount below 1 and a mask on the node.
+        let r = p
+        let k2 = add_grade(mut r, .Node(0))
+        r.graph.nodes[k2].grade.exposure = 1.0
+        r.film.amount = 0.5
+        let _ = add_left_mask(mut r, k2)
+        let out = export_codes(mut d, id, r, .SRGB)
+        assert worst_diff(base, out) > 100
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: active node fields and the input cache" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        p.exposure = 0.3
+        let k0 = add_grade(mut p, .Node(0))
+        let k1 = add_grade(mut p, .Node(k0))
+        let k2 = add_grade(mut p, .Node(k1))
+        let k3 = add_grade(mut p, .Node(k2))
+        let k4 = add_grade(mut p, .Node(k3))
+        assert k4 == 5
+        let whole_codes = export_codes(mut d, id, p, .DisplayP3)
+        // Active node 5 with its grade in the fields gives the same picture as whole().
+        let q = p
+        q.select_node(k4)
+        assert q.node == 5
+        assert worst_diff(whole_codes, export_codes(mut d, id, q, .DisplayP3)) <= 2
+        // Render 6 serial nodes with node 5 active, then change only its grade.
+        let v = View { size: [128, 96], hdr_headroom: 1.0 }
+        let _ = g_plain_render(mut d, id, q, v)
+        let key1 = cached_key(d.target.node_cache, k3, false)
+        let tex1 = cached_tex(d.target.node_cache, k3, false)
+        assert key1 != 0 && !tex1.is_none() && d.target.node_cache.entries.len() <= 4
+        let q2 = q
+        q2.exposure = 1.0
+        let out2 = g_plain_render(mut d, id, q2, v)
+        assert cached_key(d.target.node_cache, k3, false) == key1 && cached_tex(d.target.node_cache, k3, false) == tex1
+        assert out2 == d.target.output
+        // The pool has at most 2 live textures for the serial chain (plus the detached cache).
+        let live: u64 = 0
+        for i in 0..d.target.pool.slots.len() { if !d.target.pool.slots[i].tex.is_none() { live += 1 } }
+        assert live <= 2
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: curve histogram and curve reference" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let d = Develop.new()?
+        let id = upload_graph(mut d, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        p.curve_rgb.count = 3
+        p.curve_rgb.points[1] = core.v2(0.5, 0.65)
+        p.curve_rgb.points[2] = core.v2(1.0, 1.0)
+        let k = add_grade(mut p, .Node(0))
+        p.graph.nodes[k].grade.contrast = 30.0
+        let v = View { size: [128, 96], hdr_headroom: 1.0, curve_histogram: true }
+        let _ = g_plain_render(mut d, id, p, v)
+        assert !d.target.curve_ref.is_none()
+        let key = d.target.curve_key
+        let hist = d.curve_histogram()
+        let total = hist[0][128].to_u64() + hist[1][128].to_u64() + hist[2][128].to_u64()
+        assert total > 0
+        // Changing the active node's curve changes the picture but keeps the curve reference fixed.
+        let q = p
+        q.curve_rgb = core.CURVE_IDENTITY
+        let _ = g_plain_render(mut d, id, q, v)
+        assert d.target.curve_key == key
+        d.release()
+    }
+}
+
+priv fn g_view_texels(mut d: Develop, id: SourceId, p: core.EditParams, v: View) -> Vec<u16> needs { Host } {
+    let cmd = d.queue.commands()
+    let tex = d.render(mut cmd, id, p, .None, v)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    g_texels_in(d, tex, [0, 0], [v.size[0].to_i64(), v.size[1].to_i64()])
+}
+
+/// A fresh Develop render of the changed edit (no warm cache).
+priv fn g_fresh_view(raw: bool, film_on: bool, p: core.EditParams, v: View) -> Vec<u16> needs { Host } fails { mtl.GpuError } {
+    let d = Develop.new()?
+    if film_on { d.passes.film = film.Engine.new()? }
+    let img = if raw { raw_picture(128, 96) } else { graph_picture(128, 96) }
+    let id = upload_graph(mut d, img)
+    let out = g_view_texels(mut d, id, p, v)
+    d.release()
+    out
+}
+
+/// Base frame (warm), then changed frame with the warm cache, against a fresh Develop render.
+priv fn g_warm_equal(mut warm: Develop, wid: SourceId, raw: bool, film_on: bool, base: core.EditParams, changed: core.EditParams, v: View) needs { Host } fails { mtl.GpuError } {
+    let _ = g_view_texels(mut warm, wid, base, v)
+    assert warm.target.node_cache.entries.len() > 0 && warm.target.node_cache.entries.len() <= 4
+    let a = g_view_texels(mut warm, wid, changed, v)
+    let b = g_fresh_view(raw, film_on, changed, v)?
+    assert a == b
+}
+
+@target(os: "macos")
+test "graph: warm cache is bit identical (serial)" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let warm = Develop.new()?
+        let id = upload_graph(mut warm, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        p.exposure = 0.2
+        let k1 = add_grade(mut p, .Node(0))
+        p.graph.nodes[k1].grade.contrast = 35.0
+        let k2 = add_grade(mut p, .Node(k1))
+        p.graph.nodes[k2].grade.saturation = 20.0
+        let base = p
+        base.select_node(k2)
+        let v = View { size: [128, 96], hdr_headroom: 1.0 }
+        // (a) active node
+        let a = base
+        a.exposure += 1.0
+        g_warm_equal(mut warm, id, false, false, base, a, v)?
+        // (b) ancestor of the active node
+        let b = base
+        let g = b.node_grade(k1)
+        g.exposure += 0.7
+        b.set_node_grade(k1, g)
+        g_warm_equal(mut warm, id, false, false, base, b, v)?
+        // (d) mask of a node
+        let d = base
+        let _ = add_left_mask(mut d, k1)
+        g_warm_equal(mut warm, id, false, false, base, d, v)?
+        let d2 = base
+        d2.mask_groups[0].masks[0].a[0] = 0.1
+        d2.mask_groups[0].masks[0].b[0] = 0.35
+        g_warm_equal(mut warm, id, false, false, base, d2, v)?
+        // (e) wires: the active node reads node 0 directly
+        let e = base
+        e.graph.nodes[k2].inputs[0] = .Node(0)
+        g_warm_equal(mut warm, id, false, false, base, e, v)?
+        warm.release()
+    }
+}
+
+priv fn chain_parallel_graph() -> (core.EditParams, u64, u64, u64) {
+    // Source -> 0 -> { 1, 2 -> 3 } -> Parallel mixer.
+    let p = core.EditParams.defaults(false)
+    p.exposure = 0.2
+    let branch = add_grade(mut p, .Node(0))
+    p.graph.nodes[branch].grade.saturation = 15.0
+    let c0 = add_side_grade(mut p)
+    p.graph.nodes[c0].grade.contrast = 20.0
+    let c1 = add_grade(mut p, .Node(c0))
+    p.graph.nodes[c1].grade.exposure = 0.1
+    let m = add_mixer(mut p, .Parallel, .Node(branch), .Node(c1))
+    (p, branch, c0, c1)
+}
+
+@target(os: "macos")
+test "graph: warm cache is bit identical (parallel with a chain)" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let warm = Develop.new()?
+        let id = upload_graph(mut warm, graph_picture(128, 96))
+        let (p, branch, c0, c1) = chain_parallel_graph()
+        let _ = c0
+        let base = p
+        base.select_node(c1)
+        let v = View { size: [128, 96], hdr_headroom: 1.0 }
+        // (a) active node (chain end)
+        let a = base
+        a.exposure += 1.0
+        g_warm_equal(mut warm, id, false, false, base, a, v)?
+        // (b) ancestor of the active node (chain start)
+        let b = base
+        let g = b.node_grade(c0)
+        g.contrast += 30.0
+        b.set_node_grade(c0, g)
+        g_warm_equal(mut warm, id, false, false, base, b, v)?
+        // (c) node in the other branch
+        let c = base
+        let g2 = c.node_grade(branch)
+        g2.exposure += 0.8
+        c.set_node_grade(branch, g2)
+        g_warm_equal(mut warm, id, false, false, base, c, v)?
+        // (d) mask of the active node
+        let d = base
+        let _ = add_left_mask(mut d, c1)
+        g_warm_equal(mut warm, id, false, false, base, d, v)?
+        // (e) wires: the active node reads node 0, then another mixer input
+        let e = base
+        e.graph.nodes[c1].inputs[0] = .Node(0)
+        g_warm_equal(mut warm, id, false, false, base, e, v)?
+        // The mixer swaps its first input.
+        let e3 = base
+        let mix = base.graph.out
+        if mix is .Node(mi) { e3.graph.nodes[mi].inputs[0] = .Node(c1); e3.graph.nodes[mi].inputs[1] = .Node(branch) }
+        g_warm_equal(mut warm, id, false, false, base, e3, v)?
+        warm.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: warm cache is bit identical (layer with a mask)" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let warm = Develop.new()?
+        let id = upload_graph(mut warm, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        p.exposure = 0.2
+        let layer = add_side_grade(mut p)
+        p.graph.nodes[layer].inputs[0] = .Node(0)
+        p.graph.nodes[layer].grade.exposure = 1.0
+        let _ = add_left_mask(mut p, layer)
+        let other = add_side_grade(mut p)
+        p.graph.nodes[other].inputs[0] = .Source
+        p.graph.nodes[other].grade.saturation = -40.0
+        let _ = add_right_mask(mut p, other)
+        let m = add_mixer(mut p, .Layer, .Node(0), .Node(layer))
+        p.graph.nodes[m].inputs[2] = .Node(other)
+        p.graph.nodes[m].count = 3
+        p.graph.nodes[m].blend[1] = .Normal
+        p.graph.nodes[m].blend[2] = .Normal
+        let base = p
+        base.select_node(layer)
+        let v = View { size: [128, 96], hdr_headroom: 1.0 }
+        // (a) active layer node
+        let a = base
+        a.exposure += 0.8
+        g_warm_equal(mut warm, id, false, false, base, a, v)?
+        // (b) ancestor of the active node (base node 0)
+        let b = base
+        let g = b.node_grade(0)
+        g.contrast += 35.0
+        b.set_node_grade(0, g)
+        g_warm_equal(mut warm, id, false, false, base, b, v)?
+        // (c) node in the other layer branch (layer role image cached)
+        let c = base
+        let g2 = c.node_grade(other)
+        g2.exposure += 0.7
+        c.set_node_grade(other, g2)
+        g_warm_equal(mut warm, id, false, false, base, c, v)?
+        // (d) mask of the active layer node
+        let d = base
+        d.mask_groups[0].masks[0].a[0] = 0.15
+        d.mask_groups[0].masks[0].b[0] = 0.45
+        g_warm_equal(mut warm, id, false, false, base, d, v)?
+        // (e) wires: the active layer reads Source, then the third layer is unplugged
+        let e = base
+        e.graph.nodes[layer].inputs[0] = .Source
+        g_warm_equal(mut warm, id, false, false, base, e, v)?
+        let e2 = base
+        let mix = base.graph.out
+        if mix is .Node(mi) { e2.graph.nodes[mi].inputs[2] = .None; e2.graph.nodes[mi].count = 2 }
+        g_warm_equal(mut warm, id, false, false, base, e2, v)?
+        warm.release()
+    }
+}
+
+priv fn add_right_mask(mut p: core.EditParams, node: u64) -> u64 {
+    let gi = p.mask_count
+    p.mask_count += 1
+    p.mask_groups[gi] = core.MaskGroup { visible: true, node, amount: 100.0, count: 1 }
+    p.mask_groups[gi].masks[0] = core.Mask { kind: .LinearGradient, op: .Add, visible: true, amount: 100.0, a: [0.8, 0.5], b: [0.6, 0.5] }
+    gi
+}
+
+@target(os: "macos")
+test "graph: warm cache is bit identical (outside with key invert)" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let warm = Develop.new()?
+        let id = upload_graph(mut warm, graph_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        p.exposure = 0.2
+        let k = add_grade(mut p, .Node(0))
+        p.graph.nodes[k].grade.exposure = 1.0
+        let _ = add_circle_mask(mut p, k)
+        let .Some(out) = outside_graph_node(mut p, k) else { return }
+        p.graph.nodes[out].grade.contrast = 20.0
+        let base = p
+        base.select_node(out)
+        let v = View { size: [128, 96], hdr_headroom: 1.0 }
+        // (a) active outside node
+        let a = base
+        a.exposure += 1.0
+        g_warm_equal(mut warm, id, false, false, base, a, v)?
+        // (b) ancestor: the inside node
+        let b = base
+        let g = b.node_grade(k)
+        g.exposure += 0.7
+        b.set_node_grade(k, g)
+        g_warm_equal(mut warm, id, false, false, base, b, v)?
+        // (d) mask of the inside node
+        let d = base
+        d.mask_groups[0].masks[0].a[0] = 0.4
+        d.mask_groups[0].masks[0].b[0] = 0.12
+        g_warm_equal(mut warm, id, false, false, base, d, v)?
+        // (e) wires: key invert off (no mask), then key removed
+        let e = base
+        e.graph.nodes[out].key_invert = false
+        g_warm_equal(mut warm, id, false, false, base, e, v)?
+        let e2 = base
+        e2.graph.nodes[out].key = .None
+        g_warm_equal(mut warm, id, false, false, base, e2, v)?
+        warm.release()
+    }
+}
+
+@target(os: "macos")
+test "graph: warm cache is bit identical (film on)" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        let warm = Develop.new()?
+        warm.passes.film = film.Engine.new()?
+        let id = upload_graph(mut warm, raw_picture(128, 96))
+        let p = core.EditParams.defaults(false)
+        p.film.enabled = true
+        p.film.stock = core.stock_ref("kodak_portra_400")
+        p.film.print = core.stock_ref("kodak_endura_premier")
+        p.film.grain = 0.0
+        p.exposure = 0.2
+        let branch = add_grade(mut p, .Node(0))
+        p.graph.nodes[branch].grade.saturation = 15.0
+        let c0 = add_side_grade(mut p)
+        p.graph.nodes[c0].grade.exposure = 0.3
+        let c1 = add_grade(mut p, .Node(c0))
+        p.graph.nodes[c1].grade.contrast = 20.0
+        let _ = add_mixer(mut p, .Parallel, .Node(branch), .Node(c1))
+        let base = p
+        base.select_node(c1)
+        let v = View { size: [128, 96], hdr_headroom: 1.0 }
+        // (a) active downstream node: the film pass stays in the Source node and is cached
+        let a = base
+        a.exposure += 0.8
+        g_warm_equal(mut warm, id, true, true, base, a, v)?
+        // (b) ancestor of active
+        let b = base
+        let g = b.node_grade(c0)
+        g.exposure += 0.6
+        b.set_node_grade(c0, g)
+        g_warm_equal(mut warm, id, true, true, base, b, v)?
+        // (c) other branch
+        let c = base
+        let g2 = c.node_grade(branch)
+        g2.exposure += 0.7
+        c.set_node_grade(branch, g2)
+        g_warm_equal(mut warm, id, true, true, base, c, v)?
+        // (d) mask
+        let d = base
+        let _ = add_left_mask(mut d, c1)
+        g_warm_equal(mut warm, id, true, true, base, d, v)?
+        // (e) wires
+        let e = base
+        e.graph.nodes[c1].inputs[0] = .Node(0)
+        g_warm_equal(mut warm, id, true, true, base, e, v)?
+        warm.release()
+    }
+}
+
+/// A stale image of the cache would show here: every field of the edit changes once at every node.
+@target(os: "macos")
+test "graph: warm cache with a change of every field" {
+    provide { GraphTest, mtl.MetalSys, mtl.Gpu.Metal, GraphFilmAssets } {
+        for film_on in [false, true] {
+            let warm = Develop.new()?
+            let cold = Develop.new()?
+            if film_on {
+                warm.passes.film = film.Engine.new()?
+                cold.passes.film = film.Engine.new()?
+            }
+            let id = upload_graph(mut warm, raw_picture(128, 96))
+            let cid = upload_graph(mut cold, raw_picture(128, 96))
+            let (p, branch, c0, c1) = chain_parallel_graph()
+            p.film.enabled = film_on
+            p.film.stock = core.stock_ref("kodak_portra_400")
+            p.film.print = core.stock_ref("kodak_endura_premier")
+            let _ = add_left_mask(mut p, branch)
+            let _ = add_circle_mask(mut p, 0)
+            p.spot_count = 2
+            p.spots[0] = core.RetouchSpot { center: [0.3, 0.3], source: [0.6, 0.6], radius: 0.05 }
+            p.spots[1] = core.RetouchSpot { center: [0.7, 0.3], source: [0.4, 0.7], radius: 0.05 }
+            let v = View { size: [128, 96], hdr_headroom: 1.0 }
+            let bad = ""
+            for at in [c1, 0, branch, c0] {
+                let base = p
+                base.select_node(at)
+                let k: u64 = 0
+                while true {
+                    let q = base
+                    if !change(mut q, k) { break }
+                    let _ = g_view_texels(mut warm, id, base, v)
+                    let a = g_view_texels(mut warm, id, q, v)
+                    cold.target.node_cache.clear(mut cold.target.pool)
+                    cold.target.output_key = 0
+                    cold.target.canvas.film_key = 0
+                    let c = g_view_texels(mut cold, cid, q, v)
+                    if a != c { bad.push(" $at:$k") }
+                    k += 1
+                }
+            }
+            assert bad == ""
+            warm.release()
+            cold.release()
+        }
+    }
+}

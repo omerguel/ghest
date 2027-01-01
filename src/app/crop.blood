@@ -1,0 +1,459 @@
+/// The crop and straighten tool. The view shows the whole straightened photo; the crop is normalized in it (Crop.rect).
+namespace app
+
+/// The aspects of the menu. The number is width / height of a landscape crop in pixels.
+priv const CROP_ASPECTS: [(str, f32); 6] = [("Original", 0.0), ("1 : 1", 1.0), ("4 : 5", 1.25), ("3 : 2", 1.5), ("16 : 9", 16.0 / 9.0), ("Free", 0.0)]
+priv const ASPECT_ORIGINAL: u64 = 0
+priv const ASPECT_FREE: u64 = 5
+/// Smallest side of a crop, normalized.
+priv const MIN_CROP: f32 = 0.02
+/// Points around an edge that still hit it.
+priv const CROP_HIT: f32 = 10.0
+/// Length and width of the handles in points.
+priv const CROP_HANDLE: core.Vec2 = core.Vec2 { x: 16.0, y: 3.0 }
+
+/// What a drag changes: outside the crop it turns the photo.
+@derive(Copy, Eq)
+priv enum CropHandle { Move, Rotate, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight }
+
+/// A drag and the state at its press.
+@derive(Copy)
+priv struct CropDrag {
+    handle: CropHandle
+    rect: core.Rect
+    /// The mouse, normalized in the photo.
+    at: core.Vec2
+    angle: f32
+    /// Angle of the mouse around the center of the crop, radians.
+    turn: f32
+}
+
+pub struct CropState {
+    pub active: bool = false
+    /// The edit when the tool opened.
+    priv saved: core.EditParams = core.EditParams {}
+    priv rect: core.Rect = core.UNIT_RECT
+    /// Index of CROP_ASPECTS.
+    priv aspect: u64 = 0
+    priv portrait: bool = false
+    priv drag: Option<CropDrag> = .None
+}
+
+/// The straightened photo that holds the crop.
+@derive(Copy)
+priv struct CropBounds {
+    /// Pixels.
+    size: core.Vec2
+    cos: f32
+    sin: f32
+}
+
+priv fn App.crop_bounds(a: App) -> CropBounds {
+    let (cos, sin) = develop.cos_sin(a.edit.params.crop.angle_deg * develop.DEG)
+    CropBounds { size: a.crop_image_size(), cos, sin }
+}
+
+/// The normalized point lies on the photo.
+priv fn CropBounds.holds(b: CropBounds, q: core.Vec2) -> bool {
+    let mid = b.size.scale(0.5)
+    let d = q.mul(b.size).sub(mid)
+    let on = core.v2(b.cos * d.x + b.sin * d.y, -b.sin * d.x + b.cos * d.y).add(mid)
+    let eps: f32 = 0.5
+    on.x >= -eps && on.y >= -eps && on.x <= b.size.x + eps && on.y <= b.size.y + eps
+}
+
+priv fn CropBounds.fits(b: CropBounds, r: core.Rect) -> bool {
+    r.w >= MIN_CROP && r.h >= MIN_CROP && b.holds(core.v2(r.x, r.y)) && b.holds(core.v2(r.x + r.w, r.y)) && b.holds(core.v2(r.x, r.y + r.h)) && b.holds(core.v2(r.x + r.w, r.y + r.h))
+}
+
+/// r, or the largest one with its center and shape that fits.
+priv fn CropBounds.shrink(b: CropBounds, r: core.Rect) -> core.Rect {
+    if b.fits(r) { return r }
+    let mid = core.v2(r.x + r.w / 2.0, r.y + r.h / 2.0)
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..16u64 {
+        let t = (lo + hi) / 2.0
+        if b.fits(rect_about(mid, r.w * t, r.h * t)) { lo = t } else { hi = t }
+    }
+    rect_about(mid, r.w * lo, r.h * lo)
+}
+
+/// The largest step from one crop that fits toward another one that fits too.
+priv fn CropBounds.toward(b: CropBounds, from: core.Rect, to: core.Rect) -> core.Rect {
+    if b.fits(to) { return to }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..14u64 {
+        let t = (lo + hi) / 2.0
+        if b.fits(lerp_rect(from, to, t)) { lo = t } else { hi = t }
+    }
+    lerp_rect(from, to, lo)
+}
+
+/// The largest part of r with an aspect in pixels, about its center. 0 = r.
+priv fn CropBounds.with_aspect(b: CropBounds, r: core.Rect, aspect: f32) -> core.Rect {
+    if aspect <= 0.0 { return r }
+    let w = r.w * b.size.x
+    let h = r.h * b.size.y
+    if w / h > aspect { w = h * aspect } else { h = w / aspect }
+    rect_about(core.v2(r.x + r.w / 2.0, r.y + r.h / 2.0), w / b.size.x, h / b.size.y)
+}
+
+priv fn rect_about(mid: core.Vec2, w: f32, h: f32) -> core.Rect { core.rect(mid.x - w / 2.0, mid.y - h / 2.0, w, h) }
+
+priv fn lerp_rect(a: core.Rect, b: core.Rect, t: f32) -> core.Rect {
+    core.rect(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.w + (b.w - a.w) * t, a.h + (b.h - a.h) * t)
+}
+
+/// The rect from a corner that stays to the opposite one, w and h points away in any direction.
+priv fn rect_from(corner: core.Vec2, w: f32, h: f32) -> core.Rect { core.rect(corner.x + w.min(0.0), corner.y + h.min(0.0), w.abs(), h.abs()) }
+
+/// Size of the upright photo in pixels.
+priv fn App.crop_image_size(a: App) -> core.Vec2 { if a.viewer.src.is_none() { core.v2(1.0, 1.0) } else { a.dev.image_size(a.viewer.src, a.edit.params) } }
+
+/// Width / height in pixels that an entry of CROP_ASPECTS asks for, 0 = free.
+priv fn App.crop_aspect_of(a: App, i: u64) -> f32 {
+    let size = a.crop_image_size()
+    let r = if i == ASPECT_ORIGINAL { size.x.max(size.y) / size.x.min(size.y).max(1.0) } else { CROP_ASPECTS[i].1 }
+    if a.crop.portrait && r > 0.0 { 1.0 / r } else { r }
+}
+
+priv fn App.crop_aspect(a: App) -> f32 { a.crop_aspect_of(a.crop.aspect) }
+
+/// The largest crop of the straightened photo.
+priv fn App.crop_largest(a: App) -> core.Rect needs { AppSys } { a.dev.auto_crop(a.viewer.src, a.edit.params) }
+
+pub fn App.crop_toggle(mut a: App) needs { AppSys } { if a.crop.active { a.crop_commit() } else { a.crop_open() } }
+
+priv fn App.crop_open(mut a: App) needs { AppSys } {
+    a.masks.active = false
+    if !(a.module is .Develop) || a.edit.photo.is_none() || a.viewer.src.is_none() { return }
+    a.viewer_request_full()
+    a.viewer.zoom = 0.0
+    let saved = a.edit.params.crop
+    let whole = saved.rect == core.UNIT_RECT
+    let size = a.crop_image_size()
+    a.crop = CropState { active: true, saved: a.edit.params, rect: saved.rect, portrait: size.y > size.x }
+    if whole || saved.rect.w <= 0.0 { a.crop.rect = a.crop_largest() }
+    if saved.aspect != 0.0 {
+        a.crop.portrait = saved.aspect < 1.0
+        a.crop.aspect = ASPECT_FREE
+        for i in 0..ASPECT_FREE {
+            if (a.crop_aspect_of(i) - saved.aspect).abs() < 0.01 {
+                a.crop.aspect = i
+                break
+            }
+        }
+    } else if !whole {
+        a.crop.aspect = ASPECT_FREE
+    }
+}
+
+pub fn App.crop_commit(mut a: App) needs { AppSys } {
+    if !a.crop.active { return }
+    a.crop.active = false
+    let p = a.edit.params
+    p.crop.rect = a.crop.rect
+    p.crop.aspect = a.crop_aspect()
+    a.edit_set(p, "Crop")
+}
+
+pub fn App.crop_cancel(mut a: App) needs { AppSys } {
+    if !a.crop.active { return }
+    a.crop.active = false
+    a.edit.params = a.crop.saved
+}
+
+priv fn App.crop_reset(mut a: App) {
+    let size = a.crop_image_size()
+    a.edit.params.crop.angle_deg = 0.0
+    a.crop.aspect = ASPECT_ORIGINAL
+    a.crop.portrait = size.y > size.x
+    a.crop.rect = core.UNIT_RECT
+}
+
+/// The largest crop with the locked aspect.
+priv fn App.crop_auto(mut a: App) needs { AppSys } {
+    let b = a.crop_bounds()
+    a.crop.rect = b.shrink(b.with_aspect(a.crop_largest(), a.crop_aspect()))
+}
+
+priv fn App.crop_set_angle(mut a: App, deg: f32) {
+    a.edit.params.crop.angle_deg = deg.max(-45.0).min(45.0)
+    a.crop.rect = a.crop_bounds().shrink(a.crop.rect)
+}
+
+priv fn App.crop_set_aspect(mut a: App, i: u64) needs { AppSys } {
+    a.crop.aspect = i
+    if i == ASPECT_FREE { return }
+    let b = a.crop_bounds()
+    if i == ASPECT_ORIGINAL { a.crop.portrait = b.size.y > b.size.x }
+    let aspect = a.crop_aspect()
+    // Grows back to the largest crop, unless the one at hand is larger.
+    let here = b.with_aspect(a.crop.rect, aspect)
+    let largest = b.shrink(b.with_aspect(a.crop_largest(), aspect))
+    a.crop.rect = if here.w * here.h > largest.w * largest.h && b.fits(here) { here } else { largest }
+}
+
+/// Portrait to landscape and back, with the same area in pixels.
+pub fn App.crop_swap_orientation(mut a: App) needs { AppSys } {
+    if !a.crop.active || a.crop_aspect() == 1.0 { return }
+    a.crop.portrait = !a.crop.portrait
+    let b = a.crop_bounds()
+    let c = a.crop.rect
+    let r = rect_about(core.v2(c.x + c.w / 2.0, c.y + c.h / 2.0), c.h * b.size.y / b.size.x, c.w * b.size.x / b.size.y)
+    a.crop.rect = b.shrink(b.with_aspect(r, a.crop_aspect()))
+}
+
+/// A quarter turn; the crop stays on the same part of the photo.
+pub fn App.rotate_quarter(mut a: App, cw: bool) needs { AppSys } {
+    let p = a.edit.params
+    catalog.turn_quarter(mut p, cw)
+    a.viewer.zoom = 0.0
+    if a.crop.active {
+        a.edit.params = p
+        a.crop.rect = catalog.turn_rect(a.crop.rect, cw)
+        a.crop.portrait = !a.crop.portrait
+    } else {
+        a.edit_set(p, if cw { "Rotate Right" } else { "Rotate Left" })
+    }
+}
+
+/// Mirrors the photo and the open crop.
+priv fn App.crop_flip(mut a: App) {
+    let r = a.edit.params.crop.rect
+    a.edit.params.flip_h = !a.edit.params.flip_h
+    a.edit.params.crop.angle_deg = -a.edit.params.crop.angle_deg
+    if r != core.UNIT_RECT { a.edit.params.crop.rect.x = 1.0 - r.x - r.w }
+    a.crop.rect.x = 1.0 - a.crop.rect.x - a.crop.rect.w
+}
+
+/// The photo with the crop over it, and the drags of the crop.
+pub fn App.crop_view(mut a: App, area: core.Rect) needs { AppSys } {
+    let p = a.source_params(a.edit.params)
+    if !a.viewer_draw(area, p) || a.color_picker_view(area) { return }
+    let .Some(placed) = a.dev.placed(a.viewer.src, p, a.viewer.view) else { return }
+    let s = a.ui.input.dpi_scale
+    let origin = a.viewer.view_rect.pos()
+    let c = a.crop.rect
+    let from = origin.add(placed.image_to_view(core.v2(c.x, c.y)).scale(1.0 / s))
+    let to = origin.add(placed.image_to_view(core.v2(c.x + c.w, c.y + c.h)).scale(1.0 / s))
+    let shown = core.rect(from.x, from.y, to.x - from.x, to.y - from.y)
+
+    let mouse = a.ui.input.mouse_pos
+    let handle = crop_handle_at(shown, mouse)
+    let ia = a.ui.interact(a.ui.id("crop"), area)
+    let at = placed.view_to_image(mouse.sub(origin).scale(s))
+    let mid = shown.center()
+    let turn = std.f32.atan2(mouse.y - mid.y, mouse.x - mid.x)
+    if ia.pressed {
+        a.crop.drag = .Some(CropDrag { handle, rect: c, at, angle: p.crop.angle_deg, turn })
+        if ia.double_clicked && handle == .Move { a.crop_commit() }
+    }
+    if ia.active && a.ui.input.mouse_delta != (core.Vec2 {}) && a.crop.drag is .Some(d) { a.crop_drag_to(d, at, turn) }
+    if ia.released { a.crop.drag = .None }
+
+    if a.ui.hoverable(area) && a.crop.drag.is_none() {
+        match handle {
+            .Left | .Right => a.platform_cursor(.ResizeH)
+            .Top | .Bottom => a.platform_cursor(.ResizeV)
+            .TopLeft | .TopRight | .BottomLeft | .BottomRight => a.platform_cursor(.Crosshair)
+            .Move => a.platform_cursor(.Hand)
+            .Rotate => {}
+        }
+    }
+    let lines: u64 = if a.crop.drag is .Some(d) { if d.handle == .Rotate { 8 } else { 3 } } else { 0 }
+    crop_draw(mut a.ui, a.viewer.image_rect, shown, lines)
+}
+
+/// What a press at m changes. r: the crop in the view.
+priv fn crop_handle_at(r: core.Rect, m: core.Vec2) -> CropHandle {
+    let left = (m.x - r.x).abs() <= CROP_HIT
+    let right = (m.x - (r.x + r.w)).abs() <= CROP_HIT
+    let top = (m.y - r.y).abs() <= CROP_HIT
+    let bottom = (m.y - (r.y + r.h)).abs() <= CROP_HIT
+    let in_x = m.x > r.x - CROP_HIT && m.x < r.x + r.w + CROP_HIT
+    let in_y = m.y > r.y - CROP_HIT && m.y < r.y + r.h + CROP_HIT
+    if left && top { .TopLeft }
+    else if right && top { .TopRight }
+    else if left && bottom { .BottomLeft }
+    else if right && bottom { .BottomRight }
+    else if left && in_y { .Left }
+    else if right && in_y { .Right }
+    else if top && in_x { .Top }
+    else if bottom && in_x { .Bottom }
+    else if r.contains(m) { .Move }
+    else { .Rotate }
+}
+
+/// q: the mouse, normalized in the photo. turn: its angle around the center of the crop. Shift moves and turns slower.
+priv fn App.crop_drag_to(mut a: App, d: CropDrag, q: core.Vec2, turn: f32) {
+    let fine: f32 = if a.ui.input.modifiers.contains(.Shift) { 0.25 } else { 1.0 }
+    let b = a.crop_bounds()
+    let aspect = a.crop_aspect()
+    match d.handle {
+        .Move => {
+            let by = q.sub(d.at).scale(fine)
+            a.crop.rect = crop_moved(b, a.crop.rect, core.rect(d.rect.x + by.x, d.rect.y + by.y, d.rect.w, d.rect.h))
+        }
+        .Rotate => {
+            let by = (turn - d.turn) * (180.0 / std.f32.PI)
+            if by > 180.0 { by -= 360.0 } else if by < -180.0 { by += 360.0 }
+            a.edit.params.crop.angle_deg = (((d.angle - by * fine) * 10.0).round() / 10.0).max(-45.0).min(45.0)
+            a.crop.rect = a.crop_bounds().shrink(d.rect)
+        }
+        .TopLeft | .TopRight | .BottomLeft | .BottomRight => { a.crop.rect = crop_corner(b, a.crop.rect, d, q, aspect) }
+        .Left | .Right | .Top | .Bottom => { a.crop.rect = b.toward(a.crop.rect, crop_side(b, d, q, aspect)) }
+    }
+}
+
+/// The crop at to, or as far as it can go. It slides along an edge of the photo when one axis is blocked.
+priv fn crop_moved(b: CropBounds, from: core.Rect, to: core.Rect) -> core.Rect {
+    let r = b.toward(from, to)
+    if r == to { return r }
+    let across = core.rect(to.x, from.y, to.w, to.h)
+    if b.fits(across) { r = across }
+    let down = core.rect(r.x, to.y, to.w, to.h)
+    if b.fits(down) { down } else { r }
+}
+
+/// A corner follows the mouse q, the opposite corner stays.
+priv fn crop_corner(b: CropBounds, now: core.Rect, d: CropDrag, q: core.Vec2, aspect: f32) -> core.Rect {
+    let r = d.rect
+    let fixed = core.v2(if d.handle is .TopLeft | .BottomLeft { r.x + r.w } else { r.x }, if d.handle is .TopLeft | .TopRight { r.y + r.h } else { r.y })
+    let w = (q.x - fixed.x).abs() * b.size.x
+    let h = (q.y - fixed.y).abs() * b.size.y
+    if aspect > 0.0 { if w / h.max(1e-3) > aspect { h = w / aspect } else { w = h * aspect } }
+    let sx: f32 = if q.x < fixed.x { -1.0 } else { 1.0 }
+    let sy: f32 = if q.y < fixed.y { -1.0 } else { 1.0 }
+    // The smallest crop in that direction is where the largest step starts.
+    let square: f32 = if aspect > 0.0 { b.size.x / b.size.y / aspect } else { 1.0 }
+    let least = rect_from(fixed, sx * MIN_CROP * 1.01, sy * MIN_CROP * 1.01 * square)
+    b.toward(if b.fits(least) { least } else { now }, rect_from(fixed, sx * (w / b.size.x), sy * (h / b.size.y)))
+}
+
+/// A side follows the mouse q. With a locked aspect the other sides follow, about the center.
+priv fn crop_side(b: CropBounds, d: CropDrag, q: core.Vec2, aspect: f32) -> core.Rect {
+    let r = d.rect
+    let right = r.x + r.w
+    let bottom = r.y + r.h
+    match d.handle {
+        .Left => {
+            r.x = q.x.min(right - MIN_CROP)
+            r.w = right - r.x
+        }
+        .Right => { r.w = (q.x - r.x).max(MIN_CROP) }
+        .Top => {
+            r.y = q.y.min(bottom - MIN_CROP)
+            r.h = bottom - r.y
+        }
+        _ => { r.h = (q.y - r.y).max(MIN_CROP) }
+    }
+    if aspect <= 0.0 { return r }
+    if d.handle is .Left | .Right {
+        r.h = r.w * b.size.x / aspect / b.size.y
+        r.y = d.rect.y + d.rect.h / 2.0 - r.h / 2.0
+    } else {
+        r.w = r.h * b.size.y * aspect / b.size.x
+        r.x = d.rect.x + d.rect.w / 2.0 - r.w / 2.0
+    }
+    r
+}
+
+/// The crop r over the photo: dark outside, a frame with handles, and a grid of lines parts while a drag runs.
+priv fn crop_draw(mut u: ui.Ui, photo: core.Rect, r: core.Rect, lines: u64) {
+    // Black over the photo is a multiply, so bright HDR values dim too.
+    let shade = core.rgba(0.0, 0.0, 0.0, 0.68)
+    let right = r.x + r.w
+    let bottom = r.y + r.h
+    for o in [
+        core.rect(photo.x, photo.y, photo.w, r.y - photo.y), core.rect(photo.x, bottom, photo.w, photo.y + photo.h - bottom),
+        core.rect(photo.x, r.y, r.x - photo.x, r.h), core.rect(right, r.y, photo.x + photo.w - right, r.h),
+    ] { if o.w > 0.0 && o.h > 0.0 { u.draw_rect(o, shade) } }
+
+    u.draw_frame(r, core.WHITE.fade(0.85), width: 1.0)
+    let thin = core.WHITE.fade(0.35)
+    for k in 1..std.num.max(lines, 1) {
+        let f = k.to_f32() / lines.to_f32()
+        u.draw_hline(r.x, right, r.y + r.h * f, thin)
+        u.draw_vline(r.x + r.w * f, r.y, bottom, thin)
+    }
+    // Corners and the middles of the sides, outside the frame.
+    let (l, w) = (CROP_HANDLE.x, CROP_HANDLE.y)
+    for x in [r.x - w, right - l] {
+        for y in [r.y - w, bottom] { u.draw_rect(core.rect(x, y, l + w, w), core.WHITE) }
+    }
+    for x in [r.x - w, right] {
+        for y in [r.y - w, bottom - l] { u.draw_rect(core.rect(x, y, w, l + w), core.WHITE) }
+    }
+    for y in [r.y - w, bottom] { u.draw_rect(core.rect(r.x + r.w / 2.0 - l / 2.0, y, l, w), core.WHITE) }
+    for x in [r.x - w, right] { u.draw_rect(core.rect(x, r.y + r.h / 2.0 - l / 2.0, w, l), core.WHITE) }
+}
+
+pub fn App.crop_panel(mut a: App) needs { AppSys } {
+    let h = a.ui.theme.button_h
+    let modified = a.crop.rect != core.UNIT_RECT || a.crop.aspect != ASPECT_ORIGINAL || a.edit.params.crop.angle_deg != 0.0
+    let open = a.ui.section_begin("Crop", revert: true, modified: modified)
+    if a.ui.section_hit.revert { a.crop_reset() }
+    if !open { return }
+    a.ui.push_id("crop panel")
+    let th = a.ui.theme
+    a.ui.columns_begin([5.0], max_w: PANEL_COLUMN_MAX_W, gutter: th.revert_w)
+    a.ui.row(th.row_h, [.Fixed(th.slider_label_w + 1.0), .Fill, .Fixed(h)])
+    a.row_label("Aspect")
+    let aspect = a.crop.aspect
+    if a.ui.dropdown("aspect", [x.0.clone() for x in CROP_ASPECTS], mut aspect) { a.crop_set_aspect(aspect) }
+    if icon_button(mut a.ui, "swap", .Swap, false) { a.crop_swap_orientation() }
+    a.ui.tooltip("X")
+
+    let angle = a.edit.params.crop.angle_deg
+    if a.ui.slider("Angle", mut angle, -45.0, 45.0, decimals: 1, fine: 0.05) { a.crop_set_angle(angle) }
+
+    a.ui.space(4.0)
+    a.ui.row(h, [.Fixed(h), .Fixed(h), .Fixed(h), .Fill, .Fixed(52.0), .Fixed(52.0)])
+    if icon_button(mut a.ui, "rotate left", .RotateCCW, false) { a.rotate_quarter(false) }
+    a.ui.tooltip("⌘[")
+    if icon_button(mut a.ui, "rotate right", .RotateCW, false) { a.rotate_quarter(true) }
+    a.ui.tooltip("⌘]")
+    if icon_button(mut a.ui, "flip", .Flip, false) { a.crop_flip() }
+    let _ = a.ui.next_rect()
+    if a.small_button("Auto") { a.crop_auto() }
+    if a.small_button("Reset") { a.crop_reset() }
+
+    a.ui.space(6.0)
+    a.ui.row(h, [.Fill, .Fill])
+    if a.ui.button("Cancel") { a.crop_cancel() }
+    if a.ui.button("Done", primary: true) { a.crop_commit() }
+    a.ui.columns_end()
+    a.ui.pop_id()
+    a.ui.section_end()
+}
+
+test "a crop stays on the straightened photo" {
+    let (cos, sin) = develop.cos_sin(10.0 * develop.DEG)
+    let b = CropBounds { size: core.v2(3000.0, 2000.0), cos, sin }
+    let mid = core.v2(0.5, 0.5)
+    let r = b.shrink(core.UNIT_RECT)
+    assert !b.fits(core.UNIT_RECT)
+    assert b.fits(r) && !b.fits(rect_about(mid, r.w * 1.01, r.h * 1.01))
+    // A small crop goes to the right until its corner is at the edge.
+    let small = rect_about(mid, 0.2, 0.2)
+    let moved = crop_moved(b, small, core.rect(0.9, 0.4, 0.2, 0.2))
+    assert b.fits(moved) && moved.x > small.x && !b.fits(core.rect(moved.x + 0.01, moved.y, 0.2, 0.2))
+}
+
+test "a corner keeps the aspect and the opposite corner" {
+    let b = CropBounds { size: core.v2(3000.0, 2000.0), cos: 1.0, sin: 0.0 }
+    let from = core.rect(0.25, 0.25, 0.25, 0.25)
+    let d = CropDrag { handle: .TopLeft, rect: from, at: core.Vec2 {}, angle: 0.0, turn: 0.0 }
+    let r = crop_corner(b, from, d, core.v2(0.125, 0.375), 1.5)
+    assert r == core.rect(0.125, 0.125, 0.375, 0.375)
+    assert crop_corner(b, from, d, core.v2(0.125, 0.375), 0.0) == core.rect(0.125, 0.375, 0.375, 0.125)
+}
+
+test "a quarter turn of a crop" {
+    let r = core.rect(0.25, 0.125, 0.5, 0.25)
+    assert catalog.turn_rect(r, true) == core.rect(0.625, 0.25, 0.25, 0.5)
+    assert catalog.turn_rect(catalog.turn_rect(r, true), false) == r
+}

@@ -1,0 +1,40 @@
+/// The window, its events and the services of the system around it: SDL3, AppKit and Win32.
+Package {
+    name: "platform"
+    deps: [Dep { name: "core" }]
+    ffi: Ffi {
+        symbols: [
+            "SDL_*", "CloseHandle", "CoInitializeEx", "CoUninitialize", "CreateMutexW", "DwmExtendFrameIntoClientArea", "DwmSetWindowAttribute", "EnumWindows",
+            "ExitProcess", "GetCurrentProcessId", "GetLastError", "GetWindowPlacement", "GetWindowThreadProcessId", "GlobalMemoryStatusEx", "ILCreateFromPathW", "ILFindLastID", "ILFree",
+            "IsIconic", "IsWindowVisible", "MonitorFromRect", "NSAppearance", "NSApplication", "NSBundle", "NSEvent",
+            "NSMenu", "NSMenuItem", "NSObject", "NSProcessInfo", "NSRunningApplication", "NSScreen", "NSString",
+            "NSToolbar", "NSUserDefaults", "NSWindow", "OpenProcess", "QueryFullProcessImageNameW",
+            "SHOpenFolderAndSelectItems", "SetConsoleCtrlHandler", "SetForegroundWindow", "SetWindowPlacement", "ShellExecuteW", "ShowWindow", "Sleep", "_exit",
+            "activateIgnoringOtherApps:", "activateWithOptions:", "addItem:", "alloc", "appearanceNamed:",
+            "beginActivityWithOptions:reason:", "bundleIdentifier", "caseInsensitiveCompare:",
+            "charactersIgnoringModifiers", "class_addMethod", "class_replaceMethod", "clickCount", "contentView", "count",
+            "currentApplication", "currentEvent", "dispatch_queue_create", "dispatch_resume", "dispatch_source_create",
+            "dispatch_source_set_event_handler_f", "dlsym", "ghest_collect_window", "ghest_console_event",
+            "ghest_dialog_done", "ghest_event_watch", "ghest_hit_test", "ghest_menu_click", "ghest_menu_valid",
+            "ghest_no_window_drag", "ghest_quit_signal", "hasPreciseScrollingDeltas", "init", "initWithIdentifier:",
+            "initWithTitle:", "initWithTitle:action:keyEquivalent:", "isEqualToString:", "keyEquivalent",
+            "locationInWindow", "mainBundle", "mainScreen", "maximumExtendedDynamicRangeColorComponentValue",
+            "maximumPotentialExtendedDynamicRangeColorComponentValue", "momentumPhase",
+            "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+            "objc_allocateClassPair", "objc_autoreleasePoolPop", "objc_autoreleasePoolPush", "objc_lookUpClass",
+            "objc_registerClassPair", "objc_release", "objc_retain", "objectAtIndex:", "object_getClass",
+            "performMiniaturize:", "performWindowDragWithEvent:", "performZoom:", "postEvent:atStart:", "proc_pid_rusage",
+            "processIdentifier", "processInfo", "runningApplicationsWithBundleIdentifier:", "screen", "sel_registerName",
+            "separatorItem", "setAction:", "setActivationPolicy:", "setAllowsAutomaticWindowTabbing:",
+            "setAllowsUserCustomization:", "setAppearance:", "setEnabled:", "setFrameAutosaveName:", "setHelpMenu:",
+            "setHidden:", "setKeyEquivalentModifierMask:", "setMainMenu:", "setMovable:", "setServicesMenu:",
+            "setStyleMask:", "setSubmenu:", "setTag:", "setTarget:", "setTitleVisibility:",
+            "setTitlebarAppearsTransparent:", "setTitlebarSeparatorStyle:", "setToolbar:", "setToolbarStyle:",
+            "setWindowsMenu:", "sharedApplication", "signal", "standardUserDefaults", "standardWindowButton:",
+            "stringForKey:", "stringWithUTF8String:", "styleMask", "sysctlbyname", "tag", "task_policy_set", "task_self_trap",
+            "timestamp", "type", "windowNumber",
+        ]
+        macos: Link { libs: ["SDL3"], frameworks: ["AppKit"], ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"] }
+        windows: Link { libs: ["SDL3", "user32", "kernel32", "dwmapi", "shell32", "ole32"] }
+    }
+}

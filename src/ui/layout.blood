@@ -1,0 +1,328 @@
+namespace ui
+
+// Two tools work together:
+// - cut_left / cut_right / cut_top / cut_bottom split panels from the edges
+//   of a rect (the caller keeps the remaining rect).
+// - A layout stack places widgets top to bottom inside a rect. row() splits
+//   the next row into columns with fixed, fraction and fill sizes; the next
+//   widgets take the cells in order.
+
+/// Width of a column.
+@derive(Copy, Eq)
+pub enum Size {
+    /// Points.
+    Fixed(f32)
+    /// Part of the row width (after spacing).
+    Frac(f32)
+    /// An equal share of the rest: Weight(1.0).
+    Fill
+    /// Weight of the rest.
+    Weight(f32)
+}
+
+pub const MAX_COLUMNS: u64 = 16
+
+@derive(Copy)
+pub struct Layout {
+    /// Content area inside the padding.
+    pub rect: core.Rect = core.Rect {}
+    pub pad: core.Vec2 = core.Vec2 {}
+    pub spacing: f32 = 0.0
+    /// Cursor (absolute).
+    pub y: f32 = 0.0
+    /// Lowest edge placed so far.
+    pub bottom: f32 = 0.0
+    pub cells: [core.Rect; 16] = [core.Rect {}; 16]
+    pub cell_count: u64 = 0
+    pub cell_next: u64 = 0
+    /// Last full-width row placed.
+    pub row: core.Rect = core.Rect {}
+    /// Width right of rect kept for revert icons, 0 = none.
+    pub gutter: f32 = 0.0
+    pub columns: Columns = Columns {}
+}
+
+/// Groups of rows side by side.
+@derive(Copy)
+pub struct Columns {
+    /// Without columns its count is 0.
+    pub plan: ColumnPlan = ColumnPlan {}
+    /// The group of the next row.
+    pub group: u64 = 0
+    /// y of the next row of each column.
+    pub y: [f32; 4] = [0.0; 4]
+    /// Bit c: column c has a group.
+    pub used: u32 = 1
+    pub gap: f32 = 0.0
+    pub top: f32 = 0.0
+    /// Rect and gutter of the layout before the columns.
+    pub full: core.Rect = core.Rect {}
+    pub full_gutter: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct LayoutOpts {
+    pub pad: core.Vec2 = core.Vec2 {}
+    /// Below 0: the spacing of the theme.
+    pub spacing: f32 = -1.0
+}
+
+/// The widgets after this go into r. Pair with layout_pop.
+pub fn Ui.layout_push(mut u: Ui, r: core.Rect, o: LayoutOpts = LayoutOpts {}) {
+    let inner = inset(r, o.pad.x, o.pad.y)
+    u.layouts.push(u.layout)
+    u.layout = Layout {
+        rect: inner
+        pad: o.pad
+        spacing: if o.spacing < 0.0 { u.theme.spacing } else { o.spacing }
+        y: inner.y
+        bottom: inner.y
+    }
+}
+
+/// Pops the layout and returns its content height including padding.
+pub fn Ui.layout_pop(mut u: Ui) -> f32 {
+    let n = u.layouts.len()
+    assert n > 1
+    let l = u.layout
+    u.layout = u.layouts[n - 1]
+    u.layouts.truncate(n - 1)
+    (l.bottom - l.rect.y) + 2.0 * l.pad.y
+}
+
+/// Keeps w points at the right of the current layout for revert icons.
+pub fn Ui.keep_gutter(mut u: Ui, w: f32) {
+    u.layout.rect.w -= w
+    u.layout.gutter = w
+}
+
+/// Width available to widgets in the current layout.
+@inline
+pub fn Ui.layout_width(u: Ui) -> f32 { u.layout.rect.w }
+
+/// Area from the cursor to the bottom of the current layout.
+pub fn Ui.layout_remaining(u: Ui) -> core.Rect {
+    let l = u.layout.rect
+    core.rect(l.x, u.layout.y, l.w, (l.y + l.h - u.layout.y).max(0.0))
+}
+
+/// The next widget uses r instead of the layout.
+pub fn Ui.set_next_rect(mut u: Ui, r: core.Rect) { u.next = .Some(r) }
+
+/// Rect for the next widget: a pending row cell, or a full-width row of height h.
+pub fn Ui.next_rect(mut u: Ui, h: f32 = 0.0) -> core.Rect {
+    if u.next is .Some(r) {
+        u.next = .None
+        return r
+    }
+    let i = u.layout.cell_next
+    if i < u.layout.cell_count {
+        u.layout.cell_next = i + 1
+        return u.layout.cells[i]
+    }
+    let r = core.rect(u.layout.rect.x, u.layout.y, u.layout.rect.w, h)
+    u.layout.y += h + u.layout.spacing
+    u.layout.bottom = u.layout.bottom.max(r.y + r.h)
+    u.layout.row = r
+    r
+}
+
+/// Splits the next row of height h into columns: `u.row(24.0, [.Fill, .Fixed(80.0)])`.
+pub fn Ui.row(mut u: Ui, h: f32, sizes: [Size]) {
+    u.layout.cell_count = 0
+    u.layout.cell_next = 0
+    let r = u.next_rect(h)
+    let n = std.num.min(sizes.len(), MAX_COLUMNS)
+    let s = Split.of(r, sizes, u.layout.spacing * 2.0)
+    for i in 0..n { u.layout.cells[i] = s.next(sizes[i]) }
+    u.layout.cell_count = n
+}
+
+/// Vertical gap.
+pub fn Ui.space(mut u: Ui, h: f32) {
+    u.layout.cell_count = 0
+    u.layout.y += h
+    u.layout.bottom = u.layout.bottom.max(u.layout.y)
+}
+
+/// The columns of a row, left to right.
+@derive(Copy)
+priv struct Split {
+    r: core.Rect
+    spacing: f32
+    avail: f32
+    rest: f32
+    weights: f32
+    x: f32
+}
+
+priv fn Split.of(r: core.Rect, sizes: [Size], spacing: f32) -> Split {
+    let gaps: f32 = if sizes.len() == 0 { 0.0 } else { (sizes.len() - 1).to_f32() }
+    let avail = r.w - spacing * gaps
+    let used: f32 = 0.0
+    let weights: f32 = 0.0
+    for s in sizes {
+        match s {
+            .Fixed(v) => { used += v }
+            .Frac(v) => { used += v * avail }
+            .Fill => { weights += 1.0 }
+            .Weight(v) => { weights += v }
+        }
+    }
+    Split { r, spacing, avail, rest: (avail - used).max(0.0), weights, x: r.x }
+}
+
+priv fn Split.next(mut s: Split, size: Size) -> core.Rect {
+    let w = match size {
+        .Fixed(v) => v,
+        .Frac(v) => v * s.avail,
+        .Fill => if s.weights > 0.0 { s.rest / s.weights } else { 0.0 },
+        .Weight(v) => if s.weights > 0.0 { s.rest * v / s.weights } else { 0.0 },
+    }
+    let out = core.rect(s.x, s.r.y, w, s.r.h)
+    s.x += w + s.spacing
+    out
+}
+
+pub fn cut_left(mut r: core.Rect, w: f32) -> core.Rect {
+    let c = clamped(w, 0.0, r.w)
+    let out = core.rect(r.x, r.y, c, r.h)
+    r.x += c
+    r.w -= c
+    out
+}
+
+pub fn cut_right(mut r: core.Rect, w: f32) -> core.Rect {
+    let c = clamped(w, 0.0, r.w)
+    r.w -= c
+    core.rect(r.x + r.w, r.y, c, r.h)
+}
+
+pub fn cut_top(mut r: core.Rect, h: f32) -> core.Rect {
+    let c = clamped(h, 0.0, r.h)
+    let out = core.rect(r.x, r.y, r.w, c)
+    r.y += c
+    r.h -= c
+    out
+}
+
+pub fn cut_bottom(mut r: core.Rect, h: f32) -> core.Rect {
+    let c = clamped(h, 0.0, r.h)
+    r.h -= c
+    core.rect(r.x, r.y + r.h, r.w, c)
+}
+
+@derive(Copy)
+pub struct ColumnsOpts {
+    /// Least width of a column.
+    pub min_w: f32 = 300.0
+    /// Width of a column when each group has its own: a longer slider is no better.
+    pub max_w: f32 = 480.0
+    pub gap: f32 = 32.0
+    /// Kept at the right of each column for revert icons.
+    pub gutter: f32 = 0.0
+}
+
+pub const MAX_GROUPS: u64 = 12
+priv const MAX_ROW_COLUMNS: u64 = 4
+
+/// Which column each group of rows is in.
+@derive(Copy, Eq)
+pub struct ColumnPlan {
+    pub count: u64 = 0
+    /// Width of a column with its gutter.
+    pub w: f32 = 0.0
+    pub place: [u64; 12] = [0; 12]
+    /// Height of the tallest column.
+    pub h: f32 = 0.0
+}
+
+/// As many columns as fit in room points. rows has the most rows of each group: so a row that comes
+/// or goes moves no group.
+pub fn Ui.column_plan(u: Ui, rows: [f32], room: f32, o: ColumnsOpts = ColumnsOpts {}) -> ColumnPlan {
+    let groups = std.num.max(rows.len(), 1)
+    let fit = ((room + o.gap) / (o.min_w + o.gap)).max(1.0).to_u64()
+    let n = std.num.min(std.num.min(fit, groups), MAX_ROW_COLUMNS)
+    let w = (room + o.gap) / n.to_f32() - o.gap
+    if n == groups { w = w.min(o.max_w) }
+    let plan = ColumnPlan { count: n, w, place: group_places(rows, n) }
+    let rule = u.theme.rule_above + 1.0 + u.theme.rule_below
+    for c in 0..n {
+        let h = -u.theme.spacing
+        for g in 0..rows.len() { if plan.place[g] == c { h += rows[g] * (u.theme.row_h + u.theme.spacing) + (if h > 0.0 { rule } else { 0.0 }) } }
+        plan.h = plan.h.max(h)
+    }
+    plan
+}
+
+/// A rule between two groups, in rows.
+priv const RULE_ROWS: f32 = 0.25
+
+@derive(Copy)
+priv struct Places { at: [u64; 12] = [0; 12], sums: [f32; 4] = [0.0; 4], used: u64 = 0, tallest: f32 = 0.0, back: u64 = 0 }
+
+/// The column of each group: the tallest column is as low as it can be. Of those, the one that reads
+/// in order from column to column, with more in the first columns.
+fn group_places(rows: [f32], cols: u64) -> [u64; 12] {
+    assert rows.len() <= MAX_GROUPS
+    let best = Places { tallest: std.f32.MAX }
+    if cols > 1 { place_group(rows, cols, 0, Places {}, mut best) }
+    best.at
+}
+
+/// Tries all columns for group g and the groups after it. A new column is always the next one.
+priv fn place_group(rows: [f32], cols: u64, g: u64, from: Places, mut best: Places) {
+    if g == rows.len() {
+        if from.used == cols && (from.tallest < best.tallest || from.back < best.back) { best = from }
+        return
+    }
+    for c in 0..std.num.min(from.used + 1, cols) {
+        let p = from
+        p.at[g] = c
+        p.sums[c] += rows[g] + (if c < from.used { RULE_ROWS } else { 0.0 })
+        p.used = std.num.max(from.used, c + 1)
+        p.tallest = from.tallest.max(p.sums[c])
+        if g > 0 && c < from.at[g - 1] { p.back += 1 }
+        if p.tallest <= best.tallest { place_group(rows, cols, g + 1, p, mut best) }
+    }
+}
+
+/// Starts columns in the current layout. Each group of rows is whole in its column; group_rule
+/// starts the next group. rows: see column_plan.
+pub fn Ui.columns_begin(mut u: Ui, rows: [f32], o: ColumnsOpts = ColumnsOpts {}) {
+    let full = u.layout.rect
+    let full_gutter = u.layout.gutter
+    let plan = u.column_plan(rows, full.w + full_gutter, o)
+    let y = u.layout.y
+    u.layout.columns = Columns { plan, y: [y; 4], gap: o.gap, top: y, full, full_gutter }
+    u.layout.rect.w = plan.w - o.gutter
+    u.layout.gutter = o.gutter
+}
+
+/// The next group, in its column. True when it is the first one there.
+fn Ui.next_group(mut u: Ui) -> bool {
+    let c = u.layout.columns
+    u.layout.columns.group += 1
+    if c.plan.count <= 1 || c.group + 1 >= MAX_GROUPS { return false }
+    let from = c.plan.place[c.group]
+    let to = c.plan.place[c.group + 1]
+    c.y[from] = u.layout.y
+    u.layout.columns.y = c.y
+    u.layout.columns.used |= 1u32 << to.to_u32()
+    u.layout.rect.x = c.full.x + to.to_f32() * (c.plan.w + c.gap)
+    u.layout.y = c.y[to]
+    u.layout.cell_count = 0
+    c.used >> to.to_u32() & 1 == 0
+}
+
+pub fn Ui.columns_end(mut u: Ui) {
+    let c = u.layout.columns
+    for i in 1..c.plan.count {
+        let x = c.full.x + i.to_f32() * (c.plan.w + c.gap) - c.gap / 2.0
+        u.draw_vline(x, c.top, u.layout.bottom, u.theme.separator)
+    }
+    u.layout.rect = c.full
+    u.layout.y = u.layout.bottom + u.layout.spacing
+    u.layout.gutter = c.full_gutter
+    u.layout.columns = Columns {}
+}

@@ -1,0 +1,327 @@
+namespace ui
+
+@derive(Copy, Eq)
+pub enum Align { Left, Center, Right }
+
+/// Options of all text calls. measure, draw_text and fit_text do not use align.
+@derive(Copy)
+pub struct TextOpts {
+    pub align: Align = Align.Left
+    pub font: core.FontId = core.FontId.Regular
+    /// 0 = the font size of the theme.
+    pub size: f32 = 0.0
+}
+
+/// Nearest device pixel edge.
+@inline
+pub fn Ui.snap(u: Ui, v: f32) -> f32 { (v * u.scale + u.snap_bias).round() / u.scale }
+
+pub fn Ui.snap_rect(u: Ui, r: core.Rect) -> core.Rect {
+    let x0 = u.snap(r.x)
+    let y0 = u.snap(r.y)
+    core.rect(x0, y0, u.snap(r.x + r.w) - x0, u.snap(r.y + r.h) - y0)
+}
+
+/// One device pixel in points.
+@inline
+pub fn Ui.px(u: Ui) -> f32 { 1.0 / u.scale }
+
+pub fn inset(r: core.Rect, dx: f32, dy: f32) -> core.Rect {
+    core.rect(r.x + dx, r.y + dy, (r.w - 2.0 * dx).max(0.0), (r.h - 2.0 * dy).max(0.0))
+}
+
+/// Square of side s centered in r.
+pub fn center_square(r: core.Rect, s: f32) -> core.Rect {
+    core.rect(r.x + (r.w - s) / 2.0, r.y + (r.h - s) / 2.0, s, s)
+}
+
+@inline
+pub fn Ui.current_clip(u: Ui) -> core.Rect { u.clips[u.clips.len() - 1] }
+
+/// Pushes a clip. With intersect = false the clip replaces the parent (overlays).
+pub fn Ui.push_clip(mut u: Ui, r: core.Rect, intersect: bool = true) {
+    let c = u.snap_rect(if intersect { u.current_clip().intersect(r) } else { r })
+    u.clips.push(c)
+    u.dl.clip_push(c)
+}
+
+pub fn Ui.pop_clip(mut u: Ui) {
+    let n = u.clips.len()
+    assert n > 1
+    u.clips.truncate(n - 1)
+    u.dl.clip_pop()
+}
+
+/// True when a part of r is inside the clip.
+pub fn Ui.visible(u: Ui, r: core.Rect) -> bool {
+    let c = u.current_clip()
+    r.x < c.x + c.w && r.x + r.w > c.x && r.y < c.y + c.h && r.y + r.h > c.y
+}
+
+@derive(Copy)
+pub struct RectOpts {
+    pub radius: f32 = 0.0
+    pub border: f32 = 0.0
+    pub border_color: core.Color = core.CLEAR
+}
+
+/// `u.draw_rect(r, color, radius: 4.0)`.
+pub fn Ui.draw_rect(mut u: Ui, r: core.Rect, color: core.Color, o: RectOpts = RectOpts {}) {
+    if color.a <= 0.0 && (o.border <= 0.0 || o.border_color.a <= 0.0) { return }
+    if !u.visible(r) { return }
+    let s = u.snap_rect(r)
+    u.dl.rect(core.DrawRect { rect: s, color, radius: o.radius, border_width: o.border, border_color: o.border_color })
+}
+
+@derive(Copy)
+pub struct FrameOpts {
+    pub radius: f32 = 0.0
+    /// 0 = one device pixel.
+    pub width: f32 = 0.0
+}
+
+/// Rect outline only.
+pub fn Ui.draw_frame(mut u: Ui, r: core.Rect, color: core.Color, o: FrameOpts = FrameOpts {}) {
+    let w = if o.width > 0.0 { o.width } else { u.px() }
+    u.draw_rect(r, core.CLEAR, radius: o.radius, border: w, border_color: color)
+}
+
+@derive(Copy)
+pub struct CircleOpts {
+    pub border: f32 = 0.0
+    pub border_color: core.Color = core.CLEAR
+}
+
+/// Not snapped to device pixels.
+pub fn Ui.draw_circle(mut u: Ui, c: core.Vec2, radius: f32, color: core.Color, o: CircleOpts = CircleOpts {}) {
+    let r = core.rect(c.x - radius, c.y - radius, 2.0 * radius, 2.0 * radius)
+    if !u.visible(r) { return }
+    u.dl.rect(core.DrawRect { rect: r, color, radius, border_width: o.border, border_color: o.border_color })
+}
+
+/// Horizontal 1 px line from x0 to x1.
+pub fn Ui.draw_hline(mut u: Ui, x0: f32, x1: f32, y: f32, color: core.Color) {
+    let r = core.rect(x0, (y * u.scale).floor() / u.scale, x1 - x0, u.px())
+    u.draw_rect(r, color)
+}
+
+pub fn Ui.draw_vline(mut u: Ui, x: f32, y0: f32, y1: f32, color: core.Color) {
+    let r = core.rect((x * u.scale).floor() / u.scale, y0, u.px(), y1 - y0)
+    u.draw_rect(r, color)
+}
+
+pub fn Ui.draw_line(mut u: Ui, a: core.Vec2, b: core.Vec2, width: f32, color: core.Color) {
+    let r = core.rect(
+        a.x.min(b.x) - width, a.y.min(b.y) - width,
+        (a.x - b.x).abs() + 2.0 * width, (a.y - b.y).abs() + 2.0 * width,
+    )
+    if !u.visible(r) { return }
+    u.dl.line(core.DrawLine { a, b, width, color })
+}
+
+pub fn Ui.draw_polyline(mut u: Ui, points: [core.Vec2], width: f32, color: core.Color) {
+    if points.len() < 2 { return }
+    u.dl.polyline(points, width, color)
+}
+
+/// Fills between points and the line y = base_y.
+pub fn Ui.draw_area(mut u: Ui, points: [core.Vec2], base_y: f32, color: core.Color) {
+    if points.len() < 2 { return }
+    u.dl.area(points, base_y, color)
+}
+
+@derive(Copy)
+pub struct ImageOpts {
+    pub uv: core.Rect = core.UNIT_RECT
+    pub tint: core.Color = core.WHITE
+    pub radius: f32 = 0.0
+    /// Changes when the texture content changes under the same id.
+    pub version: u64 = 0
+    /// See core.DrawImage.
+    pub under: bool = false
+}
+
+pub fn Ui.draw_image(mut u: Ui, r: core.Rect, texture: core.TextureId, o: ImageOpts = ImageOpts {}) {
+    if texture.is_none() || !u.visible(r) { return }
+    let s = u.snap_rect(r)
+    u.dl.image(core.DrawImage {
+        rect: s, texture, uv: o.uv, tint: o.tint, radius: o.radius, revision: o.version, under: o.under,
+    })
+    // The texture content can change without a new id; mix the version into
+    // the open layers so their caches update.
+    if o.version != 0 { layer_salt(mut u, o.version) }
+}
+
+/// Hairline-stroked polygon filled by device-pixel scanlines. An antialiased
+/// outline smooths the edges.
+pub fn Ui.fill_polygon(mut u: Ui, pts: [core.Vec2], color: core.Color) {
+    let count = pts.len()
+    if count < 3 { return }
+    let y0 = pts[0].y
+    let y1 = y0
+    for p in pts {
+        y0 = y0.min(p.y)
+        y1 = y1.max(p.y)
+    }
+    let step = u.px()
+    let xs: [f32; 32] = [0.0; 32]
+    let y = (y0 * u.scale).floor() / u.scale
+    while y < y1 {
+        let yc = y + step / 2.0
+        let n: u64 = 0
+        for i in 0..count {
+            let a = pts[i]
+            let b = pts[(i + 1) % count]
+            if n < 32 && ((a.y <= yc && b.y > yc) || (b.y <= yc && a.y > yc)) {
+                xs[n] = a.x + (yc - a.y) / (b.y - a.y) * (b.x - a.x)
+                n += 1
+            }
+        }
+        for i in 1..n {
+            let j = i
+            while j > 0 && xs[j - 1] > xs[j] {
+                let t = xs[j]
+                xs[j] = xs[j - 1]
+                xs[j - 1] = t
+                j -= 1
+            }
+        }
+        let i: u64 = 0
+        while i + 1 < n {
+            u.dl.rect(core.DrawRect { rect: core.rect(xs[i], y, xs[i + 1] - xs[i], step), color })
+            i += 2
+        }
+        y += step
+    }
+    let outline: Vec<core.Vec2> = Vec.with_capacity(count + 1)
+    core.append(mut outline, pts)
+    outline.push(pts[0])
+    u.draw_polyline(outline, step, color)
+}
+
+@derive(Copy)
+pub struct GradientOpts {
+    pub segments: u64 = 24
+    /// With a width, the stops span this rect and only the part of them inside r draws.
+    pub whole: core.Rect = core.Rect {}
+}
+
+/// Horizontal gradient from evenly spaced color stops, drawn as segments.
+pub fn Ui.draw_gradient_h(mut u: Ui, r: core.Rect, stops: [core.Color], o: GradientOpts = GradientOpts {}) {
+    if stops.len() == 0 || !u.visible(r) { return }
+    if stops.len() == 1 {
+        u.draw_rect(r, stops[0])
+        return
+    }
+    let span = if o.whole.w > 0.0 { o.whole } else { r }
+    let segs = o.segments.to_f32()
+    let last = stops.len() - 1
+    for i in 0..o.segments {
+        let fi = i.to_f32()
+        let f = (fi + 0.5) / segs * last.to_f32()
+        let k = std.num.min(f.to_u64(), last - 1)
+        let c = stops[k].lerp(stops[k + 1], f - k.to_f32())
+        // On device pixels, or the seams between segments show as ticks.
+        let x0 = u.snap((span.x + span.w * fi / segs).max(r.x))
+        let x1 = u.snap((span.x + span.w * (i + 1).to_f32() / segs).min(r.x + r.w))
+        if x1 > x0 {
+            let s = u.snap_rect(core.rect(x0, r.y, x1 - x0, r.h))
+            u.dl.rect(core.DrawRect { rect: s, color: c })
+        }
+    }
+}
+
+/// Soft shadow from a few expanded translucent rects.
+pub fn Ui.draw_shadow(mut u: Ui, r: core.Rect, radius: f32, strength: f32 = 1.0) {
+    let c = u.theme.shadow
+    for i in 1u64..5 {
+        let f = i.to_f32()
+        let d = f * 2.0
+        u.draw_rect(
+            core.rect(r.x - d, r.y - d + 3.0, r.w + 2.0 * d, r.h + 2.0 * d),
+            c.fade(strength * (0.5 - f * 0.1)),
+            radius: radius + d,
+        )
+    }
+}
+
+@inline
+priv fn font_size(u: Ui, size: f32) -> f32 { if size > 0.0 { size } else { u.theme.font_size } }
+
+/// Size of one line of text in points.
+pub fn Ui.measure(u: Ui, text: str, o: TextOpts = TextOpts {}) -> core.Vec2 needs { Font } {
+    let size = font_size(u, o.size)
+    if text.len() == 0 { return core.v2(0.0, size * 1.2) }
+    Font.measure(o.font, size, text)
+}
+
+/// One line of text with its top left corner at pos.
+pub fn Ui.draw_text(mut u: Ui, text: str, pos: core.Vec2, color: core.Color, o: TextOpts = TextOpts {}) needs { Font } {
+    if text.len() == 0 { return }
+    let size = font_size(u, o.size)
+    let c = u.current_clip()
+    if pos.y > c.y + c.h || pos.y + size * 1.5 < c.y { return }
+    let at = core.v2(u.snap(pos.x), u.snap(pos.y))
+    let first = u.dl.glyphs.len()
+    Font.layout(o.font, size, text, at, mut u.dl.glyphs)
+    let count = u.dl.glyphs.len() - first
+    if count == 0 { return }
+    u.dl.push(.Glyphs(core.DrawGlyphs {
+        atlas: Font.atlas(), first: first.to_u32(), count: count.to_u32(), color, revision: Font.generation(),
+    }))
+}
+
+/// Text in a rect: vertically centered, aligned, with an ellipsis if too wide.
+pub fn Ui.draw_text_rect(mut u: Ui, text: str, r: core.Rect, color: core.Color, o: TextOpts = TextOpts {}) needs { Font } {
+    if text.len() == 0 { return }
+    let m = u.measure(text, o)
+    if fits(m, r.w) {
+        text_in_rect(mut u, text, m, r, color, o)
+        return
+    }
+    let t = elide(u, text, r.w, o)
+    let tm = u.measure(t, o)
+    text_in_rect(mut u, t, tm, r, color, o)
+}
+
+priv fn text_in_rect(mut u: Ui, text: str, m: core.Vec2, r: core.Rect, color: core.Color, o: TextOpts) needs { Font } {
+    let x = match o.align {
+        .Left => r.x,
+        .Center => r.x + (r.w - m.x) / 2.0,
+        .Right => r.x + r.w - m.x,
+    }
+    u.draw_text(text, core.v2(x, r.y + (r.h - m.y) / 2.0), color, o)
+}
+
+pub const ELLIPSIS: str = "…"
+
+/// A width that was made from the text (a tooltip, a button) can be smaller by the rounding of f32.
+priv fn fits(m: core.Vec2, w: f32) -> bool { m.x <= w + 0.01 }
+
+/// Longest prefix of text (on character boundaries) that fits max_w with an ellipsis.
+pub fn Ui.fit_text(u: Ui, text: str, max_w: f32, o: TextOpts = TextOpts {}) -> str needs { Font } {
+    if fits(u.measure(text, o), max_w) { return text.clone() }
+    elide(u, text, max_w, o)
+}
+
+priv fn elide(u: Ui, text: str, max_w: f32, o: TextOpts) -> str needs { Font } {
+    let ew = u.measure(ELLIPSIS, o).x
+    if ew > max_w { return "" }
+    // Offsets of the characters, and the end.
+    let bounds: Vec<u64> = Vec.with_capacity(text.len() + 1)
+    let at: u64 = 0
+    while at < text.len() {
+        bounds.push(at)
+        at = next_index(text, at)
+    }
+    bounds.push(text.len())
+    let lo: u64 = 0
+    let hi = bounds.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let part: view str = text[0..bounds[mid]]
+        if u.measure(part, o).x + ew <= max_w { lo = mid } else { hi = mid - 1 }
+    }
+    let part: view str = text[0..bounds[lo]]
+    "${trim_end(part)}$ELLIPSIS"
+}

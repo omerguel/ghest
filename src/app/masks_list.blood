@@ -1,0 +1,270 @@
+/// The mask list of the inspector: the masks with their components, the list of kinds, the menus and the rename field.
+namespace app
+
+struct MaskList {
+    /// The open create menu: the mask to add to (None: a new mask) and the blend mode.
+    priv create_group: Option<u64> = .None
+    priv create_op: core.MaskOp = core.MaskOp.Add
+    /// Mask of the open menu.
+    priv menu_group: u64 = 0
+    /// Component of the open component menu.
+    priv menu_comp: u64 = 0
+    /// Mask whose name is typed.
+    renaming: Option<u64> = .None
+    /// Focus the field on its first frame.
+    priv rename_focus: bool = false
+    priv name: str = ""
+}
+
+priv const MASK_CREATE_MENU: str = "mask create menu"
+priv const MASK_MENU: str = "mask menu"
+priv const MASK_COMP_MENU: str = "mask comp menu"
+
+priv struct CreateItem { kind: core.MaskKind, label: str, key: str = "" }
+
+/// The Create New Mask list, in Lightroom's order: the AI kinds first.
+priv const MASK_CREATE_ITEMS: [CreateItem; 10] = [
+    CreateItem { kind: .Subject, label: "Subject" },
+    CreateItem { kind: .Sky, label: "Sky" },
+    CreateItem { kind: .Background, label: "Background" },
+    CreateItem { kind: .People, label: "People" },
+    CreateItem { kind: .Objects, label: "Objects" },
+    CreateItem { kind: .Brush, label: "Brush", key: "K" },
+    CreateItem { kind: .LinearGradient, label: "Linear", key: "M" },
+    CreateItem { kind: .RadialGradient, label: "Radial", key: "Shift+M" },
+    CreateItem { kind: .ColorRange, label: "Color" },
+    CreateItem { kind: .LuminanceRange, label: "Luminance" },
+]
+
+/// Header row, the kinds while there are no masks, the masks with their components, and the brush settings while the brush
+/// is on.
+fn App.masks_list(mut a: App) needs { AppSys } {
+    let th = a.ui.theme
+    a.ui.push_id("mask list")
+    a.ui.layout_push(a.ui.layout_remaining(), pad: core.v2(th.pad, 0.0))
+    a.masks_list_head()
+    if a.ai.download.is_some() {
+        a.ui.row(th.button_h, [.Fill])
+        if a.ui.button("Cancel") { a.ai_cancel_download() }
+    }
+    let groups = a.masks_node_groups(a.edit.params)
+    if groups.is_empty() { a.masks_create_list(.None, .Add) }
+    if a.masks.brush { a.masks_brush_panel() }
+    if a.edit.params.mask_count > 0 {
+        let grid = a.mask_thumb_grid()
+        for gi in groups { a.masks_row(gi, grid) }
+        a.masks_group_menu()
+        a.masks_component_menu()
+        if a.ui.popup_begin(MASK_CREATE_MENU) {
+            a.ui.popup_want_width(180.0)
+            a.masks_create_list(a.masks.list.create_group, a.masks.list.create_op)
+            a.ui.popup_end()
+        }
+    }
+    a.ui.space(6.0)
+    let h = a.ui.layout_pop()
+    let _ = a.ui.next_rect(h)
+    a.ui.pop_id()
+}
+
+priv fn App.masks_list_head(mut a: App) needs { AppSys } {
+    let th = a.ui.theme
+    let r = a.ui.next_rect(30.0)
+    a.ui.draw_text_rect("Masks", r, th.text, font: .Medium)
+    let h = th.button_h
+    let y = r.y + (r.h - h) / 2.0
+    let done = core.rect(r.right() - 52.0, y, 52.0, h)
+    a.ui.set_next_rect(done)
+    if a.ui.button("Done", primary: true) { a.masks_toggle() }
+    let icon = core.rect(done.x - h - 4.0, y, h, h)
+    if !a.masks_node_groups(a.edit.params).is_empty() {
+        if a.workspace_icon("New Mask", icon, .Plus, false, true) { a.masks_create_open(.None, .Add, core.v2(icon.x, icon.bottom() + 2.0)) }
+        a.ui.tooltip("New Mask")
+        icon.x -= h + 2.0
+    }
+    if a.workspace_icon("Overlay", icon, .Mask, a.masks.overlay, true) { a.masks_toggle_overlay(false) }
+    a.ui.tooltip("Overlay  O")
+}
+
+/// Opens the menu of kinds for a mask (None: a new mask).
+priv fn App.masks_create_open(mut a: App, group: Option<u64>, op: core.MaskOp, pos: core.Vec2) {
+    a.masks.list.create_group = group
+    a.masks.list.create_op = op
+    a.masks.brush = false
+    a.ui.popup_open(MASK_CREATE_MENU, pos)
+    a.redraw()
+}
+
+/// The kinds, one row each, with their keys. A gap parts the AI kinds from the others.
+priv fn App.masks_create_list(mut a: App, group: Option<u64>, op: core.MaskOp) needs { AppSys } {
+    let ai_ready = ai.Models.available()
+    a.ui.push_id("mask create")
+    for it in MASK_CREATE_ITEMS {
+        let made_by_ai = it.kind.is_ai()
+        if it.kind == .Brush { a.ui.space(6.0) }
+        if !create_row(mut a.ui, it, if made_by_ai && ai_ready { a.ai_label(it.kind) } else { it.label }, ai_ready || !made_by_ai) { continue }
+        a.ui.popup_close()
+        if made_by_ai {
+            a.masks_ai_add(it.kind, op, group)
+        } else if it.kind is .Brush | .LinearGradient | .RadialGradient {
+            a.masks_pending(it.kind, op, group)
+        } else {
+            a.masks_add(it.kind, op, group)
+        }
+    }
+    a.ui.pop_id()
+}
+
+/// A kind row: icon, short label and key; faint when not available. The id is of the item, so a label with moving dots (AI
+/// work) stays the same button.
+priv fn create_row(mut u: ui.Ui, it: CreateItem, label: str, enabled: bool) -> bool needs { ui.Font } {
+    let th = u.theme
+    let r = u.next_rect(th.row_h)
+    let id = u.id(it.label)
+    let ia = if enabled { u.interact(id, r) } else { ui.Interaction {} }
+    row_background(mut u, r, false, u.hover_fade(id, ia.hovered || ia.active))
+    draw_mask_icon(mut u, it.kind, ui.center_square(core.rect(r.x + 6.0, r.y, 14.0, r.h), 14.0), if enabled { th.text_dim } else { th.text_disabled })
+    u.draw_text_rect(label, core.rect(r.x + 26.0, r.y, r.w - 26.0, r.h), if enabled { th.text } else { th.text_disabled })
+    u.draw_text_rect(it.key, core.rect(r.x, r.y, r.w - 6.0, r.h), th.text_dim, align: .Right, size: th.font_size_small)
+    ia.clicked
+}
+
+/// hover: 0..1.
+priv fn row_background(mut u: ui.Ui, r: core.Rect, selected: bool, hover: f32) { u.draw_rect(r, u.theme.raised.fade(if selected { 1.0 } else { hover }), radius: u.theme.radius_sm) }
+
+/// One mask of the list: expand arrow, eye, thumbnail, name, and the menu button. Its components follow unless collapsed;
+/// the selected mask shows Add and Subtract.
+priv fn App.masks_row(mut a: App, gi: u64, grid: Option<MaskThumbGrid>) needs { AppSys } {
+    if a.masks.list.renaming == .Some(gi) {
+        a.masks_rename_row(gi)
+        return
+    }
+    let th = a.ui.theme
+    let g = a.edit.params.mask_groups[gi]
+    let selected = gi == a.masks.group
+    let r = a.ui.next_rect(th.row_h)
+    let full = core.rect(r.x - 6.0, r.y, r.w + 12.0, r.h)
+    let body = full
+    let arrow = ui.cut_left(mut body, 20.0)
+    let eye = ui.cut_left(mut body, 22.0)
+    let thumb = ui.cut_left(mut body, MASK_THUMB_W)
+    let _ = ui.cut_left(mut body, 8.0)
+    let menu = ui.cut_right(mut body, 26.0)
+
+    a.ui.push_id(gi)
+    let id = a.ui.id("mask")
+    let on_body = a.ui.interact(id, body)
+    let on_arrow = a.ui.interact(a.ui.id("arrow"), arrow)
+    let on_eye = a.ui.interact(a.ui.id("eye"), eye)
+    let on_menu = a.ui.interact(a.ui.id("menu"), menu)
+    let fade = a.ui.hover_fade(id, on_body.hovered)
+    a.ui.pop_id()
+    if g.count > 0 && (on_body.hovered || on_arrow.hovered || on_eye.hovered || on_menu.hovered) { a.masks_hover_set(gi, .None) }
+
+    let color = if selected { th.text } else { th.text_dim.lerp(th.text, fade) }
+    row_background(mut a.ui, full, selected, fade)
+    if selected { a.ui.draw_rect(core.rect(full.x, full.y + 6.0, 2.0, full.h - 12.0), th.accent, radius: 1.0) }
+    a.ui.draw_icon(if a.masks.collapsed[gi] { .ChevronRight } else { .ChevronDown }, ui.center_square(arrow, 12.0), th.text_dim)
+    a.ui.draw_icon(if g.visible { .Eye } else { .EyeOff }, ui.center_square(eye, 14.0), if g.visible { color } else { th.text_faint })
+    a.ui.draw_text_rect(ui.display_text(g.title()), body, color, font: if selected { .Medium } else { .Regular })
+    a.ui.draw_text_rect("...", menu, th.text_dim, align: .Center, font: .Medium)
+    a.mask_thumb_draw(grid, g, core.rect(thumb.x, r.y + (r.h - MASK_THUMB_H) / 2.0, MASK_THUMB_W, MASK_THUMB_H))
+
+    if on_body.double_clicked { a.masks_rename(gi) } else if on_body.clicked { a.masks_select(gi, 0) }
+    if on_arrow.clicked {
+        a.masks.collapsed[gi] = !a.masks.collapsed[gi]
+        a.redraw()
+    }
+    if on_eye.clicked {
+        a.edit.params.mask_groups[gi].visible = !g.visible
+        a.masks_commit(if g.visible { "Hide Mask" } else { "Show Mask" })
+    }
+    if on_menu.clicked || a.ui.right_clicked(full) {
+        a.masks.list.menu_group = gi
+        a.ui.popup_open(MASK_MENU, a.ui.input.mouse_pos)
+    }
+
+    if !a.masks.collapsed[gi] { for comp in 0..g.count { a.masks_component_row(gi, comp) } }
+    if selected {
+        a.ui.row(th.button_h, [.Fill, .Fill])
+        if a.ui.button("Add") { a.masks_create_open(.Some(gi), .Add, a.ui.input.mouse_pos) }
+        if a.ui.button("Subtract") { a.masks_create_open(.Some(gi), .Subtract, a.ui.input.mouse_pos) }
+    }
+}
+
+/// Puts a name field in the place of mask gi.
+priv fn App.masks_rename(mut a: App, gi: u64) {
+    a.masks.list.renaming = .Some(gi)
+    a.masks.list.rename_focus = true
+    a.masks.list.name = a.edit.params.mask_groups[gi].title()
+}
+
+priv fn App.masks_rename_row(mut a: App, gi: u64) needs { AppSys } {
+    if a.masks.list.rename_focus {
+        a.ui.set_focus("mask rename")
+        a.masks.list.rename_focus = false
+    }
+    let res = a.ui.text_field("mask rename", mut a.masks.list.name)
+    if res.submitted || res.cancelled { a.masks.list.renaming = .None }
+    if res.submitted {
+        a.edit.params.mask_groups[gi].set_title(a.masks.list.name)
+        a.masks_commit("Rename Mask")
+    }
+}
+
+/// One component under its mask.
+priv fn App.masks_component_row(mut a: App, gi: u64, comp: u64) needs { AppSys } {
+    let th = a.ui.theme
+    let r = a.ui.next_rect(th.row_h)
+    let full = core.rect(r.x - 6.0, r.y, r.w + 12.0, r.h)
+    a.ui.push_id(gi)
+    let id = a.ui.id(comp)
+    a.ui.pop_id()
+    let ia = a.ui.interact(id, full)
+    let fade = a.ui.hover_fade(id, ia.hovered)
+    if ia.hovered { a.masks_hover_set(gi, .Some(comp)) }
+
+    // The kind and its number among the components of the kind.
+    let kind = a.edit.params.mask_groups[gi].masks[comp].kind
+    let n: u64 = 0
+    for m in a.edit.params.mask_groups[gi].masks[0..comp + 1] { if m.kind == kind { n += 1 } }
+    let selected = gi == a.masks.group && comp == a.masks.comp
+    let color = if selected { th.text } else { th.text_dim.lerp(th.text, fade) }
+    row_background(mut a.ui, full, selected, fade)
+    a.ui.draw_text_rect("${mask_kind_name(kind)} $n", core.rect(full.x + 64.0, r.y, full.w - 64.0, r.h), color, font: if selected { .Medium } else { .Regular })
+    draw_mask_icon(mut a.ui, kind, ui.center_square(core.rect(full.x + 42.0, r.y, 16.0, r.h), 14.0), color)
+
+    if ia.clicked { a.masks_select(gi, comp) }
+    if a.ui.right_clicked(full) {
+        a.masks.list.menu_group = gi
+        a.masks.list.menu_comp = comp
+        a.ui.popup_open(MASK_COMP_MENU, a.ui.input.mouse_pos)
+    }
+}
+
+priv fn App.masks_group_menu(mut a: App) needs { AppSys } {
+    if !a.ui.popup_begin(MASK_MENU) { return }
+    defer a.ui.popup_end()
+    let i = a.masks.list.menu_group
+    if i >= a.edit.params.mask_count { return }
+    if a.ui.menu_item("Rename") { a.masks_rename(i) }
+    if a.ui.menu_item("Duplicate") { a.masks_duplicate(i) }
+    if a.ui.menu_item("Invert") { a.masks_invert_group(i) }
+    a.ui.menu_separator()
+    let shown = a.masks.overlay && a.masks.group == i
+    if a.ui.menu_item("Show Overlay", checked: shown) {
+        a.masks_select(i, 0)
+        a.masks.overlay = !shown
+    }
+    a.ui.menu_separator()
+    if a.ui.menu_item("Delete") { a.masks_delete_group(i) }
+}
+
+priv fn App.masks_component_menu(mut a: App) needs { AppSys } {
+    if !a.ui.popup_begin(MASK_COMP_MENU) { return }
+    defer a.ui.popup_end()
+    if a.masks.list.menu_group < a.edit.params.mask_count && a.ui.menu_item("Delete") {
+        a.masks_select(a.masks.list.menu_group, a.masks.list.menu_comp)
+        a.masks_delete_component()
+    }
+}

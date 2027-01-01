@@ -1,0 +1,235 @@
+/// The film: the stock and the main rows, then nine parts of which one is open (film_rows.blood).
+/// Rows that have no effect on the chosen stock and print dim. They never leave.
+namespace app
+
+pub const FILM_PARTS: [str; 9] = ["Grain", "Halation", "Lens", "Sharpness", "Negative", "Darkroom", "Timing", "Lab", "Output"]
+/// The rows of each part.
+const FILM_PART_ROWS: [f32; 9] = [11.0, 10.0, 4.0, 4.0, 9.0, 13.0, 12.0, 11.0, 6.0]
+/// Width of the list of the parts in a wide panel, and the space at its sides.
+priv const FILM_LIST_W: f32 = 104.0
+priv const FILM_LIST_GAP: f32 = 16.0
+/// Least width of the rows at the sides of the list.
+priv const FILM_COLUMN_W: f32 = 290.0
+priv const DEFAULT_STOCK: str = "kodak_portra_400"
+/// Motion picture stocks without a look of their own.
+priv const PLAIN_STOCKS: [str; 3] = ["vision3_50d", "vision3_250d", "vision3_500t"]
+
+/// What the chosen stock and print need. An unknown stock counts as a color negative, an unknown
+/// print as color paper.
+@derive(Copy)
+struct FilmPath {
+    /// The film is on.
+    on: bool = false
+    /// Black and white negative.
+    bw: bool = false
+    /// Slide on a light table.
+    slide: bool = false
+    /// Negative without a print.
+    scan: bool = false
+    printed: bool = false
+    bw_paper: bool = false
+    /// The viewed medium is a projected film.
+    projected: bool = false
+    /// The stock has a look.
+    look: bool = true
+}
+
+fn film_path(f: core.FilmParams) -> FilmPath needs { film.Films } {
+    film.read { sys =>
+        let p = FilmPath { on: f.enabled, printed: !f.print.is_none() }
+        let reversal = false
+        if sys.find_stock(f.stock) is .Some(s) {
+            p.bw = s.kind == .BWNegative
+            reversal = s.kind == .Reversal
+            p.look = !std.slice.any(PLAIN_STOCKS, { id => s.id.contains(id) })
+        }
+        if p.printed && sys.find_stock(f.print) is .Some(s) {
+            p.bw_paper = s.kind == .BWPaper
+            p.projected = s.kind == .PrintFilm
+        }
+        if p.printed { p.projected = p.projected || reversal }
+        p.slide = !p.printed && reversal
+        p.scan = !p.printed && !reversal
+        p
+    }
+}
+
+/// Turns the film on or off; the first time with the default stock and its print.
+pub fn App.film_set_enabled(mut a: App, mut f: core.FilmParams, on: bool) needs { AppSys } {
+    f.enabled = on
+    if !on || !f.stock.is_none() { return }
+    let id = film.read { sys =>
+        if sys.find_stock_id(DEFAULT_STOCK) is .Some(s) { return s.id.clone() }
+        if sys.stocks.find_index({ s => s.is_camera() }) is .Some(i) { sys.stocks[i].id.clone() } else { "" }
+    }
+    a.film_choose_stock(mut f, id)
+}
+
+/// A new stock starts from its own process and timing: push, film exposure, printer lights, print
+/// exposure and paper grade belong to the old stock (a preset may have set them). The look (grain,
+/// halation, format, ...) stays.
+pub fn App.film_choose_stock(mut a: App, mut f: core.FilmParams, stock: str) needs { AppSys } {
+    let found: Option<(core.StockRef, str)> = film.read { sys => if sys.find_stock_id(stock) is .Some(s) { .Some((s.ref, s.default_print.clone())) } else { .None } }
+    let .Some((ref, print)) = found else { return }
+    f = core.FilmParams {
+        enabled: true
+        // The current rendering. An older edit keeps its saved one until the user chooses a stock.
+        pipeline_version: 0
+        stock: ref
+        print: a.cat.register_stock_id(print)
+        push: 0.0
+        exposure: 0.0
+        printer_lights: [25.0; 3]
+        print_exposure: 0.0
+        bw_grade: 2.0
+        neutralize: false
+        neutralize_amount: 0.0
+        neutralize_mode: .Highlights
+        ..f
+    }
+}
+
+/// The print that comes with a stock. None: a scan or a slide.
+fn App.film_default_print(mut a: App, stock: core.StockRef) -> core.StockRef needs { AppSys } {
+    let id = film.read { sys => if sys.find_stock(stock) is .Some(s) { s.default_print.clone() } else { "" } }
+    a.cat.register_stock_id(id)
+}
+
+/// What the revert icons go back to: all values of the stock. The stock, the print and the switch stay.
+pub fn film_default(f: core.FilmParams) -> core.FilmParams { core.FilmParams { enabled: f.enabled, stock: f.stock, print: f.print } }
+
+/// Stock names start with the brand, so nothing shows the maker.
+fn App.stock_name(a: App, ref: core.StockRef) -> str needs { AppSys } {
+    let name = film.read { sys => if sys.find_stock(ref) is .Some(s) { s.name.clone() } else { "" } }
+    if name == "" { a.cat.stock_id(ref) } else { name }
+}
+
+/// Name in the band. Empty with the film off.
+pub fn App.film_band_choice(a: App) -> str needs { AppSys } {
+    let f = a.edit.params.film
+    if !f.enabled || f.stock.is_none() || !film.Films.stocks_ready() { "" } else { a.stock_name(f.stock) }
+}
+
+/// The fixed row under the band.
+pub fn App.film_amount_row(mut a: App) needs { AppSys } { film_amount_slider(mut a.ui, mut a.edit.params.film) }
+
+/// The switch in the label cell of the Amount row.
+priv fn App.film_head_row(mut a: App) needs { AppSys } {
+    let th = a.ui.theme
+    let at = a.ui.layout_remaining()
+    // Before the slider, so it gets the press.
+    a.ui.set_next_rect(core.rect(at.x + th.slider_label_w - 32.0, at.y, 26.0, th.row_h))
+    a.film_switch("##film switch")
+    let on = a.edit.params.film.enabled
+    a.ui.draw_text_rect("Film", core.rect(at.x, at.y, th.slider_label_w - 32.0, th.row_h), if on { th.text_strong } else { th.text }, font: .Medium)
+    let amount = a.edit.params.film.amount * 100.0
+    if a.ui.slider("##film amount", mut amount, 0.0, 100.0, default: 100.0, dim: !on) { a.edit.params.film.amount = amount / 100.0 }
+}
+
+/// The band, and a narrow panel: the parts are in a box below the main rows.
+pub fn App.film_body(mut a: App) needs { AppSys } {
+    if !film.Films.stocks_ready() { return }
+    a.ui.push_id("film")
+    // The Amount row is fixed under the band: only the count needs it here.
+    if a.ui.row_mode == .Collect { a.film_amount_row() }
+    let path = a.film_look_rows()
+    a.ui.group_rule()
+    a.band_parts(.Film, FILM_PARTS)
+    a.film_part(path)
+    // They stay reachable, and they count.
+    if a.ui.row_mode != .Draw { film_legacy_rows(mut a.ui, mut a.edit.params.film) }
+    a.ui.pop_id()
+}
+
+/// The stock, the print and the main rows.
+priv fn App.film_look_rows(mut a: App) -> FilmPath needs { AppSys } {
+    a.stock_row()
+    a.print_row()
+    let path = film_path(a.edit.params.film)
+    film_main_rows(mut a.ui, mut a.edit.params.film, path)
+    path
+}
+
+/// The rows of the open part.
+priv fn App.film_part(mut a: App, path: FilmPath) needs { AppSys } {
+    for i in 0..FILM_PARTS.len() { if a.part_on(.Film, i.to_u32()) { film_part_rows(mut a.ui, mut a.edit.params.film, path, i) } }
+    a.part_end()
+}
+
+/// Rows of the open part.
+priv fn App.film_open_rows(a: App) -> f32 needs { AppSys } {
+    let open = a.open_parts[PanelSection.Film.index()]
+    if open == 0 { 0.0 } else { FILM_PART_ROWS[open.trailing_zeros().to_u64()] }
+}
+
+/// The Film panel. A wide one has the main rows, the list of the parts and the open part side by
+/// side, so nothing scrolls out of view. The photo at 1:1 is in the room below them.
+fn App.film_panel(mut a: App, r: core.Rect) needs { AppSys } {
+    if !film.Films.stocks_ready() { return }
+    let th = a.ui.theme
+    let pad = core.v2(th.pad, PANEL_PAD)
+    a.fp.panel = .Some(r)
+    let w = (r.w - 2.0 * th.pad - FILM_LIST_W - 2.0 * FILM_LIST_GAP) / 2.0
+    let wide = w >= FILM_COLUMN_W
+    let part = a.film_open_rows()
+    // In a narrow one the box of the parts is as high as 3 rows.
+    let groups = if wide { [part.max(FILM_PARTS.len().to_f32())].to_vec() } else { [8.0f32, 3.0 + part].to_vec() }
+    let columns = ui.ColumnsOpts { max_w: PANEL_COLUMN_MAX_W, gutter: th.revert_w }
+    let rest = r
+    let h = a.ui.column_plan(groups, r.w - 2.0 * th.pad, columns).h + 2.0 * PANEL_PAD
+    a.detail_below(mut rest, h, .Film)
+    if !wide {
+        a.ui.scroll_begin("rows", rest, pad)
+        a.ui.columns_begin(groups, columns)
+        a.film_head_row()
+        a.film_body()
+        a.ui.columns_end()
+        a.ui.scroll_end()
+        return
+    }
+    w = w.min(PANEL_COLUMN_MAX_W)
+    let look = ui.cut_left(mut rest, th.pad + w + FILM_LIST_GAP)
+    let list = ui.cut_left(mut rest, FILM_LIST_W)
+    for x in [list.x, rest.x] { a.ui.draw_vline(x, rest.y + PANEL_PAD, rest.y + rest.h - PANEL_PAD, th.separator) }
+
+    a.ui.push_id("film")
+    a.ui.scroll_begin("look", core.rect(look.x, look.y, look.w - FILM_LIST_GAP + th.pad, look.h), pad)
+    a.ui.keep_gutter(th.revert_w)
+    a.film_head_row()
+    let path = a.film_look_rows()
+    a.ui.scroll_end()
+
+    let film = PanelSection.Film.index()
+    if a.open_parts[film] == 0 { a.open_parts[film] = 1 }
+    a.ui.layout_push(list, pad: core.v2(6.0, PANEL_PAD))
+    if a.ui.part_list("list", FILM_PARTS, mut a.open_parts[film], a.rows.part_marks[film]) { a.prefs_dirty = true }
+    let _ = a.ui.layout_pop()
+
+    a.ui.scroll_begin("part", core.rect(rest.x, rest.y, (FILM_LIST_GAP + w + th.pad).min(rest.w), rest.h), core.v2(FILM_LIST_GAP, PANEL_PAD))
+    a.ui.keep_gutter(th.revert_w)
+    a.film_part(path)
+    a.ui.scroll_end()
+    a.ui.pop_id()
+}
+
+priv fn App.stock_row(mut a: App) needs { AppSys } {
+    let f = a.edit.params.film
+    if !a.ui.row_gate("Stock", false, note: f.enabled) { return }
+    labeled_row(mut a.ui, "Stock", false, false)
+    let name = if f.stock.is_none() { "None" } else { a.stock_name(f.stock) }
+    a.stock_picker(.Film, name, !f.enabled)
+}
+
+priv fn App.print_row(mut a: App) needs { AppSys } {
+    let f = a.edit.params.film
+    let default = a.film_default_print(f.stock)
+    if !a.ui.row_gate("Print", false, note: f.enabled && f.print != default) { return }
+    labeled_row(mut a.ui, "Print", false, !f.enabled)
+    let id = a.ui.id("print revert")
+    if a.ui.revert(id, f.print != default, !f.enabled) { a.edit.params.film.print = default }
+    let name = if f.print.is_none() { a.no_print_name(f.stock) } else { a.stock_name(f.print) }
+    a.stock_picker(.Print, name, !f.enabled)
+}
+
+/// What a stock without a print is.
+fn App.no_print_name(a: App, stock: core.StockRef) -> str needs { AppSys } { if film.stock_kind(stock) == .Some(.Reversal) { "Light Table" } else { "Scan" } }

@@ -1,0 +1,54 @@
+{
+  "stock_id": "kodak_2393",
+  "name": "Kodak VISION Premier Color Print Film 2393",
+  "maker": "Kodak",
+  "documents": [
+    {
+      "title": "KODAK VISION Premier Color Print Film / 2393 (technical brochure, 1998, no publication number printed; PDF created 1998-09-08)",
+      "url": "https://www.cinematography.net/Files/VISPREM.PDF",
+      "revision": "1998",
+      "pages": [
+        2,
+        3
+      ]
+    },
+    {
+      "title": "H-61B LAD for KODAK VISION Color Print Film",
+      "url": "https://www.kodak.com/content/products-brochures/Film/LAD-for-KODAK-VISION-Color-Print-Film-H-61b.pdf",
+      "revision": "PDF dated 2001-12, artwork (c) 1992",
+      "pages": [
+        1
+      ]
+    },
+    {
+      "title": "H-1-2393t KODAK VISION Premier Color Print Film / 2393 (technical data, September 1998)",
+      "url": "https://raw.githubusercontent.com/JanLohse/spectral_film_lut/4639d121253324a91b64daac5ccda5b4f825d945/datasheets/Kodak_2393.pdf",
+      "revision": "1998-09",
+      "pages": [
+        2,
+        5
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF (coloured curves: purple = B / yellow-forming, green = G, orange = R); axes from tick label positions snapped to grid/tick lines",
+  "log_h_axis": "log lux-seconds (printed 'LOG EXPOSURE (lux-seconds)')",
+  "log_h_ref": null,
+  "densitometry": "not printed on the plots (ECP print film data are normally Status A)",
+  "facts": {
+    "process": "ECP-2B",
+    "lad_status_a": {
+      "R": 1.09,
+      "G": 1.06,
+      "B": 1.03
+    },
+    "base": "ESTAR (polyester), no rem-jet; ESTAR prints are 20 um thinner than triacetate prints",
+    "base_thickness_um": 120,
+    "antihalation": "solid-particle antihalation layer, removed in processing (H-1-2393t p3)",
+    "reciprocity": [],
+    "printer_point_log_h": 0.025,
+    "printer_point_density_at_lad": 0.07,
+    "other": "LAD point positions on the H-61B E.N.D. curves (log_h, END): {\"B\": [1.013, 1.009], \"G\": [1.547, 1.009], \"R\": [2.117, 1.009]}. Printing exposure times 1/10 s to 1/3000 s; no filter correction needed for fades and dissolves. Printing at the same timing lights as EXR 2386 gives optimum prints. Soundtrack: dye plus silver IR density 1.1-1.8 (800 nm); 2393 print density is about 0.1 higher than 2383 from the same soundtrack negative. Sensitivity reference density not printed."
+  },
+  "rms_x": "log_h (log lux-s); rms.csv = RMS granularity x1000 read from the dashed curves on the right sigma-D axis; rms_curves.csv = the solid density curves on the same plot (left axis) to map log_h to density; aperture not printed",
+  "notes": "No current H-1-2393 found (URLs tried: kodak.com motion picture print film pages list only 2383/3383; a 'Kodak 2393 User Manual' on manualsdir.com/manuals/161262/kodak-2393 was not opened; by the search snippet it is the same 1998 brochure; Kodak's Module 9A refers to an H-1-2393 that we could not find online). Used the 1998 sheet mirrored at cinematography.net. Later found the technical sheet H-1-2393t (Sept 1998, 6 pages, vector; copy in github.com/JanLohse/spectral_film_lut datasheets/Kodak_2393.pdf): its p5 sensitometric curves (black lines) trace to the same values as curves.csv within 0.001 D (checked 2026-10-23), so the brochure data are kept; p2 prints the base: 120 um (0.0047 in) ESTAR. No spectral dye density plot in this sheet. Page 3: MTF (log-log, %), sensitometric curves (x -1.0..3.0, y 0..6.0), spectral sensitivity (log, -3..1, 250-750 nm; curves drawn to the bottom of the plot at -3.0 are cut off there), diffuse rms granularity curves. The -1.0 / -2.0 / -3.0 labels print without minus signs in the text layer; signs are from the plot layout. The green sensitivity curve has two separate pieces in the PDF (a short one near 360-380 nm and the main one); they are kept separate (gap in the CSV between them). Sigma-D right axis: its tick marks are not evenly log spaced (hand drawn), so it is mapped piecewise through the decade ticks .001/.010/.100 (the other ticks are off by up to 0.07 decade). curves_end.csv: H-61B 'Typical Characteristic Curves' for 2393/3393 in Equivalent Neutral Density vs log lux-s; footnote: 'Yellow and cyan curves have been adjusted for clarity. The yellow curve was shifted -.05; the cyan curve was shifted +.05' (axis of the shift not stated); values as drawn. LAD aims 1.09/1.06/1.03 Status A are printed in both the 1998 sheet and H-61B."
+}

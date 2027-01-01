@@ -1,0 +1,484 @@
+/// JSON with the rules of Odin's `core:encoding/json`, which built every control request so far.
+/// `std.json` is strict and would refuse text that the client always took: here a number can have
+/// zeros in front, a list can end with a comma, and text after the first value is not read.
+namespace cli
+
+/// `Json5` also takes comments, names without quotes, strings in single quotes, `Infinity` and
+/// `NaN`, and needs no commas.
+@derive(Copy, Eq)
+priv enum Spec { Json, Json5 }
+
+/// All numbers are floats. Text and keys are bytes: arguments can have bytes that are not UTF-8.
+priv enum Json {
+    Null
+    Bool(bool)
+    Number(f64)
+    Text(Vec<u8>)
+    Array(Vec<Json>)
+    Object(Map<Vec<u8>, Json>)
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum JsonError {
+    UnexpectedToken
+    ExpectedColonAfterKey
+    ExpectedStringForObjectKey
+    DuplicateObjectKey
+}
+
+@derive(Copy, Eq)
+priv enum TokenKind {
+    Invalid, Eof
+    Null, False, True
+    Infinity, NaN
+    Name, Number, Text
+    Colon, Comma
+    OpenBrace, CloseBrace
+    OpenBracket, CloseBracket
+}
+
+/// `start..end` is its place in the data.
+@derive(Copy)
+priv struct Token { kind: TokenKind = .Invalid, start: u64 = 0, end: u64 = 0 }
+
+priv const RUNE_END: i32 = -1
+priv const RUNE_ERROR: i32 = 0xfffd
+
+priv struct Tokenizer {
+    data: [u8]
+    spec: Spec
+    offset: u64 = 0
+    /// The code point at `offset`, and its length in bytes.
+    rune: i32 = RUNE_END
+    width: u64 = 0
+}
+
+priv struct Parser { tokens: Tokenizer, token: Token = Token {} }
+
+/// The code point at `at` and its length. A byte that is not UTF-8 gives `RUNE_ERROR` and 1, the
+/// end of the data gives `RUNE_ERROR` and 0.
+priv fn decode_rune(data: [u8], at: u64) -> (i32, u64) {
+    if at >= data.len { return (RUNE_ERROR, 0) }
+    if data[at] < 0x80 { return (data[at].to_i32(), 1) }
+    try {
+        let found = std.bytes.decode_utf8_at(data, at)?
+        let rune: u32 = found.c
+        (rune.to_i32(), found.len)
+    } catch {
+        std.Malformed { .. } => (RUNE_ERROR, 1),
+    }
+}
+
+priv fn next_rune(mut t: Tokenizer) -> i32 {
+    if t.offset < t.data.len {
+        t.offset += t.width
+        let (rune, width) = decode_rune(t.data, t.offset)
+        t.rune = rune
+        t.width = width
+    }
+    if t.offset >= t.data.len { t.rune = RUNE_END }
+    t.rune
+}
+
+priv fn is_digit(r: i32) -> bool { r >= '0' && r <= '9' }
+
+priv fn is_hex_digit(r: i32) -> bool { is_digit(r) || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') }
+
+priv fn is_name_start(r: i32) -> bool { (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' }
+
+priv fn skip_space(mut t: Tokenizer) {
+    while t.offset < t.data.len {
+        let r = t.rune
+        let space = r == ' ' || (r >= '\t' && r <= '\r')
+        let space5 = t.spec == .Json5 && (r == 0x2028 || r == 0x2029 || r == 0xfeff)
+        if !space && !space5 { return }
+        next_rune(mut t)
+    }
+}
+
+priv fn skip_digits(mut t: Tokenizer) {
+    while t.offset < t.data.len && is_digit(t.rune) { next_rune(mut t) }
+}
+
+priv fn skip_name(mut t: Tokenizer) {
+    while t.offset < t.data.len && (is_name_start(t.rune) || is_digit(t.rune)) { next_rune(mut t) }
+}
+
+/// Reads the rest of a comment after its first `/`. False if it is no comment or does not end.
+priv fn skip_comment(mut t: Tokenizer) -> bool {
+    if t.rune == '/' {
+        while t.offset < t.data.len {
+            if next_rune(mut t) == '\n' { break }
+        }
+        return true
+    }
+    if t.rune == '*' {
+        while t.offset < t.data.len {
+            if next_rune(mut t) == '*' && next_rune(mut t) == '/' {
+                next_rune(mut t)
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn scan_number(mut t: Tokenizer, first: i32) {
+    if t.spec == .Json5 && first == '0' && (t.rune == 'x' || t.rune == 'X') {
+        next_rune(mut t)
+        // The first digit is not checked. A hex number has the value 0, see `parse_number`.
+        while t.offset < t.data.len && is_hex_digit(next_rune(mut t)) {}
+        return
+    }
+    skip_digits(mut t)
+    if t.rune == '.' {
+        next_rune(mut t)
+        skip_digits(mut t)
+    }
+    if t.rune == 'e' || t.rune == 'E' {
+        let sign = next_rune(mut t)
+        if sign == '+' || sign == '-' { next_rune(mut t) }
+        skip_digits(mut t)
+    }
+}
+
+/// Reads to the closing quote, or to the end of the line if there is none.
+priv fn scan_string(mut t: Tokenizer, quote: i32) {
+    while t.offset < t.data.len {
+        let r = t.rune
+        if r == '\n' || r < 0 { return }
+        next_rune(mut t)
+        if r == quote { return }
+        if r == '\\' { scan_escape(mut t) }
+    }
+}
+
+priv fn scan_escape(mut t: Tokenizer) {
+    if t.rune != 'u' {
+        next_rune(mut t)
+        return
+    }
+    for _ in 0..4 {
+        if !is_hex_digit(next_rune(mut t)) { return }
+    }
+}
+
+priv fn scan_kind(mut t: Tokenizer, first: i32, start: u64) -> TokenKind {
+    let json5 = t.spec == .Json5
+    if is_name_start(first) {
+        skip_name(mut t)
+        let name = t.data[start..t.offset]
+        if name.eq(b"null") { return .Null }
+        if name.eq(b"false") { return .False }
+        if name.eq(b"true") { return .True }
+        if json5 && name.eq(b"Infinity") { return .Infinity }
+        if json5 && name.eq(b"NaN") { return .NaN }
+        return .Name
+    }
+    let signed = first == '-' || (json5 && first == '+')
+    if signed && !is_digit(t.rune) {
+        if !json5 { return .Invalid }
+        if t.rune == 'I' || t.rune == 'N' { skip_name(mut t) }
+        let name = t.data[start..t.offset]
+        if name.eq(b"-Infinity") { return .Infinity }
+        if name.eq(b"-NaN") { return .NaN }
+        return .Invalid
+    }
+    if signed || is_digit(first) {
+        scan_number(mut t, first)
+        return .Number
+    }
+    if first == '"' || (json5 && first == '\'') {
+        scan_string(mut t, first)
+        return .Text
+    }
+    if first <= 0 { return .Eof }
+    match first {
+        ',' => .Comma,
+        ':' => .Colon,
+        '{' => .OpenBrace,
+        '}' => .CloseBrace,
+        '[' => .OpenBracket,
+        ']' => .CloseBracket,
+        _ => .Invalid,
+    }
+}
+
+priv fn next_token(mut t: Tokenizer) -> Token {
+    loop {
+        skip_space(mut t)
+        let start = t.offset
+        let first = t.rune
+        next_rune(mut t)
+        if first == '/' && t.spec == .Json5 && skip_comment(mut t) { continue }
+        let kind = scan_kind(mut t, first, start)
+        return Token { kind, start, end: t.offset }
+    }
+}
+
+priv fn advance(mut p: Parser) { p.token = next_token(mut p.tokens) }
+
+/// Takes the token if it is a `kind`.
+priv fn allow(mut p: Parser, kind: TokenKind) -> bool {
+    if p.token.kind != kind { return false }
+    advance(mut p)
+    true
+}
+
+/// Reads the first value of `data`.
+priv fn parse_json(data: [u8], spec: Spec) -> Json fails { JsonError } {
+    let p = Parser { tokens: Tokenizer { data, spec } }
+    if next_rune(mut p.tokens) == 0xfeff { next_rune(mut p.tokens) }
+    advance(mut p)
+    parse_value(mut p)?
+}
+
+priv fn parse_value(mut p: Parser) -> Json fails { JsonError } {
+    let kind = p.token.kind
+    if kind is .OpenBrace { return parse_object(mut p)? }
+    if kind is .OpenBracket { return parse_array(mut p)? }
+    let text = p.tokens.data[p.token.start..p.token.end]
+    let value: Json = match kind {
+        .Null => .Null,
+        .False => .Bool(false),
+        .True => .Bool(true),
+        .Number => .Number(parse_number(text)),
+        .Text => .Text(unquote(text, p.tokens.spec)),
+        .Infinity => .Number(if text[0] == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY }),
+        .NaN => .Number(std.f64.NAN),
+        _ => fail .UnexpectedToken,
+    }
+    advance(mut p)
+    value
+}
+
+/// True if a comma must follow and does not. In JSON5 no comma is needed.
+priv fn list_ends(mut p: Parser) -> bool { !allow(mut p, .Comma) && p.tokens.spec == .Json }
+
+priv fn parse_array(mut p: Parser) -> Json fails { JsonError } {
+    advance(mut p)
+    let items: Vec<Json> = []
+    while p.token.kind != .CloseBracket {
+        items.push(parse_value(mut p)?)
+        if list_ends(mut p) { break }
+    }
+    if !allow(mut p, .CloseBracket) { fail .UnexpectedToken }
+    .Array(items)
+}
+
+priv fn parse_object(mut p: Parser) -> Json fails { JsonError } {
+    advance(mut p)
+    let members: Map<Vec<u8>, Json> = Map.new()
+    while p.token.kind != .CloseBrace {
+        let key = parse_key(mut p)?
+        if !allow(mut p, .Colon) { fail .ExpectedColonAfterKey }
+        let value = parse_value(mut p)?
+        if members.contains(key) { fail .DuplicateObjectKey }
+        // A member without a name is dropped.
+        if !key.is_empty() { members.insert(move key, move value) }
+        if list_ends(mut p) { break }
+    }
+    if !allow(mut p, .CloseBrace) { fail .UnexpectedToken }
+    .Object(members)
+}
+
+priv fn parse_key(mut p: Parser) -> Vec<u8> fails { JsonError } {
+    let text = p.tokens.data[p.token.start..p.token.end]
+    let key: Vec<u8> = match p.token.kind {
+        .Name if p.tokens.spec == .Json5 => text.to_vec(),
+        .Text => unquote(text, p.tokens.spec),
+        _ => fail .ExpectedStringForObjectKey,
+    }
+    advance(mut p)
+    key
+}
+
+/// A number that is too big gives infinity. A hex number, or one that stops after its `e`, gives 0.
+priv fn parse_number(text: [u8]) -> f64 {
+    try { std.num.parse_f64_bytes(text)? } catch { std.Malformed { .. } => 0.0 }
+}
+
+/// The text of a quoted string. It ends at the first thing that is wrong in the string.
+priv fn unquote(quoted: [u8], spec: Spec) -> Vec<u8> {
+    let n = quoted.len
+    if n <= 2 || quoted[0] != quoted[n - 1] { return [] }
+    let quote = quoted[0]
+    let s = quoted[1..n - 1]
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        if c == '\\' {
+            let used = push_escape(mut out, s[i..], spec)
+            if used == 0 { break }
+            i += used
+        } else if c == quote || c < ' ' {
+            break
+        } else if c < 0x80 {
+            out.push_byte(c)
+            i += 1
+        } else {
+            let (rune, width) = decode_rune(s, i)
+            out.push_scalar(rune.to_u32())
+            i += width
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Adds the character of the escape at the start of `s`. Returns its length, or 0 if it is wrong.
+priv fn push_escape(mut out: std.bytes.Bytes, s: [u8], spec: Spec) -> u64 {
+    if s.len < 2 { return 0 }
+    let json5 = spec == .Json5
+    let c: u8 = match s[1] {
+        '"' | '\'' | '\\' | '/' => s[1],
+        'b' => 8,
+        'f' => 12,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        '0' if json5 => 0,
+        'v' if json5 => 11,
+        'x' if json5 => {
+            let .Some(rune) = hex_value(s, 2) else { return 0 }
+            out.push_scalar(rune)
+            return 4
+        }
+        'u' => return push_unicode_escape(mut out, s),
+        _ => return 0,
+    }
+    out.push_byte(c)
+    2
+}
+
+/// `\uXXXX`, or two of them for one character that needs a surrogate pair.
+priv fn push_unicode_escape(mut out: std.bytes.Bytes, s: [u8]) -> u64 {
+    let .Some(rune) = hex_value(s, 4) else { return 0 }
+    if rune >= 0xd800 && rune <= 0xdbff && s.len > 8 && s[6] == '\\' && s[7] == 'u' {
+        if hex_value(s[6..], 4) is .Some(low) && low >= 0xdc00 && low <= 0xdfff {
+            out.push_scalar(0x10000 + (rune - 0xd800) * 0x400 + (low - 0xdc00))
+            return 12
+        }
+    }
+    // Half of a pair becomes U+FFFD.
+    out.push_scalar(rune)
+    6
+}
+
+/// The value of the `digits` hex digits after the two bytes of an escape.
+priv fn hex_value(s: [u8], digits: u64) -> Option<u32> {
+    if s.len < 2 + digits { return .None }
+    let value: u32 = 0
+    for c in s[2..2 + digits] {
+        if !is_hex_digit(c.to_i32()) { return .None }
+        let digit = if c <= '9' { c - '0' } else { (c | 0x20) - 'a' + 10 }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
+}
+
+/// Writes `value` without spaces.
+priv fn push_json(mut out: std.bytes.Bytes, value: Json) {
+    match value {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Number(x) => push_number(mut out, x),
+        .Text(s) => push_quoted(mut out, s, .Json),
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_json(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Object(members) => {
+            let keys = members.keys_view()
+            let values = members.values_view()
+            out.push_byte('{')
+            for i in 0..keys.len {
+                if i > 0 { out.push_byte(',') }
+                push_quoted(mut out, keys[i], .Odin)
+                out.push_byte(':')
+                push_json(mut out, values[i])
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// Always 16 decimals.
+priv fn push_number(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_nan() {
+        out.push_str("NaN")
+    } else if x.is_infinite() {
+        out.push_str(if x > 0.0 { "Inf" } else { "-Inf" })
+    } else {
+        let text = ""
+        std.text.push_f64_ties_even(mut text, x, 16)
+        out.push_str(text)
+    }
+}
+
+/// How `push_quoted` writes characters that need an escape.
+@derive(Copy, Eq)
+priv enum Escapes {
+    /// `\n`, `\u001b`, and two `\u` for a character above U+FFFF.
+    Json
+    /// Escapes of an Odin string: also `\a`, `\e`, `\v`, `\x01` and `\U0001f600`. Keys use it.
+    Odin
+}
+
+/// Latin-1 text stays as it is. Every other character gets an escape, and a byte that is not
+/// UTF-8 is written as `\xNN`.
+priv fn push_quoted(mut out: std.bytes.Bytes, s: [u8], escapes: Escapes) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len {
+        let (rune, width) = decode_rune(s, i)
+        if rune == RUNE_ERROR && width == 1 {
+            push_hex_escape(mut out, 'x', s[i].to_u32(), 2)
+        } else {
+            push_escaped(mut out, rune.to_u32(), escapes)
+        }
+        i += width
+    }
+    out.push_byte('"')
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, c: u32, escapes: Escapes) {
+    if c == '"' || c == '\\' {
+        out.push_byte('\\')
+        out.push_byte(c.to_u8())
+        return
+    }
+    // 0xad is the soft hyphen.
+    if (c >= 0x20 && c <= 0x7e) || (c >= 0xa1 && c <= 0xff && c != 0xad) {
+        out.push_scalar(c)
+        return
+    }
+    let odin = escapes == .Odin
+    match c {
+        8 => out.push_str("\\b"),
+        9 => out.push_str("\\t"),
+        10 => out.push_str("\\n"),
+        12 => out.push_str("\\f"),
+        13 => out.push_str("\\r"),
+        7 if odin => out.push_str("\\a"),
+        11 if odin => out.push_str("\\v"),
+        27 if odin => out.push_str("\\e"),
+        _ if odin && c < 0x20 => push_hex_escape(mut out, 'x', c, 2),
+        _ if odin && c > 0xffff => push_hex_escape(mut out, 'U', c, 8),
+        _ if c > 0xffff => {
+            push_hex_escape(mut out, 'u', 0xd800 + ((c - 0x10000) >> 10), 4)
+            push_hex_escape(mut out, 'u', 0xdc00 + ((c - 0x10000) & 0x3ff), 4)
+        }
+        _ => push_hex_escape(mut out, 'u', c, 4),
+    }
+}
+
+priv fn push_hex_escape(mut out: std.bytes.Bytes, letter: u8, value: u32, digits: u64) {
+    out.push_byte('\\')
+    out.push_byte(letter)
+    out.push_hex(value.to_u64(), digits, .Lower)
+}

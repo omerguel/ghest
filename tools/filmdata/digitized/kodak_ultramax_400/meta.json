@@ -1,0 +1,79 @@
+{
+  "stock_id": "kodak_ultramax_400",
+  "name": "Kodak UltraMax 400 (ULTRA MAX 400)",
+  "maker": "Kodak",
+  "documents": [
+    {
+      "title": "E-7023",
+      "url": "https://kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/E7023_max_400.pdf",
+      "revision": "2016-02 (Revised 2/16)",
+      "pages": [
+        1,
+        2,
+        3,
+        4
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF (pymupdf get_drawings), axes fitted to tick marks; tools/filmdata/digitize_color.py",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": -1.44,
+  "facts": {
+    "iso": 400,
+    "iso_filtered": null,
+    "base_thickness_um": null,
+    "base_type": null,
+    "antihalation": null,
+    "process": "C-41",
+    "densitometry": "Status M",
+    "gray_card_density": [
+      0.8,
+      1.0
+    ],
+    "gray_scale_lightest_step_density": [
+      1.2,
+      1.4
+    ],
+    "forehead_density": {
+      "light": [
+        1.1,
+        1.4
+      ],
+      "dark": [
+        0.85,
+        1.25
+      ]
+    },
+    "reciprocity": [
+      {
+        "t_s": 0.0001,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 1,
+        "stops": 0,
+        "filter": ""
+      }
+    ],
+    "pgi": {
+      "scale": "Kodak Print Grain Index",
+      "viewing_distance_in": 14,
+      "by_format": {
+        "135": {
+          "4x6": 46,
+          "magnification": [
+            4.4
+          ]
+        }
+      }
+    },
+    "rms48_at_1": null,
+    "mtf": null,
+    "other": "Longer than 1 s 'may require compensation and filtration' (no values). Printing compatible with KODAK GOLD films."
+  },
+  "rms_x": null,
+  "pgi_note": "Kodak Print Grain Index (diffuse printing, 14 in viewing distance, 25 = threshold, 4 units = 1 JND); not comparable to rms granularity",
+  "sensitivity_note": "log10 sensitivity, 1/(erg/cm^2) for density 0.2 above D-min, effective exposure 1/100 s",
+  "notes": "p1: ISO/DIN 400/27; p2: reciprocity; p3: exposure aims, PGI (135, 4x6 only); p4: characteristic curves, spectral sensitivity, spectral dye density. The sheet has NO MTF plot, no rms granularity, no base thickness and no filtered-speed table. Plot range = Log H Ref +/- 2.0 (-3.44 .. 0.56); Log H Ref -1.44 is the same as Portra 400. Midscale-neutral dye curve is dashed (gaps bridged linearly). Found via web search; this is the official Kodak Professional copy (the old 2009 version is also on macodirect.de as KDB2011_Datenblatt_e.pdf)."
+}

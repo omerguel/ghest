@@ -1,0 +1,302 @@
+/// Reads one lensfun database file. The file is small, so the scanner holds all of it
+/// and a token's offsets stay valid until the end.
+namespace lens
+
+priv struct ParsedFile {
+    cameras: Vec<Camera> = []
+    lenses: Vec<Lens> = []
+    /// Of each <mount>: its name, then the mounts it accepts.
+    mounts: Vec<Vec<str>> = []
+}
+
+/// A walk over the elements in document order. Every element that child() returns is
+/// read to its end (child, text or skip) before the next call for its parent.
+priv struct Reader { s: xml.Scanner }
+
+/// The next child element of parent, .None at the end of parent.
+priv fn Reader.child(mut r: Reader, parent: xml.Token) -> Option<xml.Token> fails { xml.Error } {
+    if parent.kind == .EmptyTag { return .None }
+    loop {
+        let .Token(t) = r.s.next()? else { fail xml.Error.Truncated { at: parent.start } }
+        match t.kind {
+            .StartTag | .EmptyTag => return .Some(t)
+            .EndTag => {
+                let buf = r.s.buffer()
+                if !std.bytes.eq(parent.qualified(buf), t.qualified(buf)) { fail xml.Error.Malformed { at: t.start, fault: .BadMarkup } }
+                return .None
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Reader.skip(mut r: Reader, e: xml.Token) fails { xml.Error } {
+    while r.child(e)? is .Some(c) { r.skip(c)? }
+}
+
+/// The text of an element, without the space around it.
+priv fn Reader.text(mut r: Reader, e: xml.Token) -> str fails { xml.Error } {
+    let out: str = ""
+    if e.kind == .EmptyTag { return out }
+    loop {
+        let .Token(t) = r.s.next()? else { fail xml.Error.Truncated { at: e.start } }
+        match t.kind {
+            .Text => out.push(std.text.from_utf8_lossy(std.bytes.trim_ascii(t.content(r.s.buffer()))))
+            .StartTag => r.skip(t)?
+            .EndTag => break
+            _ => {}
+        }
+    }
+    // Names have "&amp;" for "&".
+    if out.contains("&") { out = out.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'") }
+    out
+}
+
+priv fn Reader.named(r: Reader, e: xml.Token, name: str) -> bool { e.named(r.s.buffer(), name) }
+
+/// Whether the element has no lang attribute or an English one.
+priv fn Reader.english(r: Reader, e: xml.Token) -> bool {
+    let buf = r.s.buffer()
+    let .Some(a) = e.attr_qualified(buf, "lang") else { return true }
+    let v = a.raw_value(buf)
+    v.len() >= 2 && v[0] == 'e' && v[1] == 'n'
+}
+
+priv fn Reader.number(r: Reader, e: xml.Token, key: str, default: f32) -> f32 {
+    let buf = r.s.buffer()
+    let .Some(a) = e.attr_qualified(buf, key) else { return default }
+    std.num.parse_f32_bytes(std.bytes.trim_ascii(a.raw_value(buf))) ?? default
+}
+
+/// Whether the attribute model of the element is name.
+priv fn Reader.is_model(r: Reader, e: xml.Token, name: str) -> bool {
+    let buf = r.s.buffer()
+    let .Some(a) = e.attr_qualified(buf, "model") else { return false }
+    std.bytes.eq(a.raw_value(buf), name)
+}
+
+/// The <mount>, <camera> and <lens> entries of one database file.
+priv fn parse_document(move data: Vec<u8>) -> ParsedFile fails { xml.Error } {
+    let r = Reader { s: xml.Scanner.new() }
+    r.s.push(data)
+    r.s.finish()
+    let out = ParsedFile {}
+    loop {
+        match r.s.next()? {
+            .Token(root) => {
+                if !(root.kind is .StartTag) { continue }
+                while r.child(root)? is .Some(e) {
+                    if r.named(e, "mount") {
+                        r.mount(e, mut out.mounts)?
+                    } else if r.named(e, "camera") {
+                        r.camera(e, mut out.cameras)?
+                    } else if r.named(e, "lens") {
+                        r.lens(e, mut out.lenses)?
+                    } else {
+                        r.skip(e)?
+                    }
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    out
+}
+
+priv fn Reader.mount(mut r: Reader, e: xml.Token, mut mounts: Vec<Vec<str>>) fails { xml.Error } {
+    let name: Option<str> = .None
+    let compat: Vec<str> = []
+    while r.child(e)? is .Some(c) {
+        if name.is_none() && r.named(c, "name") {
+            name = .Some(r.text(c)?)
+        } else if r.named(c, "compat") {
+            compat.push(r.text(c)?)
+        } else {
+            r.skip(c)?
+        }
+    }
+    let .Some(n) = name else { return }
+    let list: Vec<str> = [n]
+    list.append_move(move compat)
+    mounts.push(move list)
+}
+
+/// A crop factor or aspect ratio from its element text, default when it is not usable.
+priv fn positive(text: Option<str>, default: f32) -> f32 {
+    let .Some(t) = text else { return default }
+    let v = parse_aspect(t) ?? 0.0
+    if v > 0.0 { v } else { default }
+}
+
+/// "1.5" or "3:2".
+priv fn parse_aspect(s: str) -> f32 fails { std.Malformed } {
+    let .Some(i) = std.bytes.find_byte_opt(s, ':') else { return std.num.parse_f32(s)? }
+    let w = std.num.parse_f32(s[..i])?
+    let h = std.num.parse_f32(s[i + 1..])?
+    if h > 0.0 { w / h } else { 0.0 }
+}
+
+priv fn Reader.camera(mut r: Reader, e: xml.Token, mut cameras: Vec<Camera>) fails { xml.Error } {
+    let maker: Option<str> = .None
+    let mount: Option<str> = .None
+    let crop: Option<str> = .None
+    let models: Vec<str> = []
+    while r.child(e)? is .Some(c) {
+        if maker.is_none() && r.named(c, "maker") && r.english(c) {
+            maker = .Some(r.text(c)?)
+        } else if r.named(c, "model") && r.english(c) {
+            models.push(r.text(c)?)
+        } else if mount.is_none() && r.named(c, "mount") {
+            mount = .Some(r.text(c)?)
+        } else if crop.is_none() && r.named(c, "cropfactor") {
+            crop = .Some(r.text(c)?)
+        } else {
+            r.skip(c)?
+        }
+    }
+    for model in move models {
+        let by = maker.clone() ?? ""
+        let words = words_of(by, model)
+        cameras.push(Camera { maker: by, model, words, mount: mount.clone() ?? "", crop: positive(crop, 1.0) })
+    }
+}
+
+priv fn Reader.lens(mut r: Reader, e: xml.Token, mut lenses: Vec<Lens>) fails { xml.Error } {
+    let maker: Option<str> = .None
+    let model: Option<str> = .None
+    let crop: Option<str> = .None
+    let aspect: Option<str> = .None
+    let l = Lens {}
+    while r.child(e)? is .Some(c) {
+        if maker.is_none() && r.named(c, "maker") && r.english(c) {
+            maker = .Some(r.text(c)?)
+        } else if model.is_none() && r.named(c, "model") && r.english(c) {
+            model = .Some(r.text(c)?)
+        } else if r.named(c, "mount") {
+            l.mounts.push(r.text(c)?)
+        } else if crop.is_none() && r.named(c, "cropfactor") {
+            crop = .Some(r.text(c)?)
+        } else if aspect.is_none() && r.named(c, "aspect-ratio") {
+            aspect = .Some(r.text(c)?)
+        } else if r.named(c, "focal") {
+            r.focal_range(c, mut l)
+            r.skip(c)?
+        } else if r.named(c, "calibration") {
+            l.calibrations.push(r.calibration(c)?)
+        } else {
+            r.skip(c)?
+        }
+    }
+    l.model = model ?? ""
+    if l.model == "" { return }
+    l.maker = maker ?? ""
+    l.id = lens_id(l.maker, l.model)
+    l.words = words_of(l.maker, l.model)
+    l.crop = positive(crop, 1.0)
+    l.aspect = positive(aspect, 1.5)
+    for c in mut l.calibrations {
+        c.crop = l.crop
+        c.aspect = l.aspect
+    }
+    if l.focal_min == 0.0 { l.calibration_focal_range() }
+    lenses.push(move l)
+}
+
+priv fn Reader.focal_range(r: Reader, e: xml.Token, mut l: Lens) {
+    l.focal_min = r.number(e, "min", 0.0)
+    l.focal_max = r.number(e, "max", 0.0)
+    let v = r.number(e, "value", 0.0)
+    if v > 0.0 {
+        l.focal_min = v
+        l.focal_max = v
+    }
+    if l.focal_max == 0.0 { l.focal_max = l.focal_min }
+}
+
+/// Focal range of the calibration entries, for lenses without a <focal> element.
+priv fn Lens.calibration_focal_range(mut l: Lens) {
+    let lo = std.f32.MAX
+    let hi: f32 = 0.0
+    for c in l.calibrations {
+        for d in c.distortion {
+            lo = lo.min(d.focal)
+            hi = hi.max(d.focal)
+        }
+        for t in c.tca {
+            lo = lo.min(t.focal)
+            hi = hi.max(t.focal)
+        }
+        for g in c.vignetting {
+            lo = lo.min(g.focal)
+            hi = hi.max(g.focal)
+        }
+    }
+    l.focal_min = if hi == 0.0 { 0.0 } else { lo }
+    l.focal_max = hi
+}
+
+priv fn Reader.calibration(mut r: Reader, e: xml.Token) -> Calibration fails { xml.Error } {
+    let c = Calibration {}
+    while r.child(e)? is .Some(x) {
+        if r.named(x, "vignetting") {
+            if r.vignetting(x) is .Some(v) { c.vignetting.push(v) }
+        } else if r.named(x, "distortion") {
+            if r.distortion(x) is .Some(d) { c.distortion.push(d) }
+        } else if r.named(x, "tca") {
+            if r.tca(x) is .Some(t) { c.tca.push(t) }
+        }
+        r.skip(x)?
+    }
+    c
+}
+
+priv fn Reader.distortion(r: Reader, e: xml.Token) -> Option<CalibDistortion> {
+    let focal = r.number(e, "focal", 0.0)
+    if focal <= 0.0 { return .None }
+    let d = CalibDistortion { focal, real_focal: r.number(e, "real-focal", focal) }
+    if r.is_model(e, "poly3") {
+        d.model = .Poly3
+        d.terms[0] = r.number(e, "k1", 0.0)
+    } else if r.is_model(e, "poly5") {
+        d.model = .Poly5
+        d.terms[0] = r.number(e, "k1", 0.0)
+        d.terms[1] = r.number(e, "k2", 0.0)
+    } else if r.is_model(e, "ptlens") {
+        d.model = .Ptlens
+        d.terms[0] = r.number(e, "a", 0.0)
+        d.terms[1] = r.number(e, "b", 0.0)
+        d.terms[2] = r.number(e, "c", 0.0)
+    } else {
+        return .None
+    }
+    .Some(d)
+}
+
+priv fn Reader.tca(r: Reader, e: xml.Token) -> Option<CalibTca> {
+    let focal = r.number(e, "focal", 0.0)
+    if focal <= 0.0 { return .None }
+    let t = CalibTca { focal }
+    if r.is_model(e, "linear") {
+        t.model = .Linear
+        t.terms[0] = r.number(e, "kr", 1.0)
+        t.terms[1] = r.number(e, "kb", 1.0)
+    } else if r.is_model(e, "poly3") {
+        t.model = .Poly3
+        t.terms = [r.number(e, "vr", 1.0), r.number(e, "vb", 1.0), r.number(e, "cr", 0.0), r.number(e, "cb", 0.0), r.number(e, "br", 0.0), r.number(e, "bb", 0.0)]
+    } else {
+        return .None
+    }
+    .Some(t)
+}
+
+priv fn Reader.vignetting(r: Reader, e: xml.Token) -> Option<CalibVignetting> {
+    if !r.is_model(e, "pa") { return .None }
+    let g = CalibVignetting {
+        focal: r.number(e, "focal", 0.0),
+        aperture: r.number(e, "aperture", 0.0),
+        distance: r.number(e, "distance", 1000.0),
+        terms: [r.number(e, "k1", 0.0), r.number(e, "k2", 0.0), r.number(e, "k3", 0.0)],
+    }
+    if g.focal <= 0.0 || g.aperture <= 0.0 { return .None }
+    .Some(g)
+}

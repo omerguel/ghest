@@ -1,0 +1,74 @@
+namespace ui
+
+// The parts of a panel, with one part open: a box of cells above the rows, or a list beside them.
+// open holds the bit of the open part, 0 = none. A bit in marks draws the dot of a change.
+
+/// Between the text of a cell and its edge.
+priv const PART_PAD: f32 = 10.0
+
+/// Equal cells, on as many lines as they need. A press on the open one closes it. True when open
+/// changed.
+pub fn Ui.parts(mut u: Ui, label: str, items: [str], mut open: u32, marks: u32) -> bool needs { Font } {
+    if u.row_mode != .Draw || items.is_empty() { return false }
+    let base = u.id(label)
+    let widest: f32 = 0.0
+    for s in items { widest = widest.max(u.measure(s, font: .Medium).x) }
+    let cols = part_columns(items.len(), (u.layout_width() / (widest + 2.0 * PART_PAD)).to_u64())
+    let lines = (items.len() + cols - 1) / cols
+    let h = u.theme.row_h
+    let r = u.next_rect(lines.to_f32() * h + 2.0)
+    u.draw_rect(r, u.theme.inset, radius: u.theme.radius)
+    let w = (r.w - 2.0) / cols.to_f32()
+    let was = open
+    for i in 0..items.len() {
+        let cell = core.rect(r.x + 1.0 + (i % cols).to_f32() * w, r.y + 1.0 + (i / cols).to_f32() * h, w, h)
+        if part_cell(mut u, sub_id(base, i + 1), items[i], cell, was, i, marks, .Center) { open = if was & part_bit(i) != 0 { 0 } else { part_bit(i) } }
+    }
+    open != was
+}
+
+/// One part below the other. One is always open. True when open changed.
+pub fn Ui.part_list(mut u: Ui, label: str, items: [str], mut open: u32, marks: u32) -> bool needs { Font } {
+    let base = u.id(label)
+    let was = open
+    for i in 0..items.len() {
+        let cell = u.next_rect(u.theme.row_h)
+        if part_cell(mut u, sub_id(base, i + 1), items[i], cell, was, i, marks, .Left) { open = part_bit(i) }
+    }
+    open != was
+}
+
+@inline
+priv fn part_bit(i: u64) -> u32 { 1u32 << i.to_u32() }
+
+/// Cells on a line when fit of them have room: full lines when that is possible.
+fn part_columns(n: u64, fit: u64) -> u64 {
+    if fit >= n { return n }
+    let c = fit
+    while c > 1 {
+        if n % c == 0 { return c }
+        c -= 1
+    }
+    std.num.max(fit, 1)
+}
+
+/// True on a press.
+priv fn part_cell(mut u: Ui, id: Id, text: str, cell: core.Rect, open: u32, i: u64, marks: u32, align: Align) -> bool needs { Font } {
+    let th = u.theme
+    let ia = u.interact(id, cell)
+    let on = open & part_bit(i) != 0
+    let h = u.hover_fade(id, ia.hovered)
+    let t = u.animate(sub_id(id, 1), if on { 1.0 } else { 0.0 }, th.hover_speed)
+    let box = inset(cell, 1.0, 1.0)
+    let fill = th.raised_hover.fade(t.max(h * 0.5))
+    u.draw_rect(box, fill, radius: th.radius - 1.0)
+    let c = if on { th.text_strong } else { th.text_dim.lerp(th.text, h) }
+    let o = TextOpts { align, font: if on { .Medium } else { .Regular } }
+    let text_r = if align == .Left { inset(cell, PART_PAD, 0.0) } else { inset(cell, 3.0, 0.0) }
+    u.draw_text_rect(text, text_r, c, o)
+    if marks & part_bit(i) != 0 {
+        let at = if align == .Left { core.v2(cell.x + cell.w - PART_PAD, cell.y + cell.h / 2.0) } else { core.v2(cell.x + cell.w - 6.0, cell.y + 6.5) }
+        u.draw_circle(at, 1.75, th.accent)
+    }
+    ia.pressed
+}

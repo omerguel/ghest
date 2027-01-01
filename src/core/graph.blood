@@ -1,0 +1,624 @@
+/// The nodes of an edit. A grade node changes the image at its input with a full grade of its own;
+/// a mixer joins its inputs. The wires say what each input reads. The photo itself (crop, lens,
+/// detail, film, retouch, profile) is not a part of a node: it comes before the graph.
+///
+/// The grade fields of EditParams hold the active node (EditParams.node), so the panels change the
+/// node that is selected. The grades of the other nodes are in Graph.nodes. whole() makes the
+/// first node active: that is the form for a render, a file, the history and a comparison.
+namespace core
+
+pub const MAX_NODES: u64 = 12
+pub const MAX_NODE_INPUTS: u64 = 6
+
+/// What an input reads.
+@derive(Copy, Eq, Hash)
+pub enum Wire {
+    None
+    /// The photo without a grade.
+    Source
+    Node(u64)
+}
+
+/// An end of a wire.
+@derive(Copy, Eq, Hash)
+pub enum Pin {
+    Image(u64, u64)
+    /// The mask of another node, which limits this one.
+    Key(u64)
+    Output
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum NodeKind {
+    Grade
+    /// Adds up what each branch changes.
+    Parallel
+    /// Puts each input over the ones before it, by its mask and blend mode.
+    Layer
+}
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Blend { Normal, Add, Subtract, Multiply, Screen, Overlay, SoftLight, Lighten, Darken, Difference, Color, Luminosity }
+
+/// The fields of EditParams that each node has for itself. See EditParams for the ranges.
+@derive(Copy, Eq, Hash)
+pub struct Grade {
+    /// Kelvin for the first node of a raw photo, -100..100 for all others.
+    pub temperature: f32 = 0.0
+    pub tint: f32 = 0.0
+    pub exposure: f32 = 0.0
+    pub contrast: f32 = 0.0
+    pub contrast_pivot: f32 = 0.0
+    pub highlights: f32 = 0.0
+    pub shadows: f32 = 0.0
+    pub whites: f32 = 0.0
+    pub blacks: f32 = 0.0
+    pub texture: f32 = 0.0
+    pub clarity: f32 = 0.0
+    pub dehaze: f32 = 0.0
+    pub vibrance: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub density: f32 = 0.0
+    pub rolloff_highlights: f32 = 0.0
+    pub rolloff_shadows: f32 = 0.0
+    pub curve_rgb: ToneCurve = CURVE_IDENTITY
+    pub curve_r: ToneCurve = CURVE_IDENTITY
+    pub curve_g: ToneCurve = CURVE_IDENTITY
+    pub curve_b: ToneCurve = CURVE_IDENTITY
+    pub color_curves: [ToneCurve; 5] = [ToneCurve {}; 5]
+    pub hsl: [HslAdjust; 8] = [HslAdjust {}; 8]
+    pub grade_shadows: GradeWheel = GradeWheel {}
+    pub grade_midtones: GradeWheel = GradeWheel {}
+    pub grade_highlights: GradeWheel = GradeWheel {}
+    pub grade_global: GradeWheel = GradeWheel {}
+    pub grade_blending: f32 = 50.0
+    pub grade_balance: f32 = 0.0
+    pub calib_shadow_tint: f32 = 0.0
+    pub calib_red_hue: f32 = 0.0
+    pub calib_red_sat: f32 = 0.0
+    pub calib_green_hue: f32 = 0.0
+    pub calib_green_sat: f32 = 0.0
+    pub calib_blue_hue: f32 = 0.0
+    pub calib_blue_sat: f32 = 0.0
+    pub points: [PointSample; 8] = [PointSample {}; 8]
+    pub point_count: u64 = 0
+    pub vignette_amount: f32 = 0.0
+    pub vignette_midpoint: f32 = 50.0
+    pub vignette_feather: f32 = 50.0
+    pub vignette_roundness: f32 = 0.0
+    pub vignette_highlights: f32 = 50.0
+    pub grain_amount: f32 = 0.0
+    pub grain_size: f32 = 25.0
+    pub grain_roughness: f32 = 50.0
+    pub lut: LutRef = LutRef {}
+    /// Without Detail, which is a part of the photo.
+    pub bypass: std.Flags<Stage> = std.Flags.empty()
+}
+
+@derive(Copy, Eq, Hash)
+pub struct GraphNode {
+    pub kind: NodeKind = NodeKind.Grade
+    /// Zero terminated, empty = no name.
+    pub name: [u8; 24] = [0; 24]
+    /// The node is off: its first input goes through.
+    pub off: bool = false
+    /// Place of the card, in columns and rows.
+    pub at: Vec2 = Vec2 {}
+    /// inputs[..count]; a grade node has one. A mixer reads them from the top of its card down: the
+    /// last one of a Layer mixer is the top layer.
+    pub inputs: [Wire; 6] = [Wire.Source, Wire.None, Wire.None, Wire.None, Wire.None, Wire.None]
+    pub count: u64 = 1
+    /// Layer mixer: how each input goes over the ones before it.
+    pub blend: [Blend; 6] = [Blend.Normal; 6]
+    /// The mask of this node limits the grade too.
+    pub key: Wire = Wire.None
+    /// Use the outside of that mask.
+    pub key_invert: bool = false
+    /// 0..100, how much of the grade is mixed in.
+    pub amount: f32 = 100.0
+    /// Empty for the first node, and for the active one (whose grade is in EditParams).
+    pub grade: Grade = Grade {}
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Graph {
+    /// An unused one is GraphNode {}.
+    pub nodes: [GraphNode; 12] = [GraphNode {}; 12]
+    /// Bit k: nodes[k] is in use. The first node is there from the start.
+    pub used: u32 = 1
+    pub out: Wire = Wire.Node(0)
+}
+
+pub fn GraphNode.title(n: GraphNode) -> str {
+    let len: u64 = 0
+    while len < n.name.len() && n.name[len] != 0 { len += 1 }
+    std.text.from_utf8_lossy(n.name[..len])
+}
+
+/// Copies s into the fixed name (cut to MASK_NAME_LEN - 1 bytes).
+pub fn GraphNode.set_title(mut n: GraphNode, s: view str) {
+    n.name = [0; 24]
+    for i in 0..s.floor_char_boundary(std.num.min(s.len(), MASK_NAME_LEN - 1)) { n.name[i] = s.byte(i) }
+}
+
+// The active node.
+
+pub fn EditParams.grade(p: EditParams) -> Grade {
+    Grade {
+        temperature: p.temperature, tint: p.tint, exposure: p.exposure, contrast: p.contrast, contrast_pivot: p.contrast_pivot
+        highlights: p.highlights, shadows: p.shadows, whites: p.whites, blacks: p.blacks
+        texture: p.texture, clarity: p.clarity, dehaze: p.dehaze, vibrance: p.vibrance, saturation: p.saturation
+        density: p.density, rolloff_highlights: p.rolloff_highlights, rolloff_shadows: p.rolloff_shadows
+        curve_rgb: p.curve_rgb, curve_r: p.curve_r, curve_g: p.curve_g, curve_b: p.curve_b
+        color_curves: p.color_curves
+        hsl: p.hsl
+        grade_shadows: p.grade_shadows, grade_midtones: p.grade_midtones, grade_highlights: p.grade_highlights, grade_global: p.grade_global
+        grade_blending: p.grade_blending, grade_balance: p.grade_balance
+        calib_shadow_tint: p.calib_shadow_tint
+        calib_red_hue: p.calib_red_hue, calib_red_sat: p.calib_red_sat
+        calib_green_hue: p.calib_green_hue, calib_green_sat: p.calib_green_sat
+        calib_blue_hue: p.calib_blue_hue, calib_blue_sat: p.calib_blue_sat
+        points: p.points, point_count: p.point_count
+        vignette_amount: p.vignette_amount, vignette_midpoint: p.vignette_midpoint, vignette_feather: p.vignette_feather
+        vignette_roundness: p.vignette_roundness, vignette_highlights: p.vignette_highlights
+        grain_amount: p.grain_amount, grain_size: p.grain_size, grain_roughness: p.grain_roughness
+        lut: p.lut
+        bypass: p.bypass.without(.Detail)
+    }
+}
+
+pub fn EditParams.set_grade(mut p: EditParams, g: Grade) {
+    p.temperature = g.temperature
+    p.tint = g.tint
+    p.exposure = g.exposure
+    p.contrast = g.contrast
+    p.contrast_pivot = g.contrast_pivot
+    p.highlights = g.highlights
+    p.shadows = g.shadows
+    p.whites = g.whites
+    p.blacks = g.blacks
+    p.texture = g.texture
+    p.clarity = g.clarity
+    p.dehaze = g.dehaze
+    p.vibrance = g.vibrance
+    p.saturation = g.saturation
+    p.density = g.density
+    p.rolloff_highlights = g.rolloff_highlights
+    p.rolloff_shadows = g.rolloff_shadows
+    p.curve_rgb = g.curve_rgb
+    p.curve_r = g.curve_r
+    p.curve_g = g.curve_g
+    p.curve_b = g.curve_b
+    p.color_curves = g.color_curves
+    p.hsl = g.hsl
+    p.grade_shadows = g.grade_shadows
+    p.grade_midtones = g.grade_midtones
+    p.grade_highlights = g.grade_highlights
+    p.grade_global = g.grade_global
+    p.grade_blending = g.grade_blending
+    p.grade_balance = g.grade_balance
+    p.calib_shadow_tint = g.calib_shadow_tint
+    p.calib_red_hue = g.calib_red_hue
+    p.calib_red_sat = g.calib_red_sat
+    p.calib_green_hue = g.calib_green_hue
+    p.calib_green_sat = g.calib_green_sat
+    p.calib_blue_hue = g.calib_blue_hue
+    p.calib_blue_sat = g.calib_blue_sat
+    p.points = g.points
+    p.point_count = g.point_count
+    p.vignette_amount = g.vignette_amount
+    p.vignette_midpoint = g.vignette_midpoint
+    p.vignette_feather = g.vignette_feather
+    p.vignette_roundness = g.vignette_roundness
+    p.vignette_highlights = g.vignette_highlights
+    p.grain_amount = g.grain_amount
+    p.grain_size = g.grain_size
+    p.grain_roughness = g.grain_roughness
+    p.lut = g.lut
+    let detail = p.bypass.contains(.Detail)
+    p.bypass = g.bypass
+    if detail { let _ = p.bypass.insert(.Detail) }
+}
+
+/// Makes node k active: its grade goes to the fields of EditParams. Nothing for an unused node.
+pub fn EditParams.select_node(mut p: EditParams, k: u64) {
+    // The first node can be gone; its (empty) grade still can be active, see whole().
+    if k == p.node || k >= MAX_NODES || (k != 0 && !p.graph.has(k)) { return }
+    p.graph.nodes[p.node].grade = p.grade()
+    let g = p.graph.nodes[k].grade
+    p.set_grade(g)
+    p.graph.nodes[k].grade = Grade {}
+    p.node = k
+}
+
+/// The same edit with the first node active.
+pub fn EditParams.whole(p: EditParams) -> EditParams {
+    let q = p
+    q.select_node(0)
+    q
+}
+
+/// The grade of any node, active or not.
+pub fn EditParams.node_grade(p: EditParams, k: u64) -> Grade { if k == p.node { p.grade() } else { p.graph.nodes[k].grade } }
+
+pub fn EditParams.set_node_grade(mut p: EditParams, k: u64, g: Grade) { if k == p.node { p.set_grade(g) } else { p.graph.nodes[k].grade = g } }
+
+/// More than the first node, or the first one with a mix: a render needs the graph.
+pub fn EditParams.has_graph(p: EditParams) -> bool {
+    let n = p.graph.nodes[0]
+    p.graph.used != 1 || p.graph.out != .Node(0) || n.off || n.amount < 100.0 || n.inputs[0] != .Source || n.key != .None
+}
+
+// Questions.
+
+pub fn Graph.has(g: Graph, k: u64) -> bool { k < MAX_NODES && (g.used >> k.to_u32()) & 1 == 1 }
+
+/// The node that is active: prefer when it is in use, else the output node when it is a grade node,
+/// else the first grade node in use, else the first node in use.
+pub fn Graph.active(g: Graph, prefer: Option<u64>) -> u64 {
+    if prefer is .Some(k) && g.has(k) { return k }
+    if g.out is .Node(n) && g.has(n) && g.nodes[n].kind == .Grade { return n }
+    for k in g.list() { if g.nodes[k].kind == .Grade { return k } }
+    g.list()[0]
+}
+
+/// The nodes in use, by slot.
+pub fn Graph.list(g: Graph) -> Vec<u64> { [k for k in 0..MAX_NODES if g.has(k)] }
+
+pub fn Graph.len(g: Graph) -> u64 { g.list().len() }
+
+pub fn Graph.wire(g: Graph, to: Pin) -> Wire {
+    match to {
+        .Image(k, i) => if i < g.nodes[k].count { g.nodes[k].inputs[i] } else { .None }
+        .Key(k) => g.nodes[k].key
+        .Output => g.out
+    }
+}
+
+/// Every pin that a wire can end at, with those of the unused inputs of mixers left out.
+pub fn Graph.pins(g: Graph) -> Vec<Pin> {
+    let out: Vec<Pin> = [.Output]
+    for k in g.list() {
+        for i in 0..g.nodes[k].count { out.push(.Image(k, i)) }
+        if g.nodes[k].kind == .Grade { out.push(.Key(k)) }
+    }
+    out
+}
+
+/// The pins that read the image of node k.
+pub fn Graph.readers(g: Graph, k: u64) -> Vec<Pin> { [to for to in g.pins() if !(to is .Key(_)) && g.wire(to) == .Node(k)] }
+
+/// The nodes that the output needs, each one after all that it reads. The rest has no effect.
+pub fn Graph.order(g: Graph) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if g.out is .Node(k) { g.visit(k, mut out) }
+    out
+}
+
+/// The number of node k on its card: its position in order(), starting at 1. A node that does
+/// not reach the output follows in slot order.
+pub fn Graph.number(g: Graph, k: u64) -> u64 {
+    let order = g.order()
+    for i in 0..order.len() { if order[i] == k { return i + 1 } }
+    let n = order.len()
+    for s in g.list() {
+        if order.contains(s) { continue }
+        n += 1
+        if s == k { return n }
+    }
+    k + 1
+}
+
+/// Node k after all that it reads.
+priv fn Graph.visit(g: Graph, k: u64, mut out: Vec<u64>) {
+    if !g.has(k) || out.contains(k) { return }
+    for i in 0..g.nodes[k].count { if g.nodes[k].inputs[i] is .Node(from) { g.visit(from, mut out) } }
+    if g.nodes[k].key is .Node(from) { g.visit(from, mut out) }
+    out.push(k)
+}
+
+/// Node k is from, or reads it through any number of nodes.
+pub fn Graph.depends(g: Graph, k: u64, from: u64) -> bool {
+    let all: Vec<u64> = []
+    g.visit(k, mut all)
+    all.contains(from)
+}
+
+/// The wire can go to the pin: no loop, and a key comes from a grade node.
+pub fn Graph.can_connect(g: Graph, from: Wire, to: Pin) -> bool {
+    let k = match to {
+        .Output => return !(from is .Node(n)) || g.has(n)
+        .Image(k, _) => k
+        .Key(k) => {
+            let .Node(n) = from else { return from == .None }
+            if !g.has(n) || g.nodes[n].kind != .Grade || g.nodes[k].kind != .Grade { return false }
+            k
+        }
+    }
+    if from is .Node(n) { g.has(n) && !g.depends(n, k) } else { true }
+}
+
+// Changes. Each one keeps the graph valid.
+
+priv fn Graph.free_slot(g: Graph) -> Option<u64> {
+    // The first slot keeps the meaning of the first node (see Grade.temperature).
+    for k in 1..MAX_NODES { if !g.has(k) { return .Some(k) } }
+    .None
+}
+
+/// A new node at a place, without wires.
+pub fn Graph.add(mut g: Graph, kind: NodeKind, at: Vec2) -> Option<u64> {
+    let k = g.free_slot()?
+    g.nodes[k] = GraphNode { kind, at, inputs: [.None; 6], count: if kind == .Grade { 1 } else { 2 } }
+    g.used |= 1u32 << k.to_u32()
+    .Some(k)
+}
+
+/// False when the wire is not possible (can_connect).
+pub fn Graph.connect(mut g: Graph, from: Wire, to: Pin) -> bool {
+    if !g.can_connect(from, to) { return false }
+    match to {
+        .Image(k, i) => {
+            if i >= MAX_NODE_INPUTS || (i >= g.nodes[k].count && g.nodes[k].kind == .Grade) { return false }
+            g.nodes[k].count = std.num.max(g.nodes[k].count, i + 1)
+            g.nodes[k].inputs[i] = from
+        }
+        .Key(k) => {
+            g.nodes[k].key = from
+            if from == .None { g.nodes[k].key_invert = false }
+        }
+        .Output => g.out = from
+    }
+    true
+}
+
+/// All that reads the image of node k reads from in its place.
+priv fn Graph.move_readers(mut g: Graph, k: u64, from: Wire) { for to in g.readers(k) { let _ = g.connect(from, to) } }
+
+/// Moves the nodes after k to the right when the first reader of k is not a full column after at.
+priv fn Graph.make_room(mut g: Graph, k: u64, at: Vec2) {
+    let first: f32 = at.x + 1.0
+    for r in g.readers(k) {
+        if r is .Image(n, _) { first = first.min(g.nodes[n].at.x) }
+    }
+    let by = at.x + 1.0 - first
+    if by <= 0.0 { return }
+    for n in g.list() { if n != k && g.nodes[n].at.x > first - 0.1 && g.depends(n, k) { g.nodes[n].at.x += by } }
+}
+
+/// A grade node after node k, on all its wires.
+pub fn Graph.add_after(mut g: Graph, k: u64) -> Option<u64> {
+    if !g.has(k) { return .None }
+    let at = v2(g.nodes[k].at.x + 1.0, g.nodes[k].at.y)
+    let n = g.add(.Grade, at)?
+    g.move_readers(k, .Node(n))
+    g.nodes[n].inputs[0] = .Node(k)
+    g.make_room(n, at)
+    .Some(n)
+}
+
+/// A grade node before node k, on the wire of its first input.
+pub fn Graph.add_before(mut g: Graph, k: u64) -> Option<u64> {
+    if !g.has(k) { return .None }
+    let at = g.nodes[k].at
+    let n = g.add(.Grade, at)?
+    g.nodes[n].inputs[0] = g.nodes[k].inputs[0]
+    g.nodes[k].inputs[0] = .Node(n)
+    g.make_room(n, at)
+    .Some(n)
+}
+
+/// A grade node before all that reads the photo.
+pub fn Graph.add_first(mut g: Graph) -> Option<u64> {
+    let readers = [to for to in g.pins() if g.wire(to) == .Source]
+    let at = Vec2 {}
+    let found = false
+    for to in readers {
+        if to is .Image(k, _) && (!found || g.nodes[k].at.y < at.y) {
+            at = g.nodes[k].at
+            found = true
+        }
+    }
+    let n = g.add(.Grade, at)?
+    for to in readers { let _ = g.connect(.Node(n), to) }
+    g.nodes[n].inputs[0] = .Source
+    g.make_room(n, at)
+    .Some(n)
+}
+
+/// A grade node before the output.
+pub fn Graph.append(mut g: Graph) -> Option<u64> {
+    if g.out is .Node(k) { return g.add_after(k) }
+    let n = g.add(.Grade, Vec2 {})?
+    g.nodes[n].inputs[0] = g.out
+    g.out = .Node(n)
+    .Some(n)
+}
+
+/// A grade node that reads the same image as node k; a mixer of the kind joins the two. When a
+/// mixer of the kind already reads node k, it gets one more input.
+pub fn Graph.add_branch(mut g: Graph, k: u64, kind: NodeKind) -> Option<u64> {
+    if !g.has(k) || g.nodes[k].kind != .Grade || kind == .Grade { return .None }
+    let start = g
+    let mixer: Option<u64> = .None
+    let readers = g.readers(k)
+    if readers.len() == 1 && readers[0] is .Image(m, _) && g.nodes[m].kind == kind && g.nodes[m].count < MAX_NODE_INPUTS { mixer = .Some(m) }
+    // Below the lowest branch.
+    let row = g.nodes[k].at.y + 1.0
+    if mixer is .Some(m) { for i in 0..g.nodes[m].count { if g.nodes[m].inputs[i] is .Node(b) { row = row.max(g.nodes[b].at.y + 1.0) } } }
+    while g.list().any({ o => (g.nodes[o].at.x - g.nodes[k].at.x).abs() < 0.9 && (g.nodes[o].at.y - row).abs() < 0.9 }) { row += 1.0 }
+    let n = g.add(.Grade, v2(g.nodes[k].at.x, row))?
+    g.nodes[n].inputs[0] = g.nodes[k].inputs[0]
+    if mixer is .Some(m) {
+        g.nodes[m].inputs[g.nodes[m].count] = .Node(n)
+        g.nodes[m].count += 1
+        return .Some(n)
+    }
+    let at = v2(g.nodes[k].at.x + 1.0, g.nodes[k].at.y)
+    let .Some(m) = g.add(kind, at) else {
+        g = start
+        return .None
+    }
+    g.move_readers(k, .Node(m))
+    g.nodes[m].inputs[0] = .Node(k)
+    g.nodes[m].inputs[1] = .Node(n)
+    g.make_room(m, at)
+    .Some(n)
+}
+
+/// A grade node after node k that acts where the mask of k does not.
+pub fn Graph.add_outside(mut g: Graph, k: u64) -> Option<u64> {
+    if !g.has(k) || g.nodes[k].kind != .Grade { return .None }
+    let n = g.add_after(k)?
+    g.nodes[n].key = .Node(k)
+    g.nodes[n].key_invert = true
+    .Some(n)
+}
+
+/// Takes node k out of its wires: its readers read what it read. The node stays without wires.
+pub fn Graph.extract(mut g: Graph, k: u64) {
+    if !g.has(k) { return }
+    g.move_readers(k, g.nodes[k].inputs[0])
+    for i in 0..MAX_NODE_INPUTS { g.nodes[k].inputs[i] = .None }
+    for n in g.list() {
+        if g.nodes[n].key == .Node(k) {
+            g.nodes[n].key = .None
+            g.nodes[n].key_invert = false
+        }
+    }
+    g.nodes[k].key = .None
+    g.nodes[k].key_invert = false
+}
+
+/// Puts a node on the wire of a pin. False when that makes a loop.
+pub fn Graph.insert(mut g: Graph, k: u64, on: Pin) -> bool {
+    if !g.has(k) || on is .Key(_) { return false }
+    let start = g
+    g.extract(k)
+    let from = g.wire(on)
+    if g.connect(from, .Image(k, 0)) && g.connect(.Node(k), on) { return true }
+    g = start
+    false
+}
+
+/// Puts a node on the wire of a pin and its card between the two cards of the wire.
+pub fn Graph.insert_between(mut g: Graph, k: u64, on: Pin) -> bool {
+    let from = g.wire(on)
+    if !g.insert(k, on) { return false }
+    let next: Option<Vec2> = if on is .Image(n, _) { .Some(g.nodes[n].at) } else { .None }
+    let at = match from {
+        .Node(s) => v2(g.nodes[s].at.x + 1.0, if on is .Image(n, _) && g.nodes[n].kind == .Grade { g.nodes[n].at.y } else { g.nodes[s].at.y })
+        _ => next ?? g.nodes[k].at
+    }
+    g.nodes[k].at = at
+    g.make_room(k, at)
+    true
+}
+
+/// The nodes after node k move one column to the left, when each wire stays a full column long and
+/// no card comes over another one. For a node that goes.
+priv fn Graph.close_gap(mut g: Graph, k: u64) {
+    let after = [n for n in g.list() if n != k && g.depends(n, k)]
+    for n in after {
+        let x = g.nodes[n].at.x - 1.0
+        for i in 0..g.nodes[n].count {
+            let from = if g.nodes[n].inputs[i] == .Node(k) { g.nodes[k].inputs[0] } else { g.nodes[n].inputs[i] }
+            if from is .Node(s) && !after.contains(s) && x < g.nodes[s].at.x + 0.99 { return }
+        }
+        for o in g.list() {
+            if o == k || after.contains(o) { continue }
+            if (g.nodes[o].at.x - x).abs() < 0.9 && (g.nodes[o].at.y - g.nodes[n].at.y).abs() < 0.9 { return }
+        }
+    }
+    for n in after { g.nodes[n].at.x -= 1.0 }
+}
+
+/// Two nodes change places. Their grades, names and masks go with them (EditParams.swap_nodes).
+priv fn Graph.swap(mut g: Graph, a: u64, b: u64) {
+    let (x, y) = (g.nodes[a], g.nodes[b])
+    g.nodes[a].name = y.name
+    g.nodes[a].off = y.off
+    g.nodes[a].amount = y.amount
+    g.nodes[b].name = x.name
+    g.nodes[b].off = x.off
+    g.nodes[b].amount = x.amount
+}
+
+/// The grades, names and masks of two grade nodes change places. The first node takes no part when
+/// it has local adjustments, or the photo is raw and it has a white balance: those are only
+/// possible there.
+pub fn EditParams.swap_nodes(mut p: EditParams, a: u64, b: u64, is_raw: bool) -> bool {
+    if a == b || !p.graph.has(a) || !p.graph.has(b) || p.graph.nodes[a].kind != .Grade || p.graph.nodes[b].kind != .Grade { return false }
+    if a == 0 || b == 0 {
+        let first = p.node_grade(0)
+        let other = p.node_grade(a + b)
+        if is_raw && (first.temperature != 0.0 || first.tint != 0.0 || other.temperature != 0.0 || other.tint != 0.0) { return false }
+        for i in 0..p.mask_count { if p.mask_groups[i].node == a || p.mask_groups[i].node == b { return false } }
+    }
+    let (x, y) = (p.node_grade(a), p.node_grade(b))
+    p.set_node_grade(a, y)
+    p.set_node_grade(b, x)
+    p.graph.swap(a, b)
+    for i in 0..p.mask_count {
+        if p.mask_groups[i].node == a { p.mask_groups[i].node = b } else if p.mask_groups[i].node == b { p.mask_groups[i].node = a }
+    }
+    true
+}
+
+/// Deletes mask group i.
+pub fn EditParams.remove_mask_group(mut p: EditParams, i: u64) {
+    if i >= p.mask_count { return }
+    for k in i..p.mask_count - 1 { p.mask_groups[k] = p.mask_groups[k + 1] }
+    p.mask_count -= 1
+    p.mask_groups[p.mask_count] = MaskGroup {}
+}
+
+/// Deletes node k with its masks; its readers read what it read. The node before it (or the
+/// output node) is active then. False for the last node.
+pub fn EditParams.remove_node(mut p: EditParams, k: u64) -> bool {
+    if !p.graph.has(k) || p.graph.len() <= 1 { return false }
+    let before = p.graph.nodes[k].inputs[0]
+    p.graph.close_gap(k)
+    p.graph.extract(k)
+    p.graph.used &= ~(1u32 << k.to_u32())
+    if p.node == k { p.select_node(if before is .Node(n) { n } else if p.graph.out is .Node(n) { n } else { p.graph.list()[0] }) }
+    p.graph.nodes[k] = GraphNode {}
+    let i = p.mask_count
+    while i > 0 {
+        i -= 1
+        if p.mask_groups[i].node == k { p.remove_mask_group(i) }
+    }
+    true
+}
+
+/// The mask groups of node k.
+pub fn EditParams.node_masks(p: EditParams, k: u64) -> Vec<u64> { [i for i in 0..p.mask_count if p.mask_groups[i].node == k] }
+
+// Layout.
+
+/// Puts the cards in columns: each node one column after the last of its inputs, the branches of a
+/// mixer below each other, nodes without an effect in a row below all.
+pub fn Graph.tidy(mut g: Graph) {
+    let col: [u64; 12] = [0; 12]
+    let order = g.order()
+    for k in order { for i in 0..g.nodes[k].count { if g.nodes[k].inputs[i] is .Node(from) { col[k] = std.num.max(col[k], col[from] + 1) } } }
+    let placed: Vec<u64> = []
+    let next: u64 = 0
+    if g.out is .Node(k) { next = g.place(k, 0, col, mut placed) }
+    let x: f32 = 0.0
+    for k in g.list() {
+        if placed.contains(k) { continue }
+        g.nodes[k].at = v2(x, next.to_f32())
+        x += 1.0
+    }
+}
+
+/// Places node k in a row and its inputs in that row and the ones below. Returns the next free row.
+priv fn Graph.place(mut g: Graph, k: u64, row: u64, col: [u64; 12], mut placed: Vec<u64>) -> u64 {
+    if placed.contains(k) { return row }
+    placed.push(k)
+    g.nodes[k].at = v2(col[k].to_f32(), row.to_f32())
+    let next = row
+    for i in 0..g.nodes[k].count { if g.nodes[k].inputs[i] is .Node(from) && !placed.contains(from) { next = g.place(from, next, col, mut placed) } }
+    std.num.max(next, row + 1)
+}

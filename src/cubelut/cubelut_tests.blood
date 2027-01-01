@@ -1,0 +1,312 @@
+namespace cubelut
+
+priv const NODES_2: str = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+
+priv fn good_2() -> str { "LUT_3D_SIZE 2\n$NODES_2" }
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool { (a - b).abs() < tol }
+
+priv fn near3(a: [f32; 3], b: [f32; 3], tol: f32) -> bool { near(a[0], b[0], tol) && near(a[1], b[1], tol) && near(a[2], b[2], tol) }
+
+test "the hash is XXH3-64 for every input length" {
+    // From XXH3_64_default and XXH3_64_with_seed(.., 0x0123456789abcdef) of Odin, over n floats 0.5, 1.5, ..
+    let want: [(u64, u64, u64); 12] = [
+        (5, 0x1afe779048bf1d6e, 0xa0e957896b6000dd),
+        (8, 0xe9760b81953b15a9, 0x17b91a987e3860c0),
+        (9, 0xce98752e08b3dc1d, 0xf73ab69ef8f46a3e),
+        (16, 0x1cb5ccd24664dec7, 0x9cd45960e221a44d),
+        (24, 0x3f25f06a6cd5726d, 0x0ab0a857074295de),
+        (32, 0x6f02ebd667f8bb97, 0x35106724053ad6d1),
+        (33, 0xc5334af74fc1b2e9, 0xb1ea5245fe47b423),
+        (60, 0x49ef8f4597c33772, 0x52f96c3f5e655f3b),
+        (61, 0xf2f6a2571095dd37, 0x7cd023db82565d0a),
+        (256, 0xd5856d94b9d29eef, 0x839c33f5b0855763),
+        (257, 0x28f4548e1bfcf6b1, 0xdde7bb0ee86e3519),
+        (1000, 0xf9e15146a1f5022d, 0x993d8f9e0eb1d44e),
+    ]
+    for (n, plain, seeded) in want {
+        let xs: Vec<f32> = [i.to_f32() + 0.5 for i in 0..n]
+        assert xxh3_64(xs, 0) == plain
+        assert xxh3_64(xs, 0x0123456789abcdef) == seeded
+    }
+}
+
+test "a small cube parses with red as the fastest index" {
+    let t = parse(good_2())?
+    assert t.n3 == 2 && t.n1 == 0 && t.data.len() == 24 && t.entries() == 8
+    assert rgb_at(t.data, 1) == [1.0, 0.0, 0.0] && rgb_at(t.data, 2) == [0.0, 1.0, 0.0] && rgb_at(t.data, 4) == [0.0, 0.0, 1.0]
+    assert t.id() != 0
+}
+
+test "line endings and a byte order mark change nothing" {
+    let t = parse(good_2())?
+    for text in [good_2().replace("\n", "\r\n"), good_2().replace("\n", "\r"), "\u{FEFF}${good_2()}"] {
+        let o = parse(text)?
+        assert o.data == t.data
+        assert o.id() == t.id()
+    }
+}
+
+test "titles, comments and blank lines change no id" {
+    let id = parse(good_2())?.id()
+    let titles = [("TITLE \"My Look\"\n", "My Look"), ("TITLE My Look\n", "My Look"), ("TITLE \"\"\n", ""), ("title \"a # b\"\n", "a # b")]
+    for (head, title) in titles {
+        let o = parse("# comment\n\n$head  \nLUT_3D_SIZE 2 # size\n# more\n0 0 0 # after\n1 0 0\n\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n# in data\n0 1 1\n1 1 1")?
+        assert o.title == title
+        assert o.id() == id
+    }
+}
+
+test "a title that is not UTF-8 stays readable" {
+    let b: Vec<u8> = []
+    b.push_str("TITLE Caf")
+    b.push(0xE9)
+    b.push_str("\n${good_2()}")
+    assert parse(b)?.title == "Caf\u{FFFD}"
+}
+
+test "numbers round like strconv" {
+    for f in ["1.0E-3", "1e0", ".5", "-0.25", "+1", "5e-1", "123456.7890123456789012345", "0.1234567890123456789012345", "0.00000000000000000000000123", "1.5", "-0.2", "999999.5", "1.17549435e-38"] {
+        let t = parse("LUT_1D_SIZE 2\n$f 0 0\n0 0 0\n")?
+        assert t.data[0] == std.num.parse_f64(f)?.to_f32()
+    }
+}
+
+test "values outside 0..1 stay and -0 is +0" {
+    let t = parse("LUT_1D_SIZE 2\n-0 -0.0 -0e5\n1.5 -0.2 0\n")?
+    for v in t.data[..3] { assert v.to_bits() == 0 }
+    assert rgb_at(t.data, 1) == [1.5, -0.2, 0.0]
+}
+
+test "a 1D table comes before the 3D table" {
+    let t = parse("LUT_1D_SIZE 3\n0 0 0\n0.5 0.5 0.5\n1 1 1\n")?
+    assert t.n1 == 3 && t.n3 == 0 && t.view_1d().len() == 9 && t.view_3d().is_empty()
+    let both = parse("LUT_1D_SIZE 4\nLUT_3D_SIZE 2\n0 0 0\n.3 .3 .3\n.6 .6 .6\n1 1 1\n$NODES_2")?
+    assert both.n1 == 4 && both.n3 == 2 && both.entries() == 12
+    assert rgb_at(both.data, 1) == [0.3, 0.3, 0.3] && rgb_at(both.view_3d(), 1) == [1.0, 0.0, 0.0]
+}
+
+test "domains per channel and input ranges" {
+    let t = parse("DOMAIN_MIN -0.1 0 0\nDOMAIN_MAX 1 2 1\n${good_2()}")?
+    assert t.dom3 == Domain { lo: [-0.1, 0.0, 0.0], hi: [1.0, 2.0, 1.0] }
+    let r = parse("LUT_3D_INPUT_RANGE 0 1.2\n${good_2()}")?
+    assert r.dom3 == Domain { hi: [1.2; 3] }
+    // The range wins for its table, in either order.
+    let both = parse("LUT_1D_INPUT_RANGE -0.5 1.5\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2\nLUT_1D_SIZE 2\nLUT_3D_SIZE 2\n0 0 0\n1 1 1\n$NODES_2")?
+    assert both.dom1 == Domain { lo: [-0.5; 3], hi: [1.5; 3] } && both.dom3 == Domain { hi: [2.0; 3] }
+}
+
+test "keywords in any case, unknown keywords are skipped" {
+    assert parse("lut_3d_size 2\nLUT_IN_VIDEO_RANGE\nFOO bar baz\n$NODES_2")?.n3 == 2
+    // Unicode white space around a keyword and `_` in a number are fine.
+    assert parse("\u{A0}LUT_3D_SIZE\t 0_2\u{3000}\n$NODES_2")?.n3 == 2
+}
+
+test "faults name their line" {
+    let cases: [(str, Error, u64); 24] = [
+        ("", .Empty, 0),
+        ("# only a comment\n", .NoSize, 0),
+        ("0 0 0\n", .NoSize, 1),
+        ("LUT_3D_SIZE 1\n", .BadSize3D, 1),
+        ("\nLUT_3D_SIZE 257\n", .BadSize3D, 2),
+        ("LUT_3D_SIZE x\n", .BadSize3D, 1),
+        ("LUT_1D_SIZE 1\n", .BadSize1D, 1),
+        ("LUT_1D_SIZE 65537\n", .BadSize1D, 1),
+        ("LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n", .DuplicateSize, 2),
+        ("DOMAIN_MIN 0 0\nLUT_3D_SIZE 2\n", .BadDomain, 1),
+        ("DOMAIN_MAX 0 0 0 0\nLUT_3D_SIZE 2\n", .BadDomain, 1),
+        ("LUT_3D_INPUT_RANGE 0\nLUT_3D_SIZE 2\n", .BadDomain, 1),
+        ("DOMAIN_MIN 1 0 0\nDOMAIN_MAX 1 1 1\n${good_2()}", .DomainOrder, 0),
+        ("LUT_3D_SIZE 2\n0 0\n", .FieldCount, 2),
+        ("LUT_3D_SIZE 2\n0 0 0 0\n", .FieldCount, 2),
+        ("LUT_3D_SIZE 2\n0 abc 0\n", .BadNumber, 2),
+        ("LUT_3D_SIZE 2\n0 1x 0\n", .BadNumber, 2),
+        ("LUT_3D_SIZE 2\nnan 0 0\n", .NotFinite, 2),
+        ("LUT_3D_SIZE 2\n0 0 0\nnan 0 0\n", .NotFinite, 3),
+        ("LUT_3D_SIZE 2\n0 inf 0\n", .NotFinite, 2),
+        ("LUT_3D_SIZE 2\n-inf 0 0\n", .NotFinite, 2),
+        ("LUT_3D_SIZE 2\n1e999 0 0\n", .NotFinite, 2),
+        ("LUT_3D_SIZE 2\n2000000 0 0\n", .NotFinite, 2),
+        ("LUT_3D_SIZE 2\n0 0 0\nDOMAIN_MIN 0 0 0\n", .KeywordAfterData, 3),
+    ]
+    for (text, err, line) in cases {
+        let e = (try parse(text)).err() ?? ParseError { err: .DiskFull }
+        assert e.err == err
+        assert e.line == line
+    }
+}
+
+test "a wrong number of data lines" {
+    let short = (try parse("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n")).err()
+    assert short == .Some(ParseError { err: .TooFewLines, got: 7, want: 8 })
+    assert (try parse("${good_2()}1 1 1\n")).err() == .Some(ParseError { err: .TooManyLines, line: 10, got: 9, want: 8 })
+    assert ParseError { err: .TooFewLines, got: 7, want: 8 }.text() == "1 lines short"
+}
+
+test "error texts" {
+    assert ParseError { err: .BadNumber, line: 12 }.text() == "Line 12: bad number"
+    assert ParseError { err: .DomainOrder }.text() == "domain min over max"
+    assert ParseError { err: .NoSize, line: 3 }.text() == "Not a cube file"
+}
+
+test "a file that is not there" {
+    provide { std.sys.SystemFs } {
+        assert (try parse_file("/nowhere/a.cube")).err() == .Some(ParseError { err: .CannotRead })
+    }
+}
+
+test "a 65^3 file parses" {
+    let steps: Vec<str> = [std.text.fmt_f64_fixed(i.to_f64() / 64.0, 6) for i in 0u64..65]
+    let b = std.bytes.Bytes.new()
+    b.push_str("LUT_3D_SIZE 65\r\n")
+    for z in steps {
+        for y in steps {
+            for x in steps { b.push_str("$x $y $z\n") }
+        }
+    }
+    let t = parse(b)?
+    assert t.n3 == 65 && t.data.len() == 65 * 65 * 65 * 3
+    assert rgb_at(t.data, 1 + 2 * 65 + 3 * 65 * 65) == [1.0 / 64.0, 2.0 / 64.0, 3.0 / 64.0]
+}
+
+/// The n^3 cube of f over the node colors.
+priv fn cube(n: u64, f: [f32; 3] -> [f32; 3]) -> Table {
+    let t = Table { n3: n, data: Vec.with_capacity(n * n * n * 3) }
+    let top = (n - 1).to_f32()
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                for v in f([x.to_f32() / top, y.to_f32() / top, z.to_f32() / top]) { t.data.push(v) }
+            }
+        }
+    }
+    t
+}
+
+test "an identity cube gives the input" {
+    let rng = std.rand.seeded(7)
+    for n in [2u64, 3, 33] {
+        let t = cube(n) { c => c }
+        for _ in 0..1000 {
+            let c = [rng.unit_f32(), rng.unit_f32(), rng.unit_f32()]
+            assert near3(t.eval(c), c, 1e-6)
+        }
+    }
+}
+
+test "input clamps to the domain" {
+    let t = cube(3) { c => c }
+    assert t.eval([2.0, -1.0, 0.5]) == [1.0, 0.0, 0.5]
+    t.dom3 = Domain { lo: [-1.0, 0.0, 0.0], hi: [1.0, 2.0, 1.0] }
+    assert near3(t.eval([0.0, 1.0, 0.5]), [0.5, 0.5, 0.5], 1e-6)
+}
+
+test "a 1D table is linear between entries" {
+    let t = parse("LUT_1D_SIZE 3\n0 0 0\n0.25 0.5 0.75\n1 1 1\n")?
+    assert near3(t.eval([0.25, 0.5, 0.75]), [0.125, 0.5, 0.875], 1e-6)
+}
+
+test "the residual matrix follows the cube" {
+    for c in Curve.values() {
+        assert cube(17, { c => c }).fit_residual(c) == IDENTITY
+
+        let gray = cube(17, { c => [0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; 3] }).fit_residual(c)
+        for k in 0..3 { assert near(gray[0][k], gray[1][k], 1e-5) && near(gray[0][k], gray[2][k], 1e-5) }
+        assert gray[0][1] > gray[0][2] && gray[0][1] > gray[0][0]
+
+        let swap = cube(17, { c => [c[2], c[1], c[0]] }).fit_residual(c)
+        assert near(swap[0][2], 1.0, 1e-5) && near(swap[1][1], 1.0, 1e-5) && near(swap[2][0], 1.0, 1e-5)
+        assert near(swap[0][0], 0.0, 1e-5) && near(swap[2][2], 0.0, 1e-5)
+
+        let inv = cube(17, { c => [1.0 - c[0], 1.0 - c[1], 1.0 - c[2]] }).fit_residual(c)
+        assert inv[0][0] < -0.5 && inv[1][1] < -0.5 && inv[2][2] < -0.5
+        assert inv[0][1].abs() < 0.1 && inv[1][2].abs() < 0.1
+    }
+}
+
+test "log curves at mid gray and at both sides of the cut" {
+    let rows: [(InputCurve, f32, f32, f32); 6] = [
+        (.LogC3, 0.3910, 0.010591, 1e-4),
+        (.SLog3, 0.4106, 0.01125, 1e-4),
+        (.VLog, 0.4233, 0.01, 1e-3),
+        (.CLog3, 0.3434, 0.014 * 0.9, 1e-4),
+        (.FLog, 0.4593, 0.00089, 2e-4),
+        (.Rec709Scene, 0.4090, 0.018, 1e-3),
+    ]
+    for (c, mid, cut, step) in rows {
+        assert near(input_encode(0.18, c), mid, 6e-4)
+        assert near(input_encode(cut * 0.9999, c), input_encode(cut * 1.0001, c), step)
+    }
+    assert near(input_encode(0.0, .SLog3), 95.0 / 1023.0, 1e-6)
+    assert near(input_encode(-0.014 * 0.9 * 1.0001, .CLog3), input_encode(-0.014 * 0.9 * 0.9999, .CLog3), 1e-3)
+}
+
+test "the input space comes from the name" {
+    let cases: [(str, core.LutSpace); 35] = [
+        ("Arri_LogC3_to_Rec709", .LogC3),
+        ("Rec709_to_LogC", .SRGB),
+        ("SLOG3-SGAMUT3.CINE", .SLog3),
+        ("slog2_foo", .SRGB),
+        ("p3 look", .DisplayP3),
+        ("Kodak 2383", .SRGB),
+        ("pop3r", .SRGB),
+        ("LogC4_Look", .SRGB),
+        ("AlexaLogC", .LogC3),
+        ("Alexa_Classic", .LogC3),
+        ("Marriage", .SRGB),
+        ("Analog Cinema", .SRGB),
+        ("Vlogger Pack", .SRGB),
+        ("Panasonic V-Log to V-709", .VLog),
+        ("VLog_VGamut", .VLog),
+        ("CLog3_Cinema", .CLog3),
+        ("Canon Log 3", .CLog3),
+        ("CLog2 Look", .SRGB),
+        ("F-Log F-Gamut", .FLog),
+        ("FLog2 Look", .SRGB),
+        ("Flogging", .SRGB),
+        ("Rec.2020 grade", .Rec2020),
+        ("BT2020", .Rec2020),
+        ("film 2020", .SRGB),
+        ("Summer 2020", .SRGB),
+        ("Wedding_2020_Warm", .SRGB),
+        ("Rec 2020 look", .Rec2020),
+        ("Film2020x", .SRGB),
+        ("DCI-P3 look", .DisplayP3),
+        ("DisplayP3", .DisplayP3),
+        ("Rec709 look", .SRGB),
+        ("sRGB", .SRGB),
+        ("log look", .SRGB),
+        ("logc2rec709", .LogC3),
+        ("S-Gamut3.Cine S-Log3 -> 709", .SLog3),
+    ]
+    for (name, want) in cases { assert detect_space(name, "") == want }
+    assert detect_space("look.cube", "Arri LogC3") == .LogC3
+}
+
+/// The .cube files under dir.
+priv fn cube_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let list = std.sys.Fs.list(dir) ?? []
+    for e in list {
+        let p = core.join_path(dir, e.name)
+        if e.kind is .Dir {
+            cube_files(p, mut out)
+        } else if std.text.ascii_lower_str(e.name).ends_with(".cube") {
+            out.push(move p)
+        }
+    }
+}
+
+/// Every .cube of a Resolve install, when there is one.
+test "the cubes of DaVinci Resolve parse" {
+    provide { std.sys.SystemFs } {
+        let root = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT"
+        let paths: Vec<str> = []
+        cube_files(root, mut paths)
+        for p in paths { assert (try parse_file(p)).is_ok() }
+        // S-Log3 to LC-709 Type A: mid gray of the scene lands about 40 % code value.
+        if (try parse_file("$root/Sony/SLog3SGamut3.CineToLC-709TypeA.cube")) is .Ok(t) {
+            let o = t.eval([input_encode(0.18, .SLog3); 3])
+            assert o[0] > 0.3 && o[0] < 0.5 && near(o[0], o[1], 0.02) && near(o[2], o[1], 0.02)
+        }
+    }
+}

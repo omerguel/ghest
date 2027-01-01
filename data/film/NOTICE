@@ -1,0 +1,42 @@
+Ghest film data: attribution
+
+Derived from spektrafilm by Andrea Volpato
+https://github.com/andreavolpato/spektrafilm
+Licensed CC BY-SA 4.0
+Modified by the Ghest project (tools/filmdata, 2026). Changes: CHANGELOG.txt.
+
+The stock files whose provenance.licence names CC BY-SA 4.0 use spektrafilm
+profile data (spectral sensitivities, dye densities, base and midscale
+densities, characteristic curves, sublayer curves and curve models). The
+spektrafilm profiles themselves were made from Kodak and Fujifilm datasheets
+and scientific publications; original measurements are the property of their
+holders. Full licence: LICENSE-CC-BY-SA-4.0.md, SPEKTRAFILM_LICENSE.txt.
+
+Other sources (facts, our own digitization or public data):
+- Kodak, Kodak Alaris, Fujifilm, Ilford/Harman, CineStill datasheets: values
+  digitized by tools/filmdata/digitize_*.py; URLs in each stock's provenance.
+  The datasheets are not redistributed. Some old or discontinued sheets
+  (Kodak E-4040 2006, E-55, H-1-2393t; Fujifilm KB-505E; Ilford 2001-2004)
+  were read from archive copies (125px.com, github.com/JanLohse/
+  spectral_film_lut); the URL of each copy is in the stock provenance.
+- CIE 1931 2 degree observer, CIE D50/D55/D65/A, Kinoton 75P xenon lamp:
+  colour-science (https://github.com/colour-science/colour, BSD-3-Clause).
+- Natural reflectance prior (reflectance_prior.json): the Otsu, Yamamoto and
+  Hachisuka (2018) basis (Computer Graphics Forum 37(6),
+  https://doi.org/10.1111/cgf.13332) as published in colour-science
+  (colour/recovery/datasets/otsu2018.py, BSD-3-Clause, Copyright 2013 Colour
+  Developers), resampled by tools/filmdata/build_prior.py.
+- Skin cluster of the prior (reflectance_prior.json "skin"): NIST Reference
+  Data Set of Human Skin Reflectance, Cooksey, Allen and Tsai (2017), J.
+  Res. Natl. Inst. Stand. Technol. 122:26 (https://doi.org/10.6028/jres.122.026,
+  data https://doi.org/10.18434/M38597), NIST public data
+  (https://www.nist.gov/director/licensing); mean and principal components
+  computed by tools/filmdata/build_prior.py.
+- ISO 5-3:1995 Status A and Status M spectral products: ANSI/ISO 5-3-1995,
+  ANSI/NAPM IT2.18-1996, tables 3 and 4, public copy at
+  https://law.resource.org/pub/us/cfr/ibr/001/aimm.it2.18.1996.pdf
+- Schott KG3 internal transmittance (reference values): Schott data sheet via
+  https://www.uqgoptics.com/wp-content/uploads/2019/08/Schott-KG3.pdf
+
+No spektrafilm code (GPLv3) is used; tools/filmdata reads the profile JSON
+with our own code.

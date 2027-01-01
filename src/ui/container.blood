@@ -1,0 +1,247 @@
+namespace ui
+
+// Collapsible section:
+//
+//     if a.ui.section_begin("Basic") {
+//         ...
+//         a.ui.section_end()
+//     }
+//
+// The header spans the parent layout width. The body is a cached layer with
+// the full content height; during expand and collapse only a clip and the
+// layer opacity change, so the renderer reuses the cached pixels.
+
+@derive(Copy)
+pub struct SectionOpts {
+    /// Shows an eye. A disabled body is faded. A click sets Ui.section_hit.eye.
+    pub enabled: Option<bool> = .None
+    /// Initial state.
+    pub closed: bool = false
+    pub no_layer: bool = false
+    /// Body rows keep a gutter for revert icons. The header shows one while
+    /// modified; a click sets Ui.section_hit.revert.
+    pub revert: bool = false
+    pub modified: bool = false
+    /// Header plus button; a click sets Ui.section_hit.plus.
+    pub plus: bool = false
+}
+
+/// The clicks on a section header. Read them after section_begin, also when it gives false.
+@derive(Copy, Eq)
+pub struct SectionHit { pub eye: bool = false, pub revert: bool = false, pub plus: bool = false }
+
+@derive(Copy)
+priv struct SectionState {
+    open: bool = false
+    /// 0 closed .. 1 open.
+    t: f32 = 0.0
+    content_h: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct SectionFrame { id: Id, body_y: f32, t: f32, clipped: bool, layered: bool }
+
+/// True: build the rows, then section_end.
+pub fn Ui.section_begin(mut u: Ui, label: str, o: SectionOpts = SectionOpts {}) -> bool needs { Font } {
+    let id = u.id(label)
+    let at = u.sections.ensure(id, SectionState { open: !o.closed, t: if o.closed { 0.0 } else { 1.0 } })
+    let st = u.sections.values_view()[at]
+    let header = u.next_rect(u.theme.header_h)
+    let has_eye = o.enabled is .Some(_)
+    let enabled = o.enabled ?? true
+    let hit = SectionHit {}
+
+    let eye_r = core.Rect {}
+    let eye_h: f32 = 0.0
+    if has_eye {
+        // Centered over the revert gutter of the rows.
+        eye_r = core.rect(header.x + header.w - u.theme.pad - u.theme.revert_w / 2.0 - 9.0, header.y + (header.h - 18.0) / 2.0, 18.0, 18.0)
+        let eia = u.interact(sub_id(id, 1), eye_r)
+        if eia.clicked {
+            hit.eye = true
+            enabled = !enabled
+        }
+        eye_h = u.hover_fade(sub_id(id, 1), eia.hovered)
+    }
+    if o.revert {
+        let right = if has_eye { eye_r.x - 4.0 } else { header.x + header.w - u.theme.pad + (18.0 - u.theme.revert_w) / 2.0 }
+        let area = core.rect(right - 18.0, header.y + (header.h - 18.0) / 2.0, 18.0, 18.0)
+        hit.revert = u.revert_icon(sub_id(id, 4), area, area.center(), header, o.modified)
+    }
+    let plus_r = core.Rect {}
+    let plus_hot = false
+    if o.plus {
+        plus_r = core.rect(header.x + header.w - u.theme.pad - 20.0, header.y + (header.h - 20.0) / 2.0, 20.0, 20.0)
+        let pia = u.interact(sub_id(id, 5), plus_r)
+        hit.plus = pia.clicked
+        plus_hot = pia.hovered || pia.active
+    }
+    let hia = u.interact(id, header)
+    if hia.clicked { st.open = !st.open }
+    let t = st.t
+    u.approach(mut t, if st.open { 1.0 } else { 0.0 }, u.theme.expand_speed)
+    st.t = t
+    let slots = u.sections.values_view_mut()
+    slots[at] = st
+    u.section_hit = hit
+
+    let th = u.theme
+    let h = u.hover_fade(id, hia.hovered || hia.active)
+    u.draw_rect(header, (if st.open { th.band_open } else { th.band }).lerp(th.band_hover, h))
+    u.draw_hline(header.x, header.x + header.w, header.y, th.separator)
+    let chev = core.v2(header.x + th.pad + 3.0, header.y + header.h / 2.0)
+    u.draw_chevron(chev, 12.0, t * 90.0, th.text_faint.lerp(th.text, h))
+    let label_w = header.w - 2.0 * th.pad - 16.0 - (if has_eye { 24.0 } else { 0.0 }) - (if o.revert { 22.0 } else { 0.0 })
+    let label_r = core.rect(header.x + th.pad + 16.0, header.y, label_w, header.h)
+    u.draw_text_rect(display_text(label), label_r, if enabled { th.text_strong } else { th.text_dim }, font: .Medium, size: th.font_size_section)
+    if has_eye { u.draw_icon(if enabled { .Eye } else { .EyeOff }, eye_r, th.text_faint.lerp(th.text, eye_h)) }
+    if o.plus {
+        let plus_h = u.hover_fade(sub_id(id, 5), plus_hot)
+        if plus_h > 0.0 { u.draw_rect(plus_r, th.raised_hover.fade(plus_h), radius: th.radius_sm) }
+        u.draw_icon(.Plus, inset(plus_r, 4.0, 4.0), th.text_faint.lerp(th.text, plus_h))
+    }
+
+    let y = header.y + header.h
+    u.layout.y = y
+    u.layout.bottom = u.layout.bottom.max(y)
+    if !st.open && t <= 0.0 { return false }
+
+    let body = core.rect(header.x, y, header.w, st.content_h)
+    let f = SectionFrame { id, body_y: y, t, clipped: t < 1.0, layered: u.auto_layers && !o.no_layer }
+    if f.clipped { u.push_clip(core.rect(body.x, body.y, body.w, st.content_h * t)) }
+    if f.layered {
+        let opacity = (if enabled { 1.0 } else { 0.4 }) * smoothstep(t * 1.4)
+        u.layer_begin(sub_id(id, 3), body, opacity)
+    }
+    u.section_stack.push(f)
+    u.layout_push(body, pad: core.v2(th.pad, 2.0))
+    if o.revert { u.keep_gutter(th.revert_w) }
+    true
+}
+
+pub fn Ui.section_end(mut u: Ui) {
+    let last = u.section_stack.len() - 1
+    let f = u.section_stack[last]
+    u.section_stack.truncate(last)
+    u.space(u.theme.pad * 0.5)
+    let h = u.layout_pop()
+    let i = u.sections.ensure(f.id, SectionState {})
+    let slots = u.sections.values_view_mut()
+    slots[i].content_h = h
+    if f.layered { u.layer_end(h) }
+    if f.clipped { u.pop_clip() }
+    u.layout.y = f.body_y + h * f.t
+    u.layout.bottom = u.layout.bottom.max(u.layout.y)
+}
+
+pub fn Ui.section_is_open(u: Ui, label: str) -> bool {
+    if u.sections.get_view(u.id(label)) is .Some(st) { st.open } else { false }
+}
+
+// Scroll container. Content scrolls vertically with the OS scroll deltas
+// (trackpad momentum comes from the OS). The scrollbar appears while hovered or
+// scrolling. input.scroll.y > 0 moves the content down (toward the top).
+
+@derive(Copy)
+priv struct ScrollState {
+    offset: f32 = 0.0
+    content_h: f32 = 0.0
+    view: core.Rect = core.Rect {}
+    last_move: f64 = 0.0
+    /// Scrollbar opacity.
+    bar: f32 = 0.0
+    frame: u64 = 0
+}
+
+/// Starts a scroll view in r. Pair with scroll_end.
+pub fn Ui.scroll_begin(mut u: Ui, label: str, r: core.Rect, pad: core.Vec2 = core.Vec2 {}) {
+    let id = u.id(label)
+    let i = u.scrolls.ensure(id, ScrollState {})
+    let st = u.scrolls.values_view()[i]
+    st.frame = u.frame
+    st.view = r
+    if u.hoverable(r) { u.scroll_target_next = id }
+    if u.scroll_target == id && u.input.scroll.y != 0.0 && u.active.is_none() {
+        st.offset -= u.input.scroll.y
+        st.last_move = u.time
+    }
+    st.offset = clamped(st.offset, 0.0, (st.content_h - r.h).max(0.0))
+    let slots = u.scrolls.values_view_mut()
+    slots[i] = st
+
+    u.push_clip(r)
+    if u.auto_layers { u.layer_begin(id, r) }
+    u.scroll_stack.push(id)
+    let off = u.snap(st.offset)
+    u.layout_push(core.rect(r.x, r.y - off, r.w, r.h.max(st.content_h)), pad: pad)
+}
+
+pub fn Ui.scroll_end(mut u: Ui) {
+    let last = u.scroll_stack.len() - 1
+    let id = u.scroll_stack[last]
+    u.scroll_stack.truncate(last)
+    let i = u.scrolls.ensure(id, ScrollState {})
+    let st = u.scrolls.values_view()[i]
+    st.content_h = u.layout_pop()
+    if u.auto_layers { u.layer_end() }
+    u.pop_clip()
+
+    let v = st.view
+    let max_off = st.content_h - v.h
+    if max_off <= 0.5 {
+        st.offset = 0.0
+    } else {
+        let bar = ScrollBar { offset: clamped(st.offset, 0.0, max_off), last_move: st.last_move, alpha: st.bar }
+        let _ = scroll_bar(mut u, sub_id(id, 1), v, st.content_h, max_off, mut bar)
+        st.offset = bar.offset
+        st.last_move = bar.last_move
+        st.bar = bar.alpha
+    }
+    let slots = u.scrolls.values_view_mut()
+    slots[i] = st
+}
+
+@derive(Copy)
+priv struct ScrollBar { offset: f32, last_move: f64, alpha: f32 }
+
+/// The bar at the right edge of the view v. True on a press.
+priv fn scroll_bar(mut u: Ui, id: Id, v: core.Rect, content_h: f32, max_off: f32, mut s: ScrollBar) -> bool {
+    let thumb_h = (v.h * v.h / content_h).max(24.0)
+    let thumb_y = v.y + s.offset / max_off * (v.h - thumb_h)
+    let ia = u.interact(id, core.rect(v.x + v.w - 10.0, v.y, 10.0, v.h))
+    if ia.pressed {
+        let my = u.input.mouse_pos.y
+        if my < thumb_y || my > thumb_y + thumb_h {
+            s.offset = clamped((my - v.y - thumb_h / 2.0) / (v.h - thumb_h) * max_off, 0.0, max_off)
+        }
+        u.drag_value = s.offset
+    } else if ia.active {
+        u.drag_value += u.input.mouse_delta.y * max_off / (v.h - thumb_h)
+        s.offset = clamped(u.drag_value, 0.0, max_off)
+    }
+    if ia.active { s.last_move = u.time }
+
+    let still = u.time - s.last_move
+    let recent = still < 0.8
+    if recent { u.request_wake((0.8 - still).to_f32()) }
+    let show = u.hoverable(v) || recent || ia.active
+    u.approach(mut s.alpha, if show { 1.0 } else { 0.0 }, u.theme.fade_speed)
+    if s.alpha > 0.0 {
+        let wide = u.hover_fade(id, ia.hovered || ia.active)
+        let w = u.theme.scrollbar_w + wide * 2.0
+        thumb_y = v.y + s.offset / max_off * (v.h - thumb_h)
+        let c = core.rgba(1.0, 1.0, 1.0, (0.07 + 0.08 * wide) * s.alpha)
+        u.draw_rect(core.rect(v.x + v.w - w - 3.0, thumb_y + 2.0, w, thumb_h - 4.0), c, radius: w / 2.0)
+    }
+    ia.pressed
+}
+
+pub fn Ui.scroll_offset(u: Ui, label: str) -> f32 {
+    if u.scrolls.get_view(u.id(label)) is .Some(st) { st.offset } else { 0.0 }
+}
+
+pub fn Ui.scroll_to(mut u: Ui, label: str, offset: f32) {
+    let i = u.scrolls.ensure(u.id(label), ScrollState {})
+    let slots = u.scrolls.values_view_mut()
+    slots[i].offset = offset.max(0.0)
+}

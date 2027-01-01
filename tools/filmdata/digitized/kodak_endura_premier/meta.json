@@ -1,0 +1,27 @@
+{
+  "stock_id": "kodak_endura_premier",
+  "name": "Kodak Professional Endura Premier Paper",
+  "maker": "Kodak Alaris",
+  "documents": [
+    {
+      "title": "E-4070 KODAK PROFESSIONAL ENDURA Premier Paper",
+      "url": "https://business.kodakmoments.com/sites/default/files/files/products/e4070.pdf",
+      "revision": "2017-12",
+      "pages": [
+        4,
+        5
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF; axes from tick label positions snapped to tick lines",
+  "log_h_axis": "log lux-seconds (printed 'LOG EXPOSURE (lux-seconds)')",
+  "log_h_ref": null,
+  "densitometry": "Status A (reflection)",
+  "facts": {
+    "process": "RA-4, 95 F (35 C), 45 s",
+    "exposure_time_s": 0.5,
+    "surfaces": "E (fine-grained lustre), F (glossy), N (smooth matt), Y (silk)",
+    "other": "Spectral sensitivity: effective exposure 0.5 s, process RA-4; 'Sensitivity = reciprocal of exposure (erg/cm2) required to produce specified density'; the density is not printed."
+  },
+  "notes": "Curves p4 (exposure 0.5 s, RA-4 95F 45 s, Status A; x -3.0..0.0 log lux-s). Curve identity from the R, G, B labels at the right end (R highest Dmax). Sensitivity p4 (log sensitivity, 250-750 nm axis, curves end where the sheet ends them). Dye p5: diffuse spectral density, Y M C peak-normalized to 1.0; no neutral or Dmin curve. The dye plot is visually identical to the one in E-7020 (Ektacolor Edge)."
+}

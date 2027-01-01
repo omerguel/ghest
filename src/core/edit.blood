@@ -1,0 +1,413 @@
+namespace core
+
+pub const MAX_CURVE_POINTS: u64 = 16
+
+/// Points of a tone curve: points[..count], x and y in 0..1. count 0 = no curve.
+@derive(Copy, Eq, Hash)
+pub struct ToneCurve {
+    pub count: u64 = 0
+    pub points: [Vec2; 16] = [Vec2 {}; 16]
+}
+
+/// The curve with two points from (0, 0) to (1, 1).
+pub const CURVE_IDENTITY: ToneCurve = ToneCurve {
+    count: 2
+    points: [
+        Vec2 {}, Vec2 { x: 1.0, y: 1.0 }, Vec2 {}, Vec2 {}, Vec2 {}, Vec2 {}, Vec2 {}, Vec2 {},
+        Vec2 {}, Vec2 {}, Vec2 {}, Vec2 {}, Vec2 {}, Vec2 {}, Vec2 {}, Vec2 {},
+    ]
+}
+
+/// Index of EditParams.color_curves. The first word is the x axis (what the color is), the second one
+/// is what changes. A hue axis has no ends: the curve goes on from x = 1 to x = 0.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ColorCurve { HueHue, HueSat, HueLum, LumSat, SatSat }
+
+/// Index of EditParams.hsl.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum HslBand { Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta }
+
+/// -100..100.
+@derive(Copy, Eq, Hash)
+pub struct HslAdjust { pub hue: f32 = 0.0, pub saturation: f32 = 0.0, pub luminance: f32 = 0.0 }
+
+@derive(Copy, Eq, Hash)
+pub struct GradeWheel {
+    /// 0..360.
+    pub hue: f32 = 0.0
+    /// 0..100.
+    pub saturation: f32 = 0.0
+    /// -100..100.
+    pub luminance: f32 = 0.0
+}
+
+pub const MAX_POINT_SAMPLES: u64 = 8
+
+/// One sampled color of Point Color (develop points). lab is the OkLab
+/// color of the sample; the shifts and widths are in the slider ranges.
+@derive(Copy, Eq, Hash)
+pub struct PointSample {
+    /// OkLab of the scene color sampled by the eyedropper.
+    pub lab: [f32; 3] = [0.0; 3]
+    /// Hue, saturation, luminance: -100..100.
+    pub shift: [f32; 3] = [0.0; 3]
+    /// Hue, saturation, luminance width: 0..100.
+    pub range: [f32; 3] = [0.0; 3]
+    /// Edge softness of the range: 0..100.
+    pub variance: f32 = 0.0
+}
+
+/// Camera profile looks (develop color profile_look_delta).
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ProfileLook {
+    Standard
+    Neutral
+    Vivid
+    Landscape
+    Portrait
+    Monochrome
+    /// The camera profile of the raw (DCP in <support dir>/profiles).
+    Camera
+}
+
+/// EditParams.camera_profile_id of the Camera look: 0 = default (the first DCP of the
+/// camera, else the profile embedded in the DNG), CAMERA_PROFILE_EMBEDDED, or the
+/// hash of the file name of a DCP (profile dcp_file_id).
+pub const CAMERA_PROFILE_EMBEDDED: u64 = 1
+
+/// Input space of a LUT. Stored per edit, so a render depends on EditParams alone.
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum LutSpace {
+    /// Rec.709 primaries, sRGB curve. The default. Label "Rec.709".
+    @std.Name(text: "srgb") SRGB
+    /// Rec.709 primaries, gamma 2.4.
+    @std.Name(text: "rec709_24") Rec709G24
+    /// P3 primaries, sRGB curve.
+    DisplayP3
+    /// Rec.2020 primaries, gamma 2.4.
+    Rec2020
+    // Camera inputs: scene stage, replace the base tone (develop cube).
+    LogC3
+    SLog3
+    VLog
+    CLog3
+    FLog
+    Rec709Scene
+}
+
+@derive(Copy, Eq, Hash)
+pub struct LutRef {
+    /// cubelut table id, 0 = no LUT.
+    pub id: u64 = 0
+    /// 0..100.
+    pub amount: f32 = 100.0
+    pub space: LutSpace = LutSpace.SRGB
+}
+
+/// Lens blur focus range of the full Near or Far amount: depth offset from the subject (0..1 depth).
+pub const LENS_BLUR_RANGE: f32 = 0.5
+
+/// What the lens blur keeps sharp.
+@derive(Copy, Eq, std.Enum)
+pub enum BlurFocus {
+    /// The depth of the subject (the depth map of the photo).
+    Depth
+    /// An ellipse.
+    Round
+    /// A strip across the photo, as a tilted lens.
+    Band
+}
+
+pub fn EditParams.blur_focus(p: EditParams) -> BlurFocus { BlurFocus.at((p.lens_blur_focus.max(0.0) + 0.5).to_u64()) ?? .Depth }
+
+/// The lens blur needs the depth map of the photo.
+pub fn EditParams.blur_needs_depth(p: EditParams) -> bool { p.lens_blur_amount > 0.0 && p.blur_focus() == .Depth }
+
+@derive(Copy, Eq, Hash)
+pub struct Crop {
+    /// Normalized 0..1 in oriented image space; UNIT_RECT = none.
+    pub rect: Rect = UNIT_RECT
+    /// Straighten, -45..45.
+    pub angle_deg: f32 = 0.0
+    /// 0 = free.
+    pub aspect: f32 = 0.0
+}
+
+/// A fixed node of the pipeline that can be bypassed. Film has its own enabled
+/// flag. The values are written to sidecars by name.
+@derive(Copy, Eq, Hash, std.Enum, std.BitFlags)
+pub enum Stage {
+    Detail
+    Basic
+    Lut
+    Curve
+    /// Mixer, point color, calibration.
+    Color
+    Wheels
+    Effects
+}
+
+/// Every slider uses Lightroom ranges. 0 is neutral unless noted.
+/// `EditParams {}` is the edit of a new photo that is not raw.
+@derive(Copy, Eq, Hash)
+pub struct EditParams {
+    // White balance
+    /// Kelvin; 0 = as shot.
+    pub temperature: f32 = 0.0
+    /// -150..150, offset from as shot.
+    pub tint: f32 = 0.0
+    // Tone
+    /// EV, -5..5.
+    pub exposure: f32 = 0.0
+    /// -100..100.
+    pub contrast: f32 = 0.0
+    /// -100..100, the tone that contrast does not move: 0 = middle gray, 100 = 3 stops brighter.
+    pub contrast_pivot: f32 = 0.0
+    pub highlights: f32 = 0.0
+    pub shadows: f32 = 0.0
+    pub whites: f32 = 0.0
+    pub blacks: f32 = 0.0
+    // Presence
+    pub texture: f32 = 0.0
+    pub clarity: f32 = 0.0
+    pub dehaze: f32 = 0.0
+    pub vibrance: f32 = 0.0
+    pub saturation: f32 = 0.0
+    /// -100..100, saturation as in film: a denser color is also darker.
+    pub density: f32 = 0.0
+    /// 0..100, the brightest tones lose their color.
+    pub rolloff_highlights: f32 = 0.0
+    /// 0..100, the darkest tones lose their color.
+    pub rolloff_shadows: f32 = 0.0
+    // Curves
+    pub curve_rgb: ToneCurve = CURVE_IDENTITY
+    pub curve_r: ToneCurve = CURVE_IDENTITY
+    pub curve_g: ToneCurve = CURVE_IDENTITY
+    pub curve_b: ToneCurve = CURVE_IDENTITY
+    // Color
+    /// By ColorCurve. count 0 = no curve; y 0.5 = no change.
+    pub color_curves: [ToneCurve; 5] = [ToneCurve {}; 5]
+    /// By HslBand.
+    pub hsl: [HslAdjust; 8] = [HslAdjust {}; 8]
+    pub grade_shadows: GradeWheel = GradeWheel {}
+    pub grade_midtones: GradeWheel = GradeWheel {}
+    pub grade_highlights: GradeWheel = GradeWheel {}
+    pub grade_global: GradeWheel = GradeWheel {}
+    /// 0..100.
+    pub grade_blending: f32 = 50.0
+    /// -100..100.
+    pub grade_balance: f32 = 0.0
+    // Calibration (develop color calibration_matrix)
+    /// -100..100, green (-) to magenta (+) in the darks.
+    pub calib_shadow_tint: f32 = 0.0
+    /// -100..100, primary hue rotation.
+    pub calib_red_hue: f32 = 0.0
+    /// -100..100, primary saturation.
+    pub calib_red_sat: f32 = 0.0
+    pub calib_green_hue: f32 = 0.0
+    pub calib_green_sat: f32 = 0.0
+    pub calib_blue_hue: f32 = 0.0
+    pub calib_blue_sat: f32 = 0.0
+    pub profile_look: ProfileLook = ProfileLook.Standard
+    /// 0..200.
+    pub profile_amount: f32 = 100.0
+    /// See CAMERA_PROFILE_EMBEDDED.
+    pub camera_profile_id: u64 = 0
+    /// Point color (develop points), in the Color tab. points[..point_count].
+    pub points: [PointSample; 8] = [PointSample {}; 8]
+    pub point_count: u64 = 0
+    // Detail
+    /// 0..150, 40 for raw.
+    pub sharpen_amount: f32 = 0.0
+    /// 0.5..3.0.
+    pub sharpen_radius: f32 = 1.0
+    /// 0..100.
+    pub sharpen_detail: f32 = 25.0
+    /// 0..100.
+    pub sharpen_masking: f32 = 0.0
+    /// 0..100.
+    pub nr_luminance: f32 = 0.0
+    /// 0..100, 25 for raw.
+    pub nr_color: f32 = 0.0
+    // Effects
+    /// -100..100.
+    pub vignette_amount: f32 = 0.0
+    /// 0..100.
+    pub vignette_midpoint: f32 = 50.0
+    /// 0..100.
+    pub vignette_feather: f32 = 50.0
+    /// -100..100, negative = more rectangular.
+    pub vignette_roundness: f32 = 0.0
+    /// 0..100: how much highlights resist a dark vignette.
+    pub vignette_highlights: f32 = 50.0
+    /// 0..100.
+    pub grain_amount: f32 = 0.0
+    /// 0..100.
+    pub grain_size: f32 = 25.0
+    /// 0..100.
+    pub grain_roughness: f32 = 50.0
+    // Lens blur (develop depth, the depth map of the photo)
+    /// 0..100, 0 = off.
+    pub lens_blur_amount: f32 = 0.0
+    /// 0 circle, 1 bubble, 2 five blades.
+    pub lens_blur_shape: f32 = 0.0
+    /// 0..100, focus range: how far nearer than the subject depth stays sharp (100 = half the depth range).
+    pub lens_blur_near: f32 = 30.0
+    /// 0..100, the same farther than the subject depth.
+    pub lens_blur_far: f32 = 30.0
+    /// What stays sharp: the index of a BlurFocus.
+    pub lens_blur_focus: f32 = 0.0
+    /// Round and Band: the center, stored normalized as the masks.
+    pub lens_blur_x: f32 = 0.5
+    pub lens_blur_y: f32 = 0.5
+    /// Radii of the sharp part, fractions of the stored photo width. A band has no width.
+    pub lens_blur_width: f32 = 0.25
+    pub lens_blur_height: f32 = 0.15
+    /// Degrees in the stored photo.
+    pub lens_blur_angle: f32 = 0.0
+    /// 0..100, how slowly the blur grows outside the sharp part.
+    pub lens_blur_feather: f32 = 70.0
+    // Geometry
+    pub crop: Crop = Crop {}
+    /// Extra 90 degree turns, 0..3.
+    pub rotate_quarters: u64 = 0
+    pub flip_h: bool = false
+    // Lens corrections (develop geometry, develop passes)
+    /// -100..100, positive corrects barrel distortion.
+    pub lens_distortion: f32 = 0.0
+    /// -100..100, positive brightens the corners (optical, before tone).
+    pub lens_vignette: f32 = 0.0
+    /// 0..100.
+    pub lens_vignette_midpoint: f32 = 50.0
+    /// -100..100, lateral chromatic aberration of the red channel.
+    pub ca_red_cyan: f32 = 0.0
+    /// -100..100, lateral chromatic aberration of the blue channel.
+    pub ca_blue_yellow: f32 = 0.0
+    /// 0..20.
+    pub defringe_purple_amount: f32 = 0.0
+    /// 0..20.
+    pub defringe_green_amount: f32 = 0.0
+    /// 0..100.
+    pub defringe_purple_hue: [f32; 2] = [30.0, 70.0]
+    /// 0..100.
+    pub defringe_green_hue: [f32; 2] = [40.0, 60.0]
+    // Lens profile (lens package, lensfun data). The profile is matched from the EXIF when
+    // lens_profile_id is 0; else it is the lens with that hash (picked by hand).
+    pub lens_profile_enable: bool = false
+    /// Remove chromatic aberration with the profile.
+    pub lens_profile_ca: bool = false
+    pub lens_profile_id: u64 = 0
+    /// 0..200, 100 = full profile.
+    pub lens_profile_distortion: f32 = 100.0
+    /// 0..200, 100 = full profile.
+    pub lens_profile_vignette: f32 = 100.0
+    // Transform (develop geometry)
+    /// -100..100 keystone.
+    pub tf_vertical: f32 = 0.0
+    /// -100..100 keystone.
+    pub tf_horizontal: f32 = 0.0
+    /// -10..10 degrees.
+    pub tf_rotate: f32 = 0.0
+    /// -100..100.
+    pub tf_aspect: f32 = 0.0
+    /// 50..150.
+    pub tf_scale: f32 = 100.0
+    /// -100..100.
+    pub tf_offset_x: f32 = 0.0
+    /// -100..100.
+    pub tf_offset_y: f32 = 0.0
+    /// Scale up until no empty corners show.
+    pub tf_constrain: bool = false
+    /// Film emulation. When enabled it replaces the tone map and the grain
+    /// above; Basic tone sliders act before the film, curves, HSL and grading
+    /// after it.
+    pub film: FilmParams = FilmParams {}
+    /// Creative LUT (develop cube), after local colors, before curves.
+    pub lut: LutRef = LutRef {}
+    /// Local adjustments; groups 0..mask_count in order.
+    pub mask_groups: [MaskGroup; 16] = [MaskGroup {}; 16]
+    pub mask_count: u64 = 0
+    /// Last brush stroke in use (BrushStore).
+    pub brush_rev: u32 = 0
+    /// Nodes that are off; their values stay.
+    pub bypass: std.Flags<Stage> = std.Flags.empty()
+    /// Retouch spots; spots[..spot_count] in use.
+    pub spots: [RetouchSpot; 32] = [RetouchSpot {}; 32]
+    pub spot_count: u64 = 0
+    /// The nodes, see graph.blood.
+    pub graph: Graph = Graph {}
+    /// The node whose grade is in the fields above.
+    pub node: u64 = 0
+}
+
+/// The edit of a new photo.
+pub fn EditParams.defaults(is_raw: bool) -> EditParams {
+    let p = EditParams {}
+    if is_raw {
+        p.sharpen_amount = 40.0
+        p.nr_color = 25.0
+    }
+    p
+}
+
+/// p with every bypassed stage neutral: what the develop code renders. The
+/// geometry, the lens corrections and the profile do not change.
+pub fn EditParams.resolve_bypass(mut p: EditParams) {
+    let off = p.bypass
+    p.bypass = std.Flags.empty()
+    if off.contains(.Detail) {
+        p.sharpen_amount = 0.0
+        p.nr_luminance = 0.0
+        p.nr_color = 0.0
+    }
+    if off.contains(.Basic) {
+        p.temperature = 0.0
+        p.tint = 0.0
+        p.exposure = 0.0
+        p.contrast = 0.0
+        p.highlights = 0.0
+        p.shadows = 0.0
+        p.whites = 0.0
+        p.blacks = 0.0
+        p.texture = 0.0
+        p.clarity = 0.0
+        p.dehaze = 0.0
+        p.vibrance = 0.0
+        p.saturation = 0.0
+        p.contrast_pivot = 0.0
+        p.density = 0.0
+        p.rolloff_highlights = 0.0
+        p.rolloff_shadows = 0.0
+    }
+    if off.contains(.Lut) { p.lut = LutRef {} }
+    if off.contains(.Curve) {
+        p.curve_rgb = CURVE_IDENTITY
+        p.curve_r = CURVE_IDENTITY
+        p.curve_g = CURVE_IDENTITY
+        p.curve_b = CURVE_IDENTITY
+    }
+    if off.contains(.Color) {
+        p.color_curves = [ToneCurve {}; 5]
+        p.hsl = [HslAdjust {}; 8]
+        p.points = [PointSample {}; 8]
+        p.point_count = 0
+        p.calib_shadow_tint = 0.0
+        p.calib_red_hue = 0.0
+        p.calib_red_sat = 0.0
+        p.calib_green_hue = 0.0
+        p.calib_green_sat = 0.0
+        p.calib_blue_hue = 0.0
+        p.calib_blue_sat = 0.0
+    }
+    if off.contains(.Wheels) {
+        p.grade_shadows = GradeWheel {}
+        p.grade_midtones = GradeWheel {}
+        p.grade_highlights = GradeWheel {}
+        p.grade_global = GradeWheel {}
+    }
+    if off.contains(.Effects) {
+        p.vignette_amount = 0.0
+        p.grain_amount = 0.0
+        p.lens_blur_amount = 0.0
+    }
+}

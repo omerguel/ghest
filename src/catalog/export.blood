@@ -1,0 +1,503 @@
+/// Export: settings, output size, file names, and the JPEG, PNG and TIFF writers. write_export
+/// runs on an io worker: it gets plain data and no Catalog.
+namespace catalog
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ExportFormat { JPEG, PNG8, PNG16, TIFF16, TIFF8 }
+
+/// ProPhoto RGB is wider than 8 bits per channel can hold without banding: export it as 16-bit
+/// PNG or TIFF (a warning is printed for the other formats).
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ExportColorSpace { SRGB, DisplayP3, AdobeRGB, ProPhoto }
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ExportSizeMode { Original, LongEdge, ShortEdge, WidthHeight, Megapixels, Percent }
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ExportMetadata { All, CopyrightOnly, AllExceptCameraGPS, None }
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ExportSharpenMedia { Off, Screen, MattePaper, GlossyPaper }
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum ExportSharpenAmount { Low, Standard, High }
+
+/// `ExportSettings {}` are the settings of a new user.
+pub struct ExportSettings {
+    pub format: ExportFormat = ExportFormat.JPEG
+    /// 1..100.
+    pub jpeg_quality: i64 = 100
+    /// JPEG: highest quality that fits this size; 0 = off.
+    pub jpeg_limit_kb: i64 = 0
+    pub color_space: ExportColorSpace = ExportColorSpace.SRGB
+    pub size: ExportSizeMode = ExportSizeMode.Original
+    /// LongEdge, ShortEdge, WidthHeight: px; Megapixels; Percent: 100 = full size.
+    pub size_value: f32 = 2048.0
+    /// WidthHeight: px, 0 = free.
+    pub size_height: i64 = 0
+    /// Never scale above the source size.
+    pub dont_enlarge: bool = true
+    /// Resolution written to the file; 0 = keep the original's.
+    pub ppi: i64 = 0
+    pub metadata: ExportMetadata = ExportMetadata.All
+    pub sharpen_media: ExportSharpenMedia = ExportSharpenMedia.Off
+    pub sharpen_amount: ExportSharpenAmount = ExportSharpenAmount.Low
+    /// Text; "" = none.
+    pub watermark: str = ""
+    /// Font size, % of the width.
+    pub watermark_size: i64 = 4
+    /// 0..100.
+    pub watermark_opacity: i64 = 50
+    /// 0..8: 3 x 3 grid, top left first.
+    pub watermark_pos: i64 = 8
+    /// % of the width.
+    pub watermark_inset: i64 = 2
+    /// "" = Dirs.export.
+    pub output_dir: str = ""
+    /// Tokens: {name} {date} {seq} {title}; "" = "{name}".
+    pub template: str = "{name}"
+    /// First number of {seq}.
+    pub seq_start: i64 = 1
+    /// False: add " 2", " 3"... when the file exists. Never replaces an original.
+    pub overwrite: bool = false
+    /// JPEG.
+    pub progressive: bool = false
+    /// External editor: <name>-Edit next to each original, replaced on each run.
+    pub edit_in: bool = false
+    /// Printer device values (print): written without an ICC tag.
+    pub device: bool = false
+}
+
+/// Added to the name when the export goes into the folder of the original.
+pub const EXPORT_SUFFIX: str = "-ghest"
+/// Added to the name of an external editor file (ExportSettings.edit_in).
+pub const EDIT_IN_SUFFIX: str = "-Edit"
+
+/// What write_export needs: files, threads, the JPEG library and the font of the watermark.
+pub bundle ExportSys = {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Native, decode.Native, text.Native
+}
+
+pub fn export_extension(f: ExportFormat) -> str {
+    match f {
+        .JPEG => ".jpg"
+        .PNG8 | .PNG16 => ".png"
+        .TIFF16 | .TIFF8 => ".tif"
+    }
+}
+
+/// Output size for a source of w x h (oriented and cropped). Scales by the fit of the chosen
+/// mode; dont_enlarge keeps the source size for larger targets.
+pub fn export_size(s: ExportSettings, w: u64, h: u64) -> (u64, u64) {
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    let v = s.size_value.to_f64()
+    let scale: f64 = 1.0
+    match s.size {
+        .Original => {}
+        .LongEdge => if v > 0.0 { scale = v / fw.max(fh) }
+        .ShortEdge => if v > 0.0 { scale = v / fw.min(fh) }
+        .WidthHeight => {
+            let sx = if v > 0.0 { v / fw } else { std.f64.MAX }
+            let sy = if s.size_height > 0 { s.size_height.to_f64() / fh } else { std.f64.MAX }
+            if sx < std.f64.MAX || sy < std.f64.MAX { scale = sx.min(sy) }
+        }
+        .Megapixels => if v > 0.0 { scale = (v * 1.0e6 / (fw * fh)).sqrt() }
+        .Percent => if v > 0.0 { scale = v / 100.0 }
+    }
+    if s.dont_enlarge { scale = scale.min(1.0) }
+    (std.num.max((fw * scale + 0.5).to_u64(), 1), std.num.max((fh * scale + 0.5).to_u64(), 1))
+}
+
+/// Path of a file name in a folder, in the clean form of the system.
+priv fn file_in(dir: str, name: str) -> str { core.clean_path(core.join_path(dir, name)) }
+
+/// The folder and the file name of a path. The folder of a name alone is the working folder.
+priv fn split_file(path: str) -> (str, str) {
+    let (end, at) = split_path(path)
+    (if at == 0 { "." } else { path[..end].clone() }, path[at..].clone())
+}
+
+/// The name without its extension, and the extension.
+priv fn split_ext(name: str) -> (str, str) {
+    let ext = ext_of(name)
+    (name[..name.len() - ext.len()].clone(), ext.to_owned())
+}
+
+/// Expands the template for a photo: file name with extension, no folder.
+pub fn export_file_name(s: ExportSettings, p: Photo, seq: i64, suffix: str) -> str needs { std.sys.Fs } {
+    let template: view str = if s.template.is_empty() { "{name}" } else { s.template }
+    let (stem, _) = split_ext(p.name())
+    if !p.master.is_none() { stem.push(" Copy ${p.copy_no}") }
+
+    let name = ""
+    let rest: view str = template
+    while !rest.is_empty() {
+        let open = std.bytes.find_byte_opt(rest, '{') ?? rest.len()
+        name.push(rest[..open])
+        rest = rest[open..]
+        let .Some(close) = std.bytes.find_byte_opt(rest, '}') else {
+            name.push(rest)
+            break
+        }
+        match rest[1..close] {
+            "name" => name.push(stem)
+            "date" => name.push(export_date(p))
+            "title" => name.push(export_title(p.path))
+            "seq" => name.push(pad_int(seq, 4))
+            _ => name.push(rest[..close + 1])
+        }
+        rest = rest[close + 1..]
+    }
+    let clean = ""
+    for c in name.chars() {
+        let bad = c == '/' || c == ':' || c < ' ' || (std.os.target() is .Windows && c is '\\' | '*' | '?' | '"' | '<' | '>' | '|')
+        std.text.push_scalar(mut clean, if bad { '_' } else { c })
+    }
+    if clean.is_empty() { clean = "export" }
+    if std.os.target() is .Windows { clean = safe_export_stem(clean) }
+    clean.push(suffix)
+    clean.push(export_extension(s.format))
+    clean
+}
+
+/// x with zeros in front, as "%04d".
+priv fn pad_int(x: i64, width: u64) -> str {
+    let out = if x < 0 { "-" } else { "" }
+    let digits = if x < 0 { std.num.max(width, 1) - 1 } else { width }
+    std.text.push_u64_pad_start(mut out, x.unsigned_abs(), digits, std.text.Char('0'))
+    out
+}
+
+/// {date}: the day of the capture (UTC), of the file when it is not known.
+priv fn export_date(p: Photo) -> str {
+    let capture = p.capture_time()
+    let ns = if capture != 0 { capture.wrapping_mul(1_000_000_000) } else { p.mtime }
+    let d = std.time.civil_from_days((ns / 1_000_000_000).div_floor(86400))
+    "${pad_int(d.year.to_i64(), 4)}-${pad_int(d.month.to_i64(), 2)}-${pad_int(d.day.to_i64(), 2)}"
+}
+
+/// {title}: the EXIF image description of the original, "" if it has none. Ghest has no title
+/// field of its own.
+priv fn export_title(path: str) -> str needs { std.sys.Fs } {
+    for t in decode.read_exif_tags(path) {
+        if t.ifd == .Main && t.tag == 0x010E && t.kind == 2 { return std.text.from_utf8_lossy(exif_text(t)) }
+    }
+    ""
+}
+
+/// Full output path. Creates the folder. In the folder of the original the name gets
+/// EXPORT_SUFFIX. Without overwrite, picks a name that does not exist yet. Never returns a path
+/// of the original or of another photo in the catalog, also through symlinks or
+/// case-insensitive names.
+pub fn Catalog.export_path(c: Catalog, s: ExportSettings, id: PhotoId, seq: i64) -> Option<str> needs { std.sys.Fs } {
+    let .Some(p) = c.photo(id) else { return .None }
+    if s.edit_in {
+        let path = file_in(p.folder().to_owned(), export_file_name(s, p, seq, EDIT_IN_SUFFIX))
+        return if same_file(path, p.path) { .None } else { .Some(path) }
+    }
+    let dir = if s.output_dir.is_empty() { c.dirs.export.clone() } else { s.output_dir.clone() }
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() && !is_dir(dir) { return .None }
+    let name = export_file_name(s, p, seq, if same_file(dir, p.folder()) { EXPORT_SUFFIX } else { "" })
+    let (base, ext) = split_ext(name)
+    let path = file_in(dir, name)
+    for n in 2..100_000 {
+        let taken = same_file(path, p.path) || (path_exists(path) && (!s.overwrite || c.is_photo_path(path)))
+        if !taken { return .Some(path) }
+        path = file_in(dir, "$base $n$ext")
+    }
+    .None
+}
+
+/// True when the catalog has a photo at path, in any case of the name.
+pub fn Catalog.is_photo_path(c: Catalog, path: str) -> bool needs { std.sys.Fs } {
+    let (dir, name) = split_file(path)
+    c.photos.any { p => p.name().eq_fold(name) && same_file(p.folder(), dir) }
+}
+
+/// Writes the rendered buffer (already in the target color space, display encoded) in the
+/// chosen format and tags it with the color profile. path comes from export_path; if a file
+/// appeared there meanwhile, the next free name is used. Returns the written path. The original
+/// (src.path) is never opened for writing or replaced. Sharpening and the watermark change buf
+/// in place.
+pub fn write_export(path: str, mut buf: core.PixelBuffer, s: ExportSettings, src: Option<view ExportSource>) -> Option<str> needs { ExportSys } {
+    if buf.width == 0 || buf.height == 0 || buf.pixels.len() < buf.width * buf.height * 4 { return .None }
+    let source: view str = if src is .Some(e) { e.path } else { "" }
+    if !source.is_empty() && same_file(path, source) { return .None }
+    if s.color_space == .ProPhoto && (s.format == .JPEG || s.format == .PNG8) {
+        std.sys.Stdio.eprintln("export: ProPhoto RGB bands at 8 bits, use PNG 16-bit or TIFF 16-bit")
+    }
+    output_effects(mut buf, s)
+    let tmp = export_temp_path(path)
+    let ok = match s.format {
+        .JPEG => write_jpeg(tmp, buf, s, src)
+        .PNG8 => write_png(tmp, buf, 8, s.color_space, s.ppi)
+        .PNG16 => write_png(tmp, buf, 16, s.color_space, s.ppi)
+        .TIFF8 => write_tiff(tmp, buf, 8, s.color_space, resolution(s), s.device)
+        .TIFF16 => write_tiff(tmp, buf, 16, s.color_space, resolution(s), s.device)
+    }
+    if !ok {
+        let _ = try std.sys.Fs.remove(tmp)
+        return .None
+    }
+    export_commit(tmp, path, source, s.overwrite || s.edit_in)
+}
+
+/// Hidden temp file next to path.
+priv fn export_temp_path(path: str) -> str needs { std.sys.Fs } {
+    let (dir, name) = split_file(path)
+    let (pid, nonce) = std.sys.Fs.temp_seed(name)
+    file_in(dir, ".$name.$pid-$nonce.tmp")
+}
+
+/// Moves the finished temp file to path, or to "name 2", "name 3"... when a file exists there
+/// (unless overwrite). Atomic and never replaces source.
+priv fn export_commit(tmp: str, path: str, source: str, overwrite: bool) -> Option<str> needs { std.sys.Fs, Native } {
+    let (dir, name) = split_file(path)
+    let (base, ext) = split_ext(name)
+    for n in 1..100_000 {
+        let target = if n == 1 { path.clone() } else { file_in(dir, "$base $n$ext") }
+        if !source.is_empty() && same_file(target, source) { continue }
+        if overwrite {
+            if rename_replace(tmp, target) { return .Some(target) }
+            break
+        }
+        match rename_new(tmp, target) {
+            .Done => return .Some(target)
+            .Exists => {}
+            .Failed => break
+        }
+    }
+    let _ = try std.sys.Fs.remove(tmp)
+    .None
+}
+
+/// Threads take rows of about this many output bytes at once.
+priv const EXPORT_BAND: u64 = 1 << 20
+
+priv fn band_rows(stride: u64) -> u64 { std.num.max(EXPORT_BAND / std.num.max(stride, 1), 1) }
+
+/// How many parts of size cover n.
+priv fn parts_of(n: u64, size: u64) -> u64 { (n + size - 1) / size }
+
+/// 16-bit display-encoded RGBA to 8-bit RGB with random dither of half a code: values on a code
+/// stay exact, values between codes keep their mean, so smooth gradients do not band.
+priv fn dither_rgb8(buf: core.PixelBuffer, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let w = buf.width
+    let stride = w * 3
+    let rows = band_rows(stride)
+    let px = buf.pixels.view_of()
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, stride * buf.height), rows * stride) { i, mut band =>
+        for r in 0..band.len() / stride {
+            let y = i * rows + r
+            dither_row(px[y * w * 4..(y + 1) * w * 4], y.to_u32(), mut band[r * stride..(r + 1) * stride])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dither_row(src: [u16], y: u32, mut dst: [u8]) {
+    let seed: u32 = y * 0x9E37_79B1
+    let w = std.num.min(src.len() / 4, dst.len() / 3)
+    for x in 0..w {
+        // lowbias32 hash of the pixel index. One value for the three channels: neutral tones
+        // stay neutral, so the noise does not go into the JPEG chroma.
+        let h: u32 = seed ^ (x.to_u32() * 0x85EB_CA6B)
+        h ^= h >> 16
+        h *= 0x7FEB_352D
+        h ^= h >> 15
+        h *= 0x846C_A68B
+        h ^= h >> 16
+        let u = (h >> 8).to_f32() * (1.0 / 16777216.0)
+        for k in 0..3 {
+            let v = src[x * 4 + k].to_f32() * (255.0 / 65535.0) + u
+            dst[x * 3 + k] = v.min(255.0).to_u8()
+        }
+    }
+}
+
+/// 8-bit RGB pixels of a buffer, dithered.
+priv fn rgb8_of(buf: core.PixelBuffer) -> Vec<u8> needs { std.tasks.Tasks } {
+    let rgb: Vec<u8> = Vec.zeroed_u8(buf.width * buf.height * 3)
+    dither_rgb8(buf, mut rgb)
+    rgb
+}
+
+/// Baseline or progressive JPEG with 4:4:4 chroma and optimized Huffman tables, the ICC profile
+/// of the color space, and EXIF and XMP of the original when src is set (see ExportMetadata).
+/// Without EXIF the JFIF header carries the resolution. Streams the segments to path, which must
+/// not exist.
+pub fn write_jpeg(path: str, buf: core.PixelBuffer, s: ExportSettings, src: Option<view ExportSource>) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, decode.Native } {
+    let rgb = rgb8_of(buf)
+    let icc = if s.device { [] } else { icc_profile(s.color_space) ?? [] }
+    let data = (if s.jpeg_limit_kb > 0 {
+        jpeg_fit(rgb, buf.width, buf.height, s, icc, s.jpeg_limit_kb.to_u64() * 1024)
+    } else {
+        jpeg_encode(rgb, buf.width, buf.height, s.jpeg_quality, s.progressive, icc)
+    }) ?? return false
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 { return false }
+
+    // EXIF must be the first segment after SOI, so the JFIF APP0 goes.
+    let at: u64 = 2
+    if data.len() > 6 && data[2] == 0xFF && data[3] == 0xE0 { at += 2 + std.bytes.load_u16_be(data, 4).to_u64() }
+    let segs = std.bytes.Bytes.new()
+    segs.push_bytes(b"\xFF\xD8")
+    if src is .Some(e) && s.metadata != .None {
+        let tags = decode.read_exif_tags(e.path)
+        jpeg_segment(mut segs, 0xE1, build_exif(tags, e, buf.width, buf.height, s))
+        if s.metadata == .All || s.metadata == .AllExceptCameraGPS { jpeg_segment(mut segs, 0xE1, build_xmp(tags, e)) }
+    } else {
+        jfif_segment(mut segs, resolution(s))
+    }
+
+    let .Ok(f) = try std.sys.Fs.open(path, .CreateNew) else { return false }
+    let ok = (try std.sys.Fs.write_all(f, segs)).is_ok()
+        && (try std.sys.Fs.write_all(f, data.view_of()[at..])).is_ok()
+        && (try std.sys.Fs.sync(f, .Ordered)).is_ok()
+    (try std.sys.Fs.close(move f)).is_ok() && ok
+}
+
+priv fn jpeg_segment(mut out: std.bytes.Bytes, marker: u8, payload: [u8]) {
+    if payload.len() == 0 || payload.len() > 65533 { return }
+    out.push_byte(0xFF)
+    out.push_byte(marker)
+    out.push_u16_be((payload.len() + 2).to_u16())
+    out.push_bytes(payload)
+}
+
+/// JFIF APP0 with the resolution in dots per inch.
+priv fn jfif_segment(mut out: std.bytes.Bytes, ppi: u32) {
+    let d = std.num.clamp(ppi, 1, 65535).to_u16()
+    out.push_bytes(b"\xFF\xE0\x00\x10JFIF\x00\x01\x02\x01")
+    out.push_u16_be(d)
+    out.push_u16_be(d)
+    out.push_u16_be(0)
+}
+
+/// Full JPEG file of 8-bit RGB pixels.
+priv fn jpeg_encode(rgb: [u8], w: u64, h: u64, quality: i64, progressive: bool, icc: [u8]) -> Option<Vec<u8>> needs { decode.Native } {
+    decode.encode_jpeg_rgb8(rgb, w, h, decode.JpegOptions { quality, progressive, icc: icc.to_vec() })
+}
+
+/// Highest quality (at most s.jpeg_quality) whose file fits in limit bytes, found by binary
+/// search. The lowest quality when none fits.
+priv fn jpeg_fit(rgb: [u8], w: u64, h: u64, s: ExportSettings, icc: [u8], limit: u64) -> Option<Vec<u8>> needs { decode.Native } {
+    let lo: i64 = 1
+    let hi = std.num.clamp(s.jpeg_quality, 1, 100)
+    let best: Option<Vec<u8>> = .None
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let data = jpeg_encode(rgb, w, h, mid, s.progressive, icc) ?? []
+        if data.len() > 0 && data.len() <= limit {
+            best = .Some(move data)
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    if best.is_none() { jpeg_encode(rgb, w, h, 1, s.progressive, icc) } else { best }
+}
+
+/// Baseline TIFF, 8 or 16-bit RGB, uncompressed, one strip, little endian, with an embedded ICC
+/// profile and the resolution (ppi). Streams rows to the file, which must not exist.
+pub fn write_tiff(path: str, buf: core.PixelBuffer, bits: u64, cs: ExportColorSpace, ppi: u32, device: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let w = buf.width
+    let h = buf.height
+    let icc = if device { [] } else { icc_profile(cs) ?? [] }
+    let stride = w * (bits / 8 * 3)
+    if stride * h > std.u32.MAX.to_u64() - 4096 { return false }
+
+    let n_tags: u64 = if icc.len() > 0 { 14 } else { 13 }
+    let bps_off = 8 + 2 + n_tags * 12 + 4
+    let icc_off = bps_off + 6
+    // XResolution, YResolution (two RATIONALs).
+    let res_off = even(icc_off + icc.len())
+    let data_off = even(res_off + 16)
+
+    let head = std.bytes.Bytes.with_capacity(data_off)
+    head.push_bytes(b"II\x2A\x00")
+    head.push_u32_le(8)
+    head.push_u16_le(n_tags.to_u16())
+    // Types: 3 SHORT, 4 LONG, 5 RATIONAL, 7 UNDEFINED.
+    tiff_tag(mut head, 256, 4, 1, w)
+    tiff_tag(mut head, 257, 4, 1, h)
+    tiff_tag(mut head, 258, 3, 3, bps_off)
+    // No compression, RGB.
+    tiff_tag(mut head, 259, 3, 1, 1)
+    tiff_tag(mut head, 262, 3, 1, 2)
+    tiff_tag(mut head, 273, 4, 1, data_off)
+    tiff_tag(mut head, 277, 3, 1, 3)
+    tiff_tag(mut head, 278, 4, 1, h)
+    tiff_tag(mut head, 279, 4, 1, stride * h)
+    tiff_tag(mut head, 282, 5, 1, res_off)
+    tiff_tag(mut head, 283, 5, 1, res_off + 8)
+    // Chunky; ResolutionUnit: inch.
+    tiff_tag(mut head, 284, 3, 1, 1)
+    tiff_tag(mut head, 296, 3, 1, 2)
+    if icc.len() > 0 { tiff_tag(mut head, 34675, 7, icc.len(), icc_off) }
+    // No next IFD.
+    head.push_u32_le(0)
+    for _ in 0..3 { head.push_u16_le(bits.to_u16()) }
+    head.push_bytes(icc)
+    while head.len() < res_off { head.push_byte(0) }
+    for _ in 0..2 {
+        head.push_u32_le(ppi)
+        head.push_u32_le(1)
+    }
+    while head.len() < data_off { head.push_byte(0) }
+
+    let .Ok(f) = try std.sys.Fs.open(path, .CreateNew) else { return false }
+    let ok = (try std.sys.Fs.write_all(f, head)).is_ok()
+    // The rows of some bands at a time: threads convert them, then one write takes them all.
+    let rows = band_rows(stride)
+    let group = std.num.min(rows * 16, h)
+    let out: Vec<u8> = Vec.zeroed_u8(group * stride)
+    let px = buf.pixels.view_of()
+    let y0: u64 = 0
+    while ok && y0 < h {
+        let n = std.num.min(group, h - y0)
+        std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n * stride), rows * stride) { i, mut band =>
+            for r in 0..band.len() / stride {
+                let y = y0 + i * rows + r
+                let src = px[y * w * 4..(y + 1) * w * 4]
+                if bits == 8 { row_rgb8(src, mut band[r * stride..(r + 1) * stride]) } else { row_rgb16_le(src, mut band[r * stride..(r + 1) * stride]) }
+            }
+        }
+        ok = (try std.sys.Fs.write_all(f, out.view_of()[..n * stride])).is_ok()
+        y0 += n
+    }
+    (try std.sys.Fs.close(move f)).is_ok() && ok
+}
+
+priv fn tiff_tag(mut b: std.bytes.Bytes, id: u16, kind: u16, count: u64, value: u64) {
+    b.push_u16_le(id)
+    b.push_u16_le(kind)
+    b.push_u32_le(count.to_u32())
+    // One SHORT is at the start of the field, which is the low half in little endian.
+    b.push_u32_le(value.to_u32())
+}
+
+/// RGBA16 to RGB8, rounded to the nearest code.
+@overflow(wrap)
+priv fn row_rgb8(src: [u16], mut dst: [u8]) {
+    let w = std.num.min(src.len() / 4, dst.len() / 3)
+    for x in 0..w {
+        for k in 0..3 { dst[x * 3 + k] = ((src[x * 4 + k].to_u32() + 128) / 257).to_u8() }
+    }
+}
+
+@overflow(wrap)
+priv fn row_rgb16_le(src: [u16], mut dst: [u8]) {
+    let w = std.num.min(src.len() / 4, dst.len() / 6)
+    for x in 0..w {
+        for k in 0..3 { std.bytes.store_u16_le_slice(mut dst, x * 6 + k * 2, src[x * 4 + k]) }
+    }
+}
+
+@overflow(wrap)
+priv fn row_rgb16_be(src: [u16], mut dst: [u8]) {
+    let w = std.num.min(src.len() / 4, dst.len() / 6)
+    for x in 0..w {
+        for k in 0..3 { std.bytes.store_u16_le_slice(mut dst, x * 6 + k * 2, src[x * 4 + k].swap_bytes()) }
+    }
+}

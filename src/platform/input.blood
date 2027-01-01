@@ -1,0 +1,184 @@
+/// The event pump.
+namespace platform
+
+/// Points per notch of a mouse wheel.
+priv const WHEEL_SCROLL: f32 = 40.0
+
+/// Points per unit of a precise wheel delta. macOS trackpads give points, SDL scales them
+/// by 0.1. Windows touchpads give parts of a notch.
+priv fn precise_scroll() -> f32 { if std.os.target() is .Windows { 40.0 } else { 10.0 } }
+
+/// Handles all waiting events and fills input. Call it once per frame: the fields of one
+/// frame start empty. With pump false the events wait for the next call.
+///
+/// scroll is the content movement in points: positive y moves the content down (toward the
+/// top), positive x moves it right. It follows the natural scrolling setting of the system.
+/// pinch sums (scale - 1) of the trackpad magnify gesture, > 0 zooms in. wheel_ticks counts
+/// the events of a notched wheel, one per event whatever the accelerated delta.
+pub fn Platform.poll_input(mut p: Platform, mut input: core.Input, pump: bool) needs { Native, Wake } {
+    Wake.clear()
+    if pump { p.aux_poll() }
+    input = core.Input { mouse_pos: input.mouse_pos, mouse_down: input.mouse_down, keys_down: input.keys_down }
+
+    let k = coord_scale(p)
+    let clicked: Vec<MenuTag> = []
+    let raw = RawEvent {}
+    while pump && Sdl.poll(mut raw) {
+        // An event of the second window can come after aux_poll.
+        if aux_takes(mut p, raw) { continue }
+        let e = decode(raw)
+        match e {
+            .FullscreenChanged => {
+                // SDL sets the style of the window again.
+                if !(std.os.target() is .Windows) { mac_full_size_content(p.window) }
+            }
+            .ScaleChanged => {
+                scale_changed(p)
+                k = coord_scale(p)
+            }
+            .FocusGained => p.focus_gained = true
+            .Motion { x, y, .. } => { if std.os.target() is .Windows { window_button_hover(p, .Some(points(x, y, k))) } }
+            .MouseLeft => { if std.os.target() is .Windows { window_button_hover(p, .None) } }
+            .Button { button, down, x, y, .. } => {
+                if std.os.target() is .Windows { if window_button_event(p, mut input, button, down, points(x, y, k)) { continue } }
+            }
+            .Key { key, mods, down } => { if std.os.target() is .Windows { if down { menu_key(p, key, map_mods(mods)) } } }
+            .Menu(tag) => { if tag.key == .None { p.commands.push(tag.command) } else { clicked.push(tag) } }
+            .Dialog { status, paths } => finish(mut p.dialog, status, paths)
+            _ => ()
+        }
+        apply(mut input, e, k)
+    }
+
+    input.modifiers = map_mods(Sdl.mod_state())
+    // A clicked menu item acts like its shortcut: its modifiers replace those of the keyboard.
+    for tag in clicked {
+        input.keys_pressed.insert(tag.key)
+        input.modifiers = tag.mods
+    }
+    input.window_size = window_points(p)
+    input.dpi_scale = p.dpi_scale()
+    let now = std.perf.now_ns()
+    input.dt = ((now - p.last_ns).to_f64() / 1.0e9).to_f32()
+    input.time = (now - p.start_ns).to_f64() / 1.0e9
+    p.last_ns = now
+}
+
+/// What an event does to the input of its window. k is window coordinates per point.
+priv fn apply(mut input: core.Input, e: Event, k: f32) {
+    match e {
+        .Quit | .CloseRequested => input.quit_requested = true
+        .FocusLost => {
+            // Else keys and buttons stay down when the focus leaves in the middle of a press.
+            input.keys_down.clear()
+            input.mouse_down.clear()
+        }
+        .Motion { x, y, dx, dy } => {
+            input.mouse_delta = input.mouse_delta.add(points(dx, dy, k))
+            input.mouse_pos = points(x, y, k)
+        }
+        .Button { button, down, clicks, x, y } => {
+            let .Some(b) = map_button(button) else { return }
+            input.mouse_pos = points(x, y, k)
+            if down {
+                input.mouse_down = input.mouse_down.with(b)
+                input.mouse_pressed = input.mouse_pressed.with(b)
+                if b == .Left && clicks >= 2 && clicks % 2 == 0 { input.double_click = true }
+            } else {
+                input.mouse_down = input.mouse_down.without(b)
+                input.mouse_released = input.mouse_released.with(b)
+            }
+        }
+        .Wheel { x, y, precise, momentum } => {
+            input.scroll = input.scroll.add(scroll_points(x, y, precise))
+            if precise {
+                input.scroll_precise = true
+                input.scroll_momentum = input.scroll_momentum || momentum
+            } else {
+                // The acceleration of macOS makes one notch report 1 to 10 or more lines.
+                input.wheel_ticks = input.wheel_ticks.add(core.v2(-sign(x), sign(y)))
+            }
+        }
+        .Pinch(scale) => input.pinch += scale - 1.0
+        .Key { key, down, .. } => {
+            let mapped = map_key(key)
+            if mapped == .None { return }
+            if down {
+                input.keys_down.insert(mapped)
+                input.keys_pressed.insert(mapped)
+            } else {
+                input.keys_down.remove(mapped)
+            }
+        }
+        .Text(text) => input.text = "${input.text}$text"
+        .Drop(path) => { if path != "" { input.dropped_paths.push(path.clone()) } }
+        _ => ()
+    }
+}
+
+/// The content movement of a wheel delta, in points.
+priv fn scroll_points(x: f32, y: f32, precise: bool) -> core.Vec2 {
+    let scale = if precise { precise_scroll() } else { WHEEL_SCROLL }
+    core.v2(-x * scale, y * scale)
+}
+
+priv fn sign(v: f32) -> f32 { if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 } }
+
+priv fn map_button(b: u8) -> Option<core.MouseButton> {
+    match b {
+        BUTTON_LEFT => .Some(.Left)
+        BUTTON_RIGHT => .Some(.Right)
+        BUTTON_MIDDLE => .Some(.Middle)
+        _ => .None
+    }
+}
+
+/// The key of an SDL_Keycode. It is the key code of the layout, so the shortcuts follow the
+/// keyboard layout of the user.
+priv fn map_key(k: u32) -> core.Key {
+    if k >= 'a' && k <= 'z' { return core.Key.at(core.Key.A.index() + (k - 'a').to_u64()) ?? .None }
+    if k >= '0' && k <= '9' { return core.Key.at(core.Key.Num0.index() + (k - '0').to_u64()) ?? .None }
+    match k {
+        0x1b => .Escape
+        // RETURN, KP_ENTER
+        0x0d | 0x4000_0058 => .Enter
+        0x09 => .Tab
+        0x08 => .Backspace
+        0x7f => .Delete
+        ' ' => .Space
+        0x4000_0050 => .Left
+        0x4000_004f => .Right
+        0x4000_0052 => .Up
+        0x4000_0051 => .Down
+        0x4000_004a => .Home
+        0x4000_004d => .End
+        0x4000_004b => .PageUp
+        0x4000_004e => .PageDown
+        '-' => .Minus
+        '=' => .Equals
+        '[' => .LeftBracket
+        ']' => .RightBracket
+        '\\' => .Backslash
+        ',' => .Comma
+        '.' => .Period
+        '/' => .Slash
+        '\'' => .Apostrophe
+        _ => .None
+    }
+}
+
+/// The modifiers of an SDL_Keymod. On Windows Ctrl is the shortcut modifier, so it maps to
+/// Cmd like the Command key on macOS, and the Windows key is left to the system.
+priv fn map_mods(m: u16) -> std.Flags<core.Modifier> {
+    let mods: std.Flags<core.Modifier> = std.Flags.empty()
+    // The left and the right key of SHIFT, ALT, CTRL and GUI.
+    if m & 0x003 != 0 { mods.insert(.Shift) }
+    if m & 0x300 != 0 { mods.insert(.Alt) }
+    if std.os.target() is .Windows {
+        if m & 0x0c0 != 0 { mods.insert(.Cmd) }
+    } else {
+        if m & 0x0c0 != 0 { mods.insert(.Ctrl) }
+        if m & 0xc00 != 0 { mods.insert(.Cmd) }
+    }
+    mods
+}

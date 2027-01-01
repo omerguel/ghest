@@ -1,0 +1,126 @@
+/// Super resolution: Real-ESRGAN general x4v3 (BSD-3-Clause) on overlapping tiles. A tile
+/// is a 256 px window: its core (224 px) and 16 px of each neighbour's core. Where two
+/// windows overlap, their weights are linear ramps that sum to 1, so the seams fade. The
+/// model is x4; each 2x2 block of its output is averaged to the x2 output. The output is
+/// built in bands of tile rows. A band adds into its own f32 rows; rows that no later band
+/// reaches are written as 16-bit codes, so the memory is the output plus one band.
+namespace ai
+
+pub const SR_TILE: u64 = 256
+/// Overlap on each side of a core.
+pub const SR_PAD: u64 = 16
+pub const SR_CORE: u64 = SR_TILE - 2 * SR_PAD
+
+/// One tile of an axis: the core [c0, c1) and the window [w0, w1) the network sees.
+@derive(Copy, Eq)
+priv struct Span { c0: u64, c1: u64, w0: u64, w1: u64 }
+
+priv fn spans(n: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for i in 0..(n + SR_CORE - 1) / SR_CORE {
+        let c0 = i * SR_CORE
+        let c1 = std.num.min(n, c0 + SR_CORE)
+        out.push(Span { c0, c1, w0: if c0 > SR_PAD { c0 - SR_PAD } else { 0 }, w1: std.num.min(n, c1 + SR_PAD) })
+    }
+    out
+}
+
+/// Weight of input position p (px, pixel centers at +0.5) for span s on an axis of n px:
+/// ramps across the overlaps with the neighbours, 1 elsewhere and at the edges.
+priv fn span_weight(s: Span, p: f32, n: u64) -> f32 {
+    let w: f32 = 1.0
+    let ramp = (2 * SR_PAD).to_f32()
+    if s.c0 > 0 { w = w.min(unit((p - (s.c0 - SR_PAD).to_f32()) / ramp)) }
+    if s.c1 < n { w = w.min(unit(((s.c1 + SR_PAD).to_f32() - p) / ramp)) }
+    w
+}
+
+/// Number of tiles of a w x h photo (the work of upscale, for the estimate).
+pub fn tile_count(w: u64, h: u64) -> u64 { ((w + SR_CORE - 1) / SR_CORE) * ((h + SR_CORE - 1) / SR_CORE) }
+
+/// Upscales rgb (w x h RGB floats, 0..1) to 2w x 2h. out gets 16-bit codes of the same
+/// encoding (12 * w * h values, RGB rows). tick gets the number of tiles that are ready and
+/// of all tiles, before each tile and at the end; false before a tile stops the run
+/// (Canceled). Any thread.
+pub fn upscale(rgb: [f32], w: u64, h: u64, mut out: [u16], tick: (u64, u64) -> bool) needs { Models } fails { AiError } {
+    if !Models.available() { fail .NoRuntime }
+    if w < 1 || h < 1 || rgb.len() != w * h * 3 || out.len() != 12 * w * h { fail .BadInput }
+    let xs = spans(w)
+    let ys = spans(h)
+    let total = xs.len() * ys.len()
+    let done: u64 = 0
+    // Values of an output row.
+    let stride = 2 * w * 3
+    // Rows of the previous band that this band still adds to.
+    let carry: Vec<f32> = []
+    for ry in ys {
+        let rows = 2 * (ry.w1 - ry.w0)
+        let acc: Vec<f32> = std.Vec.filled(rows * stride, 0.0)
+        let _ = std.slice.copy_from(mut acc.items.slice_mut(0, carry.len()), carry)
+        for rx in xs {
+            if !tick(done, total) { fail .Canceled }
+            upscale_tile(rgb, w, h, rx, ry, mut acc)?
+            done += 1
+        }
+        // Rows above 2 * (c1 - SR_PAD) get no more input: write them.
+        let ready = if ry.c1 == h { rows } else { 2 * (ry.c1 - SR_PAD - ry.w0) }
+        write_codes(acc.view_of()[0..ready * stride], mut out[2 * ry.w0 * stride..(2 * ry.w0 + ready) * stride])
+        carry = acc.view_of()[ready * stride..].to_vec()
+    }
+    let _ = tick(total, total)
+}
+
+/// Values 0..1 as 16-bit codes (the conversion clamps).
+priv fn write_codes(v: [f32], mut out: [u16]) { for i in 0..out.len() { out[i] = (v[i] * 65535.0 + 0.5).to_u16() } }
+
+/// Runs the network on the window of rx x ry and adds its weighted x2 output to acc, whose
+/// first row is output row 2 * ry.w0.
+priv fn upscale_tile(rgb: [f32], w: u64, h: u64, rx: Span, ry: Span, mut acc: [f32]) needs { Models } fails { AiError } {
+    let tw = rx.w1 - rx.w0
+    let th = ry.w1 - ry.w0
+    let tile: Vec<f32> = std.Vec.filled(tw * th * 3, 0.0)
+    for y in 0..th {
+        let _ = std.slice.copy_from(mut tile[y * tw * 3..(y + 1) * tw * 3], rgb[((ry.w0 + y) * w + rx.w0) * 3..((ry.w0 + y) * w + rx.w1) * 3])
+    }
+    add_tile(run_tile(tile, tw, th)?, w, h, rx, ry, mut acc)
+}
+
+/// Adds the x4 output of a window (planar) to acc at x2, with the weights of its spans.
+@overflow(wrap)
+priv fn add_tile(res: [f32], w: u64, h: u64, rx: Span, ry: Span, mut acc: [f32]) {
+    let tw = rx.w1 - rx.w0
+    let th = ry.w1 - ry.w0
+    let w4 = 4 * tw
+    let plane = 4 * th * w4
+    let wx: Vec<f32> = []
+    for ox in 0..2 * tw { wx.push(span_weight(rx, rx.w0.to_f32() + (ox.to_f32() + 0.5) / 2.0, w)) }
+    for oy in 0..2 * th {
+        let wy = span_weight(ry, ry.w0.to_f32() + (oy.to_f32() + 0.5) / 2.0, h)
+        for c in 0..3u64 {
+            let up = res[c * plane + 2 * oy * w4..c * plane + (2 * oy + 1) * w4]
+            let down = res[c * plane + (2 * oy + 1) * w4..c * plane + (2 * oy + 2) * w4]
+            for ox in 0..2 * tw {
+                let sum = up[2 * ox] + up[2 * ox + 1] + down[2 * ox] + down[2 * ox + 1]
+                acc[(oy * 2 * w + 2 * rx.w0 + ox) * 3 + c] += wy * wx[ox] * sum * 0.25
+            }
+        }
+    }
+}
+
+/// The x4 network on one tile (RGB floats 0..1, row-major). The result is planar at x4 size.
+priv fn run_tile(tile: [f32], tw: u64, th: u64) -> Vec<f32> needs { Models } fails { AiError } {
+    let input = planes(tile, 3) { v, _ => v }
+    let res = Models.run(.SuperRes, [Input { data: input, shape: [1, 3, th.to_i64(), tw.to_i64()] }])?
+    if res.len() < 48 * tw * th { fail .Failed }
+    res
+}
+
+/// Seconds the network takes for one full tile (the app shows the estimate from it). Runs
+/// the tile twice: the first run loads the model.
+pub fn measure_tile() -> f64 needs { Models } fails { AiError } {
+    let tile: Vec<f32> = std.Vec.filled(SR_TILE * SR_TILE * 3, 0.5)
+    let _ = run_tile(tile, SR_TILE, SR_TILE)?
+    let start = core.now()
+    let _ = run_tile(tile, SR_TILE, SR_TILE)?
+    (core.now() - start).to_f64() / 1.0e9
+}

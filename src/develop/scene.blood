@@ -1,0 +1,140 @@
+/// Scene meters of a decoded image: the luminance points that place the film
+/// exposure, and the display luminance of a point without film.
+namespace develop
+
+/// Floor of the scene points (stops vs 0.18): a 1 % point here means at least
+/// 1 % of the frame is clipped black.
+pub const SCENE_LO: f32 = -20.0
+
+/// Median of a scene meter: half a stop under the 18 % card, like an
+/// averaging meter on a scene with sky.
+pub const METER_Y: f32 = 0.125
+
+/// 1/100 EV bins, SCENE_LO .. SCENE_LO + 24 EV.
+priv const SCENE_BINS: u64 = 2400
+
+// Film input of a JPEG / HEIC (develop.metal develop_scene F_EXPAND, the scene
+// points and film_off_y). Fitted so the film prints a camera JPEG like the
+// camera's raw of the same frame (19 Sony ARW + JPEG pairs, Portra on Endura,
+// colour at matched L*): mean dE 10.4 -> 6.9, chroma x1.33 -> x0.99 of the raw's
+// (the camera's own contrast and colour boost were printed a second time).
+/// Highlight reopening (white -> 1 + this).
+pub const JPEG_HIGHLIGHTS: f32 = 1.0
+/// Log slope of the toe under mid gray.
+pub const JPEG_TOE: f32 = 0.75
+/// Chroma of the camera's colours.
+pub const JPEG_SATURATION: f32 = 0.75
+
+/// Brightest encodable value of a transfer curve, 1 = SDR white.
+pub fn transfer_peak(t: core.Transfer) -> f32 {
+    match t {
+        .PQ => 10000.0 / 203.0
+        .HLG => 1000.0 / 203.0
+        .Linear | .SRGB | .Rec709 => 1.0
+    }
+}
+
+/// Full-resolution size of an image: of the metadata, or the decoded size when unknown.
+pub fn source_full_size(img: core.PixelBuffer, meta: core.PhotoMetadata) -> [u64; 2] {
+    if meta.full_width > 0 && meta.full_height > 0 { return [meta.full_width, meta.full_height] }
+    [img.width, img.height]
+}
+
+/// Linear light of the 16-bit codes of an image. Each code is computed at most once,
+/// because pow is slow: an image from 8-bit data has only 256 of them.
+priv struct CodeCurve {
+    /// Exponent of a pure power curve, 0 = the sRGB curve.
+    gamma: f32 = 0.0
+    /// Below 0: not computed. Empty for linear codes.
+    table: Vec<f32> = []
+}
+
+priv fn code_curve(t: core.Transfer, p: core.Primaries) -> CodeCurve {
+    if t == .Linear { return CodeCurve {} }
+    let gamma: f32 = if t == .SRGB { match p { .AdobeRGB => (563.0f64 / 256.0f64).to_f32(), .ProPhoto => 1.8, .SRGB | .DisplayP3 | .Rec2020 => 0.0 } } else { 0.0 }
+    CodeCurve { gamma, table: Vec.filled(65536, -1.0) }
+}
+
+@inline
+priv fn code_linear(mut c: CodeCurve, v: u16) -> f32 {
+    let i = v.to_u64()
+    if i < c.table.len() && c.table[i] >= 0.0 { return c.table[i] }
+    let x = v.to_f32() / 65535.0
+    if c.table.is_empty() { return x }
+    let y = if c.gamma > 0.0 { x.pow(c.gamma) } else if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+    c.table[i] = y
+    y
+}
+
+/// Bin of a positive y in a histogram over log2(y): it starts at lo and has k bins per span
+/// stops. log2 of std is slow: a fast one finds the bin, and only a value near the edge of a
+/// bin takes the exact one.
+@inline
+priv fn log2_bin(y: f32, lo: f32, span: f32, k: f32, bins: u64) -> u64 {
+    // y = 2^e m, m in 0.707 .. 1.414, then the series of atanh.
+    let bits = y.to_bits().to_i32()
+    let e = (bits - 0x3f35_04f3) >> 23
+    let m = std.f32.from_bits((bits - e * 0x80_0000).to_u32())
+    let t = (m - 1.0) / (m + 1.0)
+    let t2 = t * t
+    let at = (e.to_f32() + t * (2.88539 + t2 * (0.9617967 + t2 * (0.577078 + t2 * 0.4121986))) - lo) / span * k
+    if (at - at.round()).abs() < 0.004 { at = (y.log2() - lo) / span * k }
+    std.num.min(at.to_u64(), bins - 1)
+}
+
+/// Luminance points of the frame as the film sees it (scene-linear Rec.2020 Y,
+/// log2): 1 %, median, 99 %. Raw: the film exposure comes from the median (a
+/// scene meter on the raw data, not the embedded preview, which on converter
+/// DNGs is someone's edit); Whites and Blacks act relative to the 99 % and 1 %
+/// points. Rendered SDR images get the film input's highlight and toe
+/// expansion (develop.metal develop_scene, F_EXPAND). Log histogram of about
+/// 30k samples. .None for an empty image and for the HDR and Rec.709 curves.
+pub fn scene_points(img: core.PixelBuffer, is_raw: bool, peak: f32) -> Option<[f32; 3]> {
+    let n = img.width * img.height
+    if n == 0 || !(img.transfer is .Linear | .SRGB) { return .None }
+    let curve = code_curve(img.transfer, img.primaries)
+    let wy = rec2020_luma_from(img.primaries)
+    let expand = !is_raw && peak <= 1.0
+    let step = std.num.max(1, n / 30_000)
+    let hist: Vec<u32> = Vec.filled(SCENE_BINS, 0)
+    let count: u32 = 0
+    let i: u64 = 0
+    while i < n {
+        let px = img.pixels[i * 4..i * 4 + 3]
+        let y = wy[0] * code_linear(mut curve, px[0]) + wy[1] * code_linear(mut curve, px[1]) + wy[2] * code_linear(mut curve, px[2])
+        if expand && y > 1.0e-6 {
+            let t = ((y - 0.5) / 0.5).clamp(0.0, 1.0)
+            let g = 1.0 + JPEG_HIGHLIGHTS * t * t * t
+            let l = (y / 0.18).log2()
+            if l < 0.0 { g *= (-(1.0 - JPEG_TOE) * l).exp2() }
+            y *= g
+        }
+        hist[log2_bin(y.max(1.0e-7), SCENE_LO, 1.0, 100.0, SCENE_BINS)] += 1
+        count += 1
+        i += step
+    }
+    let q: [f32; 3] = [0.01, 0.5, 0.99]
+    let pts: [f32; 3] = [0.0; 3]
+    let k: u64 = 0
+    let acc: u32 = 0
+    for b in 0..SCENE_BINS {
+        acc += hist[b]
+        while k < 3 && acc.to_f32() >= q[k] * count.to_f32() {
+            pts[k] = b.to_f32() / 100.0 + SCENE_LO
+            k += 1
+        }
+        if k == 3 { return .Some(pts) }
+    }
+    .None
+}
+
+/// Fills the scene points and the noise profile of a decoded image for
+/// set_source. Safe on any thread (decode post_decode): on the main thread it
+/// costs up to 15 ms.
+pub fn fill_scene_points(mut img: core.PixelBuffer) {
+    let pts = scene_points(img, img.is_raw, transfer_peak(img.transfer))
+    img.scene_ok = pts.is_some()
+    img.scene_pts = pts ?? [0.0; 3]
+    img.noise = noise_profile(img)
+    img.scene_done = true
+}

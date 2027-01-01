@@ -1,0 +1,199 @@
+/// Draw lists into textures, and textures back to the CPU.
+namespace gpu
+
+/// Renders a draw list into a new texture (premultiplied linear Display P3) of w x h
+/// pixels and waits for the GPU. The same painter as the window with every tile
+/// painted, so the pixels equal a window frame of the same size. Free it with
+/// destroy_texture. No texture when the size is 0 or over MAX_TEXTURE_SIZE.
+pub fn Renderer.render_to_texture(mut r: Renderer, dl: core.DrawList, w: u64, h: u64, dpi_scale: f32, clear: core.Color) -> core.TextureId needs { mtl.Gpu } {
+    if !fits(w, h) { return core.NO_TEXTURE }
+    let pool = mtl.Gpu.pool_push()
+    defer mtl.Gpu.pool_pop(pool)
+    let target = new_target(r.pipes, [w, h])
+    if target.is_none() { return core.NO_TEXTURE }
+    let c = r.queue.commands()
+    flush_pending_mips(mut r.textures, c)
+    flatten(mut r.flat, r.textures, dl, [w, h], if dpi_scale > 0.0 { dpi_scale } else { 1.0 })
+    resize_painter(mut r.offscreen, r.pipes, [w, h], false)
+    let _ = encode_paint(mut r.offscreen, r.pipes, r.textures, r.flat, Pass { c, slot: 0, target, clear: color_p3(clear), force: true, frame: 0 })
+    c.commit()
+    c.wait()
+    c.release()
+    let revision = next_revision(mut r.textures)
+    add_slot(mut r.textures, TextureSlot { texture: target, mode: .PremulP3, revision })
+}
+
+/// Raw texels of mip level 0 for exact compares, empty without a texture. Waits for
+/// the GPU.
+pub fn Renderer.read_texture_raw(r: Renderer, id: core.TextureId) -> Vec<u8> needs { mtl.Gpu } {
+    let .Some(i) = slot_index(r.textures, id) else { return [] }
+    let tex = r.textures.slots[i].texture
+    let info = tex.info()
+    read_level(r.queue, tex, info.width, info.height)
+}
+
+/// Raw texels (RGBA16Float) of the last composite of a headless frame: the pixels that
+/// a window frame would present. Empty before one. Waits for the GPU.
+pub fn Renderer.read_frame_raw(r: Renderer) -> Vec<u8> needs { mtl.Gpu } {
+    if r.headless.is_none() { return [] }
+    let info = r.headless.info()
+    read_level(r.queue, r.headless, info.width, info.height)
+}
+
+priv fn read_level(q: mtl.Queue, tex: mtl.Texture, w: u64, h: u64) -> Vec<u8> needs { mtl.Gpu } {
+    let b = copy_level(q, tex, w, h)
+    let out = b.to_u8(0, w * h * tex.info().format.size())
+    b.release()
+    out
+}
+
+/// A buffer with the top left w x h texels of level 0, without gaps between the rows.
+/// The caller releases it.
+priv fn copy_level(q: mtl.Queue, tex: mtl.Texture, w: u64, h: u64) -> mtl.Buffer needs { mtl.Gpu } {
+    let pool = mtl.Gpu.pool_push()
+    defer mtl.Gpu.pool_pop(pool)
+    let row = w * tex.info().format.size()
+    let b = mtl.Gpu.new_buffer(row * h, .Shared)
+    let c = q.commands()
+    let blit = c.blit()
+    blit.to_buffer(tex, mtl.Region { w, h }, b, 0, row)
+    blit.end()
+    c.commit()
+    c.wait()
+    c.release()
+    b
+}
+
+/// Reads mip level 0 as straight alpha 8 bit sRGB RGBA (w * h * 4 bytes). Float
+/// textures are linear Display P3 and convert to sRGB. Empty for a texture of another
+/// format than those of TextureFormat, the painters and the window. Waits for the GPU.
+pub fn Renderer.read_texture_rgba8(r: Renderer, id: core.TextureId) -> Vec<u8> needs { mtl.Gpu } {
+    let .Some(slot) = slot_index(r.textures, id) else { return [] }
+    let tex = r.textures.slots[slot].texture
+    let premul = r.textures.slots[slot].mode == .PremulP3
+    let info = tex.info()
+    // The UI texture has spare room.
+    let size: [u64; 2] = if id == r.ui_id { r.window.size } else { [info.width, info.height] }
+    let n = size[0] * size[1]
+    let b = copy_level(r.queue, tex, size[0], size[1])
+    defer b.release()
+    let out: Vec<u8> = Vec.zeroed_u8(n * 4)
+    match info.format {
+        .RGBA16Float => {
+            let px = b.to_u16(0, n * 4)
+            let starts = level_starts()
+            for i in 0..n {
+                let p = px[i * 4..i * 4 + 4]
+                put_srgb(mut out, i * 4, [half_value(p[0]), half_value(p[1]), half_value(p[2]), half_value(p[3])], premul, starts)
+            }
+        }
+        .RGBA32Float => {
+            let px = b.to_f32(0, n * 4)
+            let starts = level_starts()
+            for i in 0..n {
+                let p = px[i * 4..i * 4 + 4]
+                put_srgb(mut out, i * 4, [p[0], p[1], p[2], p[3]], premul, starts)
+            }
+        }
+        .RGBA16Unorm => {
+            let px = b.to_u16(0, n * 4)
+            for i in 0..n * 4 { out[i] = (px[i] >> 8).to_u8() }
+        }
+        .R8Unorm => {
+            let px = b.to_u8(0, n)
+            for i in 0..n { put_gray(mut out, i * 4, px[i]) }
+        }
+        .R16Float => {
+            let px = b.to_u16(0, n)
+            for i in 0..n { put_gray(mut out, i * 4, to_u8(half_value(px[i]))) }
+        }
+        .RGBA8Unorm | .RGBA8Srgb => { out = b.to_u8(0, n * 4) }
+        .BGRA8Unorm | .BGRA8Srgb => {
+            out = b.to_u8(0, n * 4)
+            for i in 0..n { out.swap(i * 4, i * 4 + 2) }
+        }
+        _ => { out = [] }
+    }
+    out
+}
+
+@inline
+priv fn half_value(bits: u16) -> f32 { std.f16.from_bits(bits).to_f32() }
+
+@inline
+priv fn put_gray(mut out: Vec<u8>, at: u64, v: u8) {
+    let o = out.items.slice_mut(at, at + 4)
+    o[0] = v
+    o[1] = v
+    o[2] = v
+    o[3] = 255
+}
+
+/// Linear Display P3 to 8 bit sRGB.
+@inline
+priv fn put_srgb(mut out: Vec<u8>, at: u64, c: [f32; 4], premul: bool, starts: [u8]) {
+    let c = c
+    if premul && c[3] > 0.0 { c = [c[0] / c[3], c[1] / c[3], c[2] / c[3], c[3]] }
+    let o = out.items.slice_mut(at, at + 4)
+    o[0] = to_srgb8(1.2249401 * c[0] - 0.2249404 * c[1], starts)
+    o[1] = to_srgb8(-0.0420569 * c[0] + 1.0420571 * c[1], starts)
+    o[2] = to_srgb8(-0.0196376 * c[0] - 0.0786361 * c[1] + 1.0982735 * c[2], starts)
+    o[3] = to_u8(c[3])
+}
+
+/// The sRGB curve in 8 bits, without a pow for each channel: the last level that
+/// starts at or below v.
+@inline
+priv fn to_srgb8(v: f32, starts: [u8]) -> u8 {
+    let v = v.clamp(0.0, 1.0)
+    let i = starts[(v * 4096.0).to_u64()].to_u64()
+    while i < 255 && v >= std.f32.from_bits(SRGB_LEVELS[i + 1]) { i += 1 }
+    i.to_u8()
+}
+
+/// The level at each 1/4096 of the linear range.
+priv fn level_starts() -> Vec<u8> {
+    let i: u64 = 0
+    let out: Vec<u8> = []
+    for k in 0..4097u64 {
+        while i < 255 && k.to_f32() / 4096.0 >= std.f32.from_bits(SRGB_LEVELS[i + 1]) { i += 1 }
+        out.push(i.to_u8())
+    }
+    out
+}
+
+/// Bits of the smallest linear f32 of each 8 bit sRGB level.
+priv const SRGB_LEVELS: [u32; 256] = [
+    0x00000000, 0x391f22b3, 0x39eeb40e, 0x3a46eb61, 0x3a8b3e5d, 0x3ab3070b, 0x3adacfb7, 0x3b014c32,
+    0x3b153089, 0x3b2914df, 0x3b3cf936, 0x3b50f2d1, 0x3b65fb9a, 0x3b7c3404, 0x3b89d060, 0x3b962333,
+    0x3ba314be, 0x3bb0a731, 0x3bbedcb6, 0x3bcdb76c, 0x3bdd3966, 0x3bed64ae, 0x3bfe3b44, 0x3c07df90,
+    0x3c10f919, 0x3c1a6b32, 0x3c2436c7, 0x3c2e5cc7, 0x3c38de19, 0x3c43bba3, 0x3c4ef646, 0x3c5a8ee2,
+    0x3c668654, 0x3c72dd73, 0x3c7f9512, 0x3c865703, 0x3c8d1490, 0x3c940396, 0x3c9b247c, 0x3ca277a8,
+    0x3ca9fd79, 0x3cb1b654, 0x3cb9a299, 0x3cc1c2aa, 0x3cca16e3, 0x3cd29fa4, 0x3cdb5d4d, 0x3ce45034,
+    0x3ced78b6, 0x3cf6d72f, 0x3d0035fc, 0x3d051bb6, 0x3d0a1cee, 0x3d0f39d1, 0x3d14728a, 0x3d19c745,
+    0x3d1f382b, 0x3d24c56a, 0x3d2a6f24, 0x3d303586, 0x3d3618b9, 0x3d3c18e6, 0x3d423634, 0x3d4870cb,
+    0x3d4ec8d3, 0x3d553e74, 0x3d5bd1d3, 0x3d628319, 0x3d69526a, 0x3d703fee, 0x3d774bce, 0x3d7e7627,
+    0x3d82df92, 0x3d869374, 0x3d8a56cc, 0x3d8e29ad, 0x3d920c28, 0x3d95fe50, 0x3d9a0036, 0x3d9e11ec,
+    0x3da23385, 0x3da66510, 0x3daaa6a0, 0x3daef847, 0x3db35a17, 0x3db7cc1d, 0x3dbc4e6c, 0x3dc0e116,
+    0x3dc5842a, 0x3dca37ba, 0x3dcefbd7, 0x3dd3d090, 0x3dd8b5f6, 0x3dddac19, 0x3de2b30a, 0x3de7cad9,
+    0x3decf395, 0x3df22d4f, 0x3df7781a, 0x3dfcd3fe, 0x3e012088, 0x3e03dfaf, 0x3e06a77c, 0x3e0977f7,
+    0x3e0c5127, 0x3e0f3314, 0x3e121dc6, 0x3e151144, 0x3e180d95, 0x3e1b12c2, 0x3e1e20d1, 0x3e2137cb,
+    0x3e2457b7, 0x3e27809a, 0x3e2ab27c, 0x3e2ded67, 0x3e313160, 0x3e347e6f, 0x3e37d49d, 0x3e3b33ed,
+    0x3e3e9c68, 0x3e420e14, 0x3e4588fa, 0x3e490d21, 0x3e4c9a8f, 0x3e50314b, 0x3e53d15c, 0x3e577ac9,
+    0x3e5b2d99, 0x3e5ee9d2, 0x3e62af7c, 0x3e667e9d, 0x3e6a5740, 0x3e6e3964, 0x3e722512, 0x3e761a53,
+    0x3e7a192d, 0x3e7e21a6, 0x3e8119e2, 0x3e8327c8, 0x3e853a87, 0x3e875222, 0x3e896e9e, 0x3e8b8ffc,
+    0x3e8db641, 0x3e8fe170, 0x3e92118b, 0x3e944696, 0x3e968094, 0x3e98bf89, 0x3e9b0377, 0x3e9d4c61,
+    0x3e9f9a4b, 0x3ea1ed38, 0x3ea4452a, 0x3ea6a225, 0x3ea9042d, 0x3eab6b43, 0x3eadd76c, 0x3eb048a9,
+    0x3eb2bf01, 0x3eb53a72, 0x3eb7bb01, 0x3eba40b2, 0x3ebccb86, 0x3ebf5b81, 0x3ec1f0a7, 0x3ec48afa,
+    0x3ec72a7d, 0x3ec9cf32, 0x3ecc791e, 0x3ecf2842, 0x3ed1dca2, 0x3ed49641, 0x3ed75521, 0x3eda1945,
+    0x3edce2b1, 0x3edfb167, 0x3ee2856a, 0x3ee55ebc, 0x3ee83d62, 0x3eeb215c, 0x3eee0aaf, 0x3ef0f95d,
+    0x3ef3ed69, 0x3ef6e6d6, 0x3ef9e5a6, 0x3efce9e0, 0x3efff37f, 0x3f018145, 0x3f030b82, 0x3f049878,
+    0x3f062827, 0x3f07ba92, 0x3f094fba, 0x3f0ae79f, 0x3f0c8244, 0x3f0e1faa, 0x3f0fbfd2, 0x3f1162be,
+    0x3f13086e, 0x3f14b0e4, 0x3f165c22, 0x3f180a29, 0x3f19baf9, 0x3f1b6e95, 0x3f1d24fe, 0x3f1ede35,
+    0x3f209a3b, 0x3f225912, 0x3f241abb, 0x3f25df37, 0x3f27a688, 0x3f2970ae, 0x3f2b3dac, 0x3f2d0d84,
+    0x3f2ee033, 0x3f30b5be, 0x3f328e25, 0x3f346969, 0x3f36478c, 0x3f38288f, 0x3f3a0c73, 0x3f3bf33a,
+    0x3f3ddce5, 0x3f3fc975, 0x3f41b8eb, 0x3f43ab48, 0x3f45a08f, 0x3f4798bf, 0x3f4993da, 0x3f4b91e2,
+    0x3f4d92d8, 0x3f4f96bd, 0x3f519d91, 0x3f53a758, 0x3f55b410, 0x3f57c3bd, 0x3f59d65e, 0x3f5bebf6,
+    0x3f5e0485, 0x3f60200d, 0x3f623e91, 0x3f64600b, 0x3f668486, 0x3f68abfa, 0x3f6ad671, 0x3f6d03e3,
+    0x3f6f345b, 0x3f7167d0, 0x3f739e4d, 0x3f75d7ca, 0x3f781452, 0x3f7a53db, 0x3f7c9671, 0x3f7edc0e,
+]

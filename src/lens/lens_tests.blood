@@ -1,0 +1,262 @@
+namespace lens
+
+const FULL: Options = Options { distortion: 1.0, vignette: 1.0, chromatic: true }
+const BODY: str = "Canon EOS 5D Mark III"
+const ZOOM_II: str = "EF24-70mm f/2.8L II USM"
+
+/// The model of the lens the EXIF strings give, .None when nothing matches.
+priv fn model_of(db: Database, body: str, text: str, shot: Shot, opts: Options) -> Option<Model> {
+    let (found, matched) = db.match_shot("Canon", body, text, shot.focal, shot.aperture, 0.0)
+    let .Some(i) = found else { return .None }
+    let s = if shot.crop == 0.0 { move matched } else { shot.clone() }
+    .Some(db.lenses[i].model_for(s, opts))
+}
+
+/// The 24-70 mm f/2.8 II at f/2.8 on a body with a crop factor.
+priv fn zoom_at(db: Database, focal: f32, crop: f32, opts: Options) -> Model {
+    model_of(db, BODY, ZOOM_II, Shot { focal, aperture: 2.8, crop }, opts) ?? Model {}
+}
+
+priv fn name_of(db: Database, body: str, text: str, focal: f32) -> str {
+    let (found, _) = db.match_shot("Canon", body, text, focal, 4.0, 0.0)
+    if found is .Some(i) { db.lenses[i].model.clone() } else { "" }
+}
+
+/// The real database.
+test "the lensfun database: match and models" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, core.Assets.Dir("build/assets"), Profiles.Live } {
+        preload()
+        read { db =>
+            assert db.cameras.len() > 1000 && db.lenses.len() > 1000
+
+            // Canon writes the lens without the maker name.
+            let cam = db.match_camera("Canon", BODY)
+            assert cam.is_some()
+            if cam is .Some(i) { assert db.cameras[i].model == "EOS 5D Mark III" && db.cameras[i].crop == 1.0 }
+            let (zoom, shot) = db.match_shot("Canon", BODY, ZOOM_II, 50.0, 4.0, 0.0)
+            assert shot.crop == 1.0 && shot.mount == "Canon EF"
+            assert zoom.is_some()
+            if zoom is .Some(i) {
+                let l: view Lens = db.lenses[i]
+                assert l.model == "Canon EF 24-70mm f/2.8L II USM"
+                assert db.find_lens(lens_id(l.maker, l.model)) == zoom
+            }
+            assert db.find_lens(0).is_none() && db.find_lens(1).is_none()
+
+            // The lens without "II" is another lens.
+            assert name_of(db, BODY, "EF24-70mm f/2.8L USM", 50.0) == "Canon EF 24-70mm f/2.8L USM"
+            // A focal length out of the zoom range, a phone, no text.
+            assert name_of(db, BODY, ZOOM_II, 200.0) == ""
+            let (phone, _) = db.match_shot("Apple", "iPhone 14 Pro", "iPhone 14 Pro back triple camera 6.86mm f/1.78", 6.86, 1.78, 0.0)
+            assert phone.is_none()
+            assert name_of(db, BODY, "", 50.0) == ""
+
+            // The ptlens entry of 24 mm: a = 0.02964, b = -0.07853, c = 0.02943 (real focal 24).
+            // The cubic term scales with g^3, g = hypot(36, 24) / 2 / 24 mm.
+            let m = zoom_at(db, 24.0, 1.0, FULL)
+            assert m.dist_on() && m.tca_on() && m.vig_on()
+            assert !Model {}.dist_on() && !Model {}.tca_on() && !Model {}.vig_on()
+            let diagonal = hypot(36.0, 24.0)
+            let g = diagonal / (2.0 * 24.0)
+            let h: f32 = 24.0 / (diagonal / hypot(1.5, 1.0) / 2.0)
+            let d: f32 = 1.0 - 0.02964 + 0.07853 - 0.02943
+            let want = 0.02964 * h * h * h / (d * d * d * d) * g * g * g
+            assert (m.dist[2] - want).abs() < 1.0e-6 * (1.0 + want.abs())
+
+            // Between two calibrated focal lengths the term lies between their terms.
+            let only: Options = Options { distortion: 1.0 }
+            let m24 = zoom_at(db, 24.0, 1.0, only)
+            let m26 = zoom_at(db, 26.0, 1.0, only)
+            let m28 = zoom_at(db, 28.0, 1.0, only)
+            assert m24.dist[2] != m28.dist[2]
+            assert (m26.dist[2] - (m24.dist[2] + m28.dist[2]) / 2.0).abs() <= (m28.dist[2] - m24.dist[2]).abs()
+
+            // The amount scales the terms.
+            assert (zoom_at(db, 24.0, 1.0, .{ distortion: 0.5 }).dist[2] - 0.5 * m24.dist[2]).abs() < 1.0e-6
+            assert !zoom_at(db, 24.0, 1.0, .{}).dist_on()
+
+            // The gain at the corner (s = 1) is plausible.
+            let gain = 1.0 + m24.vig[0] + m24.vig[1] + m24.vig[2]
+            assert gain > 0.1 && gain < 10.0
+
+            // A smaller sensor sees less of the lens.
+            assert zoom_at(db, 24.0, 1.5, only).dist[2].abs() < m24.dist[2].abs()
+
+            // Entries of one lens for two crop factors are one lens: the APS-C body gets the full
+            // frame distortion and its own vignetting (the APS-C entry has no distortion).
+            let apsc = model_of(db, "EOS 200D", "EF 50mm f/1.8 STM", Shot { focal: 50.0, aperture: 1.8, crop: 0.0 }, .{ distortion: 1.0, vignette: 1.0 }) ?? Model {}
+            assert apsc.dist_on() && apsc.vig_on()
+
+            // With equal crops the vignetting terms are the calibration terms: 24 mm, f/2.8, infinity.
+            let v = model_of(db, "EOS 5D Mark III", ZOOM_II, Shot { focal: 24.0, aperture: 2.8, crop: 0.0 }, .{ vignette: 1.0 }) ?? Model {}
+            assert (v.vig[0] + 0.5334).abs() < 1.0e-4 && (v.vig[1] + 0.7926).abs() < 1.0e-4 && (v.vig[2] - 0.5243).abs() < 1.0e-4
+        }
+    }
+}
+
+priv struct Golden {
+    make: str
+    model: str
+    text: str
+    /// Focal, aperture, distance.
+    shot: [f32; 3]
+    opts: Options
+    crop: f32
+    id: u64
+    /// dist, tca, vig, vig_amount.
+    want: [f32; 14]
+}
+
+/// Results of the Odin version for this database. They cover each distortion and TCA model.
+priv fn golden() -> Vec<Golden> { [
+    Golden { make: "Canon", model: "Canon EOS 5D Mark III", text: "EF24-70mm f/2.8L II USM", shot: [5.0e1, 4.0, 0.0], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: true }, crop: 1.0, id: 0x817503a634e8fe8a,
+        want: [-0.032688152, 0.059982866, -0.012968342, 0.0, -1.6391277e-5, 0.0, -9.912501e-5, -4.9710274e-5, 0.0, 7.4750005e-6, -0.5376, 0.6855, -0.7145, 1.0] },
+    Golden { make: "Canon", model: "Canon EOS 5D Mark III", text: "EF24-70mm f/2.8L USM", shot: [5.0e1, 4.0, 0.0], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: true }, crop: 1.0, id: 0x4b2bef1d2933c14e,
+        want: [0.0, 0.0070336163, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.2928, 0.3145, -0.3958, 1.0] },
+    Golden { make: "SONY", model: "ILCE-7M4", text: "FE 24-70mm F2.8 GM II", shot: [24.0, 2.8, 0.0], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: true }, crop: 1.0, id: 0x15bbd3d1a604f928,
+        want: [0.028057594, -0.15268497, 0.09334312, 0.0, 0.0006428957, -0.0010755359, 0.0008202999, -0.00019800663, 0.00087218283, -0.0005190249, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "SONY", model: "ILCE-7RM5", text: "FE 35mm F1.4 GM", shot: [35.0, 1.4, 0.0], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: true }, crop: 1.0, id: 0x3956c0e76bd35e08,
+        want: [0.0, -0.012813506, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "SIGMA", model: "SIGMA fp", text: "28-70mm F2.8 DG DN | Contemporary 021", shot: [28.0, 2.8, 0.0], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: true }, crop: 1.0, id: 0x1830277dd321341b,
+        want: [0.0023155971, -0.17612545, 0.11790945, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "Canon", model: "PowerShot G12", text: "Canon PowerShot G12 & compatibles (Standard)", shot: [30.5, 1.4, 0.5], opts: Options { distortion: 2.0, vignette: 1.0, chromatic: true }, crop: 4.63, id: 0x5c58c5119c312ec3,
+        want: [0.0, -0.0017957614, 0.0, -0.0053536594, -0.00036001205, 0.0, 9.0555564e-5, 0.00083673, 0.0, -0.00090055563, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "Olympus Imaging Corp.", model: "E-330", text: "Olympus Zuiko Digital ED 9-18mm f/4.0-5.6", shot: [10.5, 1.4, 0.5], opts: Options { distortion: 2.0, vignette: 1.0, chromatic: true }, crop: 2.0, id: 0x002e8cc27a266196,
+        want: [0.0, -0.03596725, 0.0, 0.0, 0.00039565563, 0.0, 0.0, -2.4914742e-5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "Olympus Imaging Corp.", model: "E-400", text: "Olympus Zuiko Digital ED 50-200mm f/2.8-3.5", shot: [125.0, 5.6, 1.0e1], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: true }, crop: 2.0, id: 0x2cad6e142d4a5ace,
+        want: [0.0, 0.011861327, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.05349935, 0.003806469, -0.18089879, 1.0] },
+    Golden { make: "Nikon Corporation", model: "Nikon D40X", text: "Nikon AF Zoom-Nikkor 28-200mm f/3.5-5.6G IF-ED", shot: [2.0e2, 1.4, 1.0e1], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: true }, crop: 1.523, id: 0xbe0230cec5ee4650,
+        want: [0.0, 0.023738839, 0.0, 0.0, -9.9897385e-5, 0.0, 0.0, -0.0001770854, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "Nikon Corporation", model: "D40X", text: "Nikon AF-S VR Zoom-Nikkor 70-200mm f/2.8G IF-ED", shot: [178.33334, 1.4, 1.0e3], opts: Options { distortion: 2.0, vignette: 1.0, chromatic: true }, crop: 1.523, id: 0x93fceabefeffe2a5,
+        want: [0.0, 0.023460938, 0.0, 0.0, 0.00012660027, 0.0, -0.00013050299, -0.00014060736, 0.0, -2.2179394e-5, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "Generic", model: "Crop-factor 1.5 (APS-C)", text: "Nikon AF-S DX Nikkor 35mm f/1.8G", shot: [35.0, 4.0, 1.0e3], opts: Options { distortion: 1.0, vignette: 2.0, chromatic: true }, crop: 1.53, id: 0x195e13dc154d04a7,
+        want: [0.0088422205, -0.053644203, 0.016891861, 0.0, 0.00030004978, 0.0, 0.0, 0.00030004978, 0.0, 0.0, -0.116694316, 0.00268591, 0.0071437135, 2.0] },
+    Golden { make: "Nikon Corporation", model: "D40X", text: "Nikon AI-S Nikkor 500mm f/8 Reflex", shot: [5.0e2, 5.6, 1.0e1], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: true }, crop: 1.523, id: 0x9fb792761b68fedb,
+        want: [0.0, 0.0032812073, 0.0, 0.0, -2.1517277e-5, 0.0, 0.0, -3.0219555e-5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "Canon", model: "Canon EOS 5DS R", text: "Carl Zeiss Distagon T* 2.8/21 ZF.2", shot: [21.0, 5.6, 1.0e1], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: true }, crop: 1.0, id: 0x34febe78baafd448,
+        want: [0.018882135, -0.19298379, 0.16587348, 0.0, 0.000100016594, 0.0, 0.0, 0.000100016594, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "Panasonic", model: "DMC-GX80", text: "OLYMPUS M.30mm F3.5 Macro", shot: [3.0e1, 4.0, 0.0], opts: Options { distortion: 2.0, vignette: 2.0, chromatic: true }, crop: 2.0, id: 0x35274a6c436f4307,
+        want: [0.0, 0.0, 0.0, 0.0, 0.00035095215, 0.0, 0.0, -4.249811e-5, 0.0, 0.0, -0.4314, -0.3754, 0.3552, 2.0] },
+    Golden { make: "Canon", model: "Canon PowerShot G1 X", text: "Canon PowerShot G1X & compatibles (Standard)", shot: [15.1, 2.8, 0.5], opts: Options { distortion: 1.0, vignette: 0.7, chromatic: true }, crop: 1.85, id: 0xdcfcd47cf71ed29d,
+        want: [-0.024057243, -0.18413709, 0.08244933, 0.0, 8.070469e-5, 0.0, -0.0003727778, 0.00034940243, 0.0, -0.00061000005, -0.8724547, 1.6820327, -1.5666808, 0.7] },
+    Golden { make: "Canon", model: "Canon PowerShot G5 X Mark II", text: "G5 X Mark II & compatibles", shot: [14.666667, 4.0, 0.0], opts: Options { distortion: 2.0, vignette: 2.0, chromatic: false }, crop: 2.73, id: 0x790892a9352eb674,
+        want: [-0.0077678626, -0.2840798, 0.13846979, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.019684946, 0.24410366, -0.29003242, 2.0] },
+    Golden { make: "Olympus Optical Co.,Ltd", model: "E-20, E-20N, E-20P", text: "Olympus E-10 & compatibles (Standard)", shot: [13.5, 4.0, 1.0e3], opts: Options { distortion: 1.0, vignette: 2.0, chromatic: true }, crop: 3.933, id: 0xc12d6733c6e971e9,
+        want: [0.0, -0.0075538885, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0] },
+    Golden { make: "Nikon Corporation", model: "Nikon D40", text: "Nikon AI-S Zoom-Nikkor 50-135mm f/3.5", shot: [78.333336, 5.6, 1.0e1], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: false }, crop: 1.525, id: 0x09530ec52d6804f9,
+        want: [0.0, 0.0034129852, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "Nikon Corporation", model: "Nikon D40X", text: "Nikon AF-S Nikkor 58mm f/1.4G", shot: [58.0, 5.6, 0.5], opts: Options { distortion: 0.5, vignette: 1.0, chromatic: true }, crop: 1.523, id: 0xc62c1d17bbfc75a4,
+        want: [0.005906682, -0.007683232, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "Nikon Corporation", model: "Nikon D50", text: " AF DC-Nikkor 135mm f/2D", shot: [135.0, 5.6, 0.0], opts: Options { distortion: 1.0, vignette: 1.0, chromatic: true }, crop: 1.525, id: 0x69d55955601cebfe,
+        want: [-0.01360413, 0.001223751, 0.0026281003, 0.0, -0.00025969744, 0.0, -0.00017985486, 0.0008555651, 0.0, -3.5356086e-5, 0.0, 0.0, 0.0, 1.0] },
+    Golden { make: "Nikon Corporation", model: "D40", text: " AF-S DX Nikkor 55-200mm f/4-5.6G ED VR II", shot: [108.65, 5.6, 1.0e3], opts: Options { distortion: 0.5, vignette: 1.0, chromatic: true }, crop: 1.525, id: 0xf77b1184a38d0cb4,
+        want: [0.00011417264, 0.003923664, 0.003305836, 0.0, -0.00027042627, 0.0, 0.0, 3.9339066e-6, 0.0, 0.0, 0.052013386, -0.35103074, -0.019227535, 1.0] },
+    Golden { make: "Sony", model: "NEX-5", text: "E 18-135mm f/3.5-5.6 OSS", shot: [76.5, 8.0, 1.0e1], opts: Options { distortion: 1.0, vignette: 0.7, chromatic: true }, crop: 1.534, id: 0xa73e2a0ac022bae2,
+        want: [-0.021716509, 0.04672458, -0.0127174165, 0.0, -0.00031000376, 0.0, 0.0, 2.348423e-5, 0.0, 0.0, -0.17262563, 0.30962303, -0.2881075, 0.7] },
+    Golden { make: "Generic", model: "Crop-factor 1.0 (Full Frame)", text: "Elmarit-M 1:2.8/28 Asph.", shot: [28.0, 8.0, 0.5], opts: Options { distortion: 2.0, vignette: 0.7, chromatic: true }, crop: 1.0, id: 0x95ea0b3af3a5681a,
+        want: [-0.059782576, -0.031225562, 0.03795987, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.7] },
+    Golden { make: "Generic", model: "Crop-factor 1.5 (APS-C)", text: "Canon EF-M 22mm f/2 STM", shot: [22.0, 16.0, 0.0], opts: Options { distortion: 0.5, vignette: 2.0, chromatic: true }, crop: 1.53, id: 0x22247f8a55f7c91b,
+        want: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0] },
+    Golden { make: "Leica Camera AG", model: "Q (Typ 116)", text: "LEICA Q (Typ 116) & compatibles", shot: [28.0, 16.0, 1.0e3], opts: Options { distortion: 1.0, vignette: 2.0, chromatic: true }, crop: 1.0, id: 0xddad5d68874f5330,
+        want: [0.028868023, -0.12969963, 0.0051979693, 0.0, 0.00020229816, 0.0, -0.00010692501, -2.1874905e-5, 0.0, 0.00027462502, 0.0, 0.0, 0.0, 2.0] },
+    Golden { make: "Nikon Corporation", model: "Nikon Z5_2C", text: "Sigma 16mm f/1.4 DC DN | Contemporary 017", shot: [16.0, 1.4, 1.0e3], opts: Options { distortion: 2.0, vignette: 1.0, chromatic: true }, crop: 1.0, id: 0x8ea413b991d504d8,
+        want: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] },
+] }
+
+test "matches and models are those of the Odin version" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, core.Assets.Dir("build/assets"), Profiles.Live } {
+        read { db =>
+            for g in golden() {
+                let (found, shot) = db.match_shot(g.make, g.model, g.text, g.shot[0], g.shot[1], g.shot[2])
+                assert shot.crop == g.crop && found.is_some()
+                let i = found ?? 0
+                assert db.lenses[i].id == g.id
+                let m = db.lenses[i].model_for(shot, g.opts)
+                let got: [f32; 14] = [m.dist[0], m.dist[1], m.dist[2], m.dist[3], m.tca[0][0], m.tca[0][1], m.tca[0][2], m.tca[1][0], m.tca[1][1], m.tca[1][2], m.vig[0], m.vig[1], m.vig[2], m.vig_amount]
+                // The last bits of pow differ between the two libraries.
+                for k in 0..14 { assert (got[k] - g.want[k]).abs() <= 4.0e-7 * g.want[k].abs() }
+            }
+        }
+    }
+}
+
+const SMALL: str = """
+    <?xml version="1.0"?>
+    <!DOCTYPE lensdatabase SYSTEM "lensfun-database.dtd">
+    <lensdatabase version="2">
+        <!-- A comment -->
+        <mount><name>Alpha</name><compat>Beta</compat><compat> Gamma </compat></mount>
+        <camera>
+            <maker>Acme &amp; Co</maker><maker lang="de">Acme GmbH</maker>
+            <model>Acme One</model><model lang="en">One</model><model lang="de">Eins</model>
+            <mount>Alpha</mount><cropfactor>1.5</cropfactor>
+        </camera>
+        <lens>
+            <maker>Acme</maker><model>Acme 20-40mm f/4</model>
+            <mount>Beta</mount><cropfactor>1.5</cropfactor><aspect-ratio>4:3</aspect-ratio>
+            <calibration>
+                <distortion model="poly3" focal="40" k1="0.01"/>
+                <distortion model="poly3" focal="20" real-focal="20.5" k1="-0.02"/>
+                <distortion model="other" focal="30" k1="1"/>
+                <tca model="linear" focal="20" kr="1.0002"/>
+                <vignetting model="pa" focal="20" aperture="4" distance="10" k1="-0.3" k2="0.1" k3="0"/>
+                <vignetting model="pa" focal="20" k1="-0.3"/>
+            </calibration>
+        </lens>
+        <lens><maker>Acme</maker><model>Prime</model><focal value="35"/><cropfactor>x</cropfactor></lens>
+        <lens><maker>Acme</maker></lens>
+    </lensdatabase>
+    """
+
+/// A database of files that the test gives.
+priv layer Files(files: Vec<(str, str)>): core.Assets {
+    fn path(name: str) -> str { name.clone() }
+    fn read(name: str) -> Vec<u8> fails { std.sys.IoError } {
+        for f in files { if f.0 == name { return std.bytes.of_str(f.1) } }
+        fail std.sys.IoError { kind: .NotFound, path: name.clone() }
+    }
+    fn list(dir: str) -> Vec<str> fails { std.sys.IoError } { [f.0[8..].clone() for f in files] }
+}
+
+test "entries of a database file" {
+    let f = parse_document(std.bytes.of_str(SMALL))?
+    assert f.mounts.len() == 1 && f.mounts[0].len() == 3 && f.mounts[0][0] == "Alpha" && f.mounts[0][2] == "Gamma"
+    // One camera for each model that is not in another language.
+    assert f.cameras.len() == 2 && f.cameras[0].maker == "Acme & Co" && f.cameras[1].model == "One"
+    assert f.cameras[1].mount == "Alpha" && f.cameras[1].crop == 1.5
+    // A lens without a model is left out.
+    assert f.lenses.len() == 2
+    let l: view Lens = f.lenses[0]
+    assert l.crop == 1.5 && l.aspect == 4.0 / 3.0 && l.calibrations.len() == 1 && l.calibrations[0].crop == 1.5
+    // The focal range of a lens without <focal> is the range of its calibration.
+    assert l.focal_min == 20.0 && l.focal_max == 40.0
+    let c: view Calibration = l.calibrations[0]
+    assert c.distortion.len() == 2 && c.distortion[0].real_focal == 40.0 && c.distortion[1].real_focal == 20.5
+    assert c.tca.len() == 1 && c.tca[0].terms[1] == 1.0 && c.vignetting.len() == 1 && c.vignetting[0].distance == 10.0
+    // A crop factor that is not a number is 1.
+    assert f.lenses[1].focal_min == 35.0 && f.lenses[1].focal_max == 35.0 && f.lenses[1].crop == 1.0
+}
+
+test "a file with an error is left out, entries of one lens become one" {
+    let again = "<lensdatabase><lens><maker>Acme</maker><model>Prime</model><mount>Beta</mount><focal min=\"30\" max=\"50\"/><cropfactor>0.8</cropfactor></lens></lensdatabase>"
+    let cut = "<lensdatabase><camera><maker>Bad</maker><model>Bad</model></camera>"
+    let wrong = "<lensdatabase><camera><maker>Bad</model></camera></lensdatabase>"
+    let files: Vec<(str, str)> = [("lensfun/a.xml", SMALL), ("lensfun/b.xml", cut), ("lensfun/c.xml", wrong), ("lensfun/d.xml", again), ("lensfun/README", "no xml")]
+    provide { std.sys.Stdio.Null, Files(files) } {
+        let db = load()
+        assert db.cameras.len() == 2 && db.lenses.len() == 2
+        let l: view Lens = db.lenses[1]
+        assert l.crop == 0.8 && l.focal_min == 30.0 && l.focal_max == 50.0 && l.mounts.len() == 1
+        // An Alpha camera takes Beta lenses, a Beta camera takes no Alpha lens.
+        assert db.mount_fits(db.lenses[0], "Alpha") && db.mount_fits(db.lenses[0], "Beta") && db.mount_fits(db.lenses[0], "")
+        assert !db.mount_fits(db.lenses[0], "Delta")
+    }
+}
+
+test "words split at letter and digit boundaries" {
+    let w = words_of("Canon", "EF24-70mm f/2.8L")
+    let plain = words_of("CANON", "ef 24 70 MM f 2 8 l")
+    assert w.len() == 9 && w.len() == plain.len()
+    for i in 0..w.len() { assert w[i] == plain[i] }
+    assert !w[1].number && w[2].number && words_of("", " - ").is_empty()
+}

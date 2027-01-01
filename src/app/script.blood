@@ -1,0 +1,621 @@
+/// Synthetic input for offscreen runs (--script FILE). One command per line, run in order:
+///
+///   move X Y                 click X Y [cmd|shift|alt...]
+///   dclick X Y               rclick X Y
+///   drag X0 Y0 X1 Y1 [N] [mods]   scroll X Y DX DY [N] [mods]   (trackpad)
+///   wheel X Y NOTCHES LINES [mods]   (one notch per frame, LINES accelerated lines each)
+///   pinch X Y AMOUNT [N]     key NAME [mods]    (A, Num_1, Escape, Left...)
+///   zoom [LABEL]             print zoom and the image point under the mouse
+///   rect [LABEL]             print the image rect of the viewer (points)
+///   upright [auto|level|vertical|full|guided]  the Upright buttons of the Transform panel
+///                            (guided toggles the tool: drag lines, Escape leaves)
+///   retouch [heal|clone|remove|red]  the Retouch tool on, in that mode
+///   keydown NAME [mods]      keyup NAME   (mods stay down until keyup)
+///   type TEXT                frames N
+///   wait [SECONDS]           (until decodes, thumbnails and animations are idle)
+///   shot PATH                quit
+///   goto INDEX               make the photo at INDEX of the grid order current
+///   size W H [N]             resize the window to W x H points over N frames
+///   stats [LABEL]            print and reset painter numbers
+///   mark [LABEL]             frame profiler: print the frames since the last mark (p50 / p95 /
+///                            max), then keep frames as LABEL
+///   perf on|off|summary|loading|slow   the Performance window (offscreen: no window)
+///   perf cold                clear the caches of the photos in view and load them again
+///   perf print               the time of the threads by name, all of the recording
+///   perf shot PATH [X Y [W H]]  picture of it, with the mouse at X Y, in a size
+///   perf report [PATH]       the report that "Copy report" gives
+///   sweep FIELD MIN MAX [N] [hold]  drag an edit value from MIN to MAX over N frames (default 60)
+///                            with the mouse held: FIELD is a path in EditParams (exposure,
+///                            film.grain, hsl.Red.hue, film.printer_lights.0); switches, choices
+///                            and whole numbers take the rounded value; "hold" keeps the mouse
+///                            down until "release"
+///   reset                    reset the edit of the photo in Develop
+///   film on|off|scan|STOCK   film on (default stock), off, scan path (no print), or a stock id
+///                            with its default print
+///   editin                   Edit In with the external editor settings
+///   export SPACE [FOLDER] [png8|png16]  full-size JPEG 100 (or PNG) of the photo in SPACE
+///                            (srgb, p3, adobe, prophoto) to FOLDER
+///   sleep SECONDS            run frames for that many seconds (no idle check)
+///   match [LABEL] [diag]     dE00 of thumbnail and previews vs the Develop image of the photo in
+///                            the viewer (match.blood)
+///   idle SECONDS             no input; the window sleeps as in use (live only)
+///   lut PATH                 import a .cube file and apply it at Amount 100
+///   band NAME                toggle a band of the inspector (Basic ... LUT)
+///   layout NAME              switch the Develop layout (Grade, Nodes, Edit)
+///   panel NAME               show a panel of the Develop dock
+///   part BAND NAME           open or close a part of a band (part Color Curve)
+///   search TEXT              Search in the inspector; no text clears it
+///   press X Y / unpress      mouse down at X Y and hold; mouse up
+///   drop PATH[|PATH...]      the files as if dropped on the window (LUT import runs on a worker)
+///
+/// GHEST_LIVE=1 runs the script in the real window (present and display numbers with
+/// GHEST_PERF=1). Times and sizes then come from the window, and a drag of N steps takes
+/// N / 120 s.
+///
+/// Lines that start with # are comments.
+namespace app
+
+struct ScriptCommand {
+    op: str
+    args: Vec<str>
+    line: u64 = 0
+}
+
+pub struct Script {
+    priv commands: Vec<ScriptCommand> = []
+    priv next: u64 = 0
+    /// Frames that the current command ran.
+    priv step: u64 = 0
+    priv mouse: core.Vec2 = core.Vec2 {}
+    priv down: std.Flags<core.MouseButton> = std.Flags.empty()
+    priv mods: std.Flags<core.Modifier> = std.Flags.empty()
+    priv held: core.KeySet = core.NO_KEYS
+    /// Screenshot to make of this frame.
+    priv shot: str = ""
+    /// Start of the current "wait", "sleep", "idle" or live "drag".
+    priv since: i64 = 0
+    priv done: bool = false
+    priv size_from: core.Vec2 = core.Vec2 {}
+    /// In an "idle" command.
+    priv idle: bool = false
+}
+
+priv fn Script.add(mut s: Script, text: str, line: u64) {
+    let words = std.text.split_whitespace(text)
+    if words.is_empty() { return }
+    let op = words[0].clone()
+    s.commands.push(ScriptCommand { op: move op, args: words[1..].to_vec(), line })
+}
+
+priv fn Script.shot_at_end(mut s: Script, path: str) { s.commands.push(ScriptCommand { op: "shot", args: [path.clone()] }) }
+
+/// Reads the script. False when there is none at the path.
+pub fn App.script_init(mut a: App) -> bool needs { AppSys } {
+    if !a.headless && !a.live { return true }
+    let path = a.opts.script.clone()
+    if path != "" {
+        let .Ok(data) = try std.sys.Fs.read(path) else {
+            std.sys.Stdio.eprintln("cannot read script $path")
+            return false
+        }
+        let n: u64 = 0
+        for line in std.text.from_utf8_lossy(data).split("\n") {
+            n += 1
+            if !line.trim().starts_with("#") { a.script.add(line, n) }
+        }
+    } else {
+        a.script.add("frames ${if a.opts.frames > 0 { a.opts.frames } else { 10 }}", 0)
+        a.script.add("wait", 0)
+    }
+    if a.opts.screenshot != "" {
+        a.script.add("wait", 0)
+        a.script.shot_at_end(a.opts.screenshot)
+    }
+    a.script.add("quit", 0)
+    a.script.mouse = a.opts.size.scale(0.5)
+    true
+}
+
+pub fn App.script_done(a: App) -> bool { a.script.done }
+
+/// The live script waits in "idle": the window may sleep.
+pub fn App.script_idle(a: App) -> bool { a.script.idle }
+
+/// Screenshot path requested for the frame that just rendered, "" = none.
+pub fn App.script_shot(mut a: App) -> str { std.mem.replace(mut a.script.shot, "") }
+
+/// Work that a screenshot should wait for.
+priv fn App.background_busy(a: App) -> bool needs { AppSys } {
+    (a.edit.params.film.enabled && !film.Films.is_ready()) || decode.Pool.pending_count() > 0 || Io.pending() > 0 || a.thumbs_busy() || a.cat.scan_status().busy
+        || a.viewer_loading() || a.cold_running() || a.export.running || a.merge_running() || a.enhance_running() || a.faces_running() || a.ui.wants_redraw() || !a.ui.toasts.is_empty()
+        || a.query_dirty || a.remove_busy() || a.ai_busy()
+}
+
+/// The input of an offscreen frame.
+pub fn App.script_input(mut a: App) needs { AppSys } {
+    let hz = a.run.pace_hz
+    a.ui.input = core.Input { dpi_scale: a.opts.dpi, dt: (1.0 / hz).to_f32(), time: a.frame.to_f64() / hz, window_size: a.opts.size, quit_requested: a.ui.input.quit_requested }
+    a.script_live_input()
+    a.ui.input.window_size = a.opts.size
+}
+
+/// Applies the script to the input of this frame.
+pub fn App.script_live_input(mut a: App) needs { AppSys } {
+    let from = a.script.mouse
+    a.script_step()
+    a.ui.input.mouse_delta = a.script.mouse.sub(from)
+    a.ui.input.mouse_pos = a.script.mouse
+    a.ui.input.mouse_down = a.script.down
+    a.ui.input.modifiers = a.script.mods
+    a.ui.input.keys_down = a.script.held
+}
+
+priv fn ScriptCommand.arg(c: ScriptCommand, i: u64) -> str { if i < c.args.len() { c.args[i].clone() } else { "" } }
+
+priv fn ScriptCommand.num(c: ScriptCommand, i: u64, default: f32 = 0.0) -> f32 { std.num.parse_f32(c.arg(i)) ?? default }
+
+priv fn ScriptCommand.count(c: ScriptCommand, i: u64, default: u64) -> u64 { c.num(i, default.to_f32()).max(0.0).to_u64() }
+
+priv fn ScriptCommand.point(c: ScriptCommand) -> core.Vec2 { core.v2(c.num(0), c.num(1)) }
+
+/// The modifier names in the arguments from i on.
+priv fn ScriptCommand.mods(c: ScriptCommand, i: u64) -> std.Flags<core.Modifier> {
+    let m: std.Flags<core.Modifier> = std.Flags.empty()
+    for k in i..std.num.max(c.args.len(), i) {
+        match c.args[k] {
+            "cmd" => { m.insert(.Cmd) }
+            "shift" => { m.insert(.Shift) }
+            "alt" => { m.insert(.Alt) }
+            "ctrl" => { m.insert(.Ctrl) }
+            _ => {}
+        }
+    }
+    m
+}
+
+/// A key by its name, "1" and "Num_1" for a digit. Case and "_" do not count.
+priv fn key_by_name(name: str) -> Option<core.Key> {
+    let want = name.replace("_", "")
+    if parse_u64(want) is .Some(n) && n < 10 { want = "num$n" }
+    for k in core.Key.values() { if k != .None && std.text.eq_ignore_ascii_case(k.name().replace("_", ""), want) { return .Some(k) } }
+    .None
+}
+
+/// The command is done. Again: the next one runs in the same frame.
+@derive(Copy, Eq)
+priv enum ScriptResult { Again, Frame }
+
+/// Applies the current command to the input of this frame.
+priv fn App.script_step(mut a: App) needs { AppSys } {
+    while !a.script.done {
+        if a.script.next >= a.script.commands.len() {
+            a.script.done = true
+            return
+        }
+        let c = a.script.commands[a.script.next].clone()
+        let step = a.script.step
+        a.script.step += 1
+        if a.live && step == 0 { say("script ${c.line}: ${c.op} ${std.text.join(c.args, " ")}") }
+        let r = match c.op {
+            "move" | "click" | "rclick" | "dclick" | "drag" | "press" | "unpress" | "release" | "scroll" | "wheel" | "pinch" => a.script_mouse(c, step)
+            "key" | "keydown" | "keyup" | "type" => a.script_keys(c, step)
+            "frames" | "wait" | "sleep" | "idle" | "size" | "shot" | "quit" => a.script_flow(c, step)
+            "zoom" | "rect" | "stats" | "mark" | "match" => a.script_print(c)
+            "sweep" => a.script_sweep(c, step)
+            _ => a.script_action(c)
+        }
+        if r == .Frame { return }
+    }
+}
+
+priv fn App.script_next(mut a: App) {
+    a.script.next += 1
+    a.script.step = 0
+}
+
+priv fn App.script_problem(a: App, c: ScriptCommand, text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("script line ${c.line}: $text") }
+
+priv fn App.script_press(mut a: App, b: core.MouseButton) {
+    a.script.down.insert(b)
+    let _ = a.ui.input.mouse_pressed.insert(b)
+}
+
+priv fn App.script_release(mut a: App, b: core.MouseButton) {
+    a.script.down.remove(b)
+    let _ = a.ui.input.mouse_released.insert(b)
+}
+
+priv fn App.script_mouse(mut a: App, c: ScriptCommand, step: u64) -> ScriptResult needs { AppSys } {
+    match c.op {
+        "move" => {
+            a.script.mouse = c.point()
+            a.script_next()
+        }
+        "click" | "rclick" => {
+            let b: core.MouseButton = if c.op == "click" { .Left } else { .Right }
+            if step == 0 {
+                a.script.mouse = c.point()
+                a.script.mods = c.mods(2)
+                a.script_press(b)
+            } else {
+                a.script_release(b)
+                a.script.mods = std.Flags.empty()
+                a.script_next()
+            }
+        }
+        "dclick" => {
+            a.script.mouse = c.point()
+            if step == 0 || step == 2 {
+                a.script_press(.Left)
+                a.ui.input.double_click = step == 2
+            } else {
+                a.script_release(.Left)
+                if step == 3 { a.script_next() }
+            }
+        }
+        "drag" => {
+            let n = c.count(4, 12)
+            let to = core.v2(c.num(2), c.num(3))
+            let secs = ms_since(a.script.since) / 1000.0
+            if step == 0 {
+                a.script.mods = c.mods(5)
+                a.script.mouse = c.point()
+                a.script_press(.Left)
+                a.script.since = core.now()
+            } else if a.live && secs < n.to_f64() / 120.0 {
+                a.script.mouse = c.point().lerp(to, (secs * 120.0 / n.to_f64()).to_f32())
+            } else if a.live && a.script.mouse != to {
+                a.script.mouse = to
+            } else if !a.live && step <= n {
+                a.script.mouse = c.point().lerp(to, step.to_f32() / n.to_f32())
+            } else {
+                a.script_release(.Left)
+                a.script.mods = std.Flags.empty()
+                a.script_next()
+            }
+        }
+        "press" => {
+            a.script.mouse = c.point()
+            a.script_press(.Left)
+            a.script_next()
+        }
+        "unpress" => {
+            a.script_release(.Left)
+            a.script_next()
+        }
+        "release" => {
+            a.script.down.remove(.Left)
+            a.script_next()
+        }
+        "scroll" => {
+            let n = c.count(4, 1)
+            a.script.mouse = c.point()
+            // Modifiers stay down for the whole command.
+            if step >= n {
+                a.script.mods = std.Flags.empty()
+                a.script_next()
+                return .Again
+            }
+            a.script.mods = c.mods(5)
+            a.ui.input.scroll = core.v2(c.num(2), c.num(3)).scale(1.0 / n.to_f32())
+            a.ui.input.scroll_precise = true
+        }
+        "wheel" => {
+            let notches = c.num(2, 1.0)
+            if step >= notches.abs().to_u64() {
+                a.script.mods = std.Flags.empty()
+                a.script_next()
+                return .Again
+            }
+            let sign: f32 = if notches < 0.0 { -1.0 } else { 1.0 }
+            a.script.mouse = c.point()
+            a.script.mods = c.mods(4)
+            a.ui.input.scroll = core.v2(0.0, sign * c.num(3, 1.0) * 40.0)
+            a.ui.input.wheel_ticks = core.v2(0.0, sign)
+        }
+        _ => {
+            // pinch
+            let n = c.count(3, 1)
+            a.script.mouse = c.point()
+            a.ui.input.pinch = c.num(2) / n.to_f32()
+            if step + 1 >= n { a.script_next() }
+        }
+    }
+    .Frame
+}
+
+priv fn App.script_keys(mut a: App, c: ScriptCommand, step: u64) -> ScriptResult needs { AppSys } {
+    if c.op == "type" {
+        a.ui.input.text = std.text.join(c.args, " ")
+        a.script_next()
+        return .Frame
+    }
+    let .Some(k) = key_by_name(c.arg(0)) else {
+        a.script_problem(c, "unknown key")
+        a.script_next()
+        return .Again
+    }
+    if c.op == "keyup" || (c.op == "key" && step > 0) {
+        a.script.held.remove(k)
+        a.script.mods = std.Flags.empty()
+    } else {
+        a.script.held.insert(k)
+        a.script.mods = c.mods(1)
+        a.ui.input.keys_pressed.insert(k)
+    }
+    if c.op != "key" || step > 0 { a.script_next() }
+    .Frame
+}
+
+/// Time, window size, screenshots and the end.
+priv fn App.script_flow(mut a: App, c: ScriptCommand, step: u64) -> ScriptResult needs { AppSys } {
+    if step == 0 { a.script.since = core.now() }
+    let secs = ms_since(a.script.since) / 1000.0
+    match c.op {
+        "frames" => { if step + 1 >= c.count(0, 1) { a.script_next() } }
+        "wait" => {
+            let limit = c.num(0, 30.0)
+            let busy = a.background_busy()
+            // A few quiet frames in a row count as idle.
+            if !busy && step > 3 {
+                a.script_next()
+            } else if secs > limit.to_f64() {
+                a.script_problem(c, "still busy after ${decimal(limit, 0)} s")
+                a.script_next()
+            } else if busy {
+                // Keep the step counter low until quiet.
+                a.script.step = std.num.min(a.script.step, 1)
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        "sleep" => { if secs >= c.num(0, 1.0).to_f64() { a.script_next() } else { std.sys.Clock.sleep(std.time.millis(4)) } }
+        "idle" => {
+            let left = c.num(0, 1.0).to_f64() - secs
+            a.script.idle = left > 0.0
+            if left > 0.0 { a.wake_in(left) } else { a.script_next() }
+        }
+        "size" => {
+            let n = c.count(2, 1)
+            if step == 0 { a.script.size_from = a.opts.size }
+            a.opts.size = a.script.size_from.lerp(c.point(), (step + 1).to_f32() / n.to_f32())
+            if step + 1 >= n { a.script_next() }
+        }
+        "shot" => {
+            a.script.shot = c.arg(0)
+            a.script_next()
+        }
+        _ => { a.script.done = true }
+    }
+    .Frame
+}
+
+/// Commands that print numbers.
+priv fn App.script_print(mut a: App, c: ScriptCommand) -> ScriptResult needs { AppSys } {
+    let label = c.arg(0)
+    let r = a.viewer.image_rect
+    match c.op {
+        "zoom" => {
+            let q = a.script.mouse.sub(r.pos())
+            let zoom = a.viewer_current_zoom()
+            let fit = a.viewer_fit_zoom()
+            say("zoom $label: ${decimal(zoom, 4)} (fit ${decimal(fit, 4)}, ${decimal(zoom / fit, 2)}x fit) target ${decimal(a.zoom_anim.target.exp(), 4)} anim ${a.zoom_anim.active} point under mouse ${decimal(q.x / r.w.max(1.0), 4)} ${decimal(q.y / r.h.max(1.0), 4)}")
+        }
+        "rect" => say("rect $label: image ${decimal(r.x, 2)} ${decimal(r.y, 2)} ${decimal(r.w, 2)} ${decimal(r.h, 2)}")
+        "stats" => {
+            a.gpu.wait_idle()
+            a.paint_stats_add()
+            a.print_paint_stats(label)
+            a.perf_print(label)
+        }
+        "mark" => a.gprof_mark(label)
+        _ => a.match_run(label, c.arg(1) == "diag")
+    }
+    a.script_next()
+    .Again
+}
+
+/// A drag of an edit value.
+priv fn App.script_sweep(mut a: App, c: ScriptCommand, step: u64) -> ScriptResult needs { AppSys } {
+    let field = c.arg(0)
+    if step == 0 && catalog.field_range(field, a.wb_kelvin()).is_none() {
+        a.script_problem(c, "unknown edit field")
+        a.script_next()
+        return .Again
+    }
+    let n = std.num.max(c.count(3, 60), 1)
+    if step > n {
+        // "hold": the mouse stays down (a still drag) until "release".
+        if c.arg(4) != "hold" { a.script.down.remove(.Left) }
+        a.script_next()
+        return .Frame
+    }
+    // Held like a slider drag (no press, so no widget takes it).
+    a.script.down.insert(.Left)
+    let lo = c.num(1)
+    let _ = catalog.set_field(mut a.edit.params, field, lo + (c.num(2) - lo) * step.to_f32() / n.to_f32())
+    .Frame
+}
+
+/// Actions of the app without the interface.
+priv fn App.script_action(mut a: App, c: ScriptCommand) -> ScriptResult needs { AppSys } {
+    let text = std.text.join(c.args, " ")
+    a.script_next()
+    match c.op {
+        "upright" => {
+            match c.arg(0) {
+                "level" => a.upright_apply(.Level)
+                "vertical" => a.upright_apply(.Vertical)
+                "full" => a.upright_apply(.Full)
+                "guided" => a.upright_guided_toggle()
+                _ => a.upright_apply(.Auto)
+            }
+            return .Again
+        }
+        "retouch" => {
+            if !a.retouch.active { a.retouch_toggle() }
+            a.retouch.mode = match c.arg(0) {
+                "clone" => .Clone
+                "remove" => .Remove
+                "red" => .RedEye
+                _ => .Heal
+            }
+            return .Again
+        }
+        "editin" => {
+            a.edit_in_command()
+            return .Again
+        }
+        "export" => {
+            a.export_script(c.args)
+            return .Again
+        }
+        "goto" => {
+            if parse_u64(c.arg(0)) is .Some(i) && i < a.ids.len() {
+                let id = a.ids[i]
+                a.select_only(id)
+                a.set_current(id)
+                a.anchor_id = id
+            }
+        }
+        "perf" => a.perf_window_script(c.args)
+        "reset" => a.edit_reset()
+        "film" => a.script_film(c)
+        "lut" => a.script_lut(c, text)
+        "band" => { if band_index(c.arg(0)) is .Some(i) { a.band_toggle(i) } else { a.script_problem(c, "no band") } }
+        "layout" => { if a.dock_layout_index(text) is .Some(i) { a.dock_set_layout(i) } else { a.script_problem(c, "no layout") } }
+        "panel" => { for p in Panel.values() { if std.text.eq_ignore_ascii_case(panel_name(p), text) { a.dock_open(p) } } }
+        "part" => { if c.args.len() < 2 || !a.part_toggle(c.arg(0), c.arg(1)) { a.script_problem(c, "no part") } }
+        "search" => a.filter_set_query(text)
+        "drop" => { let paths = [p.clone() for p in text.split("|")]; a.open_dropped(paths) }
+        "node" => { if !a.script_node(c) { a.script_problem(c, "bad node command") } }
+        _ => {
+            a.script_problem(c, "unknown command \"${c.op}\"")
+            return .Again
+        }
+    }
+    .Frame
+}
+
+priv fn App.script_film(mut a: App, c: ScriptCommand) needs { AppSys } {
+    let f = a.edit.params.film
+    match c.arg(0) {
+        "" | "on" => a.film_set_enabled(mut f, true)
+        "off" => { f.enabled = false }
+        "scan" => { f.print = core.StockRef {} }
+        id => {
+            if !film.read({ sys => sys.find_stock_id(id).is_some() }) {
+                a.script_problem(c, "unknown stock $id")
+                return
+            }
+            a.film_choose_stock(mut f, id)
+        }
+    }
+    a.edit.params.film = f
+}
+
+priv fn App.script_lut(mut a: App, c: ScriptCommand, path: str) needs { AppSys } {
+    let done: Result<catalog.LutImported, cubelut.ParseError> = try a.cat.lut_import(path)
+    let res = match move done {
+        .Ok(r) => r
+        .Err(e) => {
+            a.script_problem(c, "$path: ${e.text()}")
+            return
+        }
+    }
+    let .Some(e) = a.cat.lut_find(res.id) else { return }
+    let space = e.space
+    let line = "lut ${std.text.fmt_hex_u64(res.id, 16)} \"${e.name}\" ${space.name()} n1=${e.n1} n3=${e.n3}"
+    a.folders_update()
+    a.lut_table_changed(res.id)
+    let p = a.edit.params
+    p.lut = core.LutRef { id: res.id, amount: 100.0, space }
+    a.edit_set(p, "LUT")
+    say(line)
+}
+
+
+/// The node commands of a script: "node add serial|before|parallel|layer|outside|append|node",
+/// "node select N", "node connect FROM TO [INPUT]", "node key FROM TO", "node disconnect TO [INPUT]",
+/// "node off N [on|off]", "node amount N V", "node name N TEXT", "node delete|extract|reset N",
+/// "node tidy", "node fit". N is the number of a card (as its label shows).
+fn App.script_node(mut a: App, c: ScriptCommand) -> bool needs { AppSys } {
+    let sub = c.arg(0)
+    if sub == "tidy" { a.node_tidy(); return true }
+    if sub == "fit" { a.nodes.fit_next = true; a.redraw(); return true }
+    if sub == "add" {
+        let what = c.arg(1)
+        if what == "append" { a.node_append(); return true }
+        if what == "node" {
+            let at = core.v2(c.num(2), c.num(3))
+            a.node_add_free(node_snap(at))
+            return true
+        }
+        let target: u64 = if c.args.len() > 2 { node_by_number(a, c.count(2, 0)) ?? 99 } else { a.edit.params.node }
+        if target == 99 { return false }
+        match what {
+            "serial" => a.node_add_serial(target)
+            "before" => a.node_add_before(target)
+            "parallel" => a.node_add_branch(target, .Parallel)
+            "layer" => a.node_add_branch(target, .Layer)
+            "outside" => a.node_add_outside(target)
+            _ => return false
+        }
+        return true
+    }
+    if sub == "select" {
+        let k = node_by_number(a, c.count(1, 0)) ?? return false
+        a.nodes_select(k)
+        return true
+    }
+    if sub == "connect" {
+        let from_arg = c.arg(1)
+        let from: core.Wire = if from_arg == "source" { .Source } else { .Node(node_by_number(a, c.count(1, 0)) ?? return false) }
+        let to_arg = c.arg(2)
+        let to: core.Pin = if to_arg == "out" { .Output } else { .Image(node_by_number(a, c.count(2, 0)) ?? return false, c.count(3, 0)) }
+        return a.node_connect(from, to)
+    }
+    if sub == "key" {
+        let from_arg = c.arg(1)
+        let to = node_by_number(a, c.count(2, 0)) ?? return false
+        if from_arg == "none" { a.node_disconnect_wire(.Key(to)); return true }
+        let from = node_by_number(a, c.count(1, 0)) ?? return false
+        return a.node_connect(.Node(from), .Key(to), "Connect Wire")
+    }
+    if sub == "disconnect" {
+        let to_arg = c.arg(1)
+        let pin: core.Pin = if to_arg == "out" { .Output } else { .Image(node_by_number(a, c.count(1, 0)) ?? return false, c.count(2, 0)) }
+        a.node_disconnect_wire(pin)
+        return true
+    }
+    if sub == "off" {
+        let k = node_by_number(a, c.count(1, 0)) ?? return false
+        let mode = c.arg(2)
+        if mode == "" { a.node_toggle_off(k); return true }
+        let p = a.edit.params
+        p.graph.nodes[k].off = mode == "on"
+        a.edit_set(p, if p.graph.nodes[k].off { "Bypass Node" } else { "Enable Node" })
+        return true
+    }
+    if sub == "amount" {
+        let k = node_by_number(a, c.count(1, 0)) ?? return false
+        let p = a.edit.params
+        p.graph.nodes[k].amount = std.num.clamp(c.num(2, 100.0), 0.0, 100.0)
+        a.edit_set(p, "Amount")
+        return true
+    }
+    if sub == "name" {
+        let k = node_by_number(a, c.count(1, 0)) ?? return false
+        let parts: Vec<str> = []
+        for i in 2..c.args.len() { parts.push(c.args[i].clone()) }
+        let name = std.text.join(parts, " ")
+        a.node_rename(k, name)
+        return true
+    }
+    if sub is "delete" | "extract" | "reset" {
+        let k = node_by_number(a, c.count(1, 0)) ?? return false
+        if sub == "delete" { return a.node_delete(k) }
+        if sub == "extract" { a.node_extract(k) } else { a.node_reset(k) }
+        return true
+    }
+    false
+}

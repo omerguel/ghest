@@ -1,0 +1,39 @@
+{
+  "stock_id": "kodak_kodachrome_64",
+  "name": "Kodak Kodachrome 64 Professional (PKR)",
+  "maker": "Kodak",
+  "documents": [
+    {
+      "title": "E-55 KODACHROME 25, 64, and 200 Professional Film",
+      "url": "https://www.125px.com/docs/film/kodak/e55-2009_06.pdf",
+      "revision": "2009-06 (minor revision 6-09; (c) 2005)",
+      "pages": [
+        1,
+        2,
+        4
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF; axes from tick label positions snapped to tick lines",
+  "log_h_axis": "log lux-seconds (printed 'LOG EXPOSURE (lux-seconds)', bar notation for negative values)",
+  "log_h_ref": null,
+  "densitometry": "Status A",
+  "facts": {
+    "iso": 64,
+    "process": "K-14",
+    "rms48_at_1": 10,
+    "rms_note": "diffuse rms granularity 10, read at a gross diffuse visual density of 1.0, 48 um aperture, 12x",
+    "reciprocity": [
+      {
+        "t_s": 1,
+        "stops": 0.333,
+        "filter": "CC05R"
+      }
+    ],
+    "reciprocity_note": "p2 table: 1/10 000 to 1/10 s none; 1 s +1/3 stop, CC05R; 10 s not recommended (column alignment read from the text layer)",
+    "spectral_sensitivity": "p4, effective exposure 1.4 s, densitometry E.N.D., density 1.00 (not digitized: spectral data from the spektrafilm profile)",
+    "dye_density": "p4, dyes normalized to a visual density of 1.0 for a 3200 K viewing illuminant, with the visual neutral (not digitized)",
+    "other": "Discontinued (2009 notice). Viewing: 5000 K. Antihalation: not stated."
+  },
+  "notes": "Curves p4: Exposure daylight 1/50 s, K-14, Status A; x -3.0..1.0 log lux-s, y 0..4.0. Curve identity by the R, G, B labels at the high-density (left) end, top to bottom. MTF p4: one curve, 'Densitometry: Diffuse visual', log-log. No Log H Ref printed."
+}

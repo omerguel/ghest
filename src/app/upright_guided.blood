@@ -1,0 +1,113 @@
+/// Guided upright (Transform): the user draws 2 to 4 lines on the photo. Lines that are nearly vertical become vertical, the
+/// others horizontal (develop/upright.blood). Each change solves from the params the tool opened with, so deleting a line
+/// takes back its effect. A click selects a line, Delete removes it. Escape leaves the tool and keeps the result as one
+/// history step.
+namespace app
+
+priv const UPRIGHT_LINES_MAX: u64 = 4
+/// Points around a line that still pick it.
+priv const UPRIGHT_LINE_HIT: f32 = 8.0
+/// Shorter drags do not make a line, points.
+priv const UPRIGHT_LINE_MIN: f32 = 12.0
+
+pub struct UprightState {
+    pub active: bool = false
+    /// The photo of the lines.
+    priv photo: catalog.PhotoId = catalog.NO_PHOTO
+    /// The edit when the tool opened.
+    priv saved: core.EditParams = core.EditParams {}
+    /// Px of the oriented photo.
+    priv lines: Vec<develop.UprightLine> = []
+    priv selected: Option<u64> = .None
+    /// Where the line that the user draws now starts, points.
+    priv start: Option<core.Vec2> = .None
+}
+
+pub fn App.upright_guided_toggle(mut a: App) needs { AppSys } { if a.upright.active { a.upright_guided_close() } else { a.upright_guided_open() } }
+
+priv fn App.upright_guided_open(mut a: App) {
+    if !(a.module is .Develop) || a.edit.photo.is_none() || a.viewer.src.is_none() || a.crop.active { return }
+    a.masks.active = false
+    a.upright = UprightState { active: true, photo: a.current, saved: a.edit.params }
+    a.redraw()
+}
+
+/// Leaves the tool.
+pub fn App.upright_guided_close(mut a: App) needs { AppSys } {
+    if !a.upright.active { return }
+    let p = a.edit.params
+    if p != a.upright.saved { a.edit_set(p, "Upright") }
+    a.upright = UprightState {}
+    a.redraw()
+}
+
+/// The transform of the lines shows at once. It becomes a history step when the tool closes.
+priv fn App.upright_guided_solve(mut a: App) {
+    a.edit.params = a.upright.saved
+    if a.dev.source(a.viewer.src) is .Some(s) { let _ = s.upright_guided(mut a.edit.params, a.upright.lines) }
+    a.redraw()
+}
+
+/// Removes the selected line.
+pub fn App.upright_guided_delete(mut a: App) {
+    let .Some(i) = a.upright.selected else { return }
+    let _ = a.upright.lines.try_remove(i)
+    a.upright.selected = .None
+    a.upright_guided_solve()
+}
+
+fn segment_distance(p: core.Vec2, a: core.Vec2, b: core.Vec2) -> f32 {
+    let d = b.sub(a)
+    let t = (p.sub(a).dot(d) / d.dot(d).max(1e-6)).clamp(0.0, 1.0)
+    p.distance(a.lerp(b, t))
+}
+
+/// The photo with the lines. The view does not navigate: a drag draws a line.
+pub fn App.upright_guided_view(mut a: App, area: core.Rect) needs { AppSys } {
+    if a.upright.photo != a.current {
+        a.upright = UprightState {}
+        return
+    }
+    let p = a.source_params(a.edit.params)
+    if !a.viewer_draw(area, p) { return }
+    let .Some(placed) = a.dev.placed(a.viewer.src, p, a.viewer.view) else { return }
+    let s = a.ui.input.dpi_scale
+    let origin = a.viewer.view_rect.pos()
+    let mouse = a.ui.input.mouse_pos
+
+    let ia = a.ui.interact(a.ui.id("upright guided"), area)
+    if ia.pressed {
+        a.upright.selected = .None
+        let best = UPRIGHT_LINE_HIT
+        for i in 0..a.upright.lines.len() {
+            let l = a.upright.lines[i]
+            let d = segment_distance(mouse, origin.add(placed.oriented_to_view(l.a).scale(1.0 / s)), origin.add(placed.oriented_to_view(l.b).scale(1.0 / s)))
+            if d <= best {
+                best = d
+                a.upright.selected = .Some(i)
+            }
+        }
+        if a.upright.selected.is_none() && a.upright.lines.len() < UPRIGHT_LINES_MAX { a.upright.start = .Some(mouse) }
+    }
+    if ia.released && a.upright.start is .Some(start) {
+        a.upright.start = .None
+        if mouse.distance(start) >= UPRIGHT_LINE_MIN {
+            a.upright.selected = .Some(a.upright.lines.len())
+            a.upright.lines.push(develop.UprightLine.new(placed.oriented_from_view(start.sub(origin).scale(s)), placed.oriented_from_view(mouse.sub(origin).scale(s))))
+            a.upright_guided_solve()
+        }
+    }
+    if a.ui.hoverable(area) { a.platform_cursor(.Crosshair) }
+
+    for i in 0..a.upright.lines.len() {
+        let l = a.upright.lines[i]
+        let selected = a.upright.selected == .Some(i)
+        let color = if selected { a.ui.theme.accent } else { core.WHITE.fade(0.9) }
+        let from = origin.add(placed.oriented_to_view(l.a).scale(1.0 / s))
+        let to = origin.add(placed.oriented_to_view(l.b).scale(1.0 / s))
+        a.ui.draw_line(from, to, if selected { 2.5 } else { 1.5 }, color)
+        a.ui.draw_circle(from, 3.0, color)
+        a.ui.draw_circle(to, 3.0, color)
+    }
+    if a.upright.start is .Some(start) { a.ui.draw_line(start, mouse, 1.5, core.WHITE.fade(0.6)) }
+}

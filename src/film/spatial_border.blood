@@ -1,0 +1,355 @@
+/// Film border: rebate, perforations, notches, filed carrier and edge print as a mask. The
+/// engine runs the rebate as unexposed film through the same chain (and the edge print as
+/// pre-exposed film), so its colour is physically right.
+namespace film
+
+/// Sizes in µm as (along the film, across it), from the frame centre.
+@derive(Copy, Eq, Hash)
+pub struct BorderLayout {
+    pub kind: core.FilmBorder = core.FilmBorder.None
+    /// The film runs along the image y axis.
+    pub vertical: bool = false
+    pub um_per_src: f32 = 0.0
+    pub half_img: [f32; 2] = [0.0; 2]
+    /// 0 = no edge in that direction.
+    pub film_half: [f32; 2] = [0.0; 2]
+    pub gate_blur: f32 = 20.0
+    pub corner: f32 = 300.0
+    // Perforations.
+    pub pitch: f32 = 0.0
+    pub hole: [f32; 2] = [0.0; 2]
+    pub hole_r: f32 = 0.0
+    pub hole_edge: f32 = 0.0
+    pub sides: f32 = 0.0
+    pub phase: f32 = 0.0
+    pub notch: f32 = 0.0
+    pub notch_code: u32 = 0
+    pub carrier: f32 = 0.0
+    pub rough: f32 = 0.0
+    /// Half size of the area to render.
+    pub extent: [f32; 2] = [0.0; 2]
+    // Edge print band: its inner edge across, and its height.
+    pub band_inner: f32 = 0.0
+    pub band_height: f32 = 0.0
+}
+
+/// Gauge of a perforated strip: film width, across size of the frame, perforation pitch, hole
+/// size (along, across), film edge to hole, sides with holes.
+@derive(Copy)
+priv struct Gauge {
+    width: f32
+    across: f32
+    pitch: f32
+    hole: [f32; 2]
+    edge: f32
+    sides: f32
+}
+
+priv fn gauge(f: core.FilmFormat) -> Gauge {
+    match f {
+        .Super8 => Gauge { width: 8000.0, across: 5790.0, pitch: 4234.0, hole: [914.0, 1143.0], edge: 510.0, sides: 1.0 }
+        .F16 => Gauge { width: 16000.0, across: 10260.0, pitch: 7620.0, hole: [1829.0, 1270.0], edge: 900.0, sides: 2.0 }
+        .Super16 => Gauge { width: 16000.0, across: 12520.0, pitch: 7620.0, hole: [1829.0, 1270.0], edge: 900.0, sides: 1.0 }
+        .Cine35 => Gauge { width: 35000.0, across: 24890.0, pitch: 4750.0, hole: [2794.0, 1980.0], edge: 2010.0, sides: 2.0 }
+        _ => Gauge { width: 35000.0, across: 24000.0, pitch: 4750.0, hole: [2794.0, 1980.0], edge: 2010.0, sides: 2.0 }
+    }
+}
+
+/// frame_px: the image that the border goes around, in source px.
+pub fn BorderLayout.new(p: core.FilmParams, frame_px: [f32; 2], seed: u32) -> BorderLayout {
+    let b = BorderLayout { kind: p.border, um_per_src: um_per_source_px(p.format, frame_px) }
+    let img: [f32; 2] = [frame_px[0] * b.um_per_src, frame_px[1] * b.um_per_src]
+    let across = match p.border {
+        .Rebate120 => 56000.0
+        .Rebate135 => gauge(p.format).across
+        _ => format_size_um(p.format)[1]
+    }
+    b.vertical = (img[0] - across).abs() < (img[1] - across).abs() && img[0] != img[1]
+    b.half_img = if b.vertical { [img[1] / 2.0, img[0] / 2.0] } else { [img[0] / 2.0, img[1] / 2.0] }
+    let half = b.half_img
+    match p.border {
+        .None => {}
+        .Rebate135 => {
+            let g = gauge(p.format)
+            b.film_half = [0.0, g.width.max(2.0 * half[1] + 11000.0 * g.width / 35000.0) / 2.0]
+            b.pitch = g.pitch
+            b.hole = g.hole
+            b.hole_r = g.hole[1] * 0.25
+            b.hole_edge = g.edge
+            b.sides = g.sides
+            b.phase = (seed % 1009).to_f32() / 1009.0 * g.pitch
+            b.extent = [half[0] + 1000.0, b.film_half[1] + 600.0]
+            b.band_inner = b.film_half[1] - g.edge
+            b.band_height = g.edge
+        }
+        .Rebate120 => {
+            b.film_half = [0.0, (30750.0f32).max(half[1] + 2000.0)]
+            b.corner = 500.0
+            b.notch = 600.0
+            b.extent = [half[0] + 2000.0, b.film_half[1] + 600.0]
+            b.band_inner = half[1] + 500.0
+            b.band_height = b.film_half[1] - b.band_inner - 200.0
+        }
+        .SheetNotch => {
+            let film: [f32; 2] = match p.format {
+                .F4x5 => [63500.0, 50800.0]
+                .F8x10 => [127000.0, 101600.0]
+                _ => [half[0] + 3300.0, half[1] + 3300.0]
+            }
+            b.film_half = [film[0].max(half[0] + 1500.0), film[1].max(half[1] + 1500.0)]
+            b.corner = 1000.0
+            b.gate_blur = 40.0
+            b.notch = 1800.0
+            b.notch_code = notch_code(p.stock)
+            b.extent = [b.film_half[0] + 800.0, b.film_half[1] + 800.0]
+        }
+        .FiledCarrier => {
+            b.carrier = match p.format {
+                .F645 | .F6x6 | .F6x7 | .F6x9 => 1500.0
+                .F4x5 | .F8x10 => 2000.0
+                _ => 900.0
+            }
+            b.rough = 140.0
+            b.extent = [half[0] + b.carrier + 1500.0, half[1] + b.carrier + 1500.0]
+        }
+    }
+    b
+}
+
+/// Four notch shapes of 2 bits (0 = none) from the stock; the first two are always there.
+priv fn notch_code(stock: core.StockRef) -> u32 {
+    let h = stock.id.wrapping_mul(0x9e37_79b1)
+    let code: u32 = 0
+    for i in 0..4u32 {
+        let t = (h >> (i * 5)) % 4
+        if i < 2 && t == 0 { t = 1 + i }
+        code |= t << (i * 2)
+    }
+    code
+}
+
+/// Area to render around the frame in source pixels, frame at [0, frame_px]: its low and high
+/// corner.
+pub fn border_extent(p: core.FilmParams, frame_px: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+    if p.border == .None { return ([0.0; 2], frame_px) }
+    let b = BorderLayout.new(p, frame_px, 0)
+    let e: [f32; 2] = [b.extent[0] / b.um_per_src, b.extent[1] / b.um_per_src]
+    if b.vertical { e = [e[1], e[0]] }
+    let c: [f32; 2] = [frame_px[0] / 2.0, frame_px[1] / 2.0]
+    ([c[0] - e[0], c[1] - e[1]], [c[0] + e[0], c[1] + e[1]])
+}
+
+/// The characters of the edge print, in the order of GLYPHS. '>' is the frame arrow.
+priv const GLYPH_CHARS: [u8; 40] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-./>"
+/// A 5 x 7 dot matrix, like the LED heads that expose it: 7 rows, bit 4 is the left column.
+priv const GLYPHS: [[u8; 7]; 40] = [
+    [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001], [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+    [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110], [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+    [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111], [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+    [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111], [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+    [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+    [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001], [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+    [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001], [0b10001, 0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001],
+    [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110], [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+    [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101], [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+    [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110], [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+    [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110], [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+    [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010], [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+    [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100], [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+    [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111], [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110],
+    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+    [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110], [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+    [0, 0, 0, 0b11111, 0, 0, 0], [0, 0, 0, 0, 0, 0b01100, 0b01100],
+    [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000], [0b10000, 0b11000, 0b11100, 0b11110, 0b11100, 0b11000, 0b10000],
+]
+
+/// Resolution of the edge print.
+pub const PRINT_UM_PER_TEXEL: f32 = 6.0
+/// Longest edge print in texels: a texture has at most 16384. Sheet sizes get a coarser print
+/// (Odin aborts there).
+priv const PRINT_WIDTH_MAX: f32 = 16000.0
+
+/// The edge print as 8 bit coverage: the top band (above the image), then the bottom band.
+priv struct PrintCanvas {
+    w: u64
+    h: u64
+    pixels: Vec<u8>
+}
+
+priv fn PrintCanvas.disk(mut c: PrintCanvas, cx: f32, cy: f32, r: f32) {
+    let x0 = (cx - r - 2.0).to_u64()
+    let x1 = std.num.min((cx + r + 2.0).to_u64() + 1, c.w)
+    let y0 = (cy - r - 2.0).to_u64()
+    let y1 = std.num.min((cy + r + 2.0).to_u64() + 1, c.h)
+    if x0 >= x1 { return }
+    for y in y0..y1 { disk_row(mut c.pixels[y * c.w + x0..y * c.w + x1], x0, cx, y.to_f32() + 0.5 - cy, r) }
+}
+
+/// One row of a disk from the texel x0; dy: its distance from the centre.
+priv fn disk_row(mut row: [u8], x0: u64, cx: f32, dy: f32, r: f32) {
+    let inside = (r - 0.6).max(0.0)
+    for i in 0..row.len() {
+        let dx = (x0 + i).to_f32() + 0.5 - cx
+        let d2 = dx * dx + dy * dy
+        // Only the edge needs the root.
+        if d2 >= (r + 0.5) * (r + 0.5) { continue }
+        if d2 < inside * inside {
+            row[i] = 255
+            continue
+        }
+        let v = (r - d2.sqrt() + 0.5).clamp(0.0, 1.0)
+        row[i] = std.num.max(row[i], (v * 255.0).to_u8())
+    }
+}
+
+@inline
+priv fn PrintCanvas.cover(mut c: PrintCanvas, x: u64, y: u64, v: f32) {
+    let i = y * c.w + x
+    c.pixels[i] = std.num.max(c.pixels[i], (v * 255.0).to_u8())
+}
+
+priv fn PrintCanvas.rect(mut c: PrintCanvas, x0: f32, y0: f32, x1: f32, y1: f32) {
+    for y in y0.to_u64()..std.num.min(y1.ceil().to_u64(), c.h) {
+        for x in x0.to_u64()..std.num.min(x1.ceil().to_u64(), c.w) {
+            let fx = x.to_f32()
+            let fy = y.to_f32()
+            c.cover(x, y, ((fx + 1.0).min(x1) - fx.max(x0)).clamp(0.0, 1.0) * ((fy + 1.0).min(y1) - fy.max(y0)).clamp(0.0, 1.0))
+        }
+    }
+}
+
+/// Text with its top left at (x, y) texels. Other characters than those of GLYPH_CHARS leave
+/// a gap.
+priv fn PrintCanvas.text(mut c: PrintCanvas, text: str, x: f32, y: f32, height: f32) {
+    let pitch = height / 7.0
+    let cx = x
+    for i in 0..text.len() {
+        for k in 0..GLYPH_CHARS.len() {
+            if GLYPH_CHARS[k] != text.byte(i) { continue }
+            for row in 0..7 {
+                for col in 0..5 {
+                    if GLYPHS[k][row] >> (4 - col).to_u8() & 1 == 0 { continue }
+                    c.disk(cx + (col.to_f32() + 0.5) * pitch, y + (row.to_f32() + 0.5) * pitch, pitch * 0.42)
+                }
+            }
+        }
+        cx += 6.0 * pitch
+    }
+}
+
+priv fn print_width(text: str, height: f32) -> f32 { text.len().to_f32() * 6.0 * height / 7.0 }
+
+/// Maker and name in capitals; "FILM" for an unknown stock.
+priv fn print_name(stock: Stock) -> str {
+    if stock.ref.is_none() { return "FILM" }
+    let name = std.text.ascii_upper_str(stock.name)
+    let maker = std.text.ascii_upper_str(stock.maker)
+    // Names often start with the maker already ("Kodak Portra 400").
+    if name.starts_with(maker) { name } else { "$maker $name" }
+}
+
+priv fn sp_edge_print(b: BorderLayout, stock: Stock, frame_no: u32) -> PrintCanvas {
+    let t = PRINT_UM_PER_TEXEL.max(2.0 * b.extent[0] / PRINT_WIDTH_MAX)
+    let band = (b.band_height / t).ceil().to_u64()
+    let w = (2.0 * b.extent[0] / t).ceil().to_u64()
+    let c = PrintCanvas { w, h: 2 * band, pixels: Vec.filled(w * 2 * band, 0) }
+
+    let name = print_name(stock)
+    let number = "$frame_no"
+    let half_number = "${frame_no}A"
+    let size = (1250.0f32).min(b.band_height * 0.62) / t
+    let top = (band.to_f32() - size) * 0.5
+    let bottom = band.to_f32() + (band.to_f32() - size) * 0.5
+    // Frame edge and frame length in texels.
+    let left = (b.extent[0] - b.half_img[0]) / t
+    let frame = 2.0 * b.half_img[0] / t
+    let x0 = left + 0.04 * frame
+    let x1 = left + 0.96 * frame
+    if b.kind == .Rebate120 {
+        c.text(name, x0, top, size)
+        c.text(number, x1 - print_width(number, size), bottom, size)
+    } else if b.kind == .Rebate135 {
+        c.text(name, x0, top, size)
+        // Frame number after the name, arrow and half-frame number at the end.
+        let arrow = ">$half_number"
+        let mid = (x0 + print_width(name, size) + 2.0 * size).max(left + 0.6 * frame)
+        let end = x1 - print_width(arrow, size)
+        if mid + print_width(number, size) + size < end { c.text(number, mid, top, size) }
+        if x0 + print_width(name, size) + size < end { c.text(arrow, end, top, size) }
+        // DX-like edge code: clock track and a data track from the stock id.
+        let bit = (420.0 / t).min(0.45 * frame / 26.0)
+        let code = if stock.ref.is_none() { 0x5a5a_5a5a } else { stock.ref.id }
+        let track = size * 0.42
+        for i in 0..24u32 {
+            let x = x0 + i.to_f32() * bit
+            if i % 2 == 0 { c.rect(x, bottom, x + bit, bottom + track) }
+            if code >> i & 1 == 1 || i == 0 || i == 23 { c.rect(x, bottom + size - track, x + bit, bottom + size) }
+        }
+        c.text(half_number, x1 - print_width(half_number, size), bottom, size)
+    }
+    c
+}
+
+/// SP_Border_Uniforms of spatial.metal.
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpBorderUniforms {
+    /// Origin (working px), scale, µm per source px.
+    geo: [f32; 4] = [0.0; 4]
+    /// Frame (source px), half image along, across.
+    frame: [f32; 4] = [0.0; 4]
+    film: [f32; 4] = [0.0; 4]
+    perf: [f32; 4] = [0.0; 4]
+    perf2: [f32; 4] = [0.0; 4]
+    carrier: [f32; 4] = [0.0; 4]
+    /// Edge print texture: origin along, inner edge across, size along, band height.
+    print: [f32; 4] = [0.0; 4]
+    /// Kind, vertical, seed, notch code.
+    flags: [u32; 4] = [0; 4]
+    /// Edge print.
+    flags2: [u32; 4] = [0; 4]
+}
+
+/// Writes the border mask for the region of g into out (RGBA): x film present (0 in
+/// perforations, notches and outside the film), y exposed image area, z edge print exposure
+/// (0..1, in the rebate), w opaque carrier. stock: the stock of p, for the edge print.
+pub fn Spatial.border_mask(mut s: Spatial, cmd: mtl.CommandBuffer, out: mtl.Texture, stock: Stock, p: core.FilmParams, g: FilmGeometry) needs { mtl.Gpu } {
+    let b = BorderLayout.new(p, g.frame_px, g.seed)
+    let frame_no = 1 + g.seed % 36
+    let print = p.edge_print && b.kind is .Rebate135 | .Rebate120 && b.band_height > 0.0
+    if print {
+        let key = core.HASH_SEED
+        core.hash_mix(mut key, b)
+        core.hash_mix(mut key, stock.ref)
+        core.hash_mix(mut key, frame_no)
+        if key != s.glyph_key || s.glyph.is_none() {
+            let c = sp_edge_print(b, stock, frame_no)
+            s.glyph.release()
+            s.glyph = mtl.Gpu.new_texture(mtl.TextureDesc { format: .R8Unorm, width: std.num.max(c.w, 1), height: std.num.max(c.h, 1), storage: .Shared })
+            s.glyph.write(mtl.Region { w: c.w, h: c.h }, 0, c.pixels, c.w)
+            s.glyph_key = key
+        }
+    }
+    let u = SpBorderUniforms {
+        geo: [g.origin_px[0], g.origin_px[1], g.scale, b.um_per_src]
+        frame: [g.frame_px[0], g.frame_px[1], b.half_img[0], b.half_img[1]]
+        film: [b.film_half[0], b.film_half[1], b.gate_blur, b.corner]
+        perf: [b.pitch, b.hole[0], b.hole[1], b.hole_r]
+        perf2: [b.hole_edge, b.phase, b.sides, b.notch]
+        carrier: [b.carrier, b.rough, 0.0, 0.0]
+        flags: [b.kind.index().to_u32(), if b.vertical { 1 } else { 0 }, g.seed, b.notch_code]
+    }
+    if print {
+        u.print = [-b.extent[0], b.band_inner, 2.0 * b.extent[0], b.band_height]
+        u.flags2[0] = 1
+    }
+    let enc = cmd.compute()
+    enc.texture(out, 0)
+    enc.texture(if print { s.glyph } else { s.dummy }, 1)
+    sp_sampler(s, enc)
+    enc.value(u, 0)
+    sp_dispatch(s, enc, .Border, sp_size(out.info()))
+    enc.end()
+}

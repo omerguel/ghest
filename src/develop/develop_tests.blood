@@ -1,0 +1,702 @@
+/// The sources, the render, the export and each cache that can go wrong, on a real GPU. Pictures and helpers:
+/// view_tests.blood.
+namespace develop
+
+priv fn render_px(mut d: Develop, id: SourceId, p: core.EditParams, v: View) -> Vec<u16> needs { Host } {
+    let t = plain_render(mut d, id, p, v)
+    texels(d, t)
+}
+
+@target(os: "macos")
+test "the default edit gives the photo back" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        for space in [core.Primaries.SRGB, core.Primaries.DisplayP3] {
+            // Wider than an export tile. Colors at the edge of the space do not come back: they get a little softer.
+            let pixels = picture(2100, 60) { x, y =>
+                let c = gradient(part(x, 2100), part(y, 60))
+                [0.1 + 0.8 * c[0], 0.1 + 0.8 * c[1], 0.1 + 0.8 * c[2]]
+            }
+            let img = core.PixelBuffer { width: 2100, height: 60, pixels: move pixels, transfer: .SRGB, primaries: space }
+            let id = upload(mut d, img)
+            let out = d.export(id, core.EditParams {}, .None, ExportOptions { space })
+            assert out.width == 2100 && out.height == 60
+            // One 8 bit step.
+            assert worst_code(img.pixels, out.pixels) <= 257
+            d.release_source(id)
+        }
+        d.release()
+    }
+}
+
+/// A gray ramp of 1024 px that is even in sRGB codes.
+priv fn ramp(is_raw: bool) -> core.PixelBuffer {
+    let row: Vec<u16> = []
+    for x in 0..1024u32 {
+        let v = x.to_f64() / 1023.0
+        if is_raw { v = if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+        for _ in 0..3 { row.push((v * 65535.0).to_u16()) }
+        row.push(65535)
+    }
+    let px: Vec<u16> = []
+    for _ in 0..16 { px.append_copy(row) }
+    core.PixelBuffer { width: 1024, height: 16, pixels: move px, transfer: if is_raw { .Linear } else { .SRGB }, primaries: .SRGB, is_raw }
+}
+
+priv fn ramp_edit(k: u64) -> core.EditParams {
+    let p = core.EditParams {}
+    match k {
+        0 => {}
+        1 => p.exposure = 1.0
+        2 => p.exposure = -1.0
+        3 => p.contrast = 50.0
+        4 => p.contrast = -50.0
+        5 => p.highlights = -100.0
+        6 => p.highlights = 100.0
+        7 => p.shadows = 100.0
+        8 => p.shadows = -100.0
+        9 => p.whites = 100.0
+        10 => p.whites = -100.0
+        11 => p.blacks = 100.0
+        _ => p.blacks = -100.0
+    }
+    p
+}
+
+/// ramp_report of tools/develop_test: the 8 bit output at 0, 10, ... 100 % of the ramp for each ramp_edit, sRGB and raw.
+priv const RAMP: [[[i64; 11]; 13]; 2] = [
+    [
+        [0, 25, 51, 76, 102, 127, 153, 178, 204, 229, 255],
+        [0, 39, 73, 107, 141, 175, 209, 234, 249, 254, 255],
+        [0, 16, 35, 54, 73, 92, 111, 130, 149, 168, 188],
+        [0, 13, 38, 67, 98, 130, 161, 191, 217, 239, 255],
+        [0, 38, 62, 84, 105, 125, 146, 168, 191, 218, 255],
+        [0, 25, 51, 76, 101, 123, 139, 150, 164, 190, 228],
+        [0, 25, 51, 76, 102, 130, 162, 199, 234, 255, 255],
+        [0, 44, 77, 104, 125, 141, 158, 178, 204, 229, 255],
+        [0, 13, 32, 55, 83, 115, 148, 178, 204, 229, 255],
+        [0, 25, 51, 76, 102, 127, 153, 178, 220, 255, 255],
+        [0, 25, 51, 76, 102, 127, 153, 178, 202, 220, 234],
+        [16, 39, 58, 79, 102, 127, 153, 178, 204, 229, 255],
+        [0, 11, 44, 74, 102, 127, 153, 178, 204, 229, 255]
+    ],
+    [
+        [0, 23, 48, 74, 101, 128, 155, 181, 207, 231, 250],
+        [0, 36, 70, 106, 142, 177, 210, 234, 247, 253, 255],
+        [0, 13, 32, 51, 71, 91, 111, 131, 151, 171, 190],
+        [0, 12, 36, 65, 97, 131, 163, 193, 219, 240, 253],
+        [0, 35, 60, 83, 105, 126, 147, 170, 194, 220, 244],
+        [0, 23, 48, 74, 100, 124, 141, 152, 166, 193, 226],
+        [0, 23, 48, 74, 102, 131, 164, 202, 235, 251, 255],
+        [0, 41, 75, 103, 125, 143, 160, 181, 207, 231, 250],
+        [0, 10, 29, 53, 81, 114, 150, 181, 207, 231, 250],
+        [0, 23, 48, 74, 101, 128, 155, 181, 207, 255, 255],
+        [0, 23, 48, 74, 101, 128, 155, 181, 204, 222, 236],
+        [13, 36, 55, 77, 101, 128, 155, 181, 207, 231, 250],
+        [0, 9, 41, 72, 101, 128, 155, 181, 207, 231, 250]
+    ]
+]
+
+@target(os: "macos")
+test "the tone sliders move a gray ramp as before" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        for kind in 0..2 {
+            let img = ramp(kind == 1)
+            let id = upload(mut d, img)
+            for k in 0..13 {
+                let px = codes(d, plain_render(mut d, id, ramp_edit(k), View { size: [1024, 16] }))
+                for i in 0..11 {
+                    let got = (px[(8 * 1024 + std.num.min(i * 1023 / 10, 1023)) * 4].to_f32() / 257.0).round().to_i64()
+                    assert (got - RAMP[kind][k][i]).abs() <= 1
+                }
+            }
+            d.release_source(id)
+        }
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "the histogram counts the pixels on screen" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, display_picture(640, 400))
+        // The photo is 400 x 250 px in this view.
+        let v = View { size: [400, 300] }
+        let _ = plain_render(mut d, id, core.EditParams {}, v)
+        for channel in d.histogram() {
+            let sum: u32 = 0
+            for n in channel { sum += n }
+            assert sum == 400 * 250
+        }
+        let n = d.hist.count
+        // The same inputs again: no GPU work.
+        let a = plain_render(mut d, id, core.EditParams {}, v)
+        assert d.hist.count == n
+        let b = plain_render(mut d, id, core.EditParams { exposure: 0.1 }, v)
+        assert d.hist.count == n + 1 && a == b
+        d.release()
+    }
+}
+
+/// One change of a part of an edit where the masks, the spots, the points and the film are in use. False: k is too large.
+fn change(mut p: core.EditParams, k: u64) -> bool {
+    match k {
+        0 => p.temperature += 1.0
+        1 => p.tint += 1.0
+        2 => p.exposure += 1.0
+        3 => p.contrast += 1.0
+        4 => p.highlights += 1.0
+        5 => p.shadows += 1.0
+        6 => p.whites += 1.0
+        7 => p.blacks += 1.0
+        8 => p.texture += 1.0
+        9 => p.clarity += 1.0
+        10 => p.dehaze += 1.0
+        11 => p.vibrance += 1.0
+        12 => p.saturation += 1.0
+        13 => p.curve_rgb.points[1].y += 0.1
+        14 => p.curve_r.points[1].y += 0.1
+        15 => p.curve_g.points[1].y += 0.1
+        16 => p.curve_b.points[1].y += 0.1
+        17 => p.hsl[7].hue += 1.0
+        18 => p.grade_shadows.hue += 1.0
+        19 => p.grade_midtones.saturation += 1.0
+        20 => p.grade_highlights.luminance += 1.0
+        21 => p.grade_global.hue += 1.0
+        22 => p.grade_blending += 1.0
+        23 => p.grade_balance += 1.0
+        24 => p.calib_shadow_tint += 1.0
+        25 => p.calib_red_hue += 1.0
+        26 => p.calib_red_sat += 1.0
+        27 => p.calib_green_hue += 1.0
+        28 => p.calib_green_sat += 1.0
+        29 => p.calib_blue_hue += 1.0
+        30 => p.calib_blue_sat += 1.0
+        31 => p.profile_look = .Vivid
+        32 => p.profile_amount += 1.0
+        33 => p.camera_profile_id += 1
+        34 => p.points[1].variance += 1.0
+        35 => p.point_count += 1
+        36 => p.sharpen_amount += 1.0
+        37 => p.sharpen_radius += 1.0
+        38 => p.sharpen_detail += 1.0
+        39 => p.sharpen_masking += 1.0
+        40 => p.nr_luminance += 1.0
+        41 => p.nr_color += 1.0
+        42 => p.vignette_amount += 1.0
+        43 => p.vignette_midpoint += 1.0
+        44 => p.vignette_feather += 1.0
+        45 => p.vignette_roundness += 1.0
+        46 => p.vignette_highlights += 1.0
+        47 => p.grain_amount += 1.0
+        48 => p.grain_size += 1.0
+        49 => p.grain_roughness += 1.0
+        50 => p.lens_blur_amount += 1.0
+        51 => p.lens_blur_shape += 1.0
+        52 => p.lens_blur_near += 1.0
+        53 => p.lens_blur_far += 1.0
+        54 => p.crop.angle_deg += 1.0
+        55 => p.rotate_quarters += 1
+        56 => p.flip_h = true
+        57 => p.lens_distortion += 1.0
+        58 => p.lens_vignette += 1.0
+        59 => p.lens_vignette_midpoint += 1.0
+        60 => p.ca_red_cyan += 1.0
+        61 => p.ca_blue_yellow += 1.0
+        62 => p.defringe_purple_amount += 1.0
+        63 => p.defringe_green_amount += 1.0
+        64 => p.defringe_purple_hue[1] += 1.0
+        65 => p.defringe_green_hue[0] += 1.0
+        66 => p.lens_profile_enable = true
+        67 => p.lens_profile_ca = true
+        68 => p.lens_profile_id += 1
+        69 => p.lens_profile_distortion += 1.0
+        70 => p.lens_profile_vignette += 1.0
+        71 => p.tf_vertical += 1.0
+        72 => p.tf_horizontal += 1.0
+        73 => p.tf_rotate += 1.0
+        74 => p.tf_aspect += 1.0
+        75 => p.tf_scale += 1.0
+        76 => p.tf_offset_x += 1.0
+        77 => p.tf_offset_y += 1.0
+        78 => p.tf_constrain = true
+        79 => p.film.amount = 0.5
+        80 => p.lut.id = 7
+        81 => p.mask_groups[1].adjust.v[3] += 1.0
+        82 => p.mask_count -= 1
+        83 => p.brush_rev += 1
+        84 => p.bypass = std.Flags.of(core.Stage.Curve)
+        85 => p.spots[1].radius += 0.1
+        86 => p.spot_count -= 1
+        87 => p.contrast_pivot += 1.0
+        88 => p.density += 1.0
+        89 => p.rolloff_highlights += 1.0
+        90 => p.rolloff_shadows += 1.0
+        91 => { p.color_curves[0].count = 1; p.color_curves[0].points[0].y = 0.6 }
+        92 => { p.color_curves[1].count = 1; p.color_curves[1].points[0].y = 0.6 }
+        93 => { p.color_curves[2].count = 1; p.color_curves[2].points[0].y = 0.6 }
+        94 => { p.color_curves[3].count = 1; p.color_curves[3].points[0].y = 0.6 }
+        95 => { p.color_curves[4].count = 1; p.color_curves[4].points[0].y = 0.6 }
+        96 => p.lens_blur_focus += 1.0
+        97 => p.lens_blur_x += 0.1
+        98 => p.lens_blur_y += 0.1
+        99 => p.lens_blur_width += 0.1
+        100 => p.lens_blur_height += 0.1
+        101 => p.lens_blur_angle += 1.0
+        102 => p.lens_blur_feather += 1.0
+        _ => { return false }
+    }
+    true
+}
+
+test "the key of a render has all parts of an edit" {
+    // Another size: a field came or went. Look at mix_edit_without_curves and mix_curves, and at change above.
+    assert std.mem.size_of<core.EditParams>() == 47136
+    let p = core.EditParams { mask_count: 2, spot_count: 2, point_count: 2 }
+    let seen: Set<u64> = Set.new()
+    let base = core.HASH_SEED
+    mix_edit(mut base, p)
+    let _ = seen.insert(base)
+    let k: u64 = 0
+    while true {
+        let q = p
+        if !change(mut q, k) { break }
+        let key = core.HASH_SEED
+        mix_edit(mut key, q)
+        assert !seen.contains(key)
+        let _ = seen.insert(key)
+        k += 1
+    }
+    assert k == 103
+    // Parts that are not in use do not count.
+    p.mask_groups[2].amount = 5.0
+    p.spots[2].radius = 1.0
+    let key = core.HASH_SEED
+    mix_edit(mut key, p)
+    assert key == base
+}
+
+/// The color of the pixel at u, v (0..1): 0 dark, 1 red, 2 green.
+priv fn mark_at(img: core.PixelBuffer, u: f32, v: f32) -> u64 {
+    let i = ((v * img.height.to_f32()).to_u64() * img.width + (u * img.width.to_f32()).to_u64()) * 4
+    if img.pixels[i] > 30000 { 1 } else if img.pixels[i + 1] > 30000 { 2 } else { 0 }
+}
+
+@target(os: "macos")
+test "a source turns with its EXIF orientation" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        // Red at the top left, green at the top right.
+        let img = core.PixelBuffer { width: 64, height: 32, transfer: .SRGB, primaries: .SRGB }
+        img.pixels = picture(64, 32) { x, y => if y >= 12 { [0.0; 3] } else if x < 20 { [0.9, 0.0, 0.0] } else if x >= 44 { [0.0, 0.9, 0.0] } else { [0.0; 3] } }
+        // The colors of the corners: top left, top right, bottom left, bottom right.
+        let want: [(core.Orientation, [u64; 4]); 8] = [
+            (.Normal, [1, 2, 0, 0]), (.FlipH, [2, 1, 0, 0]), (.Rotate180, [0, 0, 2, 1]), (.FlipV, [0, 0, 1, 2]),
+            (.Transpose, [1, 0, 2, 0]), (.Rotate90CW, [0, 1, 0, 2]), (.Transverse, [0, 2, 0, 1]), (.Rotate90CCW, [2, 0, 1, 0]),
+        ]
+        for (turn, corners) in want {
+            let cmd = d.queue.commands()
+            let id = d.set_source(cmd, img, core.PhotoMetadata { orientation: turn }, SourceOptions {})
+            cmd.commit()
+            let out = d.export(id, core.EditParams {}, .None, ExportOptions {})
+            cmd.release()
+            let turned = turn is .Transpose | .Rotate90CW | .Transverse | .Rotate90CCW
+            assert [out.width, out.height] == (if turned { [32u64, 64u64] } else { [64u64, 32u64] })
+            assert [mark_at(out, 0.1, 0.1), mark_at(out, 0.9, 0.1), mark_at(out, 0.1, 0.9), mark_at(out, 0.9, 0.9)] == corners
+            d.release_source(id)
+        }
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a large image is the same in bands" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        // 1024 rows in a band.
+        let (w, h) = (8192u64, 1060u64)
+        let img = core.PixelBuffer { width: w, height: h, pixels: Vec.filled(w * h * 4, 9000), transfer: .Linear, primaries: .Rec2020 }
+        for y in 1000..1040u64 { for x in 0..64u64 { img.pixels[(y * w + x) * 4 + x % 3] = (y * 50 + x).to_u16() } }
+        let q = mtl.Gpu.new_queue()
+        let regions: Vec<Vec<f32>> = []
+        for banded in [false, true] {
+            let cmd = q.commands()
+            let id = d.set_source(cmd, img, core.PhotoMetadata {}, SourceOptions { queue: if banded { .Some(q) } else { .None }, brush_colors: false })
+            cmd.commit()
+            d.source_wait(id)
+            cmd.release()
+            regions.push(d.read_region(id, [0, 1000], [64, 40]) ?? [])
+            d.release_source(id)
+        }
+        assert regions[0].len() == 64 * 40 * 3 && regions[0] == regions[1]
+        q.release()
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "an image over the texture limit gets a smaller texture" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, display_picture(20000, 16))
+        if d.source(id) is .Some(s) { assert [s.tex_w, s.tex_h] == [16384, 14] && [s.full_w, s.full_h] == [20000, 16] } else { assert false }
+        // An export has the size of the photo.
+        let out = d.export(id, core.EditParams {}, .None, ExportOptions {})
+        assert out.width == 20000 && out.height == 16
+        d.release()
+    }
+}
+
+/// The GPU writes a large export into its result and a small one into a buffer.
+@target(os: "macos")
+test "a large export has the pixels of its parts" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, display_picture(1200, 900))
+        let p = core.EditParams { exposure: 0.5, contrast: 20.0 }
+        let e = d.export_async(id, p, .None, ExportOptions {})
+        assert !e.pixels.is_empty()
+        let all = e.take()
+        assert all.width == 1200 && all.height == 900 && all.pixels.len() == 1200 * 900 * 4
+        for k in 0..2u64 {
+            let part = d.export_control(id, p, .None, 1200, ControlExport { area: .Some([0.0, 0.5 * k.to_f32(), 1.0, 0.5]) })
+            assert part.width == 1200 && part.height == 450 && part.pixels == all.pixels[k * 450 * 4800..(k + 1) * 450 * 4800]
+        }
+        e = d.export_async(id, p, .None, ExportOptions {})
+        e.drop()
+        assert e.is_none() && e.pixels.is_empty()
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a source can go at any time" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let img = display_picture(300, 200)
+        let id = upload(mut d, img)
+        let p = core.EditParams { exposure: 0.5, clarity: 30.0, texture: 20.0 }
+        let o = ExportOptions { width: 150 }
+        let want = d.export(id, p, .None, o)
+        // The export goes on without its source.
+        let e = d.export_async(id, p, .None, o)
+        d.release_source(id)
+        assert !e.is_none()
+        let got = e.take()
+        assert got.width == 150 && got.height == 100 && got.pixels == want.pixels
+        // The source is gone.
+        assert d.source(id).is_none() && d.export_async(id, p, .None, o).is_none()
+        assert plain_render(mut d, id, p, View { size: [30, 20] }).is_none()
+        // Pixels are missing.
+        let _ = img.pixels.pop()?
+        let cmd = d.queue.commands()
+        assert d.set_source(cmd, img, core.PhotoMetadata {}, SourceOptions {}).is_none()
+        cmd.commit()
+        cmd.release()
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "an export next to a frame has its own analysis" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let img = display_picture(300, 200)
+        let p = core.EditParams { clarity: 60.0, dehaze: 40.0 }
+        let other = mtl.Gpu.new_queue()
+        let o = ExportOptions { width: 150, queue: .Some(other) }
+        let alone = upload(mut d, img)
+        let want = d.export(alone, p, .None, o)
+        // The frame encodes the analysis of its source, but the GPU gets it after the export.
+        let id = upload(mut d, img)
+        let frame = d.queue.commands()
+        let _ = d.render(mut frame, id, p, .None, View { size: [150, 100] })
+        let got = d.export(id, p, .None, o)
+        frame.commit()
+        frame.release()
+        assert got.pixels == want.pixels
+        other.release()
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "the scene meter puts the median of a raw photo in place" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let raw = upload(mut d, scene_picture(300, 200))
+        let jpeg = upload(mut d, display_picture(300, 200))
+        assert d.source_meter(jpeg).is_none() && d.source_scene(jpeg).is_some()
+        let pts = d.source_scene(raw) ?? [0.0; 3]
+        assert (pts[1] + (d.source_meter(raw) ?? 0.0) - METER_Y.log2()).abs() < 1.0e-5
+        // The points of another source of the photo, and the limit of the meter.
+        d.set_scene(raw, [-9.0, -8.0, 0.0])
+        assert d.source_scene(raw) == .Some([-9.0, -8.0, 0.0]) && d.source_meter(raw) == .Some(3.0)
+        // A look is for raw photos only.
+        let v = View { size: [90, 60] }
+        for (id, moves) in [(raw, true), (jpeg, false)] {
+            let before = render_px(mut d, id, core.EditParams {}, v)
+            d.set_look(id, SourceLook { exposure: 1.0, shadows: 20.0 })
+            assert (render_px(mut d, id, core.EditParams {}, v) != before) == moves
+        }
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a film render in parts ends as a whole one" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        film.load_worker() { }
+        let d = Develop.new()?
+        let id = upload(mut d, scene_picture(600, 400))
+        let p = film_edit("kodak_portra_400", "kodak_endura_premier")
+        for zoom in [0.0f32, 1.5] {
+            let v = View { size: [300, 200], zoom }
+            let calls: u64 = 0
+            let tex = mtl.Texture.none()
+            while true {
+                calls += 1
+                let cmd = d.queue.commands()
+                let step = d.render_step(mut cmd, id, p, .None, v, true)
+                cmd.commit()
+                cmd.release()
+                tex = step.tex
+                if step.done { break }
+            }
+            assert calls >= 2 && calls <= 6
+            let parts = texels(d, tex)
+            // Another view drops the canvas.
+            let _ = plain_render(mut d, id, p, View { size: [100, 80] })
+            assert render_px(mut d, id, p, v) == parts
+        }
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "the film sees each change of its scene" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        film.load_worker() { }
+        let d = Develop.new()?
+        let id = upload(mut d, scene_picture(300, 200))
+        let base = film_edit("kodak_portra_400", "kodak_endura_premier")
+        let v = View { size: [150, 100] }
+        let small = View { size: [60, 40] }
+        for k in 0..8 {
+            let from = base
+            if k == 0 { from.lens_vignette = -90.0 }
+            let before = render_px(mut d, id, from, v)
+            let p = from
+            match k {
+                0 => p.crop.rect = core.rect(0.3, 0.2, 0.6, 0.7)
+                1 => p.calib_red_hue = 80.0
+                2 => p.lens_vignette = -90.0
+                3 => p.profile_look = .Vivid
+                4 => p.exposure = 0.7
+                5 => p.film.halation = 4.0
+                6 => p.ca_red_cyan = 100.0
+                _ => d.set_scene(id, [-7.0, -4.0, 0.2])
+            }
+            let warm = render_px(mut d, id, p, v)
+            assert warm != before
+            // Now without the caches of the source, of the canvas and of the film.
+            d.trim_source(id)
+            for i in 0..4 {
+                let other = base
+                other.film.halation = 2.0 + 0.25 * i.to_f32()
+                let _ = plain_render(mut d, id, other, small)
+            }
+            assert render_px(mut d, id, p, v) == warm
+        }
+        d.release()
+    }
+}
+
+/// sRGB encoded value of a linear one.
+priv fn enc_srgb(v: f64) -> f64 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 } }
+
+priv fn px3(px: [u16], i: u64) -> [f32; 3] {
+    [px[4 * i].to_f32() / 65535.0, px[4 * i + 1].to_f32() / 65535.0, px[4 * i + 2].to_f32() / 65535.0]
+}
+
+priv fn color_gap(a: [f32; 3], b: [f32; 3]) -> f32 { (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs()) }
+
+@target(os: "macos")
+test "new grading tools: neutral settings are bit identical" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, display_picture(96, 48))
+        let base = full_export(mut d, id, core.EditParams {}, .SRGB)
+        // A pivot with no contrast, neutral curves on the middle line and zero sliders do nothing.
+        let p = core.EditParams { contrast_pivot: 80.0 }
+        for k in 0..5u64 {
+            p.color_curves[k].count = if k < 3 { 3 } else { 2 }
+            for i in 0..p.color_curves[k].count { p.color_curves[k].points[i] = core.Vec2 { x: i.to_f32() / (p.color_curves[k].count - 1).to_f32(), y: 0.5 } }
+        }
+        assert full_export(mut d, id, p, .SRGB) == base
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a hue curve that moves blue leaves red, skin and gray" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let pixels = picture(4, 1) { x, _ =>
+            match x {
+                0 => [1.0f32, 0.0, 0.0]
+                1 => [0.9f32, 0.65, 0.5]
+                2 => [0.5f32, 0.5, 0.5]
+                _ => [0.0f32, 0.0, 1.0]
+            }
+        }
+        let id = upload(mut d, core.PixelBuffer { width: 4, height: 1, pixels: move pixels, transfer: .SRGB, primaries: .SRGB })
+        let base = full_export(mut d, id, core.EditParams {}, .SRGB)
+        let red_h = oklab_hue_of(0.0).0
+        let blue_h = oklab_hue_of(240.0).0
+        let xc = (blue_h - red_h) / std.f64.TAU
+        if xc < 0.0 { xc += 1.0 }
+        let p = core.EditParams {}
+        let c = p.color_curves[0]
+        c.count = 3
+        c.points[0] = core.Vec2 { x: (xc - 1.0 / 12.0).to_f32(), y: 0.5 }
+        c.points[1] = core.Vec2 { x: xc.to_f32(), y: 0.85 }
+        c.points[2] = core.Vec2 { x: (xc + 1.0 / 12.0).to_f32(), y: 0.5 }
+        p.color_curves[0] = c
+        let moved = full_export(mut d, id, p, .SRGB)
+        for i in 0..3u64 {
+            let gap = color_gap(px3(base, i), px3(moved, i))
+            assert gap < 0.002
+        }
+        assert color_gap(px3(base, 3), px3(moved, 3)) > 0.01
+        d.release()
+    }
+}
+
+test "a sat curve keeps its inner points" {
+    let p = core.EditParams {}
+    p.color_curves[4].count = 2
+    p.color_curves[4].points[0] = core.v2(0.4, 0.8)
+    p.color_curves[4].points[1] = core.v2(0.6, 0.8)
+    let t = bake_color_curves(p)
+    let at = 4 * COLOR_CURVE_SIZE
+    assert t[at].abs() < 1.0e-6 && t[at + 255].abs() < 1.0e-6
+    assert (t[at + 128] - 0.6).abs() < 0.01 && t[at + 40] > 0.05
+}
+
+@target(os: "macos")
+test "density keeps the largest channel" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let pixels = picture(3, 1) { x, _ =>
+            match x {
+                0 => [0.2f32, 0.4, 0.8]
+                1 => [0.9f32, 0.2, 0.1]
+                _ => [0.3f32, 0.3, 0.3]
+            }
+        }
+        let id = upload(mut d, core.PixelBuffer { width: 3, height: 1, pixels: move pixels, transfer: .SRGB, primaries: .SRGB })
+        let base = full_export(mut d, id, core.EditParams {}, .SRGB)
+        let p = core.EditParams { density: 60.0 }
+        let dense = full_export(mut d, id, p, .SRGB)
+        for i in 0..3u64 {
+            let a = px3(base, i)
+            let b = px3(dense, i)
+            assert (a[0].max(a[1]).max(a[2]) - b[0].max(b[1]).max(b[2])).abs() < 0.002
+        }
+        assert px3(base, 0)[0] - px3(dense, 0)[0] > 0.02
+        assert px3(base, 2)[0] == px3(dense, 2)[0]
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "the contrast pivot keeps the pivot tone" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let id = upload(mut d, ramp(false))
+        let base = full_export(mut d, id, core.EditParams {}, .SRGB)
+        let p = core.EditParams { contrast: 70.0, contrast_pivot: -50.0 }
+        let shifted = full_export(mut d, id, p, .SRGB)
+        let y = 0.18 * (2.0f64).pow(-1.5)
+        let idx = (enc_srgb(y) * 1023.0).round().to_u64()
+        let at = 8 * 1024 + idx
+        let gap = color_gap(px3(base, at), px3(shifted, at))
+        assert gap < 0.002
+        // The rest of the ramp moved.
+        assert color_gap(px3(base, 8 * 1024 + 600), px3(shifted, 8 * 1024 + 600)) > 0.02
+        d.release()
+    }
+}
+
+@target(os: "macos")
+test "a hue curve is continuous across 0 and 360" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        let w: u64 = 720
+        // Colors of half saturation: the shift stays inside the gamut, so the curve itself shows.
+        let pixels = picture(w, 2) { x, _ =>
+            let h = 360.0 * x.to_f64() / (w - 1).to_f64() % 360.0
+            let c = hsv_to_rgb(h)
+            [(0.5 + 0.25 * (c[0] - 0.5)).to_f32(), (0.5 + 0.25 * (c[1] - 0.5)).to_f32(), (0.5 + 0.25 * (c[2] - 0.5)).to_f32()]
+        }
+        let id = upload(mut d, core.PixelBuffer { width: w, height: 2, pixels: move pixels, transfer: .SRGB, primaries: .SRGB })
+        let p = core.EditParams {}
+        let c = p.color_curves[0]
+        c.count = 3
+        c.points[0] = core.Vec2 { x: 0.0, y: 0.8 }
+        c.points[1] = core.Vec2 { x: 1.0 / 12.0, y: 0.5 }
+        c.points[2] = core.Vec2 { x: 1.0 - 1.0 / 12.0, y: 0.5 }
+        p.color_curves[0] = c
+        let out = full_export(mut d, id, p, .SRGB)
+        let worst: f32 = 0.0
+        for x in 0..w - 1 {
+            let gap = color_gap(px3(out, x), px3(out, x + 1))
+            worst = worst.max(gap)
+        }
+        let wrap = color_gap(px3(out, w - 2), px3(out, w - 1))
+        assert wrap < 0.01 && worst < 0.01 && color_gap(px3(out, w - 1), px3(out, 0)) < 0.002
+        d.release()
+    }
+}
+
+/// Standard deviation of the green codes.
+priv fn spread(px: [u16]) -> f64 {
+    let n = (px.len() / 4).to_f64()
+    let mean: f64 = 0.0
+    for i in 0..px.len() / 4 { mean += px[i * 4 + 1].to_f64() / n }
+    let sum: f64 = 0.0
+    for i in 0..px.len() / 4 {
+        let e = px[i * 4 + 1].to_f64() - mean
+        sum += e * e / n
+    }
+    sum.sqrt()
+}
+
+@target(os: "macos")
+test "noise reduction, sharpening and grain act at full size" {
+    provide { ViewTest, mtl.MetalSys, mtl.Gpu.Metal, core.Assets.Dir("build/assets") } {
+        let d = Develop.new()?
+        // Gray with noise in each channel.
+        let pixels = picture(256, 256) { x, y =>
+            let n = ((x * 73856093) ^ (y * 19349663)).to_u32()
+            n = (n ^ (n >> 13)).wrapping_mul(0x5bd1e995)
+            [0.45 + 0.1 * (n & 255).to_f32() / 255.0, 0.45 + 0.1 * ((n >> 8) & 255).to_f32() / 255.0, 0.45 + 0.1 * ((n >> 16) & 255).to_f32() / 255.0]
+        }
+        let id = upload(mut d, core.PixelBuffer { width: 256, height: 256, pixels: move pixels, transfer: .SRGB, primaries: .SRGB })
+        let v = View { size: [128, 128], zoom: 1.0 }
+        let spreads: Vec<f64> = []
+        for p in [
+            core.EditParams {}
+            core.EditParams { nr_luminance: 40.0, nr_color: 40.0 }
+            core.EditParams { sharpen_amount: 100.0, sharpen_radius: 1.0, sharpen_detail: 25.0 }
+            core.EditParams { grain_amount: 50.0 }
+        ] { spreads.push(spread(codes(d, plain_render(mut d, id, p, v)))) }
+        assert spreads[1] < 0.6 * spreads[0]
+        assert spreads[2] > 1.3 * spreads[0]
+        assert spreads[3] > 1.1 * spreads[0]
+        d.release()
+    }
+}

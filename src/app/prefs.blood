@@ -1,0 +1,200 @@
+/// The preferences: window layout and tool settings in <support>/ui.prefs, one "key value" per
+/// line.
+namespace app
+
+/// Heal and brush settings: size, feather and opacity of heal; size, feather, flow and density
+/// of the brush.
+@derive(Copy, Eq)
+pub struct ToolPrefs { pub v: [f32; 7] = [0.0; 7] }
+
+priv const TOOL_PREF_KEYS: [str; 7] = ["heal_size", "heal_feather", "heal_opacity", "brush_size", "brush_feather", "brush_flow", "brush_density"]
+/// The bands with an open part that a preference keeps.
+priv const PART_PREFS: [(str, PanelSection); 2] = [("develop_chips_color", PanelSection.Color), ("develop_chips_film", PanelSection.Film)]
+
+priv fn App.prefs_path(a: App) -> str { core.join_path(a.cat.dirs.support, "ui.prefs") }
+
+priv fn App.tool_prefs(a: App) -> ToolPrefs {
+    let b = a.masks.brush_sets[0]
+    ToolPrefs { v: [a.retouch.size, a.retouch.feather, a.retouch.opacity, b[0], b[1], b[2], b[3]] }
+}
+
+/// The "key value" lines of a preferences file. Empty when there is no file.
+pub fn read_prefs(path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let data = (try std.sys.Fs.read(path)).unwrap_or([])
+    let out: Vec<(str, str)> = []
+    for line in std.text.from_utf8_lossy(data).split("\n") {
+        let words = std.text.split_whitespace(line)
+        if words.len() == 2 { out.push((words[0].clone(), words[1].clone())) }
+    }
+    out
+}
+
+pub fn App.prefs_load(mut a: App) needs { AppSys } {
+    // The tools start at their defaults; the file overrides them below.
+    a.masks_brush_defaults()
+    let lines = read_prefs(a.prefs_path())
+    // A new install has nothing to migrate.
+    if lines.is_empty() { a.ui_rev = 2 }
+    for (key, value) in lines {
+        if key == "photo" {
+            a.session.photo = catalog.PhotoId { raw: std.num.parse_u64(value) ?? 0 }
+            continue
+        }
+        let v = std.num.parse_f32(value) ?? -1.0
+        if v < 0.0 { continue }
+        a.prefs_set(key, v)
+    }
+    if a.ui_rev < 2 {
+        // An old build can have saved 0.
+        a.develop_left = true
+        a.ui_rev = 2
+        a.prefs_dirty = true
+    }
+    a.tool_prefs_saved = a.tool_prefs()
+}
+
+/// One line of the file. Unknown keys and values out of range change nothing.
+priv fn App.prefs_set(mut a: App, key: str, v: f32) {
+    let on = v > 0.5
+    let n = v.to_u64()
+    if std.slice.find_index(TOOL_PREF_KEYS, { k => k == key }) is .Some(i) {
+        match i {
+            0 => { a.retouch.size = v.max(1.0).min(RETOUCH_SIZE_MAX) }
+            1 => { a.retouch.feather = v.min(100.0) }
+            2 => { a.retouch.opacity = v.min(100.0) }
+            3 => { a.masks.brush_sets[0][0] = v.max(1.0).min(BRUSH_SIZE_MAX) }
+            _ => { a.masks.brush_sets[0][i - 3] = v.min(100.0) }
+        }
+        return
+    }
+    // Old builds had more than one part open: the first one stays.
+    for (name, band) in PART_PREFS { if key == name { a.open_parts[band.index()] = first_bit(n.to_u32()) } }
+    let zoom = v.max(PIXEL_ZOOM_MIN).min(PIXEL_ZOOM_MAX)
+    match key {
+        "left_w" => { a.left_w = v.max(PANEL_MIN_W).min(PANEL_MAX_W) }
+        "right_w" => { a.right_w = v.max(PANEL_MIN_W).min(PANEL_MAX_W) }
+        "scope" => { a.scopes.kind = ScopeKind.at(n) ?? .Vector }
+        "ui_rev" => { a.ui_rev = n }
+        "develop_open" => {
+            a.ui.stack.open = n.to_u32()
+            a.develop_open_set = true
+        }
+        "thumb_size" => { a.thumb_size = v.max(CELL_MIN).min(CELL_MAX) }
+        "develop_left" => { a.develop_left = on }
+        "ui_scale" => { a.ui_scale = v.max(UI_SCALE_MIN).min(UI_SCALE_MAX) }
+        "grid_mode" => { a.grid_mode = GridMode.at(n) ?? a.grid_mode }
+        "thumb_cache" => { if n < THUMB_CACHE_MAX.len() { a.thumb_cache = n } }
+        "ask_remove" => { a.ask_remove = on }
+        "lens_profile_new" => { a.cat.lens_profile_new = on }
+        "show_seconds" => { a.show_seconds = v.max(SHOW_MIN_S).min(SHOW_MAX_S) }
+        "show_fade" => { a.show_fade = on }
+        "face_detection" => { a.faces.on = on }
+        "backup_every" => { a.backup_every = catalog.BackupEvery.at(n) ?? a.backup_every }
+        "compare_last" => { if n > 0 { a.compare.last = CompareMode.at(n) ?? a.compare.last } }
+        "detail_view" => { a.detail.on = on }
+        "pixel_grid" => { a.pixel_grid = on }
+        "gray_surround" => { a.gray_surround = on }
+        "pixel_smooth_from" => { a.pixel_smooth[0] = zoom }
+        "pixel_smooth_to" => { a.pixel_smooth[1] = zoom }
+        "pixel_zoom_from" => { a.pixel_zoom[0] = zoom }
+        "develop" => { a.session.develop = on }
+        "pixel_zoom_to" => { a.pixel_zoom[1] = zoom }
+        _ => {}
+    }
+}
+
+/// The lowest bit that is set, alone.
+fn first_bit(n: u32) -> u32 {
+    for i in 0u32..32 { if n >> i & 1 != 0 { return 1u32 << i } }
+    0
+}
+
+priv fn flag_digit(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// The photo and the module at the end of the last session.
+@derive(Copy, Eq)
+pub struct Session { priv photo: catalog.PhotoId = catalog.NO_PHOTO, priv develop: bool = false }
+
+priv fn App.session_now(a: App) -> Session { Session { photo: a.current, develop: a.module is .Develop } }
+
+/// Goes on where the last session ended. Scripts start in the Library.
+pub fn App.session_restore(mut a: App) needs { AppSys } {
+    let Session { photo: id, develop } = a.session
+    if a.headless && !env_on("GHEST_SESSION") { return }
+    let there = a.cat.photo(id) is .Some(p) && !p.missing
+    if !there || !a.current.is_none() { return }
+    a.set_current(id)
+    a.anchor_id = id
+    if develop { a.set_module(.Develop) }
+}
+
+/// At the end of the session.
+pub fn App.prefs_finish(mut a: App) needs { AppSys } {
+    if a.prefs_dirty || a.session_now() != a.session { a.prefs_save() }
+}
+
+pub fn App.prefs_save(mut a: App) needs { AppSys } {
+    a.prefs_dirty = false
+    a.session = a.session_now()
+    let t = a.tool_prefs()
+    a.tool_prefs_saved = t
+    let out: Vec<(str, str)> = [
+        ("left_w", decimal(a.left_w, 0)), ("right_w", decimal(a.right_w, 0)), ("thumb_size", decimal(a.thumb_size, 0)), ("grid_mode", "${a.grid_mode.index()}"),
+        ("develop_left", flag_digit(a.develop_left)), ("ui_scale", decimal(a.ui_scale, 2)), ("thumb_cache", "${a.thumb_cache}"),
+        ("ask_remove", flag_digit(a.ask_remove)), ("backup_every", "${a.backup_every.index()}"),
+    ]
+    for i in 0..TOOL_PREF_KEYS.len() { out.push((TOOL_PREF_KEYS[i].clone(), decimal(t.v[i], 1))) }
+    out.push(("show_seconds", decimal(a.show_seconds, 0)))
+    out.push(("show_fade", flag_digit(a.show_fade)))
+    out.push(("face_detection", flag_digit(a.faces.on)))
+    out.push(("lens_profile_new", flag_digit(a.cat.lens_profile_new)))
+    out.push(("detail_view", flag_digit(a.detail.on)))
+    out.push(("pixel_grid", flag_digit(a.pixel_grid)))
+    out.push(("gray_surround", flag_digit(a.gray_surround)))
+    out.push(("pixel_smooth_from", decimal(a.pixel_smooth[0], 1)))
+    out.push(("pixel_smooth_to", decimal(a.pixel_smooth[1], 1)))
+    out.push(("pixel_zoom_from", decimal(a.pixel_zoom[0], 1)))
+    out.push(("pixel_zoom_to", decimal(a.pixel_zoom[1], 1)))
+    out.push(("compare_last", "${a.compare.last.index()}"))
+    if a.develop_open_set { out.push(("develop_open", "${a.ui.stack.open}")) }
+    out.push(("photo", "${a.session.photo.raw}"))
+    out.push(("develop", flag_digit(a.session.develop)))
+    out.push(("ui_rev", "${a.ui_rev}"))
+    out.push(("scope", "${a.scopes.kind.index()}"))
+    for (name, band) in PART_PREFS { out.push((name.clone(), "${a.open_parts[band.index()]}")) }
+    write_prefs(a.prefs_path(), out)
+}
+
+/// Writes a "key value" file for read_prefs.
+pub fn write_prefs(path: str, lines: [(str, str)]) needs { std.sys.Fs } {
+    let s = ""
+    for (k, v) in lines { s.push("$k $v\n") }
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(s))
+}
+
+/// v with n decimals.
+pub fn decimal(v: f32, n: u64) -> str { std.text.fmt_f64_fixed_ties_even(v.to_f64(), n) }
+
+/// Text of at least n characters, for columns on the console.
+pub fn pad_start(s: str, n: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, s, n, std.text.Char(' '))
+    out
+}
+
+pub fn pad_end(s: str, n: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, s, n, std.text.Char(' '))
+    out
+}
+
+/// Saves once the mouse is up, so drags write one file.
+pub fn App.prefs_update(mut a: App) needs { AppSys } {
+    if a.tool_prefs() != a.tool_prefs_saved { a.prefs_dirty = true }
+    if a.prefs_dirty && a.ui.input.mouse_down.is_empty() { a.prefs_save() }
+}
+
+pub fn App.set_thumb_size(mut a: App, v: f32) {
+    a.thumb_size = v.max(CELL_MIN).min(CELL_MAX)
+    a.prefs_dirty = true
+}

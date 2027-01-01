@@ -1,0 +1,545 @@
+/// The edit JSON: edits, film, lens profiles and LUTs, and texts that the Odin version wrote.
+namespace catalog
+
+/// A catalog that knows two film stocks.
+priv fn edit_catalog() -> Catalog {
+    let c = Catalog {}
+    for id in ["kodak_portra_400", "ilford_hp5_plus"] { c.film_stocks.push(FilmStock { id: id.clone(), ref: core.stock_ref(id), data_hash: 77 }) }
+    c
+}
+
+priv fn edit_text(p: core.EditParams) -> str { edit_catalog().edit_to_json(p, false, all_groups(), .None) }
+
+/// An edit that no test expects when the text is refused.
+priv fn edit_read(text: str, is_raw: bool = false) -> core.EditParams {
+    let c = edit_catalog()
+    c.edit_from_json(text, is_raw, all_groups()) ?? core.EditParams { exposure: 99.0 }
+}
+
+test "edit: the rows of the tables are in the order of their enums" {
+    for i in 0..SCALARS.len() { assert SCALARS[i].0.index() == i }
+    for i in 0..LOCALS.len() { assert LOCALS[i].0.index() == i }
+    for i in 0..FILM_FIELDS.len() { assert FILM_FIELDS[i].0.index() == i }
+    assert Scalar.count() == SCALARS.len() && core.Local.count() == LOCALS.len() && FilmField.count() == FILM_FIELDS.len()
+}
+
+test "edit: get and set use the same value" {
+    let d = core.EditParams {}
+    for f in Scalar.values() {
+        let p = d
+        f.set(mut p, 12.5)
+        assert f.get(p) == 12.5
+        for g in Scalar.values() { assert g == f || g.get(p) == g.get(d) }
+    }
+    for f in FilmField.values() {
+        let p = d.film
+        let v: FilmValue = match f.get(p) {
+            .Num(_) => .Num(12.5)
+            .Triple(_) => .Triple([1.5, 2.5, 3.5])
+            .Flag(x) => .Flag(!x)
+            .Count(_) => .Count(9)
+            .Stock(_) => .Stock(core.StockRef { id: 5 })
+            .Choice(x) => .Choice(if x == 0 { 1 } else { 0 })
+        }
+        f.set(mut p, v)
+        assert f.get(p) == v
+        for g in FilmField.values() { assert g == f || g.get(p) == g.get(d.film) }
+        // Each case of an enum has another name.
+        if v is .Choice(_) {
+            assert f.choice(1).is_some() && f.choice(0) != f.choice(1)
+        } else { assert f.choice(0).is_none() }
+    }
+}
+
+test "edit: the text of a sidecar" {
+    let c = edit_catalog()
+    assert c.edit_to_json(core.EditParams.defaults(true), true, all_groups(), .None) == "{\n\t\"ghest_edit\": 2\n}\n"
+    let p = core.EditParams.defaults(false)
+    assert edit_text(p) == "{\n\t\"ghest_edit\": 2\n}\n"
+    p.exposure = 0.7
+    p.contrast = -12.0
+    p.hsl[core.HslBand.Blue.index()].saturation = -20.0
+    p.grade_highlights = core.GradeWheel { hue: 45.0, saturation: 12.0 }
+    p.crop.rect = core.Rect { x: 0.1, y: 0.1, w: 0.8, h: 0.8 }
+    let want = "{\n\t\"ghest_edit\": 2,\n\t\"exposure\": 0.7,\n\t\"contrast\": -12,\n\t\"hsl\": {\"blue\": {\"saturation\": -20}},\n\t\"grade_highlights\": {\"hue\": 45, \"saturation\": 12},\n\t\"crop\": {\"x\": 0.1, \"y\": 0.1, \"w\": 0.8, \"h\": 0.8}\n}\n"
+    assert edit_text(p) == want
+    // Amount and space without a LUT are no edit.
+    p.lut = core.LutRef { amount: 30.0, space: .Rec2020 }
+    assert edit_text(p) == want
+}
+
+test "edit: numbers" {
+    for (x, want) in [
+        (0.0f32, "0"), (-0.0, "-0"), (1.0, "1"), (-100.0, "-100"), (0.7, "0.7"), (0.1, "0.1"), (33.333332, "33.333332"), (0.0001, "0.0001"),
+        (0.00009, "9e-05"), (0.000012345, "1.2345e-05"), (999999.0, "999999"), (999999.9, "999999.9"), (1000000.0, "1e+06"),
+        (1234567.0, "1.234567e+06"), (-3.4028235e38, "-3.4028235e+38"), (1.0e-45, "1e-45"),
+    ] {
+        let s: str = ""
+        write_f32(mut s, x)
+        assert s == want
+    }
+    let s: str = ""
+    for x in [std.f32.NAN, std.f32.INFINITY, 1.5f32] { write_num(mut s, x) }
+    assert s == "001.5"
+}
+
+test "edit: a sidecar reads back" {
+    let p = core.EditParams.defaults(false)
+    p.exposure = 0.7
+    p.curve_rgb = core.ToneCurve { count: 3, ..core.ToneCurve {} }
+    p.curve_rgb.points[1] = core.Vec2 { x: 0.5, y: 0.6 }
+    p.curve_rgb.points[2] = core.Vec2 { x: 1.0, y: 1.0 }
+    p.hsl[core.HslBand.Blue.index()].saturation = -20.0
+    p.crop.rect = core.Rect { x: 0.1, y: 0.1, w: 0.8, h: 0.8 }
+    p.rotate_quarters = 1
+    p.lens_distortion = -35.0
+    p.ca_red_cyan = 20.0
+    p.defringe_purple_hue = [25.0, 75.0]
+    p.tf_vertical = 12.0
+    p.tf_scale = 110.0
+    p.tf_constrain = true
+    let s = edit_text(p)
+    for key in ["\"exposure\": 0.7", "\"lens_distortion\": -35", "\"defringe_purple_hue\": [25, 75]", "\"tf_constrain\": true"] { assert s.contains(key) }
+    for key in ["contrast", "grain_size", "curve_r\"", "lens_vignette", "tf_rotate"] { assert !s.contains(key) }
+    assert edit_read(s) == p
+}
+
+test "edit: old, future and damaged sidecars" {
+    let old = edit_read("{\"ghest_edit\": 1, \"exposure\": 1}", true)
+    assert old.tf_scale == 100.0 && old.lens_vignette_midpoint == 50.0 && old.defringe_green_hue == [40.0, 60.0] && !old.tf_constrain
+    // Format 1 has the lens blur band as depths: the old default (45, 75) is the new one.
+    assert old.lens_blur_near == 30.0 && old.lens_blur_far == 30.0
+    let blur = edit_read("{\"ghest_edit\": 2, \"lens_blur_near\": 45, \"lens_blur_far\": 75}")
+    assert blur.lens_blur_near == 45.0 && blur.lens_blur_far == 75.0
+    let future = "{\"ghest_edit\": 3, \"exposure\": -1.5, \"new_slider\": 12, \"masks\": [{\"kind\": \"radial\"}], \"hsl\": {\"red\": {\"hue\": 5, \"glow\": 1}}, \"crop\": {\"x\": 0.2}}"
+    let r = edit_read(future, true)
+    assert r.exposure == -1.5 && r.hsl[0].hue == 5.0 && r.sharpen_amount == 40.0 && r.crop.rect == core.Rect { x: 0.2, y: 0.0, w: 1.0, h: 1.0 }
+    let c = edit_catalog()
+    for bad in ["not json", "", "[]", "5", "{\"exposure\": 1"] { assert c.edit_from_json(bad, false, all_groups()).is_none() }
+}
+
+test "edit: film" {
+    let c = edit_catalog()
+    let p = core.EditParams.defaults(true)
+    p.film.enabled = true
+    p.film.stock = c.register_stock_id("kodak_portra_400")
+    p.film.print = c.register_stock_id("no_such_paper")
+    p.film.format = .F6x7
+    p.film.push = 1.0
+    p.film.printer_lights = [27.0, 25.0, 23.0]
+    p.film.halation_profile = .Soft
+    p.film.grain_seed = 0xdead_beef
+    p.film.bw_filter = .Red25
+    let s = c.edit_to_json(p, true, all_groups(), .None)
+    for key in ["\"stock\": \"kodak_portra_400\"", "\"print\": \"no_such_paper\"", "\"format\": \"6x7\"", "\"halation_profile\": \"soft\"", "\"bw_filter\": \"red_25\"", "\"grain_seed\": 3735928559"] { assert s.contains(key) }
+    assert !s.contains("grain_size") && !s.contains("reciprocity")
+    let q = edit_read(s, true)
+    // A save writes the version and the hash of the stock data.
+    assert q.film.pipeline_version == core.FILM_PIPELINE_VERSION && q.film.stock_data_hash == 77 && !c.film_data_changed(q.film)
+    assert !changed_groups(p, q).contains(.Film)
+    q.film.stock_data_hash = 78
+    assert c.film_data_changed(q.film)
+    q.film.pipeline_version = 0
+    q.film.stock_data_hash = 0
+    assert q == p
+
+    // Names of a newer version: the stock and an id without a name survive.
+    let u = edit_read("{\"film\": {\"enabled\": true, \"stock\": \"future_stock\", \"print\": \"#0000002a\", \"format\": \"nope\", \"scanner\": \"FRONTIER\"}}")
+    assert u.film.stock == core.stock_ref("future_stock") && u.film.print.id == 42 && u.film.format == .F135 && u.film.scanner == .Frontier
+    let _ = c.register_stock_id("future_stock")
+    let again = c.edit_to_json(u, false, all_groups(), .None)
+    assert again.contains("\"stock\": \"future_stock\"") && again.contains("\"print\": \"#0000002a\"")
+}
+
+test "edit: film of older versions" {
+    let hp5 = "{\"film\": {\"enabled\": true, \"stock\": \"ilford_hp5_plus\"}}"
+    let old = edit_read(hp5)
+    assert old.film.is_legacy() && old.film.print_style == .Full && old.film.grain == 1.0 && old.film.dodge == 1.0 && old.film.flare == 1.0 && old.film.character == 0.0
+    let again = edit_read(edit_text(old))
+    again.film.stock_data_hash = 0
+    assert again.film == old.film
+    old.film.print_style = .Standard
+    old.film.grain = 0.7
+    again = edit_read(edit_text(old))
+    assert again.film.print_style == .Standard && again.film.grain == 0.7
+    for (version, dodge, character) in [(1u32, 1.0f32, 0.0f32), (2, 1.0, 0.0), (3, 0.0, 0.0), (4, 0.0, 1.0), (6, 0.0, 1.0)] {
+        let f = edit_read("{\"film\": {\"pipeline_version\": $version}}").film
+        assert f.pipeline_version == version && f.dodge == dodge && f.flare == dodge && f.character == character && f.print_style == .Standard
+    }
+
+    // Film off after a pick of a stock: the version is written, the hash is not.
+    let p = core.EditParams.defaults(false)
+    p.film.stock = core.stock_ref("ilford_hp5_plus")
+    let s = edit_text(p)
+    assert s.contains("\"pipeline_version\": 6") && !s.contains("stock_data_hash")
+    assert !edit_read(s).film.is_legacy() && edit_read(s).film.grain == p.film.grain
+}
+
+test "edit: lens profile" {
+    let old = edit_read("{\"ghest_edit\": 1}")
+    assert !old.lens_profile_enable && old.lens_profile_id == 0 && old.lens_profile_distortion == 100.0 && old.lens_profile_vignette == 100.0 && !old.lens_profile_ca
+    let p = core.EditParams.defaults(false)
+    p.lens_profile_enable = true
+    p.lens_profile_ca = true
+    p.lens_profile_id = 0xdead_beef_1234_5678
+    p.lens_profile_distortion = 40.0
+    p.lens_profile_vignette = 150.0
+    let s = edit_text(p)
+    assert s.contains("\"lens_profile_id\": \"deadbeef12345678\"") && s.contains("\"lens_profile_enable\": true")
+    assert edit_read(s) == p
+    let a = core.EditParams.defaults(false)
+    apply_groups(mut a, p, std.Flags.of(EditGroup.Lens))
+    assert a == p
+}
+
+test "edit: LUT" {
+    let d = core.EditParams.defaults(false)
+    let p = d
+    p.lut = core.LutRef { id: 0x3f2a_90c1_d4e5_b678, amount: 80.0, space: .DisplayP3 }
+    assert edit_text(p).contains("\"lut\": {\"id\": \"3f2a90c1d4e5b678\", \"amount\": 80, \"space\": \"p3\"}")
+    assert edit_read(edit_text(p)) == p
+    for s in core.LutSpace.values() {
+        p.lut.space = s
+        assert edit_read(edit_text(p)) == p
+    }
+    p.lut = core.LutRef { id: 10 }
+    assert edit_text(p).contains("\"lut\": {\"id\": \"000000000000000a\"}")
+    for bad in ["{\"id\": \"zz\"}", "{\"id\": \"0\"}", "5"] { assert edit_read("{\"lut\": $bad}").lut == d.lut }
+    assert edit_read("{\"lut\": {\"id\": \"ab\", \"amount\": 500}}").lut == core.LutRef { id: 0xab }
+    assert edit_read("{\"lut\": {\"id\": \"ab\", \"amount\": -5, \"space\": \"martian\"}}").lut == core.LutRef { id: 0xab, amount: 0.0 }
+}
+
+test "edit: groups" {
+    let all = all_groups()
+    assert all.count() == 17 && copy_groups_default().contains(.Lut) && copy_groups_default().contains(.Nodes) && !copy_groups_default().contains(.Geometry) && !copy_groups_default().contains(.Masks)
+    let names: str = ""
+    for g in EditGroup.values() { names.push("${g.name()} ") }
+    assert names == "white_balance tone presence curve hsl grading calibration detail effects geometry film lens transform masks retouch lut nodes "
+    assert EditGroup.Lut.label() == "LUT" && EditGroup.Nodes.label() == "Nodes"
+    // Every group carries its own values, and only these.
+    let a = core.EditParams.defaults(false)
+    let b = edit_read("{\"temperature\": 5, \"exposure\": 1, \"clarity\": 5, \"curve_g\": [[0, 0.1], [1, 1]], \"hsl\": {\"red\": {\"hue\": 4}}, \"grade_global\": {\"hue\": 9}, \"calib_red_hue\": 4, \"sharpen_amount\": 60, \"vignette_amount\": -20, \"rotate_quarters\": 3, \"film\": {\"enabled\": true, \"stock\": \"kodak_portra_400\", \"pipeline_version\": 6}, \"lens_distortion\": 5, \"tf_vertical\": 9, \"masks\": [{\"components\": [{\"kind\": \"sky\"}]}], \"spots\": [{\"radius\": 0.1}], \"lut\": {\"id\": \"7\"}}")
+    assert changed_groups(a, a).is_empty() && changed_groups(a, b) == all.without(.Nodes)
+    let c = edit_catalog()
+    for g in EditGroup.values() {
+        if g == EditGroup.Nodes { continue }
+        let p = a
+        apply_groups(mut p, b, std.Flags.of(g))
+        assert changed_groups(a, p) == std.Flags.of(g) && changed_groups(b, p) == all.without(g).without(.Nodes)
+        assert changed_groups(p, edit_read(c.edit_to_json(b, false, std.Flags.of(g), .None))).is_empty()
+        assert c.edit_from_json(edit_text(b), false, std.Flags.of(g)) is .Some(q) && changed_groups(p, q).is_empty()
+    }
+}
+
+test "edit: grading tools" {
+    let d = core.EditParams.defaults(false)
+    let p = d
+    p.contrast_pivot = 45.0
+    p.density = -25.0
+    p.rolloff_highlights = 60.0
+    p.rolloff_shadows = 15.0
+    p.color_curves[0].count = 3
+    p.color_curves[0].points[0] = core.Vec2 { x: 0.0, y: 0.8 }
+    p.color_curves[0].points[1] = core.Vec2 { x: 0.083333336, y: 0.5 }
+    p.color_curves[0].points[2] = core.Vec2 { x: 0.9166667, y: 0.5 }
+    p.color_curves[3].count = 2
+    p.color_curves[3].points[0] = core.Vec2 { x: 0.2, y: 0.6 }
+    p.color_curves[3].points[1] = core.Vec2 { x: 0.8, y: 0.4 }
+    p.color_curves[4].count = 1
+    p.color_curves[4].points[0] = core.Vec2 { x: 0.5, y: 0.7 }
+    let s = edit_text(p)
+    for key in [
+        "\"contrast_pivot\": 45", "\"density\": -25", "\"rolloff_highlights\": 60", "\"rolloff_shadows\": 15",
+        "\"hue_hue\": [", "\"lum_sat\": [", "\"sat_sat\": [",
+    ] { assert s.contains(key) }
+    for key in ["\"hue_sat\"", "\"hue_lum\""] { assert !s.contains(key) }
+    assert edit_read(s) == p
+    // Old files keep the defaults of the new fields.
+    let old = edit_read("{\"ghest_edit\": 2, \"exposure\": 1}")
+    assert old.exposure == 1.0 && old.contrast_pivot == 0.0 && old.density == 0.0 && old.rolloff_highlights == 0.0 && old.rolloff_shadows == 0.0
+    assert old.color_curves == [core.ToneCurve {}; 5]
+    // Groups: Tone has Pivot, Presence has the fades, HSL has the color curves.
+    for (g, name) in [(EditGroup.Tone, "Pivot"), (EditGroup.Presence, "Density"), (EditGroup.Presence, "Highlight Fade"), (EditGroup.Presence, "Shadow Fade"), (EditGroup.HSL, "Hue vs Hue")] {
+        let _ = name
+        let q = d
+        apply_groups(mut q, p, std.Flags.of(g))
+        assert changed_groups(d, q) == std.Flags.of(g)
+    }
+    assert Scalar.ContrastPivot.group() == .Tone && Scalar.ContrastPivot.label() == "Pivot"
+    assert Scalar.Density.group() == .Presence && Scalar.RolloffHighlights.label() == "Highlight Fade" && Scalar.RolloffShadows.label() == "Shadow Fade"
+    assert (Scalar.RolloffHighlights.range(false)) == (0.0, 100.0)
+    assert change_name(d, edit_read("{\"density\": -10}")) == "Density"
+    assert change_name(d, edit_read("{\"contrast_pivot\": 10}")) == "Pivot"
+    assert change_name(d, edit_read("{\"rolloff_highlights\": 10}")) == "Highlight Fade"
+    assert change_name(d, edit_read("{\"hue_hue\": [[0, 0.8], [0.1, 0.5], [0.9, 0.5]]}")) == "Hue vs Hue"
+    // Values by path.
+    assert field_range("contrast_pivot", false) == .Some((-100.0, 100.0)) && field_range("rolloff_shadows", false) == .Some((0.0, 100.0))
+    let r = d
+    assert set_field(mut r, "hue_lum.count", 2.0) && set_field(mut r, "hue_lum.points.0.y", 0.7) && r.color_curves[2].points[0].y == 0.7
+}
+
+test "edit: names of the history" {
+    let film = "\"film\": {\"enabled\": true, \"stock\": \"kodak_portra_400\", \"pipeline_version\": 6"
+    let sky = "\"masks\": [{\"name\": \"M\", \"components\": [{\"kind\": \"sky\"}]}]"
+    let changed = [sky.replace("\"sky\"", "\"sky\", \"feather\": 5"), sky.replace("\"M\"", "\"M\", \"adjust\": {\"exposure\": 1}")]
+    for (from, to, want) in [
+        ("", "", ""), ("", "\"exposure\": 1", "Exposure"), ("", "\"exposure\": 1, \"contrast\": 1", "Tone"), ("", "\"exposure\": 1, \"clarity\": 1", "Multiple"),
+        ("", "\"curve_r\": [[0, 0.1], [1, 1]]", "Red Curve"), ("", "\"hsl\": {\"red\": {\"hue\": 5}}", "Red Hue"), ("", "\"grade_shadows\": {\"hue\": 5}", "Shadow Grade"),
+        ("", "\"crop\": {\"w\": 0.5}", "Crop"), ("", "\"lens_profile_enable\": true", "Profile Corrections"), ("", "\"lens_profile_id\": \"7\"", "Lens Profile"),
+        ("", "\"bypass\": [\"lut\"]", "Bypass LUT"), ("\"bypass\": [\"lut\"]", "", "Enable LUT"), ("", "\"bypass\": [\"lut\", \"color\"]", "Multiple"),
+        ("", "\"lut\": {\"id\": \"7\"}", "LUT"), ("\"lut\": {\"id\": \"7\"}", "\"lut\": {\"id\": \"7\", \"amount\": 50}", "LUT Amount"), ("\"lut\": {\"id\": \"7\"}", "\"lut\": {\"id\": \"7\", \"space\": \"p3\"}", "LUT Input"),
+        ("", "$film}", "Film"), ("$film}", "$film, \"printer_lights\": [26, 25, 25]}", "Printer Lights"), ("$film}", "$film, \"grain\": 2, \"bloom\": 1}", "Film"), ("$film}", "$film, \"stock\": \"x\"}", "Stock"),
+        ("", "$sky", "Add Sky"), ("$sky", "", "Delete Mask"), ("$sky", "${changed[0]}", "M Feather"), ("$sky", "${changed[1]}", "M Exposure"),
+        ("", "\"spots\": [{\"kind\": \"red_eye\"}]", "Red Eye"), ("\"spots\": [{\"radius\": 0.1}]", "\"spots\": [{\"radius\": 0.2}]", "Spot Size"),
+    ] {
+        // A second "stock" is a duplicate key: the changed film replaces the first one.
+        let b = if want == "Stock" { edit_read("{${film.replace("kodak_portra_400", "x")}}}") } else { edit_read("{$to}") }
+        assert change_name(edit_read("{$from}"), b) == want
+    }
+}
+
+test "edit: JSON5 of the reader" {
+    let fails: [(str, JsonError)] = [
+        ("", .UnexpectedToken), ("nul", .UnexpectedToken), ("{", .ExpectedStringForObjectKey), ("[1, 2", .UnexpectedToken), ("{\"a\" 1}", .ExpectedColonAfterKey), ("{1: 2}", .ExpectedStringForObjectKey),
+        ("{\"a\": 1, a: 2}", .DuplicateObjectKey), ("{\"a\": 1 /* open", .ExpectedStringForObjectKey), ("{\"a\": @}", .UnexpectedToken), ("[.5]", .UnexpectedToken), ("{a: 1,, b: 2}", .ExpectedStringForObjectKey),
+    ]
+    for (text, want) in fails { assert (try parse_json(text)) is .Err(e) && e == want }
+    // No commas, trailing commas, names, single quotes, comments, text after the value.
+    let v = parse_json5("/* c */ {a: 1 'b': -2.5, \"c\\u0041\\x41\\n\": [1 2, 3,], // x\n d: Infinity, e: 0x10} tail") ?? std.json.Value.Null
+    assert get_num(v, "a", 0.0) == 1.0 && get_num(v, "b", 0.0) == -2.5 && get_num(v, "d", 7.0) == 7.0 && get_num(v, "e", 7.0) == 0.0
+    assert get_list(v, "cAA\n") is .Some(items) && items.len() == 3
+    // An empty key is dropped. A string without its end is empty.
+    let w = parse_json5("{'': 1, '': 2, a: \"\\ud83d\\ude00\"}") ?? std.json.Value.Null
+    assert get_str(w, "a") == "\u{1f600}"
+    // Deep input is refused, the parser is recursive.
+    assert (try parse_json("[".repeat(100000))).is_err()
+}
+
+test "edit: values by path" {
+    let p = core.EditParams.defaults(false)
+    for (path, lo, hi) in [
+        ("exposure", -5.0f32, 5.0f32), ("temperature", -100.0, 100.0), ("film.grain", 0.0, 3.0), ("film.printer_lights.0", 1.0, 50.0), ("film.enabled", 0.0, 1.0), ("film.format", 0.0, 11.0),
+        ("hsl.Red.hue", -100.0, 100.0), ("hsl.blue.luminance", -100.0, 100.0), ("grade_shadows.hue", 0.0, 360.0), ("curve_rgb.points.1.y", 0.0, 1.0), ("crop.rect.x", 0.0, 1.0), ("crop.angle_deg", -45.0, 45.0),
+        ("defringe_purple_hue.1", 0.0, 100.0), ("lut.amount", 0.0, 100.0), ("points.0.shift.2", -100.0, 100.0), ("mask_groups.0.adjust.exposure", -5.0, 5.0), ("mask_groups.15.masks.5.feather", 0.0, 100.0), ("mask_groups.0.masks.0.colors.4.2", 0.0, 255.0),
+        ("spots.0.radius", 0.0, 0.125), ("rotate_quarters", 0.0, 3.0), ("flip_h", 0.0, 1.0),
+    ] {
+        assert (field_range(path, false) ?? (9.0, 9.0)) == (lo, hi)
+        assert set_field(mut p, path, 1.0)
+    }
+    assert field_range("temperature", true) == .Some((2000.0, 12000.0))
+    assert p.exposure == 1.0 && p.film.grain == 1.0 && p.film.printer_lights[0] == 1.0 && p.film.enabled && p.film.format == .HalfFrame && p.hsl[0].hue == 1.0 && p.curve_rgb.points[1].y == 1.0
+    assert p.crop.rect.x == 1.0 && p.mask_groups[0].adjust.get(.Exposure) == 1.0 && p.mask_groups[15].masks[5].feather == 1.0 && p.mask_groups[0].masks[0].colors[4] == [0, 0, 1] && p.rotate_quarters == 1 && p.flip_h
+    let before = p
+    for bad in ["", ".", "x", "exposure.0", "film", "film.x", "film.printer_lights", "film.printer_lights.3", "hsl.pink.hue", "crop.rect", "curve_rgb.points.0", "mask_groups.99.amount", "Exposure"] {
+        assert !set_field(mut p, bad, 1.0) && field_range(bad, false).is_none()
+    }
+    assert p == before
+}
+
+test "edit: sidecar files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, core.Assets.Dir("build/assets"), lens.Profiles.Live, Writer.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = edit_catalog()
+        c.dirs.edits = dir.path()
+        let ids = [PhotoId { raw: 1 }, PhotoId { raw: 2 }]
+        for i in 0..2u64 {
+            c.photos.push(Photo { id: ids[i], path: "/a/$i.jpg" })
+            let _ = c.index.insert(ids[i], i)
+        }
+        let p = core.EditParams.defaults(false)
+        p.exposure = 0.3
+        p.crop.rect = core.Rect { x: 0.2, y: 0.2, w: 0.5, h: 0.5 }
+        p.lut = core.LutRef { id: 0xab, amount: 30.0 }
+        c.save_edit(ids[0], p)
+        assert c.load_edit(ids[0]) == (p, true)
+        assert c.photo(ids[0]) is .Some(photo) && photo.has_edits && photo.edit_hash == std.hash.fnv1a(edit_text(p))
+        assert c.load_edit(ids[1]) == (core.EditParams.defaults(false), false)
+
+        // A paste leaves out the crop, and counts the photos that changed.
+        let clip = copy_settings(p, copy_groups_default(), .None)
+        assert c.paste_settings(clip, ids) == 1
+        let (q, _) = c.load_edit(ids[1])
+        assert q.exposure == 0.3 && q.lut == p.lut && q.crop == core.Crop {}
+        assert c.sync_settings(ids[0], ids[1..], std.Flags.of(EditGroup.Geometry)) == 1 && c.load_edit(ids[1]) == (p, true)
+
+        // A turn takes the crop with it. Two turns back give the same edit.
+        assert c.change_edits(ids, .RotateRight) == 2
+        let (turned, _) = c.load_edit(ids[1])
+        assert turned.rotate_quarters == 1 && turned.crop.rect == turn_rect(p.crop.rect, true)
+        assert c.change_edits(ids, .RotateLeft) == 2 && c.load_edit(ids[1]).0.rotate_quarters == 0
+        assert c.change_edits(ids[1..], .Reset) == 1 && c.load_edit(ids[1]) == (core.EditParams.defaults(false), false)
+        assert c.change_edits(ids[1..], .Reset) == 0
+
+        // The defaults have no file. Settings of film and LUT that are off are the defaults.
+        let off = core.EditParams.defaults(false)
+        off.film.pipeline_version = 6
+        off.lut.amount = 30.0
+        c.save_edit(ids[0], off)
+        assert Writer.pending(c.edit_sidecar_path(ids[0])) is .Removed && c.load_edit(ids[0]) == (core.EditParams.defaults(false), false)
+        assert c.photo(ids[0]) is .Some(photo) && !photo.has_edits && photo.edit_hash == 0
+    }
+}
+
+/// The lens profile is on in a new photo with a known lens, until the user switches it off.
+test "edit: defaults of a photo with a known lens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, core.Assets.Dir("build/assets"), lens.Profiles.Live, Writer.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = edit_catalog()
+        c.dirs.edits = dir.path()
+        let meta = core.PhotoMetadata { camera_make: "Canon", camera_model: "Canon EOS 5D Mark III", lens: "EF24-70mm f/2.8L II USM", focal_mm: 50.0, aperture: 4.0 }
+        let phone = core.PhotoMetadata { camera_make: "Apple", camera_model: "iPhone 14 Pro", lens: "iPhone 14 Pro back triple camera 6.86mm f/1.78", focal_mm: 6.86, aperture: 1.78 }
+        let photos = [
+            Photo { kind: .CR2, has_meta: true, meta: meta.clone() }, Photo { kind: .JPEG, has_meta: true, meta: phone },
+            Photo { kind: .CR2, has_meta: false, meta },
+        ]
+        for i in 0..photos.len() {
+            let p = photos[i].clone()
+            p.id = PhotoId { raw: i + 1 }
+            let _ = c.index.insert(p.id, i)
+            c.photos.push(p)
+        }
+        let id = PhotoId { raw: 1 }
+        let raw = core.EditParams.defaults(true)
+        let on = raw
+        on.lens_profile_enable = true
+        assert c.photo_defaults(id) == on && c.load_edit(id) == (on, false)
+        assert c.photo_defaults(PhotoId { raw: 2 }) == core.EditParams.defaults(false) && c.photo_defaults(PhotoId { raw: 3 }) == raw
+        assert c.photo_defaults(PhotoId { raw: 9 }) == core.EditParams.defaults(false)
+        c.save_edit(id, raw)
+        assert c.photo(id) is .Some(p) && p.has_edits
+        assert c.load_edit(id) == (raw, true)
+        c.save_edit(id, on)
+        assert c.photo(id) is .Some(p) && !p.has_edits
+        c.lens_profile_new = false
+        assert c.photo_defaults(id) == raw
+    }
+}
+
+/// An edit with two nodes, a parallel mixer, a key wire and a mask on node 1.
+priv fn graph_edit() -> core.EditParams {
+    let p = core.EditParams.defaults(false)
+    p.graph.used = 0b111
+    p.graph.nodes[0] = core.GraphNode { inputs: [.Source, .None, .None, .None, .None, .None] }
+    p.graph.nodes[1] = core.GraphNode {
+        kind: .Layer, at: core.v2(2.5, -1.0), count: 3
+        inputs: [.Source, .Node(0), .Node(2), .None, .None, .None]
+        blend: [.Normal, .Screen, .Add, .Normal, .Normal, .Normal]
+    }
+    p.graph.nodes[2] = core.GraphNode {}
+    p.graph.nodes[2].grade = core.Grade { exposure: 0.75, contrast: -10.0, saturation: -20.0, curve_rgb: core.CURVE_IDENTITY, lut: core.LutRef { id: 0, amount: 100.0 }, bypass: std.Flags.of(core.Stage.Curve) }
+    p.graph.nodes[2].key = .Node(0)
+    p.graph.nodes[2].key_invert = true
+    p.graph.nodes[2].name[0] = 'A'
+    p.graph.nodes[2].off = true
+    p.graph.nodes[2].amount = 60.0
+    p.graph.out = .Node(1)
+    p.mask_count = 1
+    p.mask_groups[0] = core.MaskGroup { visible: true, amount: 100.0, node: 2, whole: true }
+    p.mask_groups[0].set_title("Mask 1")
+    p
+}
+
+test "edit: nodes round trip" {
+    let c = edit_catalog()
+    let p = graph_edit()
+    let text = c.edit_to_json(p, false, all_groups(), .None)
+    assert text.contains("\"nodes\": [")
+    let q = edit_read(text)
+    assert q == p && q.graph.out == .Node(1)
+    assert q.graph.nodes[1].count == 3 && q.graph.nodes[1].inputs[1] == .Node(0)
+    assert q.graph.nodes[1].blend[1] == .Screen && q.graph.nodes[1].blend[2] == .Add
+    assert q.graph.nodes[2].grade.exposure == 0.75 && q.graph.nodes[2].key == .Node(0) && q.graph.nodes[2].key_invert
+    assert q.graph.nodes[2].amount == 60.0 && q.graph.nodes[2].off && q.graph.nodes[2].title() == "A"
+    assert q.mask_count == 1 && q.mask_groups[0].node == 2 && q.mask_groups[0].whole
+    // The full JSON of the control API is the same JSON.
+    let full = c.edit_to_full_json(p)
+    let r = core.EditParams {}
+    match try c.edit_apply_patch_json(mut r, full, false) {
+        .Ok(_) => {}
+        .Err(e) => assert e.text == ""
+    }
+    assert r.whole() == p.whole()
+    // The default graph writes nothing.
+    assert !edit_text(core.EditParams.defaults(false)).contains("nodes")
+}
+
+test "edit: nodes of a bad sidecar never make an invalid graph" {
+    let c = edit_catalog()
+    // A loop, a missing node, a key from a mixer, a mixer as key source, a wrong count and a bad output.
+    let bad = "{\"nodes\": [{\"slot\": 0, \"in\": [1]}, {\"slot\": 1, \"in\": [0]}, {\"slot\": 2, \"in\": [7]}, {\"slot\": 3, \"key\": 4}, {\"slot\": 4, \"kind\": \"Parallel\", \"key\": 4}, {\"slot\": 5, \"kind\": \"Layer\", \"in\": [0, 1, 2, 3, 4, 5, 6, 7]}, {\"slot\": 99}], \"node_out\": 7}"
+    let .Some(p) = c.edit_from_json(bad, false, all_groups()) else { return }
+    assert p.graph.len() == 6 && p.graph.out == .Node(0)
+    // The loop is broken: the second wire of the loop is dropped.
+    assert p.graph.nodes[0].inputs[0] == .Node(1) && p.graph.nodes[1].inputs[0] == .None
+    // Node 2 read nothing (the wire was dropped), node 3 read no key, node 4 is no key source.
+    assert p.graph.nodes[2].inputs[0] == .None && p.graph.nodes[3].key == .None && p.graph.nodes[4].key == .None
+    assert p.graph.nodes[5].count == core.MAX_NODE_INPUTS
+    // A mask on a node that is not there goes to node 0? It stays a valid slot.
+    let masked = "{\"masks\": [{\"name\": \"M\", \"node\": 99}]}"
+    if c.edit_from_json(masked, false, all_groups()) is .Some(m) { assert m.mask_groups[0].node == core.MAX_NODES - 1 } else { assert false }
+    // No node at all: the default graph.
+    let none = "{\"nodes\": [], \"node_out\": 0}"
+    let .Some(z) = c.edit_from_json(none, false, all_groups()) else { return }
+    assert z.graph == core.Graph {}
+}
+
+test "edit: an old sidecar stays the same" {
+    let c = edit_catalog()
+    let old = "{\n\t\"ghest_edit\": 2,\n\t\"exposure\": 0.7,\n\t\"masks\": [{\"name\": \"Mask 1\", \"whole\": true, \"visible\": true, \"amount\": 100, \"adjust\": {\"exposure\": 0.5}, \"components\": []}]\n}\n"
+    let .Some(p) = c.edit_from_json(old, false, all_groups()) else { return }
+    assert p.exposure == 0.7 && p.graph == core.Graph {} && p.mask_count == 1 && p.mask_groups[0].node == 0 && p.mask_groups[0].whole
+    assert c.edit_to_json(p, false, all_groups(), .None) == old
+}
+
+test "edit: nodes group in copy and presets" {
+    let all = all_groups()
+    let src = graph_edit()
+    let dst = core.EditParams { exposure: 1.5 }
+    let p = dst
+    apply_groups(mut p, src, copy_groups_default())
+    assert p.whole() == src.whole()
+    // Without Nodes the grade goes to node 0 even when the target has a graph.
+    let target = graph_edit()
+    target.select_node(2)
+    let q = target
+    apply_groups(mut q, core.EditParams { exposure: -1.0 }, std.Flags.of(EditGroup.Tone))
+    assert q.exposure == -1.0 && q.node == 2 && q.whole().graph.nodes[2].grade.exposure == -1.0
+    // Nodes alone carries the graph and the masks of the other nodes, not those of node 0.
+    let with0 = src
+    with0.mask_count = 2
+    with0.mask_groups[1] = core.MaskGroup { node: 0, visible: true }
+    with0.mask_groups[1].set_title("M0")
+    let r = core.EditParams { mask_count: 1 }
+    r.mask_groups[0] = core.MaskGroup { node: 0, visible: true }
+    r.mask_groups[0].set_title("Own")
+    apply_groups(mut r, with0, std.Flags.of(EditGroup.Nodes))
+    assert r.graph == with0.graph && r.mask_count == 2 && r.mask_groups[0].title() == "Own" && r.mask_groups[1].node == 2
+    // A preset without Nodes changes the active node; with Nodes it replaces the graph.
+    let grade = Preset { name: "G", groups: std.Flags.of(EditGroup.Tone), params: core.EditParams { exposure: -2.0 } }
+    let active = graph_edit()
+    active.select_node(2)
+    preset_apply(grade, mut active)
+    assert active.exposure == -2.0 && active.node == 2 && active.graph.out == .Node(1)
+    assert active.whole().graph.nodes[2].grade.exposure == -2.0
+    let nodes = Preset { name: "N", groups: std.Flags.of(EditGroup.Nodes), params: src }
+    let whole = core.EditParams { exposure: 2.0 }
+    preset_apply(nodes, mut whole)
+    assert whole.graph == src.graph && whole.mask_count == src.mask_count && whole.mask_groups[0].node == 2 && whole.exposure == 2.0
+    let plain = src
+    plain.select_node(2)
+    assert changed_groups(src, core.EditParams {}).contains(.Nodes)
+    // History names.
+    let a = core.EditParams { graph: graph_edit().graph }
+    a.whole()
+    let b = a
+    b.graph.nodes[2].grade.exposure = 0.5
+    assert change_name(a, b) == "Node 2 Exposure"
+    let added = a.graph
+    let _ = added.add(.Grade, core.v2(4.0, 0.0))
+    let c = a
+    c.graph = added
+    assert change_name(a, c) == "Add Node"
+    assert all.contains(.Nodes)
+}

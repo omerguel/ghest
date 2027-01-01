@@ -1,0 +1,35 @@
+namespace build
+
+/// The builds before the first public commit. They are not in the history.
+const OLDER_BUILDS: u64 = 757
+
+/// What git says about the sources.
+pub struct Version {
+    /// Number of commits, after the older builds.
+    pub number: str = "0"
+    /// Short hash, with `-dirty` when a tracked file has changes.
+    pub revision: str = "local"
+    /// Date of the last commit, `2026.12.24`.
+    pub date: str = ""
+}
+
+pub fn Version.read() -> Version needs { std.sys.Process } {
+    let answers = ask_all([
+        command("git", ["rev-list", "--count", "HEAD"]),
+        command("git", ["describe", "--always", "--dirty"]),
+        command("git", ["log", "-1", "--format=%cd", "--date=format:%Y.%-m.%-d"]),
+    ])
+    let v = Version {}
+    if answers.len() != 3 { return v }
+    if answers[0] is .Some(number) { v.number = build_number(number) }
+    if answers[1] is .Some(revision) { v.revision = revision.clone() }
+    if answers[2] is .Some(date) { v.date = date.clone() }
+    v
+}
+
+priv fn build_number(commits: str) -> str { "${OLDER_BUILDS + (std.num.parse_u64(commits) ?? 0)}" }
+
+/// The text of version.txt: number, revision and dirty flag, one per line.
+priv fn version_text(v: Version) -> str {
+    "${v.number}\n${v.revision}\n${v.revision.ends_with("-dirty")}\n"
+}

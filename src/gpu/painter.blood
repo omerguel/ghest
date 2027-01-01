@@ -1,0 +1,116 @@
+/// What the two painters share: the state of one target and the calls of the renderer.
+namespace gpu
+
+/// Persistent painter state for one target: the tile grid, the tile hashes of the
+/// last frame, and (for a window) the persistent UI texture.
+priv struct Painter {
+    size: [u64; 2] = [0; 2]
+    /// Tiles of the allocation, at least those of size.
+    tiles: [u64; 2] = [0; 2]
+    /// The UI texture of a persistent painter.
+    target: mtl.Texture = mtl.Texture.none()
+    /// The tile hashes match the target contents.
+    valid: bool = false
+    last_hash: u64 = 0
+    last_dpi: f32 = 0.0
+    t: TileState = TileState {}
+    q: QuadState = QuadState {}
+}
+
+priv struct Pipes {
+    kind: PainterKind
+    /// 1 x 1, for texture slots that no command samples.
+    white: mtl.Texture
+    tiles: TilePipes = TilePipes {}
+    quads: QuadPipes = QuadPipes {}
+}
+
+/// One paint or composite.
+@derive(Copy)
+priv struct Pass {
+    c: mtl.CommandBuffer
+    /// Frame in flight, selects the buffers that the CPU may write.
+    slot: u64
+    target: mtl.Texture
+    /// Premultiplied linear Display P3.
+    clear: [f32; 4]
+    /// Paint every tile, not only those whose hash changed.
+    force: bool = false
+    frame: u32
+    show_dirty: bool = false
+    /// Leave the pixels of tiles where the underlay is the top command to the
+    /// composite (Tiles). Otherwise the target gets the whole frame.
+    under: bool = false
+}
+
+priv fn new_pipes(kind: PainterKind) -> Pipes needs { mtl.Gpu } fails { mtl.GpuError } {
+    let white = mtl.Gpu.new_texture(mtl.TextureDesc { format: .RGBA8Unorm, width: 1, height: 1, storage: .Shared })
+    white.write(mtl.Region { w: 1, h: 1 }, 0, [255, 255, 255, 255], 4)
+    match kind {
+        .Tiles => Pipes { kind, white, tiles: new_tile_pipes()? }
+        .Quads => Pipes { kind, white, quads: new_quad_pipes()? }
+    }
+}
+
+priv fn release_pipes(p: Pipes) needs { mtl.Gpu } {
+    p.white.release()
+    match p.kind {
+        .Tiles => release_tile_pipes(p.tiles)
+        .Quads => release_quad_pipes(p.quads)
+    }
+}
+
+/// Sets the target size. persistent: the painter owns its target.
+priv fn resize_painter(mut p: Painter, pipes: Pipes, size: [u64; 2], persistent: bool) needs { mtl.Gpu } {
+    match pipes.kind {
+        .Tiles => resize_tiles(mut p, size, persistent)
+        .Quads => resize_quads(mut p, size, persistent)
+    }
+}
+
+/// A new texture that the painter can paint into.
+priv fn new_target(pipes: Pipes, size: [u64; 2]) -> mtl.Texture needs { mtl.Gpu } {
+    match pipes.kind {
+        .Tiles => new_tile_target(size)
+        .Quads => new_quad_target(size)
+    }
+}
+
+/// Uploads the flattened commands and encodes the repaint of the changed tiles, or of
+/// every tile when o.force is set. Returns the tile numbers that are known now; the
+/// tile painter counts on the GPU, see read_tile_counters.
+priv fn encode_paint(mut p: Painter, pipes: Pipes, t: Textures, f: Flat, o: Pass) -> Stats needs { mtl.Gpu } {
+    match pipes.kind {
+        .Tiles => { encode_tiles(mut p, pipes, t, f, o); Stats {} }
+        .Quads => encode_quads(mut p, pipes, t, f, o)
+    }
+}
+
+/// Draws the persistent UI texture into o.target (a drawable, or the headless
+/// target). Encode it after encode_paint of the same frame.
+priv fn encode_composite(mut p: Painter, pipes: Pipes, f: Flat, o: Pass) needs { mtl.Gpu } {
+    match pipes.kind {
+        .Tiles => encode_tile_composite(p, pipes, f, o)
+        .Quads => encode_quad_composite(mut p, pipes, o)
+    }
+}
+
+priv fn release_painter(mut p: Painter) needs { mtl.Gpu } {
+    p.target.release()
+    release_tiles(p.t)
+    release_quads(p.q)
+    p = Painter {}
+}
+
+/// Grows a buffer to hold at least size bytes. Contents are not kept.
+priv fn ensure_buffer(mut b: mtl.Buffer, size: u64, storage: mtl.Storage) needs { mtl.Gpu } {
+    if !b.is_none() && b.size() >= size { return }
+    let cap: u64 = 4096
+    while cap < size { cap *= 2 }
+    b.release()
+    b = mtl.Gpu.new_buffer(cap, storage)
+}
+
+/// The two words of a 64 bit value.
+@inline
+priv fn words(v: u64) -> [u32; 2] { [v.to_u32(), (v >> 32).to_u32()] }

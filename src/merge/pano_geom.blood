@@ -1,0 +1,243 @@
+/// Plane homographies between photos, a shared focal length, rotations per photo, and the three
+/// projections. Coordinates are centered on the photo center; the camera model is
+/// K = diag(f, f, 1) with the principal point at the center. Matrices are rows.
+namespace merge
+
+const RANSAC_ITER: u64 = 600
+/// Pixels, on the analysis size.
+const RANSAC_THRESH: f64 = 3.0
+const PAIR_MIN_INLIERS: u64 = 14
+/// Radians between two photos: 45 degrees.
+const MAX_ROTATION: f64 = 0.7853981633974483
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Projection { Spherical, Cylindrical, Perspective }
+
+/// Solves the 8x8 system in place: the result is in b. False when singular.
+priv fn solve8(mut a: [[f64; 8]; 8], mut b: [f64; 8]) -> bool {
+    for c in 0u64..8 {
+        let piv = c
+        for r in c + 1..8 { if a[r][c].abs() > a[piv][c].abs() { piv = r } }
+        if a[piv][c].abs() < 1.0e-12 { return false }
+        let row = a[c]
+        a[c] = a[piv]
+        a[piv] = row
+        let v = b[c]
+        b[c] = b[piv]
+        b[piv] = v
+        for r in c + 1..8 {
+            let f = a[r][c] / a[c][c]
+            for k in c..8 { a[r][k] -= f * a[c][k] }
+            b[r] -= f * b[c]
+        }
+    }
+    let r: u64 = 8
+    while r > 0 {
+        r -= 1
+        let s = b[r]
+        for k in r + 1..8 { s -= a[r][k] * b[k] }
+        b[r] = s / a[r][r]
+    }
+    true
+}
+
+/// Least squares homography from a to b over the points idx. None: no solution.
+priv fn fit_homography(pa: [[f64; 2]], pb: [[f64; 2]], idx: [u64]) -> Option<[[f64; 3]; 3]> {
+    let ata: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    let atb: [f64; 8] = [0.0; 8]
+    for i in idx {
+        let x = pa[i][0]
+        let y = pa[i][1]
+        let u = pb[i][0]
+        let v = pb[i][1]
+        let rows: [[f64; 8]; 2] = [
+            [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y],
+            [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y],
+        ]
+        for r in 0u64..2 {
+            for c in 0u64..8 {
+                for k in 0u64..8 { ata[c][k] += rows[r][c] * rows[r][k] }
+                atb[c] += rows[r][c] * pb[i][r]
+            }
+        }
+    }
+    if !solve8(mut ata, mut atb) { return .None }
+    .Some([[atb[0], atb[1], atb[2]], [atb[3], atb[4], atb[5]], [atb[6], atb[7], 1.0]])
+}
+
+/// Homography from a to b with RANSAC. matches are indexes into a and b; (cx, cy) is the photo
+/// center. None: too few inliers.
+priv fn pano_homography(fa: [Feature], fb: [Feature], matches: [(u64, u64)], cx: f64, cy: f64, mut rng: u64) -> Option<[[f64; 3]; 3]> {
+    let n = matches.len()
+    if n < 8 { return .None }
+    let pa: Vec<[f64; 2]> = [[fa[m.0].x.to_f64() - cx, fa[m.0].y.to_f64() - cy] for m in matches]
+    let pb: Vec<[f64; 2]> = [[fb[m.1].x.to_f64() - cx, fb[m.1].y.to_f64() - cy] for m in matches]
+    let best: Vec<u64> = []
+    let inliers: Vec<u64> = []
+    let sample: [u64; 4] = [0; 4]
+    for _ in 0..RANSAC_ITER {
+        // Four different matches.
+        for k in 0u64..4 {
+            sample[k] = rng_int(mut rng, n)
+            while sample[0..k].any({ i => i == sample[k] }) { sample[k] = rng_int(mut rng, n) }
+        }
+        let .Some(model) = fit_homography(pa, pb, sample) else { continue }
+        inlier_list(model, pa, pb, mut inliers)
+        if inliers.len() > best.len() { std.mem.swap(mut best, mut inliers) }
+    }
+    if best.len() < PAIR_MIN_INLIERS { return .None }
+    // Refit on all inliers, then count them again.
+    let model = fit_homography(pa, pb, best)?
+    inlier_list(model, pa, pb, mut inliers)
+    if inliers.len() >= PAIR_MIN_INLIERS { .Some(model) } else { .None }
+}
+
+/// The points that the homography brings near their match.
+priv fn inlier_list(h: [[f64; 3]; 3], pa: [[f64; 2]], pb: [[f64; 2]], mut out: Vec<u64>) {
+    out.clear()
+    for i in 0..pa.len() {
+        let p = map_point(h, pa[i])
+        let dx = p[0] - pb[i][0]
+        let dy = p[1] - pb[i][1]
+        if dx * dx + dy * dy <= RANSAC_THRESH * RANSAC_THRESH { out.push(i) }
+    }
+}
+
+priv fn map_point(h: [[f64; 3]; 3], p: [f64; 2]) -> [f64; 2] {
+    let x = h[0][0] * p[0] + h[0][1] * p[1] + h[0][2]
+    let y = h[1][0] * p[0] + h[1][1] * p[1] + h[1][2]
+    let z = h[2][0] * p[0] + h[2][1] * p[1] + h[2][2]
+    if z.abs() < 1.0e-12 { z = 1.0e-12 }
+    [x / z, y / z]
+}
+
+/// Focal length candidates from one homography (K R K^-1 model). Invalid ones are skipped.
+priv fn focal_candidates(h: [[f64; 3]; 3], mut out: Vec<f64>) {
+    // Columns 0 and 1 orthogonal.
+    push_root(-(h[0][0] * h[0][1] + h[1][0] * h[1][1]), h[2][0] * h[2][1], mut out)
+    // Rows 0 and 1 orthogonal.
+    push_root(-(h[0][2] * h[1][2]), h[0][0] * h[1][0] + h[0][1] * h[1][1], mut out)
+    // Rows 0 and 1 of equal length.
+    push_root(h[0][2] * h[0][2] - h[1][2] * h[1][2], h[1][0] * h[1][0] + h[1][1] * h[1][1] - h[0][0] * h[0][0] - h[0][1] * h[0][1], mut out)
+    // Columns 0 and 1 of equal length.
+    push_root(h[0][1] * h[0][1] + h[1][1] * h[1][1] - h[0][0] * h[0][0] - h[1][0] * h[1][0], h[2][0] * h[2][0] - h[2][1] * h[2][1], mut out)
+}
+
+/// The square root of a / d, when there is one.
+priv fn push_root(a: f64, d: f64, mut out: Vec<f64>) {
+    if d.abs() > 1.0e-12 && a / d > 0.0 { out.push((a / d).sqrt()) }
+}
+
+/// Rotation R_{b<-a} from the homography a -> b and focal f: M = K^-1 H K, orthonormalized. None
+/// when it is not a proper rotation of at most MAX_ROTATION.
+priv fn rotation_from_homography(h: [[f64; 3]; 3], f: f64) -> Option<[[f64; 3]; 3]> {
+    let r0 = normalize([h[0][0], h[0][1], h[0][2] / f])
+    let r1: [f64; 3] = [h[1][0], h[1][1], h[1][2] / f]
+    let k = dot(r1, r0)
+    r1 = normalize([r1[0] - k * r0[0], r1[1] - k * r0[1], r1[2] - k * r0[2]])
+    let r2 = cross(r0, r1)
+    // M is a positive multiple of R: its third row must agree with r2.
+    if dot(r2, [h[2][0] * f, h[2][1] * f, h[2][2]]) <= 0.0 { return .None }
+    let trace = r0[0] + r1[1] + r2[2]
+    let angle = ((trace - 1.0) / 2.0).max(-1.0).min(1.0).acos()
+    if angle <= MAX_ROTATION { .Some([r0, r1, r2]) } else { .None }
+}
+
+priv fn mat_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let out: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0u64..3 { for j in 0u64..3 { for k in 0u64..3 { out[i][j] += a[i][k] * b[k][j] } } }
+    out
+}
+
+priv fn mat_transpose(a: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    [[a[0][0], a[1][0], a[2][0]], [a[0][1], a[1][1], a[2][1]], [a[0][2], a[1][2], a[2][2]]]
+}
+
+@inline
+priv fn mat_apply(a: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] { [dot(a[0], v), dot(a[1], v), dot(a[2], v)] }
+
+@inline
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+priv fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let n = dot(v, v).sqrt()
+    if n < 1.0e-12 { return [1.0, 0.0, 0.0] }
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
+/// Ray of a canvas point (u, v) in the reference camera frame. f is the focal length in canvas
+/// units. The column and the row have their own part, so a photo needs one sine and cosine for
+/// each of them and none for a pixel.
+@inline
+priv fn canvas_ray(column: [f64; 2], row: [f64; 2]) -> [f64; 3] { [row[0] * column[0], row[1], row[0] * column[1]] }
+
+/// The part of column u: x and z of the ray at the horizon.
+priv fn ray_column(proj: Projection, u: f64, f: f64) -> [f64; 2] {
+    if proj == .Perspective { return [u / f, 1.0] }
+    let (sin, cos) = (u / f).sin_cos()
+    [sin, cos]
+}
+
+/// The part of row v: the factor of x and z, and y.
+priv fn ray_row(proj: Projection, v: f64, f: f64) -> [f64; 2] {
+    if proj != .Spherical { return [1.0, v / f] }
+    let (sin, cos) = (v / f).sin_cos()
+    [cos, sin]
+}
+
+/// Canvas point of a ray in the reference frame. None for rays the projection cannot show.
+priv fn ray_canvas(proj: Projection, r: [f64; 3], f: f64) -> Option<[f64; 2]> {
+    match proj {
+        .Cylindrical => {
+            let rho = (r[0] * r[0] + r[2] * r[2]).sqrt()
+            if rho < 1.0e-12 { return .None }
+            .Some([f * std.f64.atan2(r[0], r[2]), f * r[1] / rho])
+        }
+        .Spherical => {
+            let n = dot(r, r).sqrt()
+            if n < 1.0e-12 { return .None }
+            .Some([f * std.f64.atan2(r[0], r[2]), f * (r[1] / n).max(-1.0).min(1.0).asin()])
+        }
+        .Perspective => {
+            if r[2] <= 1.0e-9 { return .None }
+            .Some([f * r[0] / r[2], f * r[1] / r[2]])
+        }
+    }
+}
+
+test "a rotation from its homography" {
+    // The view of a camera that turned by 10 degrees, focal length 900: H = K R K^-1.
+    let f: f64 = 900.0
+    let (s, c) = (std.f64.PI / 18.0).sin_cos()
+    let turn: [[f64; 3]; 3] = [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+    let h = mat_mul(mat_mul([[f, 0.0, 0.0], [0.0, f, 0.0], [0.0, 0.0, 1.0]], turn), [[1.0 / f, 0.0, 0.0], [0.0, 1.0 / f, 0.0], [0.0, 0.0, 1.0]])
+    let focal: Vec<f64> = []
+    focal_candidates(h, mut focal)
+    assert !focal.is_empty()
+    for v in focal { assert (v - f).abs() < 1.0e-6 }
+    let got = rotation_from_homography(h, f) ?? [[0.0; 3]; 3]
+    for i in 0..3 { for j in 0..3 { assert (got[i][j] - turn[i][j]).abs() < 1.0e-12 } }
+    // More than 45 degrees, and a mirror.
+    let (s2, c2) = (std.f64.PI / 3.0).sin_cos()
+    assert rotation_from_homography([[c2, 0.0, s2 * f], [0.0, 1.0, 0.0], [-s2 / f, 0.0, c2]], f).is_none()
+    assert rotation_from_homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]], f).is_none()
+}
+
+test "each projection and back" {
+    let f: f64 = 700.0
+    for proj in Projection.values() {
+        for u in [-500.0f64, -3.0, 0.0, 420.0] {
+            for v in [-310.0f64, 0.0, 95.0] {
+                let p = ray_canvas(proj, canvas_ray(ray_column(proj, u, f), ray_row(proj, v, f)), f) ?? [std.f64.NAN; 2]
+                assert (p[0] - u).abs() < 1.0e-9 && (p[1] - v).abs() < 1.0e-9
+            }
+        }
+    }
+    assert ray_canvas(.Perspective, [1.0, 0.0, -1.0], f).is_none()
+    assert ray_canvas(.Cylindrical, [0.0, 1.0, 0.0], f).is_none()
+    assert ray_canvas(.Spherical, [0.0, 0.0, 0.0], f).is_none()
+}

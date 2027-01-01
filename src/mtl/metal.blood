@@ -1,0 +1,532 @@
+/// The Metal layer of Gpu, pure Blood over the Objective-C runtime.
+namespace mtl
+
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct Cls { priv raw: u64 }
+
+// Structs of Metal and CoreGraphics that go by value.
+@derive(Copy)
+@repr(C)
+priv struct MSize { w: u64, h: u64, d: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct MOrigin { x: u64, y: u64, z: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct MRegion { origin: MOrigin, size: MSize }
+
+@derive(Copy)
+@repr(C)
+priv struct MRange { at: u64, n: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct MColor { r: f64, g: f64, b: f64, a: f64 }
+
+@derive(Copy)
+@repr(C)
+priv struct MScissor { x: u64, y: u64, w: u64, h: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct CgSize { w: f64, h: f64 }
+
+@target(os: "macos")
+priv shareable extern service Objc {
+    fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    fn retain(o: Obj) -> Option<Obj> = "objc_retain"
+    fn release(o: Obj) = "objc_release"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(p: u64) = "objc_autoreleasePoolPop"
+    @c_symbol("objc_release") fn release_fn() -> std.ffi.CFn<u64>
+    fn global_queue(class: i64, flags: u64) -> u64 = "dispatch_get_global_queue"
+    fn async_f(queue: u64, ctx: u64, work: std.ffi.CFn<u64>) = "dispatch_async_f"
+    fn media_time() -> f64 = "CACurrentMediaTime"
+    fn color_space(name: Obj) -> Option<Obj> = "CGColorSpaceCreateWithName"
+    fn color_space_release(s: Obj) = "CGColorSpaceRelease"
+
+    @objc("alloc") fn alloc(c: Cls) -> Option<Obj>
+    @objc("init") fn init(o: Obj) -> Option<Obj>
+    @objc_class("NSString") fn string_cls() -> Cls
+    @objc("stringWithUTF8String:") fn string(c: Cls, s: std.ffi.CStr) -> Option<Obj>
+    @objc("UTF8String") fn utf8(o: Obj) -> Option<std.ffi.CStr>
+    @objc("localizedDescription") fn describe(o: Obj) -> Option<Obj>
+    @objc_class("NSURL") fn url_cls() -> Cls
+    @objc("fileURLWithPath:") fn file_url(c: Cls, path: Obj) -> Option<Obj>
+    @objc("objectAtIndexedSubscript:") fn sub(a: Obj, i: u64) -> Option<Obj>
+    @objc("name") fn name(o: Obj) -> Option<Obj>
+    @objc("length") fn length(d: Obj) -> u64
+
+    @objc("currentAllocatedSize") fn allocated(d: Obj) -> u64
+    @objc("newCommandQueue") fn new_queue(d: Obj) -> Option<Obj>
+    @objc("newBufferWithLength:options:") fn new_buffer(d: Obj, n: u64, options: u64) -> Option<Obj>
+    @objc("newBufferWithBytesNoCopy:length:options:deallocator:") fn new_buffer_over(d: Obj, @ptr xs: [u16], n: u64, options: u64, deallocator: u64) -> Option<Obj>
+    @objc_class("MTLTextureDescriptor") fn texture_cls() -> Cls
+    @objc("setTextureType:") fn set_type(d: Obj, v: u64)
+    @objc("setPixelFormat:") fn set_format(d: Obj, v: u64)
+    @objc("setWidth:") fn set_width(d: Obj, v: u64)
+    @objc("setHeight:") fn set_height(d: Obj, v: u64)
+    @objc("setDepth:") fn set_depth(d: Obj, v: u64)
+    @objc("setArrayLength:") fn set_layers(d: Obj, v: u64)
+    @objc("setMipmapLevelCount:") fn set_levels(d: Obj, v: u64)
+    @objc("setStorageMode:") fn set_storage(d: Obj, v: u64)
+    @objc("setUsage:") fn set_usage(d: Obj, v: u64)
+    @objc("newTextureWithDescriptor:") fn new_texture(dev: Obj, d: Obj) -> Option<Obj>
+    @objc("newTextureViewWithPixelFormat:textureType:levels:slices:") fn new_view(t: Obj, format: u64, kind: u64, move levels: MRange, move slices: MRange) -> Option<Obj>
+    @objc_class("MTLSamplerDescriptor") fn sampler_cls() -> Cls
+    @objc("setMinFilter:") fn set_min(d: Obj, v: u64)
+    @objc("setMagFilter:") fn set_mag(d: Obj, v: u64)
+    @objc("setMipFilter:") fn set_mip(d: Obj, v: u64)
+    @objc("setSAddressMode:") fn set_s(d: Obj, v: u64)
+    @objc("setTAddressMode:") fn set_t(d: Obj, v: u64)
+    @objc("setRAddressMode:") fn set_r(d: Obj, v: u64)
+    @objc("newSamplerStateWithDescriptor:") fn new_sampler(dev: Obj, d: Obj) -> Option<Obj>
+    @objc("newLibraryWithURL:error:") fn new_library(d: Obj, url: Obj, mut err: Option<Obj>) -> Option<Obj>
+    @objc("newFunctionWithName:") fn new_function(l: Obj, name: Obj) -> Option<Obj>
+    @objc("newComputePipelineStateWithFunction:error:") fn new_compute(d: Obj, f: Obj, mut err: Option<Obj>) -> Option<Obj>
+    @objc_class("MTLRenderPipelineDescriptor") fn render_cls() -> Cls
+    @objc("setVertexFunction:") fn set_vertex(d: Obj, f: Obj)
+    @objc("setFragmentFunction:") fn set_fragment(d: Obj, f: Obj)
+    @objc("colorAttachments") fn attachments(d: Obj) -> Option<Obj>
+    @objc("setBlendingEnabled:") fn set_blend(a: Obj, on: bool)
+    @objc("setSourceRGBBlendFactor:") fn set_src_rgb(a: Obj, v: u64)
+    @objc("setSourceAlphaBlendFactor:") fn set_src_a(a: Obj, v: u64)
+    @objc("setDestinationRGBBlendFactor:") fn set_dst_rgb(a: Obj, v: u64)
+    @objc("setDestinationAlphaBlendFactor:") fn set_dst_a(a: Obj, v: u64)
+    @objc("newRenderPipelineStateWithDescriptor:error:") fn new_render(d: Obj, desc: Obj, mut err: Option<Obj>) -> Option<Obj>
+
+    @objc("contents") fn contents(b: Obj) -> std.ffi.MutPtr<u8>
+    @objc("width") fn width(t: Obj) -> u64
+    @objc("height") fn height(t: Obj) -> u64
+    @objc("depth") fn depth(t: Obj) -> u64
+    @objc("arrayLength") fn layers(t: Obj) -> u64
+    @objc("mipmapLevelCount") fn levels(t: Obj) -> u64
+    @objc("textureType") fn kind(t: Obj) -> u64
+    @objc("pixelFormat") fn format(t: Obj) -> u64
+    @objc("allocatedSize") fn allocated_size(o: Obj) -> u64
+    @objc("gpuResourceID") fn resource_id(t: Obj) -> u64
+    @objc("maxTotalThreadsPerThreadgroup") fn max_group(p: Obj) -> u64
+    @objc("threadExecutionWidth") fn simd_width(p: Obj) -> u64
+
+    @objc("commandBuffer") fn command_buffer(q: Obj) -> Option<Obj>
+    @objc("commandQueue") fn queue(c: Obj) -> Option<Obj>
+    @objc("commit") fn commit(c: Obj)
+    @objc("waitUntilCompleted") fn wait(c: Obj)
+    @objc("status") fn status(c: Obj) -> u64
+    @objc("error") fn error(c: Obj) -> Option<Obj>
+    @objc("GPUStartTime") fn gpu_start(c: Obj) -> f64
+    @objc("GPUEndTime") fn gpu_end(c: Obj) -> f64
+    @objc("computeCommandEncoder") fn compute(c: Obj) -> Option<Obj>
+    @objc("blitCommandEncoder") fn blit(c: Obj) -> Option<Obj>
+    @objc("endEncoding") fn end(e: Obj)
+
+    @objc("setComputePipelineState:") fn set_compute(e: Obj, p: Obj)
+    @objc("setBuffer:offset:atIndex:") fn set_buffer(e: Obj, b: Obj, offset: u64, i: u64)
+    @objc("setBytes:length:atIndex:") fn set_bytes(e: Obj, @ptr bytes: [u8], n: u64, i: u64)
+    @objc("setTexture:atIndex:") fn set_texture(e: Obj, t: Obj, i: u64)
+    @objc("setSamplerState:atIndex:") fn set_sampler(e: Obj, s: Obj, i: u64)
+    @objc("setThreadgroupMemoryLength:atIndex:") fn set_group_memory(e: Obj, n: u64, i: u64)
+    @objc("useResources:count:usage:") fn use_resources(e: Obj, @ptr rs: [Texture], n: u64, usage: u64)
+    @objc("dispatchThreads:threadsPerThreadgroup:") fn threads(e: Obj, move grid: MSize, move group: MSize)
+    @objc("dispatchThreadgroups:threadsPerThreadgroup:") fn groups(e: Obj, move groups: MSize, move group: MSize)
+    @objc("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:") fn indirect(e: Obj, b: Obj, offset: u64, move group: MSize)
+
+    @objc("copyFromTexture:toTexture:") fn copy(e: Obj, src: Obj, dst: Obj)
+    @objc("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:") fn copy_region(e: Obj, src: Obj, slice: u64, level: u64, move o: MOrigin, move s: MSize, dst: Obj, dslice: u64, dlevel: u64, move at: MOrigin)
+    @objc("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:") fn to_buffer(e: Obj, src: Obj, slice: u64, level: u64, move o: MOrigin, move s: MSize, dst: Obj, offset: u64, row: u64, image: u64)
+    @objc("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:") fn from_buffer(e: Obj, src: Obj, offset: u64, row: u64, image: u64, move s: MSize, dst: Obj, slice: u64, level: u64, move at: MOrigin)
+    @objc("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:") fn copy_buffer(e: Obj, src: Obj, at: u64, dst: Obj, dat: u64, n: u64)
+    @objc("fillBuffer:range:value:") fn fill(e: Obj, b: Obj, move r: MRange, v: u8)
+    @objc("generateMipmapsForTexture:") fn mips(e: Obj, t: Obj)
+
+    @objc_class("MTLRenderPassDescriptor") fn pass_cls() -> Cls
+    @objc("renderPassDescriptor") fn pass(c: Cls) -> Option<Obj>
+    @objc("setTexture:") fn pass_texture(a: Obj, t: Obj)
+    @objc("setLoadAction:") fn pass_load(a: Obj, v: u64)
+    @objc("setStoreAction:") fn pass_store(a: Obj, v: u64)
+    @objc("setClearColor:") fn pass_clear(a: Obj, move c: MColor)
+    @objc("renderCommandEncoderWithDescriptor:") fn render(c: Obj, p: Obj) -> Option<Obj>
+    @objc("setRenderPipelineState:") fn set_render(e: Obj, p: Obj)
+    @objc("setVertexBuffer:offset:atIndex:") fn vertex_buffer(e: Obj, b: Obj, offset: u64, i: u64)
+    @objc("setVertexBytes:length:atIndex:") fn vertex_bytes(e: Obj, @ptr bytes: [u8], n: u64, i: u64)
+    @objc("setFragmentBuffer:offset:atIndex:") fn fragment_buffer(e: Obj, b: Obj, offset: u64, i: u64)
+    @objc("setFragmentBytes:length:atIndex:") fn fragment_bytes(e: Obj, @ptr bytes: [u8], n: u64, i: u64)
+    @objc("setFragmentTexture:atIndex:") fn fragment_texture(e: Obj, t: Obj, i: u64)
+    @objc("useResources:count:usage:stages:") fn use_stages(e: Obj, @ptr rs: [Texture], n: u64, usage: u64, stages: u64)
+    @objc("setScissorRect:") fn scissor(e: Obj, move r: MScissor)
+    @objc("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:") fn draw(e: Obj, shape: u64, first: u64, n: u64, instances: u64, base: u64)
+
+    @objc("setDevice:") fn layer_device(l: Obj, d: Obj)
+    @objc("setFramebufferOnly:") fn layer_only(l: Obj, on: bool)
+    @objc("setMaximumDrawableCount:") fn layer_count(l: Obj, n: u64)
+    @objc("setDisplaySyncEnabled:") fn layer_sync(l: Obj, on: bool)
+    @objc("setOpaque:") fn layer_opaque(l: Obj, on: bool)
+    @objc("setColorspace:") fn layer_space(l: Obj, s: Obj)
+    @objc("setWantsExtendedDynamicRangeContent:") fn layer_edr(l: Obj, on: bool)
+    @objc("drawableSize") fn layer_size(l: Obj) -> CgSize
+    @objc("setDrawableSize:") fn layer_resize(l: Obj, move s: CgSize)
+    @objc("nextDrawable") fn next_drawable(l: Obj) -> Option<Obj>
+    @objc("texture") fn drawable_texture(d: Obj) -> Option<Obj>
+    @objc("presentDrawable:") fn present(c: Obj, d: Obj)
+    @objc("presentedTime") fn presented(d: Obj) -> f64
+}
+
+/// Copies between a mapped buffer and slices; one op per element type.
+@target(os: "macos")
+priv shareable extern service Copy {
+    fn from_u8(dst: u64, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn from_u16(dst: u64, @ptr src: [u16], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn from_u32(dst: u64, @ptr src: [u32], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn from_f32(dst: u64, @ptr src: [f32], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn to_u8(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn to_u16(@ptr mut dst: [u16], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn to_u32(@ptr mut dst: [u32], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn to_f32(@ptr mut dst: [f32], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    /// The address of xs, with n = 0.
+    fn address(@ptr xs: [u16], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    /// Bytes of the malloc block that starts at xs, 0 = none starts there.
+    fn block_size(@ptr xs: [u16]) -> std.ffi.CSize = "malloc_size"
+    fn page_size() -> i32 = "getpagesize"
+    @objc("replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:") fn tex_u8(t: Obj, move r: MRegion, level: u64, slice: u64, @ptr src: [u8], row: u64, image: u64)
+    @objc("replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:") fn tex_u16(t: Obj, move r: MRegion, level: u64, slice: u64, @ptr src: [u16], row: u64, image: u64)
+    @objc("replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:") fn tex_f32(t: Obj, move r: MRegion, level: u64, slice: u64, @ptr src: [f32], row: u64, image: u64)
+}
+
+/// What the Metal layer needs from the system.
+pub bundle MetalSys = { Objc, Copy }
+
+priv fn raw(o: Option<Obj>) -> u64 { if o is .Some(x) { x.raw } else { 0 } }
+priv fn obj(r: u64) -> Obj { Obj { raw: r } }
+priv fn bytes(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+priv fn PixelFormat.metal(f: PixelFormat) -> u64 {
+    match f {
+        .R8Unorm => 10
+        .R16Unorm => 20
+        .R16Float => 25
+        .R32Uint => 53
+        .R32Float => 55
+        .RG16Float => 65
+        .RGBA8Unorm => 70
+        .RGBA8Srgb => 71
+        .BGRA8Unorm => 80
+        .BGRA8Srgb => 81
+        .RG11B10Float => 92
+        .RG32Float => 105
+        .RGBA16Unorm => 110
+        .RGBA16Float => 115
+        .RGBA32Float => 125
+    }
+}
+
+priv fn format_of(v: u64) -> PixelFormat {
+    for f in PixelFormat.values() { if f.metal() == v { return f } }
+    .RGBA8Unorm
+}
+
+priv fn TextureKind.metal(k: TextureKind) -> u64 { match k { .D2 => 2, .D2Array => 3, .D3 => 7 } }
+
+priv fn Region.metal(r: Region) -> MRegion {
+    MRegion { origin: MOrigin { x: r.x, y: r.y, z: r.z }, size: MSize { w: r.w, h: r.h, d: r.d } }
+}
+
+priv fn msize(v: [u64; 3]) -> MSize { MSize { w: v[0], h: v[1], d: v[2] } }
+
+/// An autoreleased NSString.
+priv fn ns(s: str) -> Obj needs { Objc } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) ?? c""
+        obj(raw(Objc.string(Objc.string_cls(), c)))
+    }
+}
+
+priv fn text(o: Option<Obj>) -> str needs { Objc } {
+    let .Some(s) = o else { return "" }
+    let .Some(c) = Objc.utf8(s) else { return "" }
+    c.to_str() ?? ""
+}
+
+priv fn reason(err: Option<Obj>) -> str needs { Objc } {
+    let .Some(e) = err else { return "" }
+    text(Objc.describe(e))
+}
+
+/// An object of a class with alloc and init: the caller releases it.
+priv fn make(c: Cls) -> Obj needs { Objc } {
+    let .Some(o) = Objc.alloc(c) else { return obj(0) }
+    obj(raw(Objc.init(o)))
+}
+
+priv fn open_device() -> u64 needs { Objc } { raw(Objc.device()) }
+
+pub layer Gpu.Metal: Gpu needs { Objc, Copy, core.Assets } {
+    let dev: u64 = open_device()
+
+    fn problem() -> str { if dev == 0 { "Ghest needs a Mac with Metal." } else { "" } }
+    fn device_name() -> str { text(Objc.name(obj(dev))) }
+    fn allocated_bytes() -> u64 { Objc.allocated(obj(dev)) }
+    fn pool_push() -> u64 { Objc.pool_push() }
+    fn pool_pop(pool: u64) { Objc.pool_pop(pool) }
+    fn clock() -> f64 { Objc.media_time() }
+
+    fn new_queue() -> Queue { Queue { raw: raw(Objc.new_queue(obj(dev))) } }
+    fn new_buffer(size: u64, storage: Storage) -> Buffer {
+        Buffer { raw: raw(Objc.new_buffer(obj(dev), std.num.max(size, 16), if storage == .Private { 32 } else { 0 })) }
+    }
+    fn buffer_over_u16(xs: [u16]) -> Buffer {
+        if xs.len() == 0 { return Buffer.none() }
+        // Metal maps whole pages: the last page must belong to the block of xs completely.
+        let page = Copy.page_size().to_u64()
+        let size = (xs.len() * 2 + page - 1) / page * page
+        if Copy.address(xs, 0, bytes(0)) % page != 0 || Copy.block_size(xs).to_u64() < size { return Buffer.none() }
+        Buffer { raw: raw(Objc.new_buffer_over(obj(dev), xs, size, 0, 0)) }
+    }
+    fn new_texture(d: TextureDesc) -> Texture {
+        let t = make(Objc.texture_cls())
+        Objc.set_type(t, d.kind.metal())
+        Objc.set_format(t, d.format.metal())
+        Objc.set_width(t, d.width)
+        Objc.set_height(t, d.height)
+        Objc.set_depth(t, d.depth)
+        Objc.set_layers(t, d.layers)
+        Objc.set_levels(t, d.levels)
+        Objc.set_storage(t, if d.storage == .Private { 2 } else { 0 })
+        Objc.set_usage(t, 1 | (if d.write { 2 } else { 0 }) | (if d.target { 4 } else { 0 }))
+        let out = raw(Objc.new_texture(obj(dev), t))
+        Objc.release(t)
+        Texture { raw: out }
+    }
+    fn new_texture_view(t: Texture, format: PixelFormat, kind: TextureKind, level: u64, levels: u64, slice: u64, slices: u64) -> Texture {
+        Texture { raw: raw(Objc.new_view(obj(t.raw), format.metal(), kind.metal(), MRange { at: level, n: levels }, MRange { at: slice, n: slices })) }
+    }
+    fn new_sampler(d: SamplerDesc) -> Sampler {
+        let s = make(Objc.sampler_cls())
+        let f: u64 = if d.filter == .Linear { 1 } else { 0 }
+        Objc.set_min(s, f)
+        Objc.set_mag(s, f)
+        Objc.set_mip(s, match d.mips { .None => 0, .Some(m) => if m == .Linear { 2 } else { 1 } })
+        let a: u64 = match d.address { .ClampToEdge => 0, .Repeat => 2, .ClampToZero => 4 }
+        Objc.set_s(s, a)
+        Objc.set_t(s, a)
+        Objc.set_r(s, a)
+        let out = raw(Objc.new_sampler(obj(dev), s))
+        Objc.release(s)
+        Sampler { raw: out }
+    }
+    fn new_library(name: str) -> Library fails { GpuError } {
+        let path = core.Assets.path("shaders/$name.metallib")
+        let .Some(url) = Objc.file_url(Objc.url_cls(), ns(path)) else { fail GpuError { what: "no path $path" } }
+        let err: Option<Obj> = .None
+        let l = raw(Objc.new_library(obj(dev), url, mut err))
+        if l == 0 { fail GpuError { what: "$path: ${reason(err)}" } }
+        Library { raw: l }
+    }
+    fn new_pipeline(l: Library, entry: str) -> Pipeline fails { GpuError } {
+        let .Some(f) = Objc.new_function(obj(l.raw), ns(entry)) else { fail GpuError { what: "no kernel $entry" } }
+        let err: Option<Obj> = .None
+        let p = raw(Objc.new_compute(obj(dev), f, mut err))
+        Objc.release(f)
+        if p == 0 { fail GpuError { what: "$entry: ${reason(err)}" } }
+        Pipeline { raw: p }
+    }
+    fn new_render_pipeline(l: Library, vertex: str, fragment: str, format: PixelFormat, blend: Blend) -> RenderPipeline fails { GpuError } {
+        let .Some(v) = Objc.new_function(obj(l.raw), ns(vertex)) else { fail GpuError { what: "no vertex shader $vertex" } }
+        let .Some(f) = Objc.new_function(obj(l.raw), ns(fragment)) else { fail GpuError { what: "no fragment shader $fragment" } }
+        let d = make(Objc.render_cls())
+        Objc.set_vertex(d, v)
+        Objc.set_fragment(d, f)
+        let a = obj(raw(Objc.sub(obj(raw(Objc.attachments(d))), 0)))
+        Objc.set_format(a, format.metal())
+        if blend == .Over {
+            Objc.set_blend(a, true)
+            Objc.set_src_rgb(a, 1)
+            Objc.set_src_a(a, 1)
+            Objc.set_dst_rgb(a, 5)
+            Objc.set_dst_a(a, 5)
+        }
+        let err: Option<Obj> = .None
+        let p = raw(Objc.new_render(obj(dev), d, mut err))
+        Objc.release(d)
+        Objc.release(v)
+        Objc.release(f)
+        if p == 0 { fail GpuError { what: "$vertex, $fragment: ${reason(err)}" } }
+        RenderPipeline { raw: p }
+    }
+
+    fn retain(object: u64) { if object != 0 { let _ = Objc.retain(obj(object)) } }
+    fn release(object: u64) { if object != 0 { Objc.release(obj(object)) } }
+    fn release_large(object: u64) {
+        if object == 0 { return }
+        if Objc.allocated_size(obj(object)) < 1048576 {
+            Objc.release(obj(object))
+        } else {
+            Objc.async_f(Objc.global_queue(0, 0), object, Objc.release_fn())
+        }
+    }
+
+    fn buffer_size(b: Buffer) -> u64 { Objc.length(obj(b.raw)) }
+    fn buffer_write(b: Buffer, at: u64, bytes_: [u8]) { if room(b, at, bytes_.len()) { let _ = Copy.from_u8(Objc.contents(obj(b.raw)).raw() + at, bytes_, bytes(bytes_.len())) } }
+    fn buffer_write_u16(b: Buffer, at: u64, xs: [u16]) { if room(b, at, xs.len() * 2) { let _ = Copy.from_u16(Objc.contents(obj(b.raw)).raw() + at, xs, bytes(xs.len() * 2)) } }
+    fn buffer_write_u32(b: Buffer, at: u64, xs: [u32]) { if room(b, at, xs.len() * 4) { let _ = Copy.from_u32(Objc.contents(obj(b.raw)).raw() + at, xs, bytes(xs.len() * 4)) } }
+    fn buffer_write_f32(b: Buffer, at: u64, xs: [f32]) { if room(b, at, xs.len() * 4) { let _ = Copy.from_f32(Objc.contents(obj(b.raw)).raw() + at, xs, bytes(xs.len() * 4)) } }
+    fn buffer_read(b: Buffer, at: u64, mut out: [u8]) { if room(b, at, out.len()) { let _ = Copy.to_u8(mut out, Objc.contents(obj(b.raw)).raw() + at, bytes(out.len())) } }
+    fn buffer_read_u16(b: Buffer, at: u64, mut out: [u16]) { if room(b, at, out.len() * 2) { let _ = Copy.to_u16(mut out, Objc.contents(obj(b.raw)).raw() + at, bytes(out.len() * 2)) } }
+    fn buffer_read_u32(b: Buffer, at: u64, mut out: [u32]) { if room(b, at, out.len() * 4) { let _ = Copy.to_u32(mut out, Objc.contents(obj(b.raw)).raw() + at, bytes(out.len() * 4)) } }
+    fn buffer_read_f32(b: Buffer, at: u64, mut out: [f32]) { if room(b, at, out.len() * 4) { let _ = Copy.to_f32(mut out, Objc.contents(obj(b.raw)).raw() + at, bytes(out.len() * 4)) } }
+    fn buffer_deferred(b: Buffer) {}
+    fn buffer_fetch(c: CommandBuffer, b: Buffer) {}
+
+    fn texture_info(t: Texture) -> TextureInfo {
+        let o = obj(t.raw)
+        TextureInfo {
+            format: format_of(Objc.format(o))
+            width: Objc.width(o)
+            height: Objc.height(o)
+            depth: Objc.depth(o)
+            layers: Objc.layers(o)
+            levels: Objc.levels(o)
+            kind: match Objc.kind(o) { 3 => .D2Array, 7 => .D3, _ => .D2 }
+        }
+    }
+    fn texture_id(t: Texture) -> u64 { Objc.resource_id(obj(t.raw)) }
+    fn texture_write(t: Texture, r: Region, level: u64, slice: u64, bytes_: [u8], row: u64) {
+        assert bytes_.len() >= row * (r.h * r.d - 1)
+        Copy.tex_u8(obj(t.raw), r.metal(), level, slice, bytes_, row, row * r.h)
+    }
+    fn texture_write_u16(t: Texture, r: Region, level: u64, slice: u64, xs: [u16], row: u64) {
+        assert xs.len() * 2 >= row * (r.h * r.d - 1)
+        Copy.tex_u16(obj(t.raw), r.metal(), level, slice, xs, row, row * r.h)
+    }
+    fn texture_write_f32(t: Texture, r: Region, level: u64, slice: u64, xs: [f32], row: u64) {
+        assert xs.len() * 4 >= row * (r.h * r.d - 1)
+        Copy.tex_f32(obj(t.raw), r.metal(), level, slice, xs, row, row * r.h)
+    }
+
+    fn max_group(p: Pipeline) -> u64 { Objc.max_group(obj(p.raw)) }
+    fn simd_width(p: Pipeline) -> u64 { Objc.simd_width(obj(p.raw)) }
+
+    fn new_commands(q: Queue) -> CommandBuffer {
+        // The command buffer and its temporary objects end with this pool; the
+        // caller owns the reference of the retain.
+        let pool = Objc.pool_push()
+        let c = raw(Objc.command_buffer(obj(q.raw)))
+        if c != 0 { let _ = Objc.retain(obj(c)) }
+        Objc.pool_pop(pool)
+        CommandBuffer { raw: c }
+    }
+    fn commit(c: CommandBuffer) { Objc.commit(obj(c.raw)) }
+    fn wait(c: CommandBuffer) { Objc.wait(obj(c.raw)) }
+    fn status(c: CommandBuffer) -> Status { match Objc.status(obj(c.raw)) { 0 | 1 => .Open, 4 => .Done, 5 => .Failed, _ => .Committed } }
+    fn error_text(c: CommandBuffer) -> str { reason(Objc.error(obj(c.raw))) }
+    fn gpu_start(c: CommandBuffer) -> f64 { Objc.gpu_start(obj(c.raw)) }
+    fn gpu_end(c: CommandBuffer) -> f64 { Objc.gpu_end(obj(c.raw)) }
+    fn queue_of(c: CommandBuffer) -> Queue { Queue { raw: raw(Objc.queue(obj(c.raw))) } }
+
+    fn compute(c: CommandBuffer) -> ComputeEncoder { ComputeEncoder { raw: raw(Objc.compute(obj(c.raw))) } }
+    fn blit(c: CommandBuffer) -> BlitEncoder { BlitEncoder { raw: raw(Objc.blit(obj(c.raw))) } }
+    fn render(c: CommandBuffer, target: Texture, load: Load) -> RenderEncoder {
+        let p = obj(raw(Objc.pass(Objc.pass_cls())))
+        let a = obj(raw(Objc.sub(obj(raw(Objc.attachments(p))), 0)))
+        Objc.pass_texture(a, obj(target.raw))
+        match load {
+            .DontCare => Objc.pass_load(a, 0)
+            .Load => Objc.pass_load(a, 1)
+            .Clear { r, g, b, a: alpha } => {
+                Objc.pass_load(a, 2)
+                Objc.pass_clear(a, MColor { r, g, b, a: alpha })
+            }
+        }
+        Objc.pass_store(a, 1)
+        RenderEncoder { raw: raw(Objc.render(obj(c.raw), p)) }
+    }
+
+    fn compute_pipeline(e: ComputeEncoder, p: Pipeline) { Objc.set_compute(obj(e.raw), obj(p.raw)) }
+    fn compute_buffer(e: ComputeEncoder, b: Buffer, offset: u64, i: u64) { Objc.set_buffer(obj(e.raw), obj(b.raw), offset, i) }
+    fn compute_bytes(e: ComputeEncoder, bytes_: [u8], i: u64) { Objc.set_bytes(obj(e.raw), bytes_, bytes_.len(), i) }
+    fn compute_texture(e: ComputeEncoder, t: Texture, i: u64) { Objc.set_texture(obj(e.raw), obj(t.raw), i) }
+    fn compute_sampler(e: ComputeEncoder, s: Sampler, i: u64) { Objc.set_sampler(obj(e.raw), obj(s.raw), i) }
+    fn compute_group_memory(e: ComputeEncoder, size: u64, i: u64) { Objc.set_group_memory(obj(e.raw), size, i) }
+    fn compute_use(e: ComputeEncoder, ts: [Texture]) { if ts.len() > 0 { Objc.use_resources(obj(e.raw), ts, ts.len(), 1) } }
+    fn compute_threads(e: ComputeEncoder, grid: [u64; 3], group: [u64; 3]) { Objc.threads(obj(e.raw), msize(grid), msize(group)) }
+    fn compute_groups(e: ComputeEncoder, groups: [u64; 3], group: [u64; 3]) { Objc.groups(obj(e.raw), msize(groups), msize(group)) }
+    fn compute_indirect(e: ComputeEncoder, b: Buffer, offset: u64, group: [u64; 3]) { Objc.indirect(obj(e.raw), obj(b.raw), offset, msize(group)) }
+    fn compute_end(e: ComputeEncoder) { Objc.end(obj(e.raw)) }
+
+    fn blit_copy(e: BlitEncoder, src: Texture, dst: Texture) { Objc.copy(obj(e.raw), obj(src.raw), obj(dst.raw)) }
+    fn blit_copy_region(e: BlitEncoder, src: Texture, src_level: u64, r: Region, dst: Texture, dst_level: u64, x: u64, y: u64, z: u64) {
+        let m = r.metal()
+        Objc.copy_region(obj(e.raw), obj(src.raw), 0, src_level, m.origin, m.size, obj(dst.raw), 0, dst_level, MOrigin { x, y, z })
+    }
+    fn blit_to_buffer(e: BlitEncoder, src: Texture, level: u64, r: Region, dst: Buffer, offset: u64, row: u64) {
+        let m = r.metal()
+        Objc.to_buffer(obj(e.raw), obj(src.raw), 0, level, m.origin, m.size, obj(dst.raw), offset, row, row * r.h)
+    }
+    fn blit_from_buffer(e: BlitEncoder, src: Buffer, offset: u64, row: u64, dst: Texture, level: u64, r: Region) {
+        let m = r.metal()
+        Objc.from_buffer(obj(e.raw), obj(src.raw), offset, row, row * r.h, m.size, obj(dst.raw), 0, level, m.origin)
+    }
+    fn blit_buffer(e: BlitEncoder, src: Buffer, src_at: u64, dst: Buffer, dst_at: u64, size: u64) { Objc.copy_buffer(obj(e.raw), obj(src.raw), src_at, obj(dst.raw), dst_at, size) }
+    fn blit_fill(e: BlitEncoder, b: Buffer, at: u64, size: u64, value: u8) { Objc.fill(obj(e.raw), obj(b.raw), MRange { at, n: size }, value) }
+    fn blit_mips(e: BlitEncoder, t: Texture) { Objc.mips(obj(e.raw), obj(t.raw)) }
+    fn blit_end(e: BlitEncoder) { Objc.end(obj(e.raw)) }
+
+    fn render_pipeline(e: RenderEncoder, p: RenderPipeline) { Objc.set_render(obj(e.raw), obj(p.raw)) }
+    fn render_vertex_buffer(e: RenderEncoder, b: Buffer, offset: u64, i: u64) { Objc.vertex_buffer(obj(e.raw), obj(b.raw), offset, i) }
+    fn render_vertex_bytes(e: RenderEncoder, bytes_: [u8], i: u64) { Objc.vertex_bytes(obj(e.raw), bytes_, bytes_.len(), i) }
+    fn render_fragment_buffer(e: RenderEncoder, b: Buffer, offset: u64, i: u64) { Objc.fragment_buffer(obj(e.raw), obj(b.raw), offset, i) }
+    fn render_fragment_bytes(e: RenderEncoder, bytes_: [u8], i: u64) { Objc.fragment_bytes(obj(e.raw), bytes_, bytes_.len(), i) }
+    fn render_fragment_texture(e: RenderEncoder, t: Texture, i: u64) { Objc.fragment_texture(obj(e.raw), obj(t.raw), i) }
+    fn render_use(e: RenderEncoder, ts: [Texture]) { if ts.len() > 0 { Objc.use_stages(obj(e.raw), ts, ts.len(), 1, 2) } }
+    fn render_scissor(e: RenderEncoder, x: u64, y: u64, w: u64, h: u64) { Objc.scissor(obj(e.raw), MScissor { x, y, w, h }) }
+    fn render_draw(e: RenderEncoder, shape: Shape, first: u64, count: u64, instances: u64, base_instance: u64) {
+        Objc.draw(obj(e.raw), if shape == .Triangle { 3 } else { 4 }, first, count, instances, base_instance)
+    }
+    fn render_end(e: RenderEncoder) { Objc.end(obj(e.raw)) }
+
+    fn new_surface(native: u64, readable: bool) -> Surface {
+        let l = obj(native)
+        Objc.layer_device(l, obj(dev))
+        Objc.layer_only(l, !readable)
+        Objc.layer_count(l, 3)
+        Objc.layer_sync(l, true)
+        Objc.layer_opaque(l, true)
+        Objc.set_format(l, PixelFormat.RGBA16Float.metal())
+        if Objc.color_space(ns("kCGColorSpaceExtendedLinearDisplayP3")) is .Some(space) {
+            Objc.layer_space(l, space)
+            Objc.color_space_release(space)
+        }
+        Surface { raw: native }
+    }
+    fn surface_size(s: Surface) -> [u64; 2] {
+        let z = Objc.layer_size(obj(s.raw))
+        [z.w.to_u64(), z.h.to_u64()]
+    }
+    fn surface_resize(s: Surface, w: u64, h: u64) { Objc.layer_resize(obj(s.raw), CgSize { w: w.to_f64(), h: h.to_f64() }) }
+    fn surface_release(s: Surface) {}
+    fn surface_edr(s: Surface, on: bool) { Objc.layer_edr(obj(s.raw), on) }
+    fn surface_ready(s: Surface, timeout_ms: u64) -> bool { true }
+    fn next_drawable(s: Surface) -> Drawable {
+        let pool = Objc.pool_push()
+        let d = raw(Objc.next_drawable(obj(s.raw)))
+        if d != 0 { let _ = Objc.retain(obj(d)) }
+        Objc.pool_pop(pool)
+        Drawable { raw: d }
+    }
+    fn drawable_texture(d: Drawable) -> Texture { Texture { raw: raw(Objc.drawable_texture(obj(d.raw))) } }
+    fn drawable_present(c: CommandBuffer, d: Drawable) { Objc.present(obj(c.raw), obj(d.raw)) }
+    fn presented_time(d: Drawable) -> f64 { Objc.presented(obj(d.raw)) }
+}
+
+/// Whether n bytes at the offset at are inside a shared buffer.
+priv fn room(b: Buffer, at: u64, n: u64) -> bool needs { Objc } {
+    if n == 0 { return false }
+    assert at + n <= Objc.length(obj(b.raw))
+    true
+}

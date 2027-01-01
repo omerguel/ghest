@@ -1,0 +1,133 @@
+{
+  "stock_id": "kodak_ektar_100",
+  "name": "Kodak Professional Ektar 100",
+  "maker": "Kodak",
+  "documents": [
+    {
+      "title": "E-4046",
+      "url": "https://imaging.kodakalaris.com/sites/default/files/files/products/e4046_ektar_100.pdf",
+      "revision": "2016-02",
+      "pages": [
+        1,
+        2,
+        3,
+        4
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF (pymupdf get_drawings), axes fitted to tick marks; tools/filmdata/digitize_color.py",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": -0.84,
+  "facts": {
+    "iso": 100,
+    "iso_filtered": [
+      {
+        "light": "photolamp 3400 K",
+        "filter": "WRATTEN 80B",
+        "iso": 32
+      },
+      {
+        "light": "tungsten 3200 K",
+        "filter": "WRATTEN 80A",
+        "iso": 25
+      }
+    ],
+    "base_thickness_um": {
+      "135": 100,
+      "120": 100,
+      "sheet": 190
+    },
+    "base_type": {
+      "135": "ESTAR Thick",
+      "120": "ESTAR Thick",
+      "sheet": "ESTAR Thick"
+    },
+    "antihalation": null,
+    "process": "C-41",
+    "densitometry": "Status M",
+    "gray_card_density": [
+      0.77,
+      0.87
+    ],
+    "gray_scale_lightest_step_density": [
+      1.13,
+      1.23
+    ],
+    "forehead_density": {
+      "light": [
+        1.08,
+        1.18
+      ],
+      "dark": [
+        0.93,
+        1.03
+      ]
+    },
+    "reciprocity": [
+      {
+        "t_s": 0.0001,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 1,
+        "stops": 0,
+        "filter": ""
+      }
+    ],
+    "pgi": {
+      "scale": "Kodak Print Grain Index",
+      "viewing_distance_in": 14,
+      "by_format": {
+        "135": {
+          "4x6": "<25",
+          "8x10": 38,
+          "16x20": 66,
+          "magnification": [
+            4.4,
+            8.8,
+            17.8
+          ]
+        },
+        "120 (6x6)": {
+          "4x6": "<25",
+          "8x10": "<25",
+          "16x20": 38,
+          "magnification": [
+            2.6,
+            4.4,
+            8.8
+          ]
+        },
+        "4x5 sheet": {
+          "4x6": "<25",
+          "8x10": "<25",
+          "16x20": "<25",
+          "magnification": [
+            1.2,
+            4,
+            8
+          ]
+        },
+        "8x10 sheet": {
+          "4x6": "<25",
+          "8x10": "<25",
+          "16x20": "<25",
+          "magnification": [
+            0.6,
+            1,
+            2
+          ]
+        }
+      }
+    },
+    "rms48_at_1": null,
+    "other": "Reciprocity: no correction from 1/10000 s to 1 s. 120 base printed as 0.10 mm (0.004 inch). 4x5 magnifications printed as 1.2X/4X/8X (as on the sheet).",
+    "base_note": "Kodak E-4046 (2025 revision) prints 0.10 mm ESTAR Thick Base for 135 and 120; older revisions printed acetate"
+  },
+  "rms_x": null,
+  "pgi_note": "Kodak Print Grain Index: diffuse-printing illumination, 14 in viewing distance for all print sizes, 4 units = 1 JND for 90 % of observers, 25 = visual threshold; not comparable to rms granularity",
+  "mtf_note": "response in percent vs cycles/mm, as printed (log-log plot); daylight exposure",
+  "sensitivity_note": "log10 sensitivity, sensitivity = 1/(exposure in erg/cm^2) to reach the stated density",
+  "notes": "p1: ISO, base; p2: reciprocity; p3: exposure aims, PGI; p4: all plots. Characteristic-curve x axis runs -3.0 .. 2.0 on this sheet (not -4 .. 1). Plot range = Log H Ref +/- 2.0 (-2.84 .. 1.16). Spectral sensitivity: density 0.2 above D-min, effective exposure 1/25 s; y axis 0 .. 3. Dye curves end at about 685 nm (as drawn)."
+}

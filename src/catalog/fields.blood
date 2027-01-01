@@ -1,0 +1,737 @@
+/// The values of an edit that sidecars, presets, patches and the history handle one by one.
+/// The name of a case (snake case) is the JSON key of the value.
+namespace catalog
+
+/// Every slider of core.EditParams. The composite values (curves, wheels, crop, ...) are
+/// handled by hand.
+@derive(Copy, Eq, std.Enum)
+pub enum Scalar {
+    Temperature, Tint, Exposure, Contrast, ContrastPivot, Highlights, Shadows, Whites, Blacks, Texture, Clarity,
+    Dehaze, Vibrance, Saturation, Density, RolloffHighlights, RolloffShadows, GradeBlending, GradeBalance, CalibShadowTint, CalibRedHue,
+    CalibRedSat, CalibGreenHue, CalibGreenSat, CalibBlueHue, CalibBlueSat, ProfileAmount,
+    SharpenAmount, SharpenRadius, SharpenDetail, SharpenMasking, NrLuminance, NrColor,
+    VignetteAmount, VignetteMidpoint, VignetteFeather, VignetteRoundness, VignetteHighlights,
+    GrainAmount, GrainSize, GrainRoughness, LensBlurAmount, LensBlurShape, LensBlurNear,
+    LensBlurFar, LensBlurFocus, LensBlurX, LensBlurY, LensBlurWidth, LensBlurHeight, LensBlurAngle, LensBlurFeather, LensDistortion, LensVignette, LensVignetteMidpoint, LensProfileDistortion,
+    LensProfileVignette, CaRedCyan, CaBlueYellow, DefringePurpleAmount, DefringeGreenAmount,
+    TfVertical, TfHorizontal, TfRotate, TfAspect, TfScale, TfOffsetX, TfOffsetY
+}
+
+/// Label of the history, group, slider range. The rows have the order of Scalar.
+priv const SCALARS: [(Scalar, str, EditGroup, f32, f32); 68] = [
+    (.Temperature, "Temperature", .WhiteBalance, -100.0, 100.0),
+    (.Tint, "Tint", .WhiteBalance, -100.0, 100.0),
+    (.Exposure, "Exposure", .Tone, -5.0, 5.0),
+    (.Contrast, "Contrast", .Tone, -100.0, 100.0),
+    (.ContrastPivot, "Pivot", .Tone, -100.0, 100.0),
+    (.Highlights, "Highlights", .Tone, -100.0, 100.0),
+    (.Shadows, "Shadows", .Tone, -100.0, 100.0),
+    (.Whites, "Whites", .Tone, -100.0, 100.0),
+    (.Blacks, "Blacks", .Tone, -100.0, 100.0),
+    (.Texture, "Texture", .Presence, -100.0, 100.0),
+    (.Clarity, "Clarity", .Presence, -100.0, 100.0),
+    (.Dehaze, "Dehaze", .Presence, -100.0, 100.0),
+    (.Vibrance, "Vibrance", .Presence, -100.0, 100.0),
+    (.Saturation, "Saturation", .Presence, -100.0, 100.0),
+    (.Density, "Density", .Presence, -100.0, 100.0),
+    (.RolloffHighlights, "Highlight Fade", .Presence, 0.0, 100.0),
+    (.RolloffShadows, "Shadow Fade", .Presence, 0.0, 100.0),
+    (.GradeBlending, "Blending", .Grading, 0.0, 100.0),
+    (.GradeBalance, "Balance", .Grading, -100.0, 100.0),
+    (.CalibShadowTint, "Shadows Tint", .Calibration, -100.0, 100.0),
+    (.CalibRedHue, "Red Hue", .Calibration, -100.0, 100.0),
+    (.CalibRedSat, "Red Saturation", .Calibration, -100.0, 100.0),
+    (.CalibGreenHue, "Green Hue", .Calibration, -100.0, 100.0),
+    (.CalibGreenSat, "Green Saturation", .Calibration, -100.0, 100.0),
+    (.CalibBlueHue, "Blue Hue", .Calibration, -100.0, 100.0),
+    (.CalibBlueSat, "Blue Saturation", .Calibration, -100.0, 100.0),
+    (.ProfileAmount, "Profile Amount", .Tone, 0.0, 200.0),
+    (.SharpenAmount, "Sharpening", .Detail, 0.0, 150.0),
+    (.SharpenRadius, "Sharpen Radius", .Detail, 0.5, 3.0),
+    (.SharpenDetail, "Sharpen Detail", .Detail, 0.0, 100.0),
+    (.SharpenMasking, "Masking", .Detail, 0.0, 100.0),
+    (.NrLuminance, "Noise Reduction", .Detail, 0.0, 100.0),
+    (.NrColor, "Color Noise", .Detail, 0.0, 100.0),
+    (.VignetteAmount, "Vignette", .Effects, -100.0, 100.0),
+    (.VignetteMidpoint, "Vignette Midpoint", .Effects, 0.0, 100.0),
+    (.VignetteFeather, "Vignette Feather", .Effects, 0.0, 100.0),
+    (.VignetteRoundness, "Vignette Roundness", .Effects, -100.0, 100.0),
+    (.VignetteHighlights, "Vignette Highlights", .Effects, 0.0, 100.0),
+    (.GrainAmount, "Grain", .Effects, 0.0, 100.0),
+    (.GrainSize, "Grain Size", .Effects, 0.0, 100.0),
+    (.GrainRoughness, "Grain Roughness", .Effects, 0.0, 100.0),
+    (.LensBlurAmount, "Lens Blur", .Effects, 0.0, 100.0),
+    (.LensBlurShape, "Lens Blur Shape", .Effects, 0.0, 2.0),
+    (.LensBlurNear, "Lens Blur Near", .Effects, 0.0, 100.0),
+    (.LensBlurFar, "Lens Blur Far", .Effects, 0.0, 100.0),
+    (.LensBlurFocus, "Lens Blur Focus", .Effects, 0.0, 2.0),
+    (.LensBlurX, "Lens Blur X", .Effects, -1.0, 2.0),
+    (.LensBlurY, "Lens Blur Y", .Effects, -1.0, 2.0),
+    (.LensBlurWidth, "Lens Blur Width", .Effects, 0.002, 4.0),
+    (.LensBlurHeight, "Lens Blur Height", .Effects, 0.002, 4.0),
+    (.LensBlurAngle, "Lens Blur Angle", .Effects, -360.0, 360.0),
+    (.LensBlurFeather, "Lens Blur Feather", .Effects, 0.0, 100.0),
+    (.LensDistortion, "Distortion", .Lens, -100.0, 100.0),
+    (.LensVignette, "Vignetting", .Lens, -100.0, 100.0),
+    (.LensVignetteMidpoint, "Vignetting Midpoint", .Lens, 0.0, 100.0),
+    (.LensProfileDistortion, "Profile Distortion", .Lens, 0.0, 200.0),
+    (.LensProfileVignette, "Profile Vignetting", .Lens, 0.0, 200.0),
+    (.CaRedCyan, "Red/Cyan", .Lens, -100.0, 100.0),
+    (.CaBlueYellow, "Blue/Yellow", .Lens, -100.0, 100.0),
+    (.DefringePurpleAmount, "Purple Amount", .Lens, 0.0, 20.0),
+    (.DefringeGreenAmount, "Green Amount", .Lens, 0.0, 20.0),
+    (.TfVertical, "Vertical", .Transform, -100.0, 100.0),
+    (.TfHorizontal, "Horizontal", .Transform, -100.0, 100.0),
+    (.TfRotate, "Rotate", .Transform, -10.0, 10.0),
+    (.TfAspect, "Aspect", .Transform, -100.0, 100.0),
+    (.TfScale, "Scale", .Transform, 50.0, 150.0),
+    (.TfOffsetX, "Offset X", .Transform, -100.0, 100.0),
+    (.TfOffsetY, "Offset Y", .Transform, -100.0, 100.0),
+]
+
+pub fn Scalar.label(s: Scalar) -> str { SCALARS[s.index()].1 }
+
+pub fn Scalar.group(s: Scalar) -> EditGroup { SCALARS[s.index()].2 }
+
+/// The white balance of a raw photo is in Kelvin.
+pub fn Scalar.range(s: Scalar, is_raw: bool) -> (f32, f32) {
+    match s {
+        .Temperature if is_raw => (2000.0, 12000.0)
+        .Tint if is_raw => (-150.0, 150.0)
+        _ => (SCALARS[s.index()].3, SCALARS[s.index()].4)
+    }
+}
+
+pub fn Scalar.get(s: Scalar, p: core.EditParams) -> f32 {
+    match s {
+        .Temperature => p.temperature
+        .Tint => p.tint
+        .Exposure => p.exposure
+        .Contrast => p.contrast
+        .ContrastPivot => p.contrast_pivot
+        .Highlights => p.highlights
+        .Shadows => p.shadows
+        .Whites => p.whites
+        .Blacks => p.blacks
+        .Texture => p.texture
+        .Clarity => p.clarity
+        .Dehaze => p.dehaze
+        .Vibrance => p.vibrance
+        .Saturation => p.saturation
+        .Density => p.density
+        .RolloffHighlights => p.rolloff_highlights
+        .RolloffShadows => p.rolloff_shadows
+        .GradeBlending => p.grade_blending
+        .GradeBalance => p.grade_balance
+        .CalibShadowTint => p.calib_shadow_tint
+        .CalibRedHue => p.calib_red_hue
+        .CalibRedSat => p.calib_red_sat
+        .CalibGreenHue => p.calib_green_hue
+        .CalibGreenSat => p.calib_green_sat
+        .CalibBlueHue => p.calib_blue_hue
+        .CalibBlueSat => p.calib_blue_sat
+        .ProfileAmount => p.profile_amount
+        .SharpenAmount => p.sharpen_amount
+        .SharpenRadius => p.sharpen_radius
+        .SharpenDetail => p.sharpen_detail
+        .SharpenMasking => p.sharpen_masking
+        .NrLuminance => p.nr_luminance
+        .NrColor => p.nr_color
+        .VignetteAmount => p.vignette_amount
+        .VignetteMidpoint => p.vignette_midpoint
+        .VignetteFeather => p.vignette_feather
+        .VignetteRoundness => p.vignette_roundness
+        .VignetteHighlights => p.vignette_highlights
+        .GrainAmount => p.grain_amount
+        .GrainSize => p.grain_size
+        .GrainRoughness => p.grain_roughness
+        .LensBlurAmount => p.lens_blur_amount
+        .LensBlurShape => p.lens_blur_shape
+        .LensBlurNear => p.lens_blur_near
+        .LensBlurFar => p.lens_blur_far
+        .LensBlurFocus => p.lens_blur_focus
+        .LensBlurX => p.lens_blur_x
+        .LensBlurY => p.lens_blur_y
+        .LensBlurWidth => p.lens_blur_width
+        .LensBlurHeight => p.lens_blur_height
+        .LensBlurAngle => p.lens_blur_angle
+        .LensBlurFeather => p.lens_blur_feather
+        .LensDistortion => p.lens_distortion
+        .LensVignette => p.lens_vignette
+        .LensVignetteMidpoint => p.lens_vignette_midpoint
+        .LensProfileDistortion => p.lens_profile_distortion
+        .LensProfileVignette => p.lens_profile_vignette
+        .CaRedCyan => p.ca_red_cyan
+        .CaBlueYellow => p.ca_blue_yellow
+        .DefringePurpleAmount => p.defringe_purple_amount
+        .DefringeGreenAmount => p.defringe_green_amount
+        .TfVertical => p.tf_vertical
+        .TfHorizontal => p.tf_horizontal
+        .TfRotate => p.tf_rotate
+        .TfAspect => p.tf_aspect
+        .TfScale => p.tf_scale
+        .TfOffsetX => p.tf_offset_x
+        .TfOffsetY => p.tf_offset_y
+    }
+}
+
+pub fn Scalar.set(s: Scalar, mut p: core.EditParams, x: f32) {
+    match s {
+        .Temperature => p.temperature = x
+        .Tint => p.tint = x
+        .Exposure => p.exposure = x
+        .Contrast => p.contrast = x
+        .ContrastPivot => p.contrast_pivot = x
+        .Highlights => p.highlights = x
+        .Shadows => p.shadows = x
+        .Whites => p.whites = x
+        .Blacks => p.blacks = x
+        .Texture => p.texture = x
+        .Clarity => p.clarity = x
+        .Dehaze => p.dehaze = x
+        .Vibrance => p.vibrance = x
+        .Saturation => p.saturation = x
+        .Density => p.density = x
+        .RolloffHighlights => p.rolloff_highlights = x
+        .RolloffShadows => p.rolloff_shadows = x
+        .GradeBlending => p.grade_blending = x
+        .GradeBalance => p.grade_balance = x
+        .CalibShadowTint => p.calib_shadow_tint = x
+        .CalibRedHue => p.calib_red_hue = x
+        .CalibRedSat => p.calib_red_sat = x
+        .CalibGreenHue => p.calib_green_hue = x
+        .CalibGreenSat => p.calib_green_sat = x
+        .CalibBlueHue => p.calib_blue_hue = x
+        .CalibBlueSat => p.calib_blue_sat = x
+        .ProfileAmount => p.profile_amount = x
+        .SharpenAmount => p.sharpen_amount = x
+        .SharpenRadius => p.sharpen_radius = x
+        .SharpenDetail => p.sharpen_detail = x
+        .SharpenMasking => p.sharpen_masking = x
+        .NrLuminance => p.nr_luminance = x
+        .NrColor => p.nr_color = x
+        .VignetteAmount => p.vignette_amount = x
+        .VignetteMidpoint => p.vignette_midpoint = x
+        .VignetteFeather => p.vignette_feather = x
+        .VignetteRoundness => p.vignette_roundness = x
+        .VignetteHighlights => p.vignette_highlights = x
+        .GrainAmount => p.grain_amount = x
+        .GrainSize => p.grain_size = x
+        .GrainRoughness => p.grain_roughness = x
+        .LensBlurAmount => p.lens_blur_amount = x
+        .LensBlurShape => p.lens_blur_shape = x
+        .LensBlurNear => p.lens_blur_near = x
+        .LensBlurFar => p.lens_blur_far = x
+        .LensBlurFocus => p.lens_blur_focus = x
+        .LensBlurX => p.lens_blur_x = x
+        .LensBlurY => p.lens_blur_y = x
+        .LensBlurWidth => p.lens_blur_width = x
+        .LensBlurHeight => p.lens_blur_height = x
+        .LensBlurAngle => p.lens_blur_angle = x
+        .LensBlurFeather => p.lens_blur_feather = x
+        .LensDistortion => p.lens_distortion = x
+        .LensVignette => p.lens_vignette = x
+        .LensVignetteMidpoint => p.lens_vignette_midpoint = x
+        .LensProfileDistortion => p.lens_profile_distortion = x
+        .LensProfileVignette => p.lens_profile_vignette = x
+        .CaRedCyan => p.ca_red_cyan = x
+        .CaBlueYellow => p.ca_blue_yellow = x
+        .DefringePurpleAmount => p.defringe_purple_amount = x
+        .DefringeGreenAmount => p.defringe_green_amount = x
+        .TfVertical => p.tf_vertical = x
+        .TfHorizontal => p.tf_horizontal = x
+        .TfRotate => p.tf_rotate = x
+        .TfAspect => p.tf_aspect = x
+        .TfScale => p.tf_scale = x
+        .TfOffsetX => p.tf_offset_x = x
+        .TfOffsetY => p.tf_offset_y = x
+    }
+}
+
+/// Label and range of the local adjustments of a mask group. The rows have the order of core.Local.
+priv const LOCALS: [(core.Local, str, f32, f32); 18] = [
+    (.Temperature, "Temperature", -100.0, 100.0),
+    (.Tint, "Tint", -100.0, 100.0),
+    (.Exposure, "Exposure", -5.0, 5.0),
+    (.Contrast, "Contrast", -100.0, 100.0),
+    (.Highlights, "Highlights", -100.0, 100.0),
+    (.Shadows, "Shadows", -100.0, 100.0),
+    (.Whites, "Whites", -100.0, 100.0),
+    (.Blacks, "Blacks", -100.0, 100.0),
+    (.Texture, "Texture", -100.0, 100.0),
+    (.Clarity, "Clarity", -100.0, 100.0),
+    (.Dehaze, "Dehaze", -100.0, 100.0),
+    (.Hue, "Hue", -100.0, 100.0),
+    (.Saturation, "Saturation", -100.0, 100.0),
+    (.Sharpness, "Sharpness", -100.0, 100.0),
+    (.Noise, "Noise", 0.0, 100.0),
+    (.ColorHue, "Color", 0.0, 360.0),
+    (.ColorSat, "Color Amount", 0.0, 100.0),
+    (.Grain, "Grain", -100.0, 100.0),
+]
+
+/// Every field of core.FilmParams, in the order of the JSON.
+@derive(Copy, Eq, std.Enum)
+pub enum FilmField {
+    Enabled, Stock, Print, Format, Exposure, Push, Balance, Reciprocity, Interlayer,
+    InhibitorRadius, Contrast, Acutance, AcutanceRadius, Sharpness, Halation, HalationRadius,
+    HalationColor, HalationProfile, Antihalation, HighlightBoost, Scatter, Bloom, BloomFilter,
+    Vignette, Grain, GrainSize, GrainSoftness, GrainRoughness, GrainColor, GrainRgb, GrainSeed,
+    BleachBypass, BleachTarget, PrinterLights, PrintExposure, PrintContrast, BwGrade, Preflash,
+    PaperWhite, PaperBlack, Flare, ViewingLight, Display, Neutralize, Scanner, AutoBalance, Border,
+    EdgePrint, NeutralizeAmount, NeutralizeMode, BwFilter, Toning, ToningAmount, Dodge, Character,
+    Mode, PrintSystem, PrintStyle, PrintToneBlend, PrintColorBlend, PrintNeutralBalance,
+    PrintBlackPoint, TelecineRolloff, TelecinePrintlike, TelecineBlackPoint, LabEnabled,
+    LabContrast, LabRichness, LabVibrance, LabHisat, LabDeFog, SplitIntensity, SplitHue, SplitHigh,
+    SplitShadow, SplitPivot, SplitDeadZone, WbMode, WbWeight, WbDensity, RegionShadows, RegionMids,
+    RegionHighs, RegionRange, RenderMode, BalanceBound, AuraEnabled, AuraRadius, AuraStrength,
+    AuraGreen, HalationSaturation, HalationMtf, GrainBands, GrainGranBright, GrainGranDark, Amount,
+    PipelineVersion, StockDataHash
+}
+
+/// Label of the history and range. The rows have the order of FilmField. The last two are
+/// bookkeeping: they have no label and are not a part of the look (film_edited).
+priv const FILM_FIELDS: [(FilmField, str, Option<(f32, f32)>); 98] = [
+    (.Enabled, "Film", .None),
+    (.Stock, "Stock", .None),
+    (.Print, "Print", .None),
+    (.Format, "Format", .None),
+    (.Exposure, "Film Exposure", .Some((-5.0, 5.0))),
+    (.Push, "Push", .Some((-2.0, 3.0))),
+    (.Balance, "Balance", .None),
+    (.Reciprocity, "Reciprocity", .None),
+    (.Interlayer, "Interlayer", .Some((0.0, 2.0))),
+    (.InhibitorRadius, "Interlayer Radius", .Some((0.25, 5.0))),
+    (.Contrast, "Film Contrast", .Some((0.5, 1.5))),
+    (.Acutance, "Acutance", .Some((0.0, 2.0))),
+    (.AcutanceRadius, "Acutance Radius", .Some((0.25, 5.0))),
+    (.Sharpness, "Film Sharpness", .Some((0.0, 2.0))),
+    (.Halation, "Halation", .Some((0.0, 4.0))),
+    (.HalationRadius, "Halation Radius", .Some((0.5, 3.0))),
+    (.HalationColor, "Halation Color", .Some((0.0, 2.0))),
+    (.HalationProfile, "Halation Profile", .None),
+    (.Antihalation, "Antihalation", .None),
+    (.HighlightBoost, "Highlight Boost", .Some((0.0, 6.0))),
+    (.Scatter, "Scatter", .Some((0.0, 3.0))),
+    (.Bloom, "Bloom", .Some((0.0, 2.0))),
+    (.BloomFilter, "Bloom Filter", .None),
+    (.Vignette, "Film Vignette", .Some((-100.0, 100.0))),
+    (.Grain, "Film Grain", .Some((0.0, 3.0))),
+    (.GrainSize, "Film Grain Size", .Some((0.5, 2.0))),
+    (.GrainSoftness, "Grain Softness", .Some((0.0, 2.0))),
+    (.GrainRoughness, "Grain Roughness", .Some((-1.0, 1.0))),
+    (.GrainColor, "Grain Color", .Some((0.0, 1.0))),
+    (.GrainRgb, "Grain Layers", .Some((0.0, 2.0))),
+    (.GrainSeed, "Grain Seed", .None),
+    (.BleachBypass, "Bleach Bypass", .Some((0.0, 1.0))),
+    (.BleachTarget, "Bleach Bypass", .None),
+    (.PrinterLights, "Printer Lights", .Some((1.0, 50.0))),
+    (.PrintExposure, "Print Exposure", .Some((-3.0, 3.0))),
+    (.PrintContrast, "Print Contrast", .Some((0.5, 1.5))),
+    (.BwGrade, "Grade", .Some((0.0, 5.0))),
+    (.Preflash, "Preflash", .Some((0.0, 0.05))),
+    (.PaperWhite, "Paper White", .None),
+    (.PaperBlack, "Paper Black", .Some((0.5, 1.0))),
+    (.Flare, "Flare", .Some((0.0, 4.0))),
+    (.ViewingLight, "Viewing Light", .None),
+    (.Display, "Film Display", .None),
+    (.Neutralize, "Neutralize", .None),
+    (.Scanner, "Scanner", .None),
+    (.AutoBalance, "Auto Balance", .Some((0.0, 1.0))),
+    (.Border, "Border", .None),
+    (.EdgePrint, "Edge Print", .None),
+    (.NeutralizeAmount, "Neutralize", .None),
+    (.NeutralizeMode, "Neutralize", .None),
+    (.BwFilter, "Filter", .None),
+    (.Toning, "Toning", .None),
+    (.ToningAmount, "Toning", .Some((0.0, 1.0))),
+    (.Dodge, "Dodge & Burn", .Some((0.0, 2.0))),
+    (.Character, "Character", .Some((0.0, 2.0))),
+    (.Mode, "Film Mode", .None),
+    (.PrintSystem, "Print System", .None),
+    (.PrintStyle, "Print Style", .None),
+    (.PrintToneBlend, "Print Style", .Some((-1.0, 1.0))),
+    (.PrintColorBlend, "Print Style", .Some((-1.0, 1.0))),
+    (.PrintNeutralBalance, "Print Style", .Some((0.0, 1.0))),
+    (.PrintBlackPoint, "Print Style", .Some((0.0, 1.0))),
+    (.TelecineRolloff, "Telecine", .Some((0.0, 1.0))),
+    (.TelecinePrintlike, "Telecine", .Some((0.0, 1.0))),
+    (.TelecineBlackPoint, "Telecine", .Some((0.0, 1.0))),
+    (.LabEnabled, "Lab", .None),
+    (.LabContrast, "Lab Contrast", .Some((-1.0, 1.0))),
+    (.LabRichness, "Richness", .Some((-1.0, 1.0))),
+    (.LabVibrance, "Vibrance", .Some((-1.0, 1.0))),
+    (.LabHisat, "Hi-Sat Density", .Some((0.0, 2.0))),
+    (.LabDeFog, "De-Fog", .Some((0.0, 1.0))),
+    (.SplitIntensity, "Split Tone", .Some((0.0, 1.0))),
+    (.SplitHue, "Split Tone", .Some((0.0, 1.0))),
+    (.SplitHigh, "Split Tone", .Some((-1.0, 1.0))),
+    (.SplitShadow, "Split Tone", .Some((-1.0, 1.0))),
+    (.SplitPivot, "Split Tone", .Some((-1.0, 1.0))),
+    (.SplitDeadZone, "Split Tone", .Some((0.0, 1.0))),
+    (.WbMode, "Film Balance", .None),
+    (.WbWeight, "Film Balance", .None),
+    (.WbDensity, "Film Balance", .Some((-0.5, 0.5))),
+    (.RegionShadows, "Shadows Color", .Some((-1.0, 1.0))),
+    (.RegionMids, "Midtones Color", .Some((-1.0, 1.0))),
+    (.RegionHighs, "Highlights Color", .Some((-1.0, 1.0))),
+    (.RegionRange, "Region Range", .Some((0.25, 2.0))),
+    (.RenderMode, "Render", .None),
+    (.BalanceBound, "Balance Bound", .Some((0.0, 0.3))),
+    (.AuraEnabled, "Aura", .None),
+    (.AuraRadius, "Aura", .Some((-1.0, 1.0))),
+    (.AuraStrength, "Aura", .Some((-1.0, 1.0))),
+    (.AuraGreen, "Aura", .Some((-1.0, 1.0))),
+    (.HalationSaturation, "Halation Color", .Some((0.0, 2.0))),
+    (.HalationMtf, "Halation Sharpness", .Some((-1.0, 1.0))),
+    (.GrainBands, "Grain Bands", .Some((-1.0, 1.0))),
+    (.GrainGranBright, "Granules", .Some((-1.0, 1.0))),
+    (.GrainGranDark, "Granules", .Some((-1.0, 1.0))),
+    (.Amount, "Film Amount", .Some((0.0, 1.0))),
+    (.PipelineVersion, "", .None),
+    (.StockDataHash, "", .None),
+]
+
+pub fn FilmField.label(f: FilmField) -> str { FILM_FIELDS[f.index()].1 }
+
+/// None: no number, or a number that the patches do not check.
+pub fn FilmField.range(f: FilmField) -> Option<(f32, f32)> { FILM_FIELDS[f.index()].2 }
+
+@derive(Copy, Eq)
+pub enum FilmValue {
+    Num(f32)
+    /// R G B, C M Y, or shadows, mids and highlights.
+    Triple([f32; 3])
+    Flag(bool)
+    Count(u32)
+    Stock(core.StockRef)
+    /// Index of an enum case, see FilmField.choice.
+    Choice(u64)
+}
+
+pub fn FilmField.get(f: FilmField, p: core.FilmParams) -> FilmValue {
+    match f {
+        .Enabled => .Flag(p.enabled)
+        .Stock => .Stock(p.stock)
+        .Print => .Stock(p.print)
+        .Format => .Choice(p.format.index())
+        .Exposure => .Num(p.exposure)
+        .Push => .Num(p.push)
+        .Balance => .Choice(p.balance.index())
+        .Reciprocity => .Flag(p.reciprocity)
+        .Interlayer => .Num(p.interlayer)
+        .InhibitorRadius => .Num(p.inhibitor_radius)
+        .Contrast => .Num(p.contrast)
+        .Acutance => .Num(p.acutance)
+        .AcutanceRadius => .Num(p.acutance_radius)
+        .Sharpness => .Num(p.sharpness)
+        .Halation => .Num(p.halation)
+        .HalationRadius => .Num(p.halation_radius)
+        .HalationColor => .Triple(p.halation_color)
+        .HalationProfile => .Choice(p.halation_profile.index())
+        .Antihalation => .Choice(p.antihalation.index())
+        .HighlightBoost => .Num(p.highlight_boost)
+        .Scatter => .Num(p.scatter)
+        .Bloom => .Num(p.bloom)
+        .BloomFilter => .Choice(p.bloom_filter.index())
+        .Vignette => .Num(p.vignette)
+        .Grain => .Num(p.grain)
+        .GrainSize => .Num(p.grain_size)
+        .GrainSoftness => .Num(p.grain_softness)
+        .GrainRoughness => .Num(p.grain_roughness)
+        .GrainColor => .Num(p.grain_color)
+        .GrainRgb => .Triple(p.grain_rgb)
+        .GrainSeed => .Count(p.grain_seed)
+        .BleachBypass => .Num(p.bleach_bypass)
+        .BleachTarget => .Choice(p.bleach_target.index())
+        .PrinterLights => .Triple(p.printer_lights)
+        .PrintExposure => .Num(p.print_exposure)
+        .PrintContrast => .Num(p.print_contrast)
+        .BwGrade => .Num(p.bw_grade)
+        .Preflash => .Num(p.preflash)
+        .PaperWhite => .Choice(p.paper_white.index())
+        .PaperBlack => .Num(p.paper_black)
+        .Flare => .Num(p.flare)
+        .ViewingLight => .Choice(p.viewing_light.index())
+        .Display => .Choice(p.display.index())
+        .Neutralize => .Flag(p.neutralize)
+        .Scanner => .Choice(p.scanner.index())
+        .AutoBalance => .Num(p.auto_balance)
+        .Border => .Choice(p.border.index())
+        .EdgePrint => .Flag(p.edge_print)
+        .NeutralizeAmount => .Num(p.neutralize_amount)
+        .NeutralizeMode => .Choice(p.neutralize_mode.index())
+        .BwFilter => .Choice(p.bw_filter.index())
+        .Toning => .Choice(p.toning.index())
+        .ToningAmount => .Num(p.toning_amount)
+        .Dodge => .Num(p.dodge)
+        .Character => .Num(p.character)
+        .Mode => .Choice(p.mode.index())
+        .PrintSystem => .Choice(p.print_system.index())
+        .PrintStyle => .Choice(p.print_style.index())
+        .PrintToneBlend => .Num(p.print_tone_blend)
+        .PrintColorBlend => .Num(p.print_color_blend)
+        .PrintNeutralBalance => .Num(p.print_neutral_balance)
+        .PrintBlackPoint => .Num(p.print_black_point)
+        .TelecineRolloff => .Num(p.telecine_rolloff)
+        .TelecinePrintlike => .Num(p.telecine_printlike)
+        .TelecineBlackPoint => .Num(p.telecine_black_point)
+        .LabEnabled => .Flag(p.lab_enabled)
+        .LabContrast => .Num(p.lab_contrast)
+        .LabRichness => .Num(p.lab_richness)
+        .LabVibrance => .Num(p.lab_vibrance)
+        .LabHisat => .Num(p.lab_hisat)
+        .LabDeFog => .Num(p.lab_de_fog)
+        .SplitIntensity => .Num(p.split_intensity)
+        .SplitHue => .Num(p.split_hue)
+        .SplitHigh => .Num(p.split_high)
+        .SplitShadow => .Num(p.split_shadow)
+        .SplitPivot => .Num(p.split_pivot)
+        .SplitDeadZone => .Num(p.split_dead_zone)
+        .WbMode => .Choice(p.wb_mode.index())
+        .WbWeight => .Choice(p.wb_weight.index())
+        .WbDensity => .Triple(p.wb_density)
+        .RegionShadows => .Triple(p.region_shadows)
+        .RegionMids => .Triple(p.region_mids)
+        .RegionHighs => .Triple(p.region_highs)
+        .RegionRange => .Num(p.region_range)
+        .RenderMode => .Choice(p.render_mode.index())
+        .BalanceBound => .Num(p.balance_bound)
+        .AuraEnabled => .Flag(p.aura_enabled)
+        .AuraRadius => .Num(p.aura_radius)
+        .AuraStrength => .Num(p.aura_strength)
+        .AuraGreen => .Num(p.aura_green)
+        .HalationSaturation => .Num(p.halation_saturation)
+        .HalationMtf => .Num(p.halation_mtf)
+        .GrainBands => .Triple(p.grain_bands)
+        .GrainGranBright => .Num(p.grain_gran_bright)
+        .GrainGranDark => .Num(p.grain_gran_dark)
+        .Amount => .Num(p.amount)
+        .PipelineVersion => .Count(p.pipeline_version)
+        .StockDataHash => .Count(p.stock_data_hash)
+    }
+}
+
+/// A value of another kind, or a choice that does not exist, changes nothing.
+pub fn FilmField.set(f: FilmField, mut p: core.FilmParams, v: FilmValue) {
+    match f {
+        .Enabled => p.enabled = as_flag(v, p.enabled)
+        .Stock => p.stock = as_stock(v, p.stock)
+        .Print => p.print = as_stock(v, p.print)
+        .Format => p.format = as_choice(v, p.format)
+        .Exposure => p.exposure = as_num(v, p.exposure)
+        .Push => p.push = as_num(v, p.push)
+        .Balance => p.balance = as_choice(v, p.balance)
+        .Reciprocity => p.reciprocity = as_flag(v, p.reciprocity)
+        .Interlayer => p.interlayer = as_num(v, p.interlayer)
+        .InhibitorRadius => p.inhibitor_radius = as_num(v, p.inhibitor_radius)
+        .Contrast => p.contrast = as_num(v, p.contrast)
+        .Acutance => p.acutance = as_num(v, p.acutance)
+        .AcutanceRadius => p.acutance_radius = as_num(v, p.acutance_radius)
+        .Sharpness => p.sharpness = as_num(v, p.sharpness)
+        .Halation => p.halation = as_num(v, p.halation)
+        .HalationRadius => p.halation_radius = as_num(v, p.halation_radius)
+        .HalationColor => p.halation_color = as_triple(v, p.halation_color)
+        .HalationProfile => p.halation_profile = as_choice(v, p.halation_profile)
+        .Antihalation => p.antihalation = as_choice(v, p.antihalation)
+        .HighlightBoost => p.highlight_boost = as_num(v, p.highlight_boost)
+        .Scatter => p.scatter = as_num(v, p.scatter)
+        .Bloom => p.bloom = as_num(v, p.bloom)
+        .BloomFilter => p.bloom_filter = as_choice(v, p.bloom_filter)
+        .Vignette => p.vignette = as_num(v, p.vignette)
+        .Grain => p.grain = as_num(v, p.grain)
+        .GrainSize => p.grain_size = as_num(v, p.grain_size)
+        .GrainSoftness => p.grain_softness = as_num(v, p.grain_softness)
+        .GrainRoughness => p.grain_roughness = as_num(v, p.grain_roughness)
+        .GrainColor => p.grain_color = as_num(v, p.grain_color)
+        .GrainRgb => p.grain_rgb = as_triple(v, p.grain_rgb)
+        .GrainSeed => p.grain_seed = as_count(v, p.grain_seed)
+        .BleachBypass => p.bleach_bypass = as_num(v, p.bleach_bypass)
+        .BleachTarget => p.bleach_target = as_choice(v, p.bleach_target)
+        .PrinterLights => p.printer_lights = as_triple(v, p.printer_lights)
+        .PrintExposure => p.print_exposure = as_num(v, p.print_exposure)
+        .PrintContrast => p.print_contrast = as_num(v, p.print_contrast)
+        .BwGrade => p.bw_grade = as_num(v, p.bw_grade)
+        .Preflash => p.preflash = as_num(v, p.preflash)
+        .PaperWhite => p.paper_white = as_choice(v, p.paper_white)
+        .PaperBlack => p.paper_black = as_num(v, p.paper_black)
+        .Flare => p.flare = as_num(v, p.flare)
+        .ViewingLight => p.viewing_light = as_choice(v, p.viewing_light)
+        .Display => p.display = as_choice(v, p.display)
+        .Neutralize => p.neutralize = as_flag(v, p.neutralize)
+        .Scanner => p.scanner = as_choice(v, p.scanner)
+        .AutoBalance => p.auto_balance = as_num(v, p.auto_balance)
+        .Border => p.border = as_choice(v, p.border)
+        .EdgePrint => p.edge_print = as_flag(v, p.edge_print)
+        .NeutralizeAmount => p.neutralize_amount = as_num(v, p.neutralize_amount)
+        .NeutralizeMode => p.neutralize_mode = as_choice(v, p.neutralize_mode)
+        .BwFilter => p.bw_filter = as_choice(v, p.bw_filter)
+        .Toning => p.toning = as_choice(v, p.toning)
+        .ToningAmount => p.toning_amount = as_num(v, p.toning_amount)
+        .Dodge => p.dodge = as_num(v, p.dodge)
+        .Character => p.character = as_num(v, p.character)
+        .Mode => p.mode = as_choice(v, p.mode)
+        .PrintSystem => p.print_system = as_choice(v, p.print_system)
+        .PrintStyle => p.print_style = as_choice(v, p.print_style)
+        .PrintToneBlend => p.print_tone_blend = as_num(v, p.print_tone_blend)
+        .PrintColorBlend => p.print_color_blend = as_num(v, p.print_color_blend)
+        .PrintNeutralBalance => p.print_neutral_balance = as_num(v, p.print_neutral_balance)
+        .PrintBlackPoint => p.print_black_point = as_num(v, p.print_black_point)
+        .TelecineRolloff => p.telecine_rolloff = as_num(v, p.telecine_rolloff)
+        .TelecinePrintlike => p.telecine_printlike = as_num(v, p.telecine_printlike)
+        .TelecineBlackPoint => p.telecine_black_point = as_num(v, p.telecine_black_point)
+        .LabEnabled => p.lab_enabled = as_flag(v, p.lab_enabled)
+        .LabContrast => p.lab_contrast = as_num(v, p.lab_contrast)
+        .LabRichness => p.lab_richness = as_num(v, p.lab_richness)
+        .LabVibrance => p.lab_vibrance = as_num(v, p.lab_vibrance)
+        .LabHisat => p.lab_hisat = as_num(v, p.lab_hisat)
+        .LabDeFog => p.lab_de_fog = as_num(v, p.lab_de_fog)
+        .SplitIntensity => p.split_intensity = as_num(v, p.split_intensity)
+        .SplitHue => p.split_hue = as_num(v, p.split_hue)
+        .SplitHigh => p.split_high = as_num(v, p.split_high)
+        .SplitShadow => p.split_shadow = as_num(v, p.split_shadow)
+        .SplitPivot => p.split_pivot = as_num(v, p.split_pivot)
+        .SplitDeadZone => p.split_dead_zone = as_num(v, p.split_dead_zone)
+        .WbMode => p.wb_mode = as_choice(v, p.wb_mode)
+        .WbWeight => p.wb_weight = as_choice(v, p.wb_weight)
+        .WbDensity => p.wb_density = as_triple(v, p.wb_density)
+        .RegionShadows => p.region_shadows = as_triple(v, p.region_shadows)
+        .RegionMids => p.region_mids = as_triple(v, p.region_mids)
+        .RegionHighs => p.region_highs = as_triple(v, p.region_highs)
+        .RegionRange => p.region_range = as_num(v, p.region_range)
+        .RenderMode => p.render_mode = as_choice(v, p.render_mode)
+        .BalanceBound => p.balance_bound = as_num(v, p.balance_bound)
+        .AuraEnabled => p.aura_enabled = as_flag(v, p.aura_enabled)
+        .AuraRadius => p.aura_radius = as_num(v, p.aura_radius)
+        .AuraStrength => p.aura_strength = as_num(v, p.aura_strength)
+        .AuraGreen => p.aura_green = as_num(v, p.aura_green)
+        .HalationSaturation => p.halation_saturation = as_num(v, p.halation_saturation)
+        .HalationMtf => p.halation_mtf = as_num(v, p.halation_mtf)
+        .GrainBands => p.grain_bands = as_triple(v, p.grain_bands)
+        .GrainGranBright => p.grain_gran_bright = as_num(v, p.grain_gran_bright)
+        .GrainGranDark => p.grain_gran_dark = as_num(v, p.grain_gran_dark)
+        .Amount => p.amount = as_num(v, p.amount)
+        .PipelineVersion => p.pipeline_version = as_count(v, p.pipeline_version)
+        .StockDataHash => p.stock_data_hash = as_count(v, p.stock_data_hash)
+    }
+}
+
+priv fn as_num(v: FilmValue, old: f32) -> f32 { if v is .Num(x) { x } else { old } }
+
+priv fn as_triple(v: FilmValue, old: [f32; 3]) -> [f32; 3] { if v is .Triple(x) { x } else { old } }
+
+priv fn as_flag(v: FilmValue, old: bool) -> bool { if v is .Flag(x) { x } else { old } }
+
+priv fn as_count(v: FilmValue, old: u32) -> u32 { if v is .Count(x) { x } else { old } }
+
+priv fn as_stock(v: FilmValue, old: core.StockRef) -> core.StockRef { if v is .Stock(x) { x } else { old } }
+
+priv fn as_choice<E: std.Variants + std.Copy>(v: FilmValue, old: E) -> E {
+    if v is .Choice(i) { std.Variants.at<E>(i) ?? old } else { old }
+}
+
+/// The format names of the film trade.
+priv const FORMAT_NAMES: [str; 12] = [
+    "135", "half", "645", "6x6", "6x7", "6x9", "4x5", "8x10", "super8", "16", "super16", "cine35",
+]
+
+/// The JSON names that differ from the names of the cases.
+priv const FILTER_NAMES: [str; 8] = [
+    "none", "yellow_8", "deep_yellow_15", "orange_21", "red_25", "yellow_green_11", "green_58", "blue_47",
+]
+priv const BORDER_NAMES: [str; 5] = ["none", "rebate_135", "rebate_120", "sheet_notch", "filed_carrier"]
+
+/// The JSON name of choice i of a field that holds an enum. None after the last one, and for
+/// the other fields.
+pub fn FilmField.choice(f: FilmField, i: u64) -> Option<str> {
+    match f {
+        .Format => name_in(FORMAT_NAMES, i)
+        .BwFilter => name_in(FILTER_NAMES, i)
+        .Border => name_in(BORDER_NAMES, i)
+        .Balance => case_name<core.FilmBalance>(i)
+        .HalationProfile => case_name<core.HalationProfile>(i)
+        .Antihalation => case_name<core.Antihalation>(i)
+        .BloomFilter => case_name<core.BloomFilter>(i)
+        .BleachTarget => case_name<core.BleachTarget>(i)
+        .PaperWhite => case_name<core.PaperWhite>(i)
+        .ViewingLight => case_name<core.ViewingLight>(i)
+        .Display => case_name<core.FilmDisplay>(i)
+        .Scanner => case_name<core.Scanner>(i)
+        .NeutralizeMode => case_name<core.NeutralizeMode>(i)
+        .Toning => case_name<core.Toning>(i)
+        .Mode => case_name<core.FilmMode>(i)
+        .PrintSystem => case_name<core.PrintSystem>(i)
+        .PrintStyle => case_name<core.PrintStyle>(i)
+        .WbMode => case_name<core.WbMode>(i)
+        .WbWeight => case_name<core.WbWeight>(i)
+        .RenderMode => case_name<core.RenderMode>(i)
+        _ => .None
+    }
+}
+
+priv fn name_in(names: [str], i: u64) -> Option<str> { if i < names.len() { .Some(names[i].clone()) } else { .None } }
+
+priv fn case_name<E: std.Variants + std.Name>(i: u64) -> Option<str> {
+    match std.Variants.at<E>(i) {
+        .Some(e) => .Some(e.name())
+        .None => .None
+    }
+}
+
+/// The tone curves of an edit: RGB, red, green, blue.
+priv const CURVE_KEYS: [str; 4] = ["curve_rgb", "curve_r", "curve_g", "curve_b"]
+priv const CURVE_LABELS: [str; 4] = ["Tone Curve", "Red Curve", "Green Curve", "Blue Curve"]
+
+/// The color curves of an edit, by core.ColorCurve.
+priv const COLOR_CURVE_KEYS: [str; 5] = ["hue_hue", "hue_sat", "hue_lum", "lum_sat", "sat_sat"]
+priv const COLOR_CURVE_LABELS: [str; 5] = ["Hue vs Hue", "Hue vs Saturation", "Hue vs Luminance", "Luminance vs Saturation", "Saturation vs Saturation"]
+
+priv fn curve_at(p: core.EditParams, i: u64) -> core.ToneCurve {
+    match i {
+        0 => p.curve_rgb
+        1 => p.curve_r
+        2 => p.curve_g
+        _ => p.curve_b
+    }
+}
+
+priv fn set_curve(mut p: core.EditParams, i: u64, c: core.ToneCurve) {
+    match i {
+        0 => p.curve_rgb = c
+        1 => p.curve_r = c
+        2 => p.curve_g = c
+        _ => p.curve_b = c
+    }
+}
+
+/// The wheels of Color Grading.
+priv const WHEEL_KEYS: [str; 4] = ["grade_shadows", "grade_midtones", "grade_highlights", "grade_global"]
+priv const WHEEL_LABELS: [str; 4] = ["Shadow Grade", "Midtone Grade", "Highlight Grade", "Global Grade"]
+
+priv fn wheel_at(p: core.EditParams, i: u64) -> core.GradeWheel {
+    match i {
+        0 => p.grade_shadows
+        1 => p.grade_midtones
+        2 => p.grade_highlights
+        _ => p.grade_global
+    }
+}
+
+priv fn set_wheel(mut p: core.EditParams, i: u64, w: core.GradeWheel) {
+    match i {
+        0 => p.grade_shadows = w
+        1 => p.grade_midtones = w
+        2 => p.grade_highlights = w
+        _ => p.grade_global = w
+    }
+}
+
+/// The hue windows (0..100) of Defringe.
+priv const PAIR_KEYS: [str; 2] = ["defringe_purple_hue", "defringe_green_hue"]
+priv const PAIR_LABELS: [str; 2] = ["Purple Hue", "Green Hue"]
+
+priv fn pair_at(p: core.EditParams, i: u64) -> [f32; 2] { if i == 0 { p.defringe_purple_hue } else { p.defringe_green_hue } }
+
+priv fn set_pair(mut p: core.EditParams, i: u64, v: [f32; 2]) {
+    if i == 0 { p.defringe_purple_hue = v } else { p.defringe_green_hue = v }
+}

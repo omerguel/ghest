@@ -1,0 +1,26 @@
+/// Density white balance and region colour (docs/film/engine.md); see shaders/wb.h.
+/// Zero offsets leave the stage as identity. Offsets are (Y, M, C) per layer (B, G, R).
+namespace film
+
+priv fn wb_uniforms(t: Tables, mut u: Uniforms, p: core.FilmParams) {
+    // Mode limits the sign of the balance offset (engine.md); Neutral keeps it as given.
+    let d: [f32; 3] = [p.wb_density[2], p.wb_density[1], p.wb_density[0]]
+    for i in 0..3 {
+        d[i] = match p.wb_mode {
+            .Neutral => d[i]
+            .AddDensity => d[i].max(0.0)
+            .SubtractDensity => d[i].min(0.0)
+        }
+    }
+    u.wb[0] = [d[0], d[1], d[2], p.wb_weight.index().to_f32()]
+    u.wb[1] = [p.region_shadows[2], p.region_shadows[1], p.region_shadows[0], p.region_range.clamp(0.25, 2.0)]
+    u.wb[2] = [p.region_mids[2], p.region_mids[1], p.region_mids[0], 0.0]
+    u.wb[3] = [p.region_highs[2], p.region_highs[1], p.region_highs[0], 0.0]
+    // Tone reference: the gray card on the scan path, the print aim on the print path.
+    u.wb[4] = vec4(if t.path() == .Print { t.cal.print_aim } else { t.cal.scan_gray })
+    u.wb[4][3] = p.render_mode.index().to_f32()
+    // Density per log H: the shared profile's gamma, else the local slope of the scanner curve.
+    let s = if t.cal.scan_fixed { t.cal.scan_gamma } else { t.cal.scan_slope }
+    u.wb[5] = vec4([1.0 / s[0].max(1.0e-3), 1.0 / s[1].max(1.0e-3), 1.0 / s[2].max(1.0e-3)])
+    u.wb[5][3] = p.balance_bound.max(0.0)
+}

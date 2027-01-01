@@ -1,0 +1,89 @@
+/// The right-click menus of the node editor: a card, the background, a wire, and the blend modes
+/// of a Layer mixer.
+namespace app
+
+const NODE_MENU: str = "node menu"
+const NODE_BLEND_MENU: str = "node blend menu"
+
+/// A new node on the wire of a pin. On a mask wire it takes the mask of the node before it.
+fn App.node_add_on_wire(mut a: App, pin: core.Pin) needs { AppSys } {
+    let p = a.edit.params
+    let from = p.graph.wire(pin)
+    if pin is .Key(k) {
+        let .Node(s) = from else { return }
+        let at = p.graph.nodes[s].at.lerp(p.graph.nodes[k].at, 0.5).add(core.v2(0.0, 0.5))
+        let .Some(n) = p.graph.add(.Grade, node_snap(at)) else { return }
+        if !p.graph.connect(from, .Key(n)) || !p.graph.connect(.Node(n), pin) { return }
+        a.edit_set(p, "Add Node")
+        a.nodes_select(n)
+        a.nodes_added(n)
+        return
+    }
+    let .Some(n) = p.graph.add(.Grade, core.Vec2 {}) else { return }
+    if !p.graph.insert_between(n, pin) { return }
+    a.edit_set(p, "Add Node")
+    a.nodes_select(n)
+    a.nodes_added(n)
+}
+
+fn App.nodes_menus(mut a: App) needs { AppSys } {
+    if a.ui.popup_begin(NODE_MENU) {
+        defer a.ui.popup_end()
+        match a.nodes.menu {
+            .Card(k) => a.nodes_card_menu(k),
+            .Background(at) => a.nodes_background_menu(at),
+            .Wire(pin) => {
+                if a.ui.menu_item("Add Node") { a.node_add_on_wire(pin) }
+                if a.ui.menu_item("Delete", shortcut: "Delete") { a.node_disconnect_wire(pin) }
+            }
+            _ => {}
+        }
+    }
+    if a.ui.popup_begin(NODE_BLEND_MENU) {
+        defer a.ui.popup_end()
+        a.ui.popup_want_width(140.0)
+        let .Blend(k, i) = a.nodes.menu else { return }
+        if !a.edit.params.graph.has(k) { return }
+        a.ui.push_id("blend")
+        for b in core.Blend.values() {
+            if a.ui.menu_item(blend_label(b), checked: a.edit.params.graph.nodes[k].blend[i] == b) {
+                a.node_set_blend(k, i, b)
+            }
+        }
+        a.ui.pop_id()
+    }
+}
+
+fn App.nodes_card_menu(mut a: App, k: u64) needs { AppSys } {
+    if !a.edit.params.graph.has(k) { return }
+    let g = a.edit.params.graph
+    let n = g.nodes[k]
+    let grade = n.kind == .Grade
+    a.ui.popup_want_width(190.0)
+    if a.ui.menu_item(if n.off { "Enable" } else { "Bypass" }, shortcut: "⇧⌘D") { a.node_toggle_off(k) }
+    if a.ui.menu_item("Rename") {
+        a.nodes.renaming = .Some(k)
+        a.nodes.rename_focus = true
+        a.nodes.rename_text = n.title()
+    }
+    a.ui.menu_separator()
+    if a.ui.menu_item("Add Serial", shortcut: "Alt+S") { a.node_add_serial(k) }
+    if a.ui.menu_item("Add Serial Before", shortcut: "Shift+S") { a.node_add_before(k) }
+    if grade && a.ui.menu_item("Add Parallel", shortcut: "Alt+P") { a.node_add_branch(k, .Parallel) }
+    if grade && a.ui.menu_item("Add Layer", shortcut: "Alt+L") { a.node_add_branch(k, .Layer) }
+    if grade && a.ui.menu_item("Add Outside", shortcut: "Alt+O") { a.node_add_outside(k) }
+    a.ui.menu_separator()
+    if a.ui.menu_item("Copy Grade") { a.node_copy_grade(k) }
+    if a.ui.menu_item("Paste Grade") { a.node_paste_grade(k) }
+    if a.ui.menu_item("Reset") { a.node_reset(k) }
+    if a.ui.menu_item("Extract", shortcut: "Alt+E") { a.node_extract(k) }
+    if g.len() > 1 && a.ui.menu_item("Delete", shortcut: "Delete") { let _ = a.node_delete(k) }
+}
+
+fn App.nodes_background_menu(mut a: App, at: core.Vec2) needs { AppSys } {
+    a.ui.popup_want_width(160.0)
+    if a.ui.menu_item("Add Node") { a.node_add_free(at) }
+    if a.ui.menu_item("Tidy Up") { a.node_tidy() }
+    if a.ui.menu_item("Enable All") { a.node_enable_all() }
+    if a.ui.menu_item("Reset All") { a.node_reset_all() }
+}

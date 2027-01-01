@@ -1,0 +1,78 @@
+namespace build
+
+/// What stops the build: one line for the user, and the output of the command that failed.
+pub struct Stop {
+    pub why: str
+    pub output: str = ""
+}
+
+/// The step lines on the terminal: `▸ shaders   film 1.2s`.
+pub struct Console {
+    color: bool
+    start: u64
+    /// Start time of a step whose line has no end yet.
+    step: Option<u64> = .None
+}
+
+pub fn Console.open() -> Console needs { std.sys.Env, std.sys.Stdio } {
+    let color = std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR") is .None
+    // An old Windows console prints the color codes as text. Windows Terminal sets WT_SESSION.
+    if std.os.target() is .Windows && std.sys.Env.var_non_empty("WT_SESSION") is .None { color = false }
+    Console { color, start: std.perf.now_ns() }
+}
+
+/// Starts the line of a step. `done` ends it.
+pub fn Console.step(mut c: Console, name: str, detail: str) needs { std.sys.Stdio } {
+    c.step = .Some(std.perf.now_ns())
+    let mark = c.paint("36", "▸")
+    let pad = std.text.repeat(" ", 9 - std.num.min(name.len(), 9))
+    print("$mark $name$pad $detail")
+}
+
+/// Ends the line of the running step with a note and its time.
+pub fn Console.done(mut c: Console, note: str) needs { std.sys.Stdio } {
+    let time = seconds(std.perf.now_ns() - (c.step ?? c.start))
+    c.end(if note == "" { time } else { "$note  $time" })
+}
+
+/// Ends the line of the running step with a note only.
+pub fn Console.end(mut c: Console, note: str) needs { std.sys.Stdio } {
+    c.step = .None
+    print(" ${c.paint("2", note)}\n")
+}
+
+/// A good end of the work, with the time since the start.
+pub fn Console.ok(c: Console, text: str) needs { std.sys.Stdio } {
+    let time = "in ${seconds(std.perf.now_ns() - c.start)}"
+    print("${c.paint("32", "✓")} $text ${c.paint("2", time)}\n")
+}
+
+/// Shows what a good command wrote to the standard error.
+pub fn Console.warn(c: Console, text: str) needs { std.sys.Stdio } {
+    let shown = text.trim_end()
+    if shown != "" { std.sys.Stdio.eprintln(shown) }
+}
+
+/// The end of a build that failed: the output of the command, then the reason.
+pub fn Console.stopped(mut c: Console, s: Stop) needs { std.sys.Stdio } {
+    if c.step is .Some(_) { print("\n") }
+    c.step = .None
+    let output = s.output.trim_end()
+    if output != "" { std.sys.Stdio.eprintln(output) }
+    std.sys.Stdio.eprintln("${c.paint("31", "✗")} ${s.why}")
+}
+
+priv fn Console.paint(c: Console, code: str, text: str) -> str {
+    if c.color { "\x1b[${code}m$text\x1b[0m" } else { text.clone() }
+}
+
+/// `1.2s`, cut after the first digit.
+priv fn seconds(ns: u64) -> str {
+    let tenths = ns / 100_000_000
+    "${tenths / 10}.${tenths % 10}s"
+}
+
+/// Text on the standard output. A closed pipe is no reason to stop the build.
+priv fn print(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text))
+}

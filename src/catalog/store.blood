@@ -1,0 +1,522 @@
+/// catalog.bin layout (little endian):
+///   magic "GHESTCAT", u32 version
+///   sections: u32 tag, u32 byte size, payload. Unknown tags are skipped.
+/// Each photo record has a u16 length prefix, so newer versions can append
+/// fields and older readers skip them.
+namespace catalog
+
+priv const CATALOG_MAGIC: str = "GHESTCAT"
+priv const CATALOG_VERSION: u32 = 1
+
+/// "SCRS"
+priv const TAG_SOURCES: u32 = 0x5352_4353
+/// "PHOT"
+priv const TAG_PHOTOS: u32 = 0x544f_4850
+/// "COLL"
+priv const TAG_COLLECTIONS: u32 = 0x4c4c_4f43
+/// "INFO"
+priv const TAG_INFO: u32 = 0x4f46_4e49
+/// "EXCL"
+priv const TAG_EXCLUDED: u32 = 0x4c43_5845
+/// "TAGS"
+priv const TAG_TAGS: u32 = 0x5347_4154
+/// "SMRT"
+priv const TAG_SMART: u32 = 0x5452_4d53
+/// "KWRD"
+priv const TAG_KEYWORDS: u32 = 0x4452_574b
+
+priv const PHOTO_HAS_META: u8 = 1
+priv const PHOTO_HAS_EDITS: u8 = 2
+priv const PHOTO_MISSING: u8 = 4
+/// Look copied from the embedded preview: read and dropped.
+priv const PHOTO_HAS_LOOK_V1: u8 = 8
+/// Look from the scene meter.
+priv const PHOTO_HAS_LOOK: u8 = 16
+priv const PHOTO_HAS_SCENE: u8 = 32
+/// Title, caption, copyright, creator and keywords.
+priv const PHOTO_HAS_INFO: u8 = 64
+
+// Extension byte at the end of a photo record (absent in older catalogs).
+/// Id, master and copy number follow.
+priv const EXT_VIRTUAL: u8 = 1
+/// Capture time set in the catalog.
+priv const EXT_CAPTURE: u8 = 2
+/// Latitude and longitude.
+priv const EXT_GPS: u8 = 4
+/// Stack top id follows.
+priv const EXT_STACK: u8 = 8
+priv const EXT_STACK_COLLAPSED: u8 = 16
+priv const EXT_XMP_READ: u8 = 32
+/// LibRaw camera multipliers and XYZ -> camera matrix (12 floats) follow.
+priv const EXT_CAM: u8 = 64
+
+/// The size of a photo record is a u16.
+priv const MAX_RECORD: u64 = 65535
+
+pub fn Catalog.catalog_path(c: Catalog) -> str { core.join_path(c.dirs.support, "catalog.bin") }
+
+priv fn put_str(mut w: Vec<u8>, s: str) {
+    w.push_u32_le(s.len().to_u32())
+    w.push_str(s)
+}
+
+priv fn put_f32(mut w: Vec<u8>, v: f32) { w.push_u32_le(v.to_bits()) }
+
+priv fn put_f64(mut w: Vec<u8>, v: f64) { w.push_u64_le(v.to_bits()) }
+
+/// Starts a section. Returns where its size is.
+priv fn begin_section(mut w: Vec<u8>, tag: u32) -> u64 {
+    w.push_u32_le(tag)
+    w.push_u32_le(0)
+    w.len() - 4
+}
+
+priv fn end_section(mut w: Vec<u8>, at: u64) {
+    let n = w.len() - at - 4
+    w.put_u32_le(at, n.to_u32())
+}
+
+priv fn ext_bits(p: Photo) -> u8 {
+    let bits: u8 = 0
+    if !p.master.is_none() { bits |= EXT_VIRTUAL }
+    if p.capture_set != 0 { bits |= EXT_CAPTURE }
+    if p.has_gps { bits |= EXT_GPS }
+    if !p.stack.is_none() {
+        bits |= EXT_STACK
+        if p.stack_collapsed { bits |= EXT_STACK_COLLAPSED }
+    }
+    if p.xmp_read { bits |= EXT_XMP_READ }
+    let m = p.meta.cam_mul
+    if p.has_meta && (m[0] != 0.0 || m[1] != 0.0 || m[2] != 0.0) { bits |= EXT_CAM }
+    bits
+}
+
+priv fn put_photo(mut w: Vec<u8>, p: Photo, info: bool) {
+    let at = w.len()
+    w.push_u16_le(0)
+    put_str(mut w, p.path)
+    w.push_u64_le(p.size.to_u64())
+    w.push_u64_le(p.mtime.to_u64())
+    w.push(p.kind.index().to_u8())
+    w.push_u32_le(p.source.to_u32())
+    w.push_u32_le(p.import_seq)
+    w.push(p.rating)
+    w.push(p.flag.index().to_u8())
+    w.push(p.label.index().to_u8())
+    let bits: u8 = 0
+    if p.has_meta { bits |= PHOTO_HAS_META }
+    if p.has_edits { bits |= PHOTO_HAS_EDITS }
+    if p.missing { bits |= PHOTO_MISSING }
+    if p.has_look { bits |= PHOTO_HAS_LOOK }
+    if p.has_scene { bits |= PHOTO_HAS_SCENE }
+    if info { bits |= PHOTO_HAS_INFO }
+    w.push(bits)
+    w.push_u64_le(p.edit_hash)
+    w.push_u64_le(p.thumb_key)
+    if p.has_meta {
+        w.push_u32_le(p.meta.full_width.to_u32())
+        w.push_u32_le(p.meta.full_height.to_u32())
+        w.push(p.meta.orientation.index().to_u8())
+        put_str(mut w, p.meta.camera_make)
+        put_str(mut w, p.meta.camera_model)
+        put_str(mut w, p.meta.lens)
+        for v in [p.meta.iso, p.meta.shutter_s, p.meta.aperture, p.meta.focal_mm] { put_f32(mut w, v) }
+        w.push_u64_le(p.meta.capture_time.to_u64())
+        put_f32(mut w, p.meta.as_shot_temp)
+        put_f32(mut w, p.meta.as_shot_tint)
+    }
+    if p.has_look { put_f32(mut w, p.look_ev) }
+    if p.has_scene { for v in p.scene_pts { put_f32(mut w, v) } }
+    if info {
+        put_str(mut w, p.info.title)
+        put_str(mut w, p.info.caption)
+        put_str(mut w, p.info.copyright)
+        put_str(mut w, p.info.creator)
+        w.push_u32_le(p.info.keywords.len().to_u32())
+        for k in p.info.keywords { put_str(mut w, k) }
+    }
+    // Extension, last in the record: flags, then the values they announce.
+    let ext = ext_bits(p)
+    w.push(ext)
+    if ext & EXT_VIRTUAL != 0 {
+        w.push_u64_le(p.id.raw)
+        w.push_u64_le(p.master.raw)
+        w.push_u32_le(p.copy_no)
+    }
+    if ext & EXT_CAPTURE != 0 { w.push_u64_le(p.capture_set.to_u64()) }
+    if ext & EXT_GPS != 0 { for v in p.gps { put_f64(mut w, v) } }
+    if ext & EXT_STACK != 0 { w.push_u64_le(p.stack.raw) }
+    if ext & EXT_CAM != 0 {
+        for v in p.meta.cam_mul { put_f32(mut w, v) }
+        for row in p.meta.cam_rgb { for v in row { put_f32(mut w, v) } }
+    }
+    let n = w.len() - at - 2
+    w.put_u16_le(at, n.to_u16())
+}
+
+/// The bytes of catalog.bin.
+priv fn encode_catalog(c: Catalog) -> Vec<u8> {
+    let w: Vec<u8> = Vec.with_capacity_u8(256 + c.photos.len() * 160)
+    w.push_str(CATALOG_MAGIC)
+    w.push_u32_le(CATALOG_VERSION)
+
+    let at = begin_section(mut w, TAG_INFO)
+    w.push_u32_le(c.import_seq)
+    end_section(mut w, at)
+
+    at = begin_section(mut w, TAG_SOURCES)
+    w.push_u32_le(c.sources.len().to_u32())
+    for s in c.sources {
+        put_str(mut w, s.path)
+        w.push(if s.recursive { 1 } else { 0 })
+        w.push_u64_le(s.last_scan.to_u64())
+        w.push_u32_le(s.folders.len().to_u32())
+        let times = s.folders.values_view()
+        for i in 0..times.len() {
+            put_str(mut w, s.folders.keys_view()[i])
+            w.push_u64_le(times[i].to_u64())
+        }
+    }
+    end_section(mut w, at)
+
+    at = begin_section(mut w, TAG_PHOTOS)
+    w.push_u32_le(c.photos.len().to_u32())
+    for p in c.photos {
+        let rec = w.len()
+        put_photo(mut w, p, has_info(p))
+        if w.len() - rec - 2 > MAX_RECORD {
+            // Text that is too long for a record would damage every record after it.
+            w.truncate(rec)
+            put_photo(mut w, p, false)
+        }
+    }
+    end_section(mut w, at)
+
+    at = begin_section(mut w, TAG_COLLECTIONS)
+    w.push_u32_le(c.collections.len().to_u32())
+    for col in c.collections {
+        put_str(mut w, col.name)
+        w.push_u32_le(col.ids.len().to_u32())
+        for id in col.ids { w.push_u64_le(id.raw) }
+    }
+    end_section(mut w, at)
+
+    at = begin_section(mut w, TAG_EXCLUDED)
+    w.push_u32_le(c.excluded.len().to_u32())
+    for path in c.excluded.values_view() { put_str(mut w, path) }
+    end_section(mut w, at)
+
+    at = begin_section(mut w, TAG_TAGS)
+    w.push_u32_le(c.tags.len().to_u32())
+    let tags = c.tags.values_view()
+    for i in 0..tags.len() {
+        w.push_u64_le(c.tags.keys_view()[i].raw)
+        w.push_u32_le(tags[i].len().to_u32())
+        for t in tags[i] { put_str(mut w, t) }
+    }
+    end_section(mut w, at)
+
+    at = begin_section(mut w, TAG_SMART)
+    w.push_u32_le(c.smart.len().to_u32())
+    for def in c.smart {
+        put_str(mut w, def.name)
+        w.push(if def.any { 1 } else { 0 })
+        w.push_u32_le(def.rules.len().to_u32())
+        for r in def.rules {
+            w.push(r.field.index().to_u8())
+            w.push_u32_le(r.value.to_u32())
+            w.push_u16_le(r.types.bits().to_u16())
+            put_str(mut w, r.text)
+            put_f64(mut w, r.lo)
+            put_f64(mut w, r.hi)
+        }
+    }
+    end_section(mut w, at)
+
+    at = begin_section(mut w, TAG_KEYWORDS)
+    w.push_u32_le(c.recent_keywords.len().to_u32())
+    for k in c.recent_keywords { put_str(mut w, k) }
+    end_section(mut w, at)
+    w
+}
+
+/// Reads values in order. After the first read past the end, ok is false and all values are 0.
+priv struct ByteReader { data: [u8], pos: u64 = 0, ok: bool = true }
+
+priv fn ByteReader.left(r: ByteReader) -> u64 { r.data.len() - r.pos }
+
+/// Goes over n bytes. Returns where they start.
+@inline
+priv fn ByteReader.next(mut r: ByteReader, n: u64) -> Option<u64> {
+    if !r.ok || n > r.data.len() - r.pos {
+        r.ok = false
+        return .None
+    }
+    r.pos += n
+    .Some(r.pos - n)
+}
+
+@inline
+priv fn ByteReader.u8(mut r: ByteReader) -> u8 {
+    let .Some(i) = r.next(1) else { return 0 }
+    r.data[i]
+}
+
+@inline
+priv fn ByteReader.u16(mut r: ByteReader) -> u16 {
+    let .Some(i) = r.next(2) else { return 0 }
+    std.bytes.load_u16_le(r.data, i)
+}
+
+@inline
+priv fn ByteReader.u32(mut r: ByteReader) -> u32 {
+    let .Some(i) = r.next(4) else { return 0 }
+    std.bytes.load_u32_le(r.data, i)
+}
+
+@inline
+priv fn ByteReader.u64(mut r: ByteReader) -> u64 {
+    let .Some(i) = r.next(8) else { return 0 }
+    std.bytes.load_u64_le(r.data, i)
+}
+
+@inline
+priv fn ByteReader.i32(mut r: ByteReader) -> i64 { r.u32().to_i32().to_i64() }
+
+@inline
+priv fn ByteReader.i64(mut r: ByteReader) -> i64 { r.u64().to_i64() }
+
+@inline
+priv fn ByteReader.f32(mut r: ByteReader) -> f32 { std.f32.from_bits(r.u32()) }
+
+@inline
+priv fn ByteReader.f64(mut r: ByteReader) -> f64 { std.f64.from_bits(r.u64()) }
+
+/// A text. Bytes that are not UTF-8 become replacement characters.
+priv fn ByteReader.text(mut r: ByteReader) -> str {
+    let n = r.u32().to_u64()
+    let .Some(i) = r.next(n) else { return "" }
+    text_of(r.data[i..i + n])
+}
+
+priv fn text_of(b: [u8]) -> str { (try std.text.from_utf8_slice(b)).ok() ?? std.text.from_utf8_lossy(b) }
+
+/// Reads the file into c. False when there is none, or it is damaged or from a newer version.
+priv fn load_catalog(mut c: Catalog) -> bool needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read(c.catalog_path()) else { return false }
+    decode_catalog(mut c, data)
+}
+
+priv fn decode_catalog(mut c: Catalog, data: [u8]) -> bool {
+    let start = CATALOG_MAGIC.len()
+    if data.len() < start + 4 || !std.bytes.starts_with(data, CATALOG_MAGIC) { return false }
+    let r = ByteReader { data, pos: start }
+    if r.u32() > CATALOG_VERSION { return false }
+    while r.ok && r.left() > 0 {
+        let tag = r.u32()
+        let size = r.u32().to_u64()
+        if !r.ok || size > r.left() { break }
+        let sec = ByteReader { data: data[r.pos..r.pos + size] }
+        r.pos += size
+        match tag {
+            TAG_INFO => c.import_seq = sec.u32()
+            TAG_SOURCES => read_sources(mut c, mut sec)
+            TAG_PHOTOS => read_photos(mut c, mut sec)
+            TAG_COLLECTIONS => read_collections(mut c, mut sec)
+            TAG_TAGS => read_tags(mut c, mut sec)
+            TAG_EXCLUDED => {
+                for _ in 0..sec.u32() {
+                    let n = sec.u32().to_u64()
+                    let i = sec.next(n) ?? break
+                    let path = sec.data[i..i + n]
+                    c.excluded.insert(PhotoId { raw: std.hash.fnv1a(path) }, text_of(path))
+                }
+            }
+            TAG_SMART => read_smart(mut c, mut sec)
+            TAG_KEYWORDS => {
+                for _ in 0..sec.u32() {
+                    let k = sec.text()
+                    if !sec.ok { break }
+                    c.recent_keywords.push(move k)
+                }
+            }
+            _ => {}
+        }
+    }
+    r.ok
+}
+
+priv fn read_sources(mut c: Catalog, mut r: ByteReader) {
+    for _ in 0..r.u32() {
+        let s = Source { path: r.text() }
+        s.recursive = r.u8() != 0
+        s.last_scan = r.i64()
+        let folders = r.u32()
+        if !r.ok { return }
+        for _ in 0..folders {
+            let folder = r.text()
+            let mtime = r.i64()
+            if !r.ok { break }
+            s.folders.insert(move folder, mtime)
+        }
+        // A source without folders is scanned again.
+        if !r.ok { s.folders.clear() }
+        c.sources.push(move s)
+    }
+}
+
+priv fn read_photos(mut c: Catalog, mut r: ByteReader) {
+    let n = r.u32()
+    if !r.ok { return }
+    // A record has more than 32 bytes, so a damaged count cannot reserve much.
+    let room = std.num.min(n.to_u64(), r.left() / 32)
+    c.photos.reserve(room)
+    c.index.reserve(room)
+    for _ in 0..n {
+        let size = r.u16().to_u64()
+        let .Some(at) = r.next(size) else { return }
+        if read_photo(r.data[at..at + size]) is .Some(p) { let _ = insert_photo(mut c, move p) }
+    }
+}
+
+/// .None for a record that no photo can come from.
+priv fn read_photo(data: [u8]) -> Option<Photo> {
+    let r = ByteReader { data }
+    let n = r.u32().to_u64()
+    let from = r.next(n) ?? return .None
+    let raw = data[from..from + n]
+    let size = r.i64()
+    let mtime = r.i64()
+    let kind = r.u8()
+    let source = r.i32()
+    let seq = r.u32()
+    if !r.ok { return .None }
+    let p = Photo {
+        id: PhotoId { raw: std.hash.fnv1a(raw) }, path: text_of(raw), size, mtime
+        kind: FileType.at(kind.to_u64()) ?? return .None, source, import_seq: seq
+    }
+    p.rating = std.num.min(r.u8(), 5)
+    p.flag = Flag.at(r.u8().to_u64()) ?? .Reject
+    p.label = ColorLabel.at(r.u8().to_u64()) ?? .Purple
+    let bits = r.u8()
+    p.has_edits = bits & PHOTO_HAS_EDITS != 0
+    p.missing = bits & PHOTO_MISSING != 0
+    p.edit_hash = r.u64()
+    p.thumb_key = r.u64()
+    if bits & PHOTO_HAS_META != 0 {
+        let m = core.PhotoMetadata {
+            full_width: std.num.max(r.i32(), 0).to_u64()
+            full_height: std.num.max(r.i32(), 0).to_u64()
+            orientation: core.Orientation.at(r.u8().to_u64()) ?? .Rotate90CCW
+            camera_make: r.text()
+            camera_model: r.text()
+            lens: r.text()
+            iso: r.f32()
+            shutter_s: r.f32()
+            aperture: r.f32()
+            focal_mm: r.f32()
+            capture_time: r.i64()
+            as_shot_temp: r.f32()
+            as_shot_tint: r.f32()
+        }
+        if r.ok {
+            p.meta = move m
+            p.has_meta = true
+        }
+    }
+    if bits & PHOTO_HAS_LOOK_V1 != 0 { let _ = r.f32() }
+    if bits & PHOTO_HAS_LOOK != 0 {
+        let ev = r.f32()
+        if r.ok {
+            p.look_ev = ev
+            p.has_look = true
+        }
+    }
+    if bits & PHOTO_HAS_SCENE != 0 {
+        let pts = [r.f32(), r.f32(), r.f32()]
+        if r.ok {
+            p.scene_pts = pts
+            p.has_scene = true
+        }
+    }
+    if bits & PHOTO_HAS_INFO != 0 {
+        let info = PhotoInfo { title: r.text(), caption: r.text(), copyright: r.text(), creator: r.text() }
+        let words = r.u32().to_u64()
+        if r.ok && words * 4 <= r.left() { for _ in 0..words { info.keywords.push(r.text()) } }
+        if r.ok { p.info = move info }
+    }
+    // Extension (older records end before it).
+    let ext: u8 = if r.left() > 0 { r.u8() } else { 0 }
+    if ext & EXT_VIRTUAL != 0 {
+        p.id = PhotoId { raw: r.u64() }
+        p.master = PhotoId { raw: r.u64() }
+        p.copy_no = r.u32()
+        if !r.ok || p.master.is_none() { return .None }
+    }
+    if ext & EXT_CAPTURE != 0 { p.capture_set = r.i64() }
+    if ext & EXT_GPS != 0 {
+        let gps = [r.f64(), r.f64()]
+        if r.ok {
+            p.gps = gps
+            p.has_gps = true
+        }
+    }
+    if ext & EXT_STACK != 0 {
+        p.stack = PhotoId { raw: r.u64() }
+        p.stack_collapsed = ext & EXT_STACK_COLLAPSED != 0
+    }
+    if ext & EXT_CAM != 0 {
+        let mul = [r.f32(), r.f32(), r.f32()]
+        let rgb = [[r.f32(), r.f32(), r.f32()], [r.f32(), r.f32(), r.f32()], [r.f32(), r.f32(), r.f32()]]
+        if r.ok && p.has_meta {
+            p.meta.cam_mul = mul
+            p.meta.cam_rgb = rgb
+        }
+    }
+    p.xmp_read = ext & EXT_XMP_READ != 0
+    .Some(move p)
+}
+
+priv fn read_smart(mut c: Catalog, mut r: ByteReader) {
+    for _ in 0..r.u32() {
+        let def = SmartDef { name: r.text() }
+        def.any = r.u8() != 0
+        for _ in 0..r.u32() {
+            def.rules.push(SmartRule {
+                field: SmartField.at(r.u8().to_u64()) ?? .FileName
+                value: r.i32()
+                types: std.Flags.from_bits_truncate(r.u16().to_u64())
+                text: r.text()
+                lo: r.f64()
+                hi: r.f64()
+            })
+            if !r.ok { return }
+        }
+        if !r.ok { return }
+        c.smart.push(move def)
+    }
+}
+
+priv fn read_tags(mut c: Catalog, mut r: ByteReader) {
+    for _ in 0..r.u32() {
+        let id = PhotoId { raw: r.u64() }
+        let count = r.u32()
+        if !r.ok { return }
+        let tags: Vec<str> = []
+        for _ in 0..count {
+            let t = r.text()
+            if !r.ok { return }
+            if !t.is_empty() { tags.push(move t) }
+        }
+        if !tags.is_empty() && !c.tags.contains(id) { c.tags.insert(id, move tags) }
+    }
+}
+
+priv fn read_collections(mut c: Catalog, mut r: ByteReader) {
+    for _ in 0..r.u32() {
+        let name = r.text()
+        let count = r.u32().to_u64()
+        if !r.ok || count * 8 > r.left() { return }
+        c.collections.push(Collection { name: move name, ids: [PhotoId { raw: r.u64() } for _ in 0..count] })
+    }
+}

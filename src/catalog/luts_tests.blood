@@ -1,0 +1,217 @@
+/// The LUT store.
+namespace catalog
+
+/// n nodes; red and green change places. Not the same table for another n.
+priv fn cube_text(n: u64, title: str, eol: str) -> str {
+    let b = if title.is_empty() { "" } else { "TITLE \"$title\"$eol" }
+    b.push("LUT_3D_SIZE $n$eol")
+    let row: Vec<str> = []
+    for i in 0..n {
+        let x = ""
+        std.text.push_f32(mut x, i.to_f32() / (n - 1).to_f32(), 6)
+        row.push(x)
+    }
+    for z in 0..n { for y in 0..n { for x in 0..n {
+        for i in [y, x] {
+            b.push(row[i])
+            b.push(" ")
+        }
+        b.push(row[z])
+        b.push(eol)
+    } } }
+    b
+}
+
+priv fn lut_catalog(root: str) -> Catalog needs { std.sys.Fs } {
+    let c = Catalog { dirs: Dirs { edits: "$root/edits", presets: "$root/presets", luts: "$root/luts", luts_cache: "$root/cache" } }
+    for d in [c.dirs.edits.clone(), c.dirs.presets.clone(), c.dirs.luts.clone(), c.dirs.luts_cache.clone()] { let _ = try std.sys.Fs.make_dir_all(d) }
+    c.luts_load()
+    c
+}
+
+/// The list as the next start of the app reads it.
+priv fn reopened(c: Catalog) -> Catalog needs { std.sys.Fs, Writer } {
+    Writer.wait()
+    let d = Catalog { dirs: c.dirs.clone() }
+    d.luts_load()
+    d
+}
+
+priv fn put_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+priv fn text_in(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((try std.sys.Fs.read(path)).ok() ?? []) }
+
+priv fn import_error(r: std.Result<LutImported, cubelut.ParseError>) -> Option<cubelut.Error> { if r is .Err(e) { .Some(e.err) } else { .None } }
+
+priv fn lut_store_checks(root: str) needs { std.sys.Fs, std.sys.Clock, Writer } fails { std.sys.IoError, cubelut.ParseError } {
+    let c = lut_catalog(root)
+    let manifest = "$root/luts/manifest.json"
+    let src = "$root/Kodak_2383_D65.cube"
+    let text = cube_text(3, "", "\n")
+    put_text(src, text)?
+    let r = c.lut_import(src)?
+    let id = r.id
+    assert id != 0 && !r.duplicate && r.changed
+    let .Some(e) = c.lut_find(id) else { assert false; return }
+    assert e.name == "Kodak 2383 D65" && e.source == "Kodak_2383_D65.cube" && e.n3 == 3 && e.space == .SRGB && !e.missing && e.added > 0
+    assert text_in(lut_cube_path(c.dirs, id)) == text
+    Writer.wait()
+    assert text_in(manifest) == "{\n\t\"ghest_luts\": 1,\n\t\"luts\": [\n\t\t{\"id\": \"${std.text.fmt_hex_u64(id, 16)}\", \"name\": \"Kodak 2383 D65\", \"source\": \"Kodak_2383_D65.cube\", \"added\": ${e.added}, \"space\": \"srgb\", \"favorite\": false, \"n1\": 0, \"n3\": 3}\n\t],\n\t\"gone\": []\n}\n"
+
+    // The table comes from the store, the source is gone.
+    std.sys.Fs.remove(src)?
+    assert lut_load(c.dirs, id) is .Some(t) && t.n3 == 3 && t.id() == id
+
+    // The same table with another title and CRLF: one entry, its name stays.
+    let other = "$root/Other.cube"
+    put_text(other, cube_text(3, "Another Title", "\r\n"))?
+    assert c.lut_import(other)? == (LutImported { id, duplicate: true, changed: false })
+    assert c.luts.len() == 1 && c.lut_name(id) == "Kodak 2383 D65"
+
+    let two = "$root/two.cube"
+    put_text(two, cube_text(2, "Kodak 2383 D65", "\n"))?
+    let id_two = c.lut_import(two)?.id
+    assert id_two != id && c.lut_name(id_two) == "Kodak 2383 D65 2"
+    assert !path_exists(lut_cache_path(c.dirs, id_two))
+
+    // Changes of the list persist; the id and the file stay.
+    assert c.lut_rename(id, "  Print Film  ") && !c.lut_rename(id, "   ") && !c.lut_rename(0x99, "x")
+    assert text_in(lut_cube_path(c.dirs, id)) == text
+    c.lut_set_favorite(id, true)
+    c.lut_set_space(id, .DisplayP3)
+    c.lut_move(id_two, 0)
+    let d = reopened(c)
+    assert d.luts.len() == 2 && d.luts[0].id == id_two && d.luts[1].id == id
+    assert d.luts[1].name == "Print Film" && d.luts[1].favorite && d.luts[1].space == .DisplayP3 && d.luts[1].n3 == 3
+    assert d.lut_name(0x99).is_empty()
+
+    // A delete takes the files. The name stays, also after a restart; an import brings the LUT back.
+    assert c.lut_delete(id) && !c.lut_delete(id)
+    assert c.lut_find(id).is_none() && c.luts.len() == 1 && !path_exists(lut_cube_path(c.dirs, id))
+    assert lut_load(c.dirs, id).is_none()
+    assert c.lut_name(id) == "Print Film" && reopened(c).lut_name(id) == "Print Film"
+    put_text(src, text)?
+    assert c.lut_import(src)? == (LutImported { id, duplicate: false, changed: true })
+    assert c.lut_name(id) == "Kodak 2383 D65" && c.luts_gone.is_empty()
+
+    // Missing: the .cube was removed by hand. The entry stays, an import restores it.
+    std.sys.Fs.remove(lut_cube_path(c.dirs, id_two))?
+    let m = reopened(c)
+    assert m.lut_find(id_two) is .Some(gone) && gone.missing
+    assert m.luts_present() == [id] && lut_load(m.dirs, id_two).is_none()
+    assert m.lut_import(two)? == (LutImported { id: id_two, duplicate: true, changed: true })
+    assert m.luts_present().len() == 2
+
+    // Files that do not parse write nothing.
+    let broken = "$root/broken.cube"
+    put_text(broken, "LUT_3D_SIZE 2\n0 0 0\n1 x 1\n")?
+    let files = std.sys.Fs.list(c.dirs.luts)?.len()
+    assert (try c.lut_import(broken)) is .Err(why) && why.err == .BadNumber && why.line == 3
+    assert import_error(try c.lut_import("$root/nothing.cube")) == .Some(.CannotRead)
+    assert c.luts.len() == 2 && std.sys.Fs.list(c.dirs.luts)?.len() == files
+
+    // The input space comes from the file name.
+    let logc = "$root/Arri_LogC3_to_Rec709.cube"
+    put_text(logc, cube_text(4, "", "\n"))?
+    let made = lut_import_prepare(c.dirs, logc)?
+    assert made.space == .LogC3 && made.name == "Arri LogC3 to Rec709"
+    // The worker leaves the list alone.
+    assert c.lut_find(made.id).is_none() && path_exists(lut_cube_path(c.dirs, made.id))
+    assert c.lut_import_finish(made.clone())?.changed
+    // A delete between prepare and finish wins.
+    assert c.lut_delete(made.id)
+    let late = try c.lut_import_finish(move made)
+    assert import_error(late) == .Some(.CannotRead) && c.luts.len() == 2
+}
+
+priv fn lut_cache_checks(root: str) needs { std.sys.Fs, std.sys.Clock, Writer } fails { std.sys.IoError, cubelut.ParseError } {
+    let c = lut_catalog(root)
+    let big = "$root/big.cube"
+    put_text(big, cube_text(35, "Big", "\n"))?
+    let id = c.lut_import(big)?.id
+    let bin = lut_cache_path(c.dirs, id)
+    let bytes = std.sys.Fs.read(bin)?
+    assert bytes.len() == 64 + 35 * 35 * 35 * 12
+    let .Some(a) = lut_load(c.dirs, id) else { assert false; return }
+    assert a.n3 == 35 && a.title.is_empty() && a.id() == id
+    // A cut file and a wrong magic: the .cube is parsed and the cache is written again.
+    let wrong = bytes.clone()
+    wrong[0] = 'X'
+    for damaged in [bytes.view_of()[..bytes.len() / 2].to_vec(), wrong, []] {
+        std.sys.Fs.write(bin, damaged)?
+        assert lut_load(c.dirs, id) is .Some(t) && t.id() == id
+        assert std.sys.Fs.read(bin)? == bytes
+    }
+    assert c.lut_delete(id) && !path_exists(bin)
+}
+
+/// The list of deleted names has a limit: the oldest goes.
+priv fn lut_gone_checks(root: str) needs { std.sys.Fs, std.sys.Clock, Writer } fails { std.sys.IoError, cubelut.ParseError } {
+    let c = lut_catalog(root)
+    c.luts_gone = [LutGone { id: i + 1, name: "old $i" } for i in 0..255u64]
+    for i in 0..2u64 {
+        let file = "$root/new_$i.cube"
+        put_text(file, "LUT_1D_SIZE 2\n0 0 0\n1 1 ${i + 2}\n")?
+        let id = c.lut_import(file)?.id
+        assert c.lut_delete(id)
+    }
+    let d = reopened(c)
+    assert d.luts.is_empty() && d.luts_gone.len() == 256
+    assert d.lut_name(1).is_empty() && d.lut_name(2) == "old 1" && d.luts_gone[255].name == "new 1"
+}
+
+/// The sidecar text counts, also when it waits in the queue of the writer.
+priv fn lut_use_checks(root: str) needs { std.sys.Fs, Writer } fails { std.sys.IoError } {
+    let c = lut_catalog(root)
+    let ids: Vec<PhotoId> = []
+    for i in 1..6u64 {
+        let id = PhotoId { raw: i }
+        ids.push(id)
+        c.index.insert(id, c.photos.len())
+        c.photos.push(Photo { id, path: "/x/$i.jpg", has_edits: i != 5 })
+    }
+    let p = core.EditParams { lut: core.LutRef { id: 0xdead, amount: 40.0, space: .Rec2020 } }
+    put_text(c.edit_sidecar_path(ids[0]), c.edit_to_json(p, false, all_groups(), .None))?
+    p.lut.id = 0xbeef
+    Writer.write(c.edit_sidecar_path(ids[1]), c.edit_to_json(p, false, all_groups(), .None))
+    p.lut.id = 0
+    p.exposure = 1.0
+    put_text(c.edit_sidecar_path(ids[2]), c.edit_to_json(p, false, all_groups(), .None))?
+    assert c.lut_edit_ids() == ids.view_of()[..4].to_vec()
+    for _ in 0..2 {
+        assert luts_using(c.dirs, ids, 0xdead) == [ids[0]] && luts_using(c.dirs, ids, 0xbeef) == [ids[1]]
+        assert luts_using(c.dirs, ids, 0xfeed).is_empty() && luts_using(c.dirs, ids, 0).is_empty()
+        assert luts_using_any(c.dirs, ids, [0xbeef, 0xdead, 1]) == [ids[0], ids[1]]
+        assert luts_missing_count(c.dirs, ids, []) == 2 && luts_missing_count(c.dirs, ids, [0xdead]) == 1
+        Writer.wait()
+    }
+    Writer.remove(c.edit_sidecar_path(ids[0]))
+    assert luts_using(c.dirs, ids, 0xdead).is_empty()
+
+    // Presets.
+    let q = core.EditParams { lut: core.LutRef { id: 0xdead } }
+    assert c.preset_save("Lut Preset", q, std.Flags.of(EditGroup.Lut)) && c.preset_save("Tone Preset", q, std.Flags.of(EditGroup.Tone))
+    assert c.preset_find("Lut Preset") is .Some(pre) && pre.params.lut == q.lut
+    assert c.luts_preset_refs(0xdead) == 1 && c.luts_preset_refs(0xbeef) == 0
+    assert c.preset_delete("Lut Preset") && c.luts_preset_refs(0xdead) == 0
+}
+
+test "luts: the store" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Writer.Live } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let root = dir.path()
+            scope {
+                let w = fork { writer_worker() }
+                let store: Option<()> = try lut_store_checks("$root/store")
+                let cache: Option<()> = try lut_cache_checks("$root/cache")
+                let gone: Option<()> = try lut_gone_checks("$root/gone")
+                let uses: Option<()> = try lut_use_checks("$root/use")
+                Writer.stop()
+                std.tasks.Task.join_ok(move w)
+                assert store.is_some() && cache.is_some() && gone.is_some() && uses.is_some()
+            }
+        }
+    }
+}

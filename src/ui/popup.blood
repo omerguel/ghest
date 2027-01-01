@@ -1,0 +1,485 @@
+namespace ui
+
+// Popups, menus, dropdowns, modal dialogs, tooltips and toasts.
+//
+// Their commands go to deferred overlay lists that end() puts after the main
+// list, in creation order (z order). Overlay rects of the previous frame
+// block mouse hover for everything below them.
+
+@derive(Copy)
+pub struct PopupState {
+    pub open: bool = false
+    pub modal: bool = false
+    pub pos: core.Vec2 = core.Vec2 {}
+    /// Measured last frame.
+    pub size: core.Vec2 = core.Vec2 {}
+    pub min_w: f32 = 0.0
+    /// Widest item asked for this frame.
+    pub want_w: f32 = 0.0
+    /// A press here does not close the popup (its button).
+    pub owner: core.Rect = core.Rect {}
+    pub opened_frame: u64 = 0
+    pub fade: f32 = 0.0
+    pub frame: u64 = 0
+    /// Full height of a modal's content.
+    pub content_h: f32 = 0.0
+    /// Modal content taller than the window.
+    pub scroll: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct PopupFrame {
+    id: Id
+    /// See Ui.target.
+    prev_target: u64
+    rect: core.Rect
+    /// Background commands (shadow, fill) whose height popup_end patches: first..=last.
+    bg_first: u64
+    bg_last: u64
+    /// A modal whose body scrolls.
+    scrolled: bool = false
+}
+
+pub const POPUP_PAD: f32 = 4.0
+
+@derive(Copy)
+pub struct PopupOpts {
+    pub min_w: f32 = 0.0
+    /// A press here does not close the popup.
+    pub owner: core.Rect = core.Rect {}
+}
+
+/// The state of a popup, new or known.
+pub fn Ui.popup_state(mut u: Ui, id: Id) -> PopupState {
+    let i = u.popups.ensure(id, PopupState { frame: u.frame })
+    u.popups.values_view()[i]
+}
+
+pub fn Ui.set_popup_state(mut u: Ui, id: Id, st: PopupState) { u.popups.insert(id, st) }
+
+pub fn Ui.popup_open<K: Key>(mut u: Ui, key: K, pos: core.Vec2, o: PopupOpts = PopupOpts {}) {
+    let id = u.id(key)
+    let st = u.popup_state(id)
+    if !st.open { st.fade = 0.0 }
+    st.open = true
+    st.modal = false
+    st.pos = pos
+    st.min_w = o.min_w
+    st.owner = o.owner
+    st.opened_frame = u.frame
+    st.frame = u.frame
+    u.set_popup_state(id, st)
+}
+
+pub fn Ui.popup_is_open<K: Key>(u: Ui, key: K) -> bool {
+    if u.popups.get_view(u.id(key)) is .Some(st) { st.open } else { false }
+}
+
+/// A menu, a list or a dialog was on screen in the last frame. It gets Escape first.
+pub fn Ui.popup_shown(u: Ui) -> bool { !u.overlay_rects_prev.is_empty() }
+
+/// Closes the innermost popup being built.
+pub fn Ui.popup_close(mut u: Ui) {
+    let n = u.popup_stack.len()
+    if n > 0 { u.popup_close_id(u.popup_stack[n - 1].id) }
+}
+
+pub fn Ui.popup_close_id<K: Key>(mut u: Ui, key: K) {
+    if u.popups.index_of_opt(u.id(key)) is .Some(i) {
+        let slots = u.popups.values_view_mut()
+        slots[i].open = false
+    }
+}
+
+/// True while the popup is open: build its rows, then popup_end.
+pub fn Ui.popup_begin<K: Key>(mut u: Ui, key: K) -> bool {
+    let id = u.id(key)
+    let at = u.popups.index_of_opt(id) ?? return false
+    let st = u.popups.values_view()[at]
+    if !st.open { return false }
+    st.frame = u.frame
+
+    let win = u.window_rect()
+    let w = st.min_w.max(st.want_w).max(120.0)
+    st.want_w = 0.0
+    let h = st.size.y
+    let pos = st.pos
+    if pos.x + w > win.w - 4.0 { pos.x = (win.w - 4.0 - w).max(4.0) }
+    if pos.y + h > win.h - 4.0 { pos.y = (win.h - 4.0 - h).max(4.0) }
+    let r = core.rect(pos.x, pos.y, w, h)
+
+    if u.frame != st.opened_frame {
+        let m = u.input.mouse_pos
+        let pressed = u.input.mouse_pressed.contains(.Left) || u.input.mouse_pressed.contains(.Right)
+        let outside = !r.contains(m) && !st.owner.contains(m)
+        // A press inside a deeper overlay (child popup) does not count.
+        for o in u.overlay_rects_prev {
+            if o.depth > u.depth + 1 && o.rect.contains(m) { outside = false }
+        }
+        if (pressed && outside && !st.modal) || u.key_pressed(.Escape) {
+            st.open = false
+            u.set_popup_state(id, st)
+            return false
+        }
+    }
+
+    let prev = overlay_begin(mut u)
+    u.depth += 1
+    u.overlay_rects.push(OverlayRect { rect: if st.modal { win } else { r }, depth: u.depth })
+    u.push_clip(win, false)
+    u.approach(mut st.fade, 1.0, u.theme.fade_speed * 1.6)
+    u.set_popup_state(id, st)
+
+    if st.modal { u.draw_rect(win, u.theme.backdrop.fade(st.fade)) }
+    u.layer_begin(sub_id(id, 7), inset(r, -12.0, -12.0), st.fade)
+    let first = u.dl.cmds.len()
+    u.draw_shadow(r, u.theme.radius, 1.2)
+    // Modals hold buttons and fields, which are raised: use the panel color under them.
+    u.dl.rect(core.DrawRect {
+        rect: u.snap_rect(r), color: if st.modal { u.theme.panel } else { u.theme.raised },
+        radius: u.theme.radius, border_width: u.px(), border_color: u.theme.border,
+    })
+    u.popup_stack.push(PopupFrame { id, prev_target: prev, rect: r, bg_first: first, bg_last: u.dl.cmds.len() - 1 })
+    u.layout_push(core.rect(r.x, r.y, w, h.max(1.0)), pad: core.v2(POPUP_PAD, POPUP_PAD), spacing: 0.0)
+    true
+}
+
+pub fn Ui.popup_end(mut u: Ui) {
+    let last = u.popup_stack.len() - 1
+    let f = u.popup_stack[last]
+    u.popup_stack.truncate(last)
+    let h = u.layout_pop()
+    let st = u.popup_state(f.id)
+    st.content_h = h
+    if f.scrolled {
+        u.pop_clip()
+        h = f.rect.h
+        let max_off = st.content_h - h
+        if max_off > 0.0 {
+            let w = u.theme.scrollbar_w
+            let bar_h = (h * h / st.content_h).max(24.0)
+            let y = f.rect.y + clamped(st.scroll / max_off, 0.0, 1.0) * (h - bar_h)
+            u.draw_rect(core.rect(f.rect.x + f.rect.w - w - 3.0, y + 2.0, w, bar_h - 4.0), core.rgba(1.0, 1.0, 1.0, 0.12), radius: w / 2.0)
+        }
+    }
+    st.size = core.v2(f.rect.w, h)
+    u.set_popup_state(f.id, st)
+    // Background height is known only now: patch shadow and background rects.
+    let dh = h - f.rect.h
+    for i in f.bg_first..f.bg_last + 1 {
+        let cmd = u.dl.cmds[i]
+        if cmd is .Rect(v) {
+            let r = v
+            r.rect.h += dh
+            u.dl.cmds[i] = .Rect(r)
+        }
+    }
+    u.layer_end(h + 24.0)
+    u.pop_clip()
+    u.depth -= 1
+    overlay_end(mut u, f.prev_target)
+}
+
+/// Asks the current popup to be at least w wide (next frame).
+pub fn Ui.popup_want_width(mut u: Ui, w: f32) {
+    let n = u.popup_stack.len()
+    if n == 0 { return }
+    if u.popups.index_of_opt(u.popup_stack[n - 1].id) is .Some(i) {
+        let slots = u.popups.values_view_mut()
+        slots[i].want_w = slots[i].want_w.max(w + 2.0 * POPUP_PAD)
+    }
+}
+
+/// Commands go to a new overlay until overlay_end. Gives the target before it.
+priv fn overlay_begin(mut u: Ui) -> u64 {
+    let i = u.overlay_count
+    assert i < MAX_OVERLAYS
+    if i == u.overlays.len() { u.overlays.push([]) }
+    u.overlay_count = i + 1
+    let prev = u.target
+    u.target = i + 1
+    std.mem.swap(mut u.dl.cmds, mut u.overlays[i])
+    prev
+}
+
+priv fn overlay_end(mut u: Ui, prev: u64) {
+    let i = u.target - 1
+    std.mem.swap(mut u.dl.cmds, mut u.overlays[i])
+    u.target = prev
+}
+
+pub struct MenuOpts {
+    pub checked: bool = false
+    /// Shown at the right.
+    pub shortcut: str = ""
+}
+
+/// A row of a menu. A click closes the popup and gives true.
+pub fn Ui.menu_item(mut u: Ui, label: str, o: MenuOpts = MenuOpts {}) -> bool needs { Font } {
+    let id = u.id(label)
+    let r = u.next_rect(u.theme.row_h)
+    let text = display_text(label)
+    let font: core.FontId = if o.checked { .Medium } else { .Regular }
+    let small = u.theme.font_size_small
+    let shortcut_w: f32 = if o.shortcut.len() > 0 { 24.0 + u.measure(o.shortcut, size: small).x } else { 0.0 }
+    let want = 26.0 + u.measure(text, font: font).x + shortcut_w + 12.0
+    u.popup_want_width(want)
+    let ia = u.interact(id, r)
+    let h = u.hover_fade(id, ia.hovered || ia.active)
+    if h > 0.0 { u.draw_rect(r, u.theme.accent_soft.fade(h), radius: u.theme.radius_sm) }
+    if ia.active { u.draw_rect(r, u.theme.raised_active, radius: u.theme.radius_sm) }
+    if o.checked { u.draw_icon(.Check, core.rect(r.x + 6.0, r.y + (r.h - 12.0) / 2.0, 12.0, 12.0), u.theme.accent) }
+    let text_r = core.rect(r.x + 26.0, r.y, (r.w - 32.0 - shortcut_w).max(0.0), r.h)
+    u.draw_text_rect(text, text_r, if o.checked { u.theme.accent } else { u.theme.text }, font: font)
+    if o.shortcut.len() > 0 {
+        u.draw_text_rect(o.shortcut, core.rect(r.x, r.y, r.w - 8.0, r.h), u.theme.text_dim, align: .Right, size: small)
+    }
+    if ia.clicked { u.popup_close() }
+    ia.clicked
+}
+
+pub fn Ui.menu_separator(mut u: Ui) {
+    let r = u.next_rect(9.0)
+    u.draw_hline(r.x + 6.0, r.x + r.w - 6.0, r.y + 4.0, u.theme.separator)
+}
+
+@derive(Copy)
+pub struct DropdownOpts {
+    /// Item index; adds a revert icon.
+    pub default: u64 = NO_ITEM
+    /// No hover and no click. The revert stays.
+    pub dim: bool = false
+}
+
+/// Button with the selected item that opens a list below it. True when selected changed.
+pub fn Ui.dropdown(mut u: Ui, label: str, items: [str], mut selected: u64, o: DropdownOpts = DropdownOpts {}) -> bool needs { Font } {
+    let id = u.id(label)
+    let r = u.next_rect(u.theme.button_h)
+    let pid = sub_id(id, 1)
+    let ia = if o.dim { Interaction {} } else { u.interact(id, r) }
+    let changed = false
+    if o.default != NO_ITEM && u.revert(sub_id(id, 2), selected != o.default, o.dim) {
+        selected = o.default
+        changed = true
+    }
+    if o.dim { u.popup_close_id(pid) } // the row turned dim with its list open
+    let open = u.popup_is_open(pid)
+    if ia.clicked {
+        if open {
+            u.popup_close_id(pid)
+        } else {
+            u.popup_open(pid, core.v2(r.x - POPUP_PAD, r.y + r.h + 3.0), min_w: r.w + 2.0 * POPUP_PAD, owner: r)
+        }
+    }
+    u.draw_button_bg(id, r, ia, .Normal, open)
+    let modified = o.default != NO_ITEM && selected != o.default
+    let text_r = core.rect(r.x + 9.0, r.y, r.w - 32.0, r.h)
+    if modified {
+        if !o.dim { u.draw_circle(core.v2(text_r.x + 1.5, r.y + r.h / 2.0), 1.5, u.theme.accent) }
+        text_r.x += 8.0
+        text_r.w -= 8.0
+    }
+    let text_c = if o.dim { u.theme.text_disabled } else if modified { u.theme.text_strong } else { u.theme.text_control }
+    if selected < items.len() { u.draw_text_rect(items[selected], text_r, text_c) }
+    let chev_c = if o.dim { u.theme.text_disabled } else if open { u.theme.text_strong } else { u.theme.text_faint }
+    let chev_r = core.rect(r.x + r.w - 22.0, r.y + (r.h - 12.0) / 2.0, 12.0, 12.0)
+    u.draw_icon(if open { .ChevronUp } else { .ChevronDown }, chev_r, chev_c)
+
+    if u.popup_begin(pid) {
+        for i in 0..items.len() {
+            u.push_id(i)
+            if u.menu_item(items[i], checked: i == selected) && selected != i {
+                selected = i
+                changed = true
+            }
+            u.pop_id()
+        }
+        u.popup_end()
+    }
+    changed
+}
+
+// Modal dialog:
+//
+//     if a.ui.button("Delete") { a.ui.modal_open("confirm") }
+//     if a.ui.modal_begin("confirm", core.v2(320.0, 0.0)) { ...; a.ui.modal_end() }
+
+pub fn Ui.modal_open(mut u: Ui, label: str) {
+    let id = u.id(label)
+    u.popup_open(id, core.Vec2 {})
+    let st = u.popup_state(id)
+    st.modal = true
+    u.set_popup_state(id, st)
+}
+
+/// When the content is taller than the window minus 40 pt, the body scrolls.
+pub fn Ui.modal_begin(mut u: Ui, label: str, size: core.Vec2) -> bool {
+    let id = u.id(label)
+    if !u.popup_is_open(id) { return false }
+    let st = u.popup_state(id)
+    let win = u.window_rect()
+    st.min_w = size.x
+    let max_h = win.h - 40.0
+    let scrolled = st.content_h > max_h
+    st.size.y = if scrolled { max_h } else { st.content_h }
+    if !scrolled { st.scroll = 0.0 }
+    let h = size.y.max(st.size.y)
+    st.pos = core.v2((win.w - size.x) / 2.0, ((win.h - h) / 2.0 - win.h * 0.06).max(if scrolled { 20.0 } else { 4.0 }))
+    u.set_popup_state(id, st)
+    if !u.popup_begin(id) { return false }
+
+    let pad = u.theme.pad
+    let body = inset(u.layout.rect, pad - POPUP_PAD, pad - POPUP_PAD)
+    if scrolled {
+        let top = u.popup_stack.len() - 1
+        let frame_r = u.popup_stack[top].rect
+        u.popup_stack[top].scrolled = true
+        let open = u.popup_state(id)
+        if u.input.scroll.y != 0.0 && u.hoverable(frame_r) { open.scroll -= u.input.scroll.y }
+        open.scroll = clamped(open.scroll, 0.0, open.content_h - h)
+        u.set_popup_state(id, open)
+        u.push_clip(inset(frame_r, 1.0, 1.0))
+        body.y -= u.snap(open.scroll)
+    }
+    u.layout.rect = body
+    u.layout.pad = core.v2(pad, pad)
+    u.layout.spacing = u.theme.spacing * 2.0
+    u.layout.y = body.y
+    u.layout.bottom = body.y
+    true
+}
+
+pub fn Ui.modal_end(mut u: Ui) { u.popup_end() }
+
+/// Closes the modal being built.
+pub fn Ui.modal_close(mut u: Ui) { u.popup_close() }
+
+/// Call after a widget. Shows after the hover delay.
+pub fn Ui.tooltip(mut u: Ui, text: view str) {
+    let it = u.last_item
+    if !it.hovered || !u.active.is_none() || u.hover_id != it.id { return }
+    if hover_rested(mut u) { u.tooltip_text = text.to_owned() }
+}
+
+/// True when the hover is older than the tooltip delay, else asks for the wake.
+priv fn hover_rested(mut u: Ui) -> bool {
+    let rest = u.theme.tooltip_delay - (u.time - u.hover_start).to_f32()
+    if rest <= 0.0 { return true }
+    u.request_wake(rest)
+    false
+}
+
+priv const TOOLTIP_ID: Id = Id { n: 0x7001 }
+priv const TOAST_ID: Id = Id { n: 0x7002 }
+priv const TOAST_HIT_ID: Id = Id { n: 0x7003 }
+
+priv fn draw_tooltip(mut u: Ui) needs { Font } {
+    if u.tooltip_text.len() == 0 {
+        u.tooltip_alpha = 0.0
+        return
+    }
+    let alpha = u.tooltip_alpha
+    u.approach(mut alpha, 1.0, u.theme.fade_speed * 1.5)
+    u.tooltip_alpha = alpha
+    let text = u.tooltip_text.clone()
+    let prev = overlay_begin(mut u)
+    let win = u.window_rect()
+    u.push_clip(win, false)
+    let t = TextOpts { size: u.theme.font_size_small }
+    let m = u.measure(text, t)
+    let w = m.x + 16.0
+    let h = m.y + 10.0
+    let x = clamped(u.input.mouse_pos.x + 10.0, 4.0, (win.w - w - 4.0).max(4.0))
+    let y = u.input.mouse_pos.y + 20.0
+    if y + h > win.h - 4.0 { y = u.input.mouse_pos.y - h - 8.0 }
+    let r = core.rect(x, y, w, h)
+    u.layer_begin(TOOLTIP_ID, inset(r, -10.0, -10.0), alpha)
+    u.draw_shadow(r, u.theme.radius_sm, 0.8)
+    u.draw_rect(r, u.theme.raised_hover, radius: u.theme.radius_sm, border: u.px(), border_color: u.theme.border)
+    u.draw_text_rect(text, inset(r, 8.0, 0.0), u.theme.text, t)
+    u.layer_end()
+    u.pop_clip()
+    overlay_end(mut u, prev)
+}
+
+priv const TOAST_DEPTH: u64 = 1 << 20
+
+pub struct Toast {
+    pub text: str
+    pub start: f64 = 0.0
+    pub duration: f32 = 2.5
+    /// Not 0: clickable, see toast_clicked.
+    pub tag: u64 = 0
+}
+
+@derive(Copy)
+pub struct ToastOpts {
+    /// Seconds.
+    pub duration: f32 = 2.5
+    /// Not 0: clickable, see toast_clicked.
+    pub tag: u64 = 0
+}
+
+/// A short message at the bottom of the window.
+pub fn Ui.toast(mut u: Ui, text: view str, o: ToastOpts = ToastOpts {}) {
+    u.toasts.push(Toast { text: text.to_owned(), start: u.time, duration: o.duration, tag: o.tag })
+}
+
+/// Tag of the toast clicked since the last call, or 0. The toast closes.
+pub fn Ui.toast_clicked(mut u: Ui) -> u64 {
+    let tag = u.toast_click
+    u.toast_click = 0
+    tag
+}
+
+priv fn draw_toasts(mut u: Ui) needs { Font } {
+    let now = u.time
+    u.toasts.retain { t => (now - t.start).to_f32() <= t.duration }
+    let n = u.toasts.len()
+    if n == 0 { return }
+    let prev = overlay_begin(mut u)
+    let win = u.window_rect()
+    u.push_clip(win, false)
+    let y = win.h - 24.0
+    for k in 0..n {
+        // The newest is the lowest.
+        let i = n - 1 - k
+        let text = u.toasts[i].text.clone()
+        let duration = u.toasts[i].duration
+        let tag = u.toasts[i].tag
+        let age = (now - u.toasts[i].start).to_f32()
+        // Between the fades nothing moves: the next frame is that of the fade out.
+        if age < 0.15 || duration - age <= 0.3 { u.animating = true } else { u.request_wake(duration - 0.3 - age) }
+        let a = smoothstep(age / 0.15).min(smoothstep((duration - age) / 0.3))
+        let m = u.measure(text)
+        let w = m.x + 32.0
+        y -= 32.0
+        let r = core.rect((win.w - w) / 2.0, y + (1.0 - a) * 6.0, w, 32.0)
+        let hover: f32 = 0.0
+        if tag != 0 {
+            let depth = u.depth
+            u.depth = TOAST_DEPTH
+            u.overlay_rects.push(OverlayRect { rect: r, depth: TOAST_DEPTH })
+            let id = sub_id(TOAST_HIT_ID, tag)
+            let ia = u.interact(id, r)
+            u.depth = depth
+            hover = u.hover_fade(id, ia.hovered)
+            if ia.hovered { // stays while hovered
+                u.toasts[i].start = u.toasts[i].start.max(now - (duration.to_f64() / 2.0).min(age.to_f64()))
+            }
+            if ia.clicked {
+                u.toast_click = tag
+                u.toasts[i].duration = duration.min(age + 0.3)
+            }
+        }
+        u.layer_begin(sub_id(TOAST_ID, i), inset(r, -12.0, -12.0), a)
+        u.draw_shadow(r, u.theme.radius)
+        u.draw_rect(r, u.theme.raised_hover, radius: u.theme.radius, border: u.px(), border_color: u.theme.border)
+        if hover > 0.0 { u.draw_rect(r, u.theme.accent_soft.fade(hover), radius: u.theme.radius) }
+        u.draw_text_rect(text, inset(r, 16.0, 0.0), u.theme.text, align: .Center)
+        u.layer_end()
+        y -= 8.0
+    }
+    u.pop_clip()
+    overlay_end(mut u, prev)
+}

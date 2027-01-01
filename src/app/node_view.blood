@@ -1,0 +1,286 @@
+/// Geometry of the node graph: cards, pins and wires in points of the canvas at zoom 1, and the pan
+/// and zoom of the view. GraphNode.at counts columns and rows.
+///
+/// All cards of a row have their image pins at the same height, so the wires of a row are straight.
+namespace app
+
+/// One column and one row of GraphNode.at.
+const COL_W: f32 = 220.0
+const ROW_H: f32 = 158.0
+const CARD_W: f32 = 156.0
+const CARD_PIC_H: f32 = 100.0
+const CARD_PAD: f32 = 3.0
+/// The row with the name, inside the card.
+const CARD_FOOT: f32 = 24.0
+const CARD_H: f32 = CARD_PAD + CARD_PIC_H + CARD_FOOT
+const CARD_RADIUS: f32 = 7.0
+/// Height of the image pins below the top of a row.
+const PIN_Y: f32 = CARD_PAD + CARD_PIC_H / 2.0
+const PARALLEL_W: f32 = 38.0
+const LAYER_W: f32 = 108.0
+/// One input of a mixer.
+const MIXER_ROW: f32 = 24.0
+const MIXER_PAD: f32 = 6.0
+/// Name row of a Layer mixer.
+const LAYER_HEAD: f32 = 22.0
+/// From the cards to Source and Output, and their size.
+const ANCHOR_GAP: f32 = 64.0
+const ANCHOR_W: f32 = 62.0
+const ANCHOR_H: f32 = 26.0
+const NODE_ZOOM_MIN: f32 = 0.3
+const NODE_ZOOM_MAX: f32 = 2.0
+/// The largest zoom of Fit.
+const NODE_ZOOM_FIT: f32 = 1.2
+const WIRE_RADIUS: f32 = 16.0
+
+@derive(Copy, Eq)
+struct NodeView {
+    pub scale: f32 = 1.0
+    /// Left top of the canvas in points, from the canvas area.
+    pub offset: core.Vec2 = core.Vec2 {}
+}
+
+fn NodeView.screen(v: NodeView, area: core.Rect, w: core.Vec2) -> core.Vec2 {
+    core.v2(area.x + v.offset.x + w.x * v.scale, area.y + v.offset.y + w.y * v.scale)
+}
+
+fn NodeView.rect(v: NodeView, area: core.Rect, r: core.Rect) -> core.Rect {
+    let p = v.screen(area, r.pos())
+    core.rect(p.x, p.y, r.w * v.scale, r.h * v.scale)
+}
+
+fn NodeView.world(v: NodeView, area: core.Rect, s: core.Vec2) -> core.Vec2 {
+    let k = v.scale.max(0.001)
+    core.v2((s.x - area.x - v.offset.x) / k, (s.y - area.y - v.offset.y) / k)
+}
+
+/// Zooms by factor around a screen point.
+fn NodeView.zoom_at(v: NodeView, area: core.Rect, mouse: core.Vec2, factor: f32) -> NodeView {
+    let ns = (v.scale * factor).clamp(NODE_ZOOM_MIN, NODE_ZOOM_MAX)
+    if ns == v.scale { return v }
+    let w = v.world(area, mouse)
+    NodeView { scale: ns, offset: core.v2(mouse.x - area.x - w.x * ns, mouse.y - area.y - w.y * ns) }
+}
+
+/// Between two views. A point that both show at the same place stays there.
+fn NodeView.lerp(v: NodeView, to: NodeView, t: f32) -> NodeView {
+    NodeView { scale: v.scale + (to.scale - v.scale) * t, offset: v.offset.lerp(to.offset, t) }
+}
+
+/// Position snapped to a quarter column and a half row.
+fn node_snap(p: core.Vec2) -> core.Vec2 { core.v2((p.x * 4.0).round() / 4.0, (p.y * 2.0).round() / 2.0) }
+
+/// Canvas point of a place in columns and rows, and back.
+fn node_point(at: core.Vec2) -> core.Vec2 { core.v2(at.x * COL_W, at.y * ROW_H) }
+
+fn node_at(p: core.Vec2) -> core.Vec2 { core.v2(p.x / COL_W, p.y / ROW_H) }
+
+fn node_rect(n: core.GraphNode) -> core.Rect {
+    let p = node_point(n.at)
+    let rows = n.count.to_f32() * MIXER_ROW + 2.0 * MIXER_PAD
+    let top = p.y + PIN_Y - MIXER_ROW / 2.0 - MIXER_PAD
+    match n.kind {
+        .Grade => core.rect(p.x, p.y, CARD_W, CARD_H)
+        .Parallel => core.rect(p.x + (CARD_W - PARALLEL_W) / 2.0, top, PARALLEL_W, rows)
+        .Layer => core.rect(p.x + (CARD_W - LAYER_W) / 2.0, top - LAYER_HEAD, LAYER_W, rows + LAYER_HEAD)
+    }
+}
+
+/// Places of the Source and Output pins.
+@derive(Copy)
+struct NodeAnchors {
+    pub source: core.Vec2 = core.Vec2 {}
+    pub output: core.Vec2 = core.Vec2 {}
+}
+
+fn graph_anchors(g: core.Graph) -> NodeAnchors {
+    let list = g.list()
+    if list.is_empty() { return NodeAnchors {} }
+    let r0 = node_rect(g.nodes[list[0]])
+    let (x0, x1) = (r0.x, r0.right())
+    // In the row of the highest reader of the photo, and of the output node.
+    let top = g.nodes[list[0]].at.y
+    let source: Option<f32> = .None
+    for k in list {
+        let n = g.nodes[k]
+        let r = node_rect(n)
+        x0 = x0.min(r.x)
+        x1 = x1.max(r.right())
+        top = top.min(n.at.y)
+        for i in 0..n.count { if n.inputs[i] == .Source { source = .Some((source ?? n.at.y).min(n.at.y)) } }
+    }
+    let output = if g.out is .Node(k) && g.has(k) { g.nodes[k].at.y } else { source ?? top }
+    NodeAnchors { source: core.v2(x0 - ANCHOR_GAP, (source ?? top) * ROW_H + PIN_Y), output: core.v2(x1 + ANCHOR_GAP, output * ROW_H + PIN_Y) }
+}
+
+fn source_rect(a: NodeAnchors) -> core.Rect { core.rect(a.source.x - ANCHOR_W, a.source.y - ANCHOR_H / 2.0, ANCHOR_W, ANCHOR_H) }
+
+fn output_rect(a: NodeAnchors) -> core.Rect { core.rect(a.output.x, a.output.y - ANCHOR_H / 2.0, ANCHOR_W, ANCHOR_H) }
+
+/// The rect around all cards, Source and Output.
+fn graph_bounds(g: core.Graph) -> core.Rect {
+    let a = graph_anchors(g)
+    let (s, o) = (source_rect(a), output_rect(a))
+    let (y0, y1) = (s.y.min(o.y), s.bottom().max(o.bottom()))
+    for k in g.list() {
+        let r = node_rect(g.nodes[k])
+        y0 = y0.min(r.y)
+        y1 = y1.max(r.bottom())
+    }
+    core.rect(s.x, y0, o.right() - s.x, y1 - y0)
+}
+
+/// Place of a pin where a wire ends.
+fn pin_point(g: core.Graph, to: core.Pin) -> Option<core.Vec2> {
+    match to {
+        .Output => .Some(graph_anchors(g).output)
+        .Key(k) => {
+            if !g.has(k) || g.nodes[k].kind != .Grade { return .None }
+            let r = node_rect(g.nodes[k])
+            .Some(core.v2(r.x, r.bottom() - CARD_FOOT / 2.0))
+        }
+        .Image(k, i) => {
+            if !g.has(k) || i >= g.nodes[k].count { return .None }
+            let n = g.nodes[k]
+            .Some(core.v2(node_rect(n).x, n.at.y * ROW_H + PIN_Y + i.to_f32() * MIXER_ROW))
+        }
+    }
+}
+
+/// Place where the wire that feeds pin to starts.
+fn wire_start(g: core.Graph, from: core.Wire, to: core.Pin) -> Option<core.Vec2> {
+    match from {
+        .None => .None
+        .Source => .Some(graph_anchors(g).source)
+        .Node(s) => {
+            if !g.has(s) { return .None }
+            let n = g.nodes[s]
+            let r = node_rect(n)
+            let key = to is .Key(_) && n.kind == .Grade
+            .Some(core.v2(r.right(), if key { r.bottom() - CARD_FOOT / 2.0 } else { n.at.y * ROW_H + PIN_Y }))
+        }
+    }
+}
+
+@derive(Copy)
+struct WireItem {
+    pub pin: core.Pin
+    pub from: core.Wire
+}
+
+/// Every wire of the graph, one per connected input pin.
+fn graph_wires(g: core.Graph) -> Vec<WireItem> {
+    let out: Vec<WireItem> = []
+    for pin in g.pins() {
+        let from = g.wire(pin)
+        if from != .None { out.push(WireItem { pin, from }) }
+    }
+    out
+}
+
+/// True when the wire reaches the Output through the node it feeds.
+fn wire_reaches(w: WireItem, order: Vec<u64>) -> bool {
+    match w.pin {
+        .Output => true
+        .Image(k, _) => order.contains(k)
+        .Key(k) => order.contains(k)
+    }
+}
+
+/// The wire of a pin on the screen.
+fn wire_path(g: core.Graph, v: NodeView, area: core.Rect, w: WireItem) -> Option<Vec<core.Vec2>> {
+    let p0 = wire_start(g, w.from, w.pin)?
+    let p1 = pin_point(g, w.pin)?
+    // The wires into a mixer turn beside each other.
+    let turn = if w.pin is .Image(k, i) && g.nodes[k].kind != .Grade { 58.0 - 8.0 * i.to_f32() } else { 32.0 }
+    .Some(wire_points(v.screen(area, p0), v.screen(area, p1), v.scale, turn))
+}
+
+/// Points of a wire between two screen points: level parts with a vertical part turn points before
+/// its end, with round corners. A wire that goes back runs around.
+fn wire_points(p0: core.Vec2, p1: core.Vec2, scale: f32, turn: f32 = 32.0) -> Vec<core.Vec2> {
+    let dy = (p1.y - p0.y).abs()
+    let stub = 12.0 * scale
+    if dy < 0.5 && p1.x > p0.x { return [p0, p1] }
+    let x = (p1.x - turn * scale).max(p0.x + stub)
+    if x <= p1.x - stub { return round_corners([p0, core.v2(x, p0.y), core.v2(x, p1.y), p1], WIRE_RADIUS * scale) }
+    let (a, b) = (p0.x + stub, p1.x - stub)
+    let y = if dy > 60.0 * scale { (p0.y + p1.y) / 2.0 } else { p0.y.max(p1.y) + 90.0 * scale }
+    round_corners([p0, core.v2(a, p0.y), core.v2(a, y), core.v2(b, y), core.v2(b, p1.y), p1], WIRE_RADIUS * scale)
+}
+
+/// The wire that follows the mouse: a soft curve with level ends.
+fn loose_wire_points(p0: core.Vec2, p1: core.Vec2, scale: f32) -> Vec<core.Vec2> {
+    let d = p1.sub(p0).length()
+    let k = (d * 0.45).min(90.0 * scale + (p1.x - p0.x).abs() * 0.25)
+    let (c0, c1) = (core.v2(p0.x + k, p0.y), core.v2(p1.x - k, p1.y))
+    [wire_curve_at(p0, c0, c1, p1, i.to_f32() / 28.0) for i in 0..29u64]
+}
+
+priv fn wire_curve_at(a: core.Vec2, b: core.Vec2, c: core.Vec2, d: core.Vec2, t: f32) -> core.Vec2 {
+    let u = 1.0 - t
+    a.scale(u * u * u).add(b.scale(3.0 * u * u * t)).add(c.scale(3.0 * u * t * t)).add(d.scale(t * t * t))
+}
+
+/// The path with an arc of at most radius r at each corner.
+priv fn round_corners(path: [core.Vec2], r: f32) -> Vec<core.Vec2> {
+    let last = path.len() - 1
+    let out: Vec<core.Vec2> = [path[0]]
+    for i in 1..last {
+        let c = path[i]
+        let (u, v) = (path[i - 1].sub(c), path[i + 1].sub(c))
+        let (lu, lv) = (u.length(), v.length())
+        // Two corners share the part between them.
+        let k = r.min(if i == 1 { lu } else { lu / 2.0 }).min(if i + 1 == last { lv } else { lv / 2.0 })
+        if k < 0.3 {
+            out.push(c)
+            continue
+        }
+        let (ku, kv) = (u.scale(k / lu), v.scale(k / lv))
+        for s in 0..9u64 {
+            let t = s.to_f32() / 8.0 * 1.5707964
+            out.push(c.add(ku.scale(1.0 - t.sin())).add(kv.scale(1.0 - t.cos())))
+        }
+    }
+    out.push(path[last])
+    out
+}
+
+fn point_segment_dist(p: core.Vec2, a: core.Vec2, b: core.Vec2) -> f32 {
+    let ab = b.sub(a)
+    let l2 = ab.dot(ab)
+    if l2 < 1.0e-6 { return p.distance(a) }
+    let t = std.num.clamp(p.sub(a).dot(ab) / l2, 0.0, 1.0)
+    p.distance(a.add(ab.scale(t)))
+}
+
+/// Distance from p to the polyline of a wire.
+fn polyline_dist(pts: [core.Vec2], p: core.Vec2) -> f32 {
+    let d: f32 = 1.0e9
+    for i in 1..pts.len() { d = d.min(point_segment_dist(p, pts[i - 1], pts[i])) }
+    d
+}
+
+/// The point half way along a wire.
+fn polyline_middle(pts: [core.Vec2]) -> core.Vec2 {
+    let whole: f32 = 0.0
+    for i in 1..pts.len() { whole += pts[i].distance(pts[i - 1]) }
+    let rest = whole / 2.0
+    for i in 1..pts.len() {
+        let l = pts[i].distance(pts[i - 1])
+        if l >= rest && l > 0.0 { return pts[i - 1].lerp(pts[i], rest / l) }
+        rest -= l
+    }
+    pts[pts.len() - 1]
+}
+
+/// The view that shows the whole graph in area.
+fn fit_view(g: core.Graph, area: core.Rect) -> NodeView {
+    let b = graph_bounds(g)
+    let pad: f32 = 24.0
+    let sx = (area.w - 2.0 * pad).max(20.0) / b.w.max(1.0)
+    let sy = (area.h - 2.0 * pad).max(20.0) / b.h.max(1.0)
+    let scale = sx.min(sy).clamp(NODE_ZOOM_MIN, NODE_ZOOM_FIT)
+    let c = b.center()
+    NodeView { scale, offset: core.v2(area.w * 0.5 - c.x * scale, area.h * 0.5 - c.y * scale) }
+}

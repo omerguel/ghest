@@ -1,0 +1,140 @@
+/// The background writer. A read of a path with a queued write sees the queued data (Writer.pending).
+namespace catalog
+
+priv struct WriterState {
+    queue: Vec<WriteJob> = []
+    /// The path that is written now.
+    current: Option<str> = .None
+    stopped: bool = false
+    /// Threads that wait for the end of a write.
+    waiting: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Queued { Added, Replaced, Stopped }
+
+/// A newer write of a path replaces the queued one.
+priv fn WriterState.push(mut s: WriterState, path: str, data: [u8], remove: bool) -> Queued {
+    if s.stopped { return .Stopped }
+    let job = WriteJob { path: path.clone(), data: if remove { .None } else { .Some(data.to_vec()) } }
+    if s.queue.find_index({ q => q.path == path }) is .Some(i) {
+        s.queue[i] = move job
+        return .Replaced
+    }
+    s.queue.push(move job)
+    .Added
+}
+
+/// What path will hold. .None: it is written now, wait for the end of a write and ask again.
+priv fn WriterState.pending(mut s: WriterState, path: str) -> Option<Pending> {
+    for q in s.queue {
+        if q.path != path { continue }
+        return .Some(if q.data is .Some(d) { Pending.Data(d.clone()) } else { Pending.Removed })
+    }
+    if s.current is .Some(p) && p == path {
+        s.waiting += 1
+        return .None
+    }
+    .Some(.None)
+}
+
+/// True when the caller must wait for the end of a write: some are queued or run.
+priv fn WriterState.must_wait(mut s: WriterState) -> bool {
+    if s.queue.is_empty() && s.current.is_none() { return false }
+    s.waiting += 1
+    true
+}
+
+/// The next job. .None after the stop, when the queue is empty.
+priv fn WriterState.take(mut s: WriterState) -> Option<WriteJob> {
+    let job = s.queue.try_remove(0)
+    if job is .Some(j) { s.current = .Some(j.path.clone()) }
+    job
+}
+
+/// Ends the running write. Returns how many threads wait for it.
+priv fn WriterState.finish(mut s: WriterState) -> u64 {
+    s.current = .None
+    std.mem.replace(mut s.waiting, 0)
+}
+
+priv fn wait_idle(state: std.sync.Mutex<WriterState>, idle: std.sync.Semaphore) {
+    loop {
+        let more = state.with { mut s => s.must_wait() }
+        if !more { break }
+        idle.acquire(1)
+    }
+}
+
+pub layer Writer.Live: Writer needs { std.sys.Fs, std.sys.Stdio } {
+    let state: std.sync.Mutex<WriterState> = std.sync.Mutex.new(WriterState {})
+    /// The worker sleeps here.
+    let gate: core.Gate = core.Gate.new()
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    defer core.drop_bell(move bell)
+    let idle: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn write(path: str, data: [u8]) {
+        let q = state.with { mut s => s.push(path, data, false) }
+        match q {
+            .Added => gate.wake(bell)
+            .Replaced => {}
+            .Stopped => {
+                wait_idle(state, idle)
+                write_now(path, data)
+            }
+        }
+    }
+    fn remove(path: str) {
+        let q = state.with { mut s => s.push(path, [], true) }
+        match q {
+            .Added => gate.wake(bell)
+            .Replaced => {}
+            .Stopped => {
+                wait_idle(state, idle)
+                let _ = try std.sys.Fs.remove(path)
+            }
+        }
+    }
+    fn pending(path: str) -> Pending {
+        loop {
+            let found = state.with { mut s => s.pending(path) }
+            if move found is .Some(p) { return p }
+            idle.acquire(1)
+        }
+    }
+    fn wait() { wait_idle(state, idle) }
+    fn stop() {
+        state.with { mut s =>
+            s.stopped = true
+            gate.wake(bell)
+        }
+    }
+    fn next() -> Option<WriteJob> {
+        loop {
+            let (job, stopped) = state.with { mut s =>
+                let job = s.take()
+                if job.is_none() && !s.stopped { gate.enter() }
+                (move job, s.stopped)
+            }
+            if stopped || job.is_some() { return move job }
+            gate.sleep(bell)
+        }
+    }
+    fn done() {
+        let n = state.with { mut s => s.finish() }
+        if n > 0 { idle.release(n) }
+    }
+}
+
+priv fn write_now(path: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
+    if !write_file_atomic(path, data) { std.sys.Stdio.eprintln("catalog: cannot write $path") }
+}
+
+/// Writes the queued files in order until Writer.stop. The app forks it once.
+pub fn writer_worker() needs { Writer, std.sys.Fs, std.sys.Stdio } {
+    while Writer.next() is .Some(job) {
+        if job.data is .Some(data) { write_now(job.path, data) } else { let _ = try std.sys.Fs.remove(job.path) }
+        Writer.done()
+    }
+}

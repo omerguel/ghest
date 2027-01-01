@@ -1,0 +1,342 @@
+/// The timeline of the Performance window: photo marks, the display times of the frames, a row for
+/// each lane of the threads and the GPU, and the scroll bar below.
+namespace app
+
+priv const PW_RULER_H: f32 = 20.0
+priv const PW_ROW_H: f32 = 16.0
+priv const PW_LANE_GAP: f32 = 4.0
+/// The shortest thumb of the scroll bar.
+priv const PW_MIN_THUMB: f32 = 24.0
+
+/// The time axis: t0 at x, t1 at x + w.
+@derive(Copy)
+pub struct PwAxis { pub x: f32, pub w: f32, pub t0: i64, pub t1: i64 }
+
+pub fn PwAxis.at(a: PwAxis, t: i64) -> f32 {
+    a.x + ((t - a.t0).to_f64() / std.num.max(a.t1 - a.t0, 1).to_f64() * a.w.to_f64()).to_f32()
+}
+
+/// Moves the view in time.
+priv fn PerfWindow.pan(mut w: PerfWindow, points: f32, width: f32) {
+    let d = (points.to_f64() / width.to_f64() * (w.t1 - w.t0).to_f64()).to_i64()
+    w.t0 -= d
+    w.t1 -= d
+    w.live = false
+    w.fit = false
+    w.keep_in_recording()
+}
+
+/// Pan and zoom of the time axis over r.
+priv fn PerfWindow.axis_input(mut w: PerfWindow, r: core.Rect, ia: ui.Interaction) {
+    let moved = w.ui.input.mouse_delta
+    let scroll = w.ui.input.scroll
+    if ia.active && ia.dragged && (moved.x != 0.0 || moved.y != 0.0) {
+        w.lanes_y -= moved.y
+        w.pan(moved.x, r.w)
+    }
+    if !ia.hovered { return }
+    if scroll.x != 0.0 && scroll.x.abs() > scroll.y.abs() {
+        w.pan(scroll.x, r.w)
+        return
+    }
+    let z = scroll.y.to_f64() * 0.006 + w.ui.input.pinch.to_f64()
+    if z == 0.0 { return }
+    w.fit = false
+    let span = (w.t1 - w.t0).to_f64()
+    let most = ((w.end - w.base).to_f64() * 1.1).max(1.0e9)
+    let next = (span * (-z).exp()).max(20_000.0).min(most)
+    // The live view keeps its right edge, else the time under the mouse stays.
+    let at = if w.live { 1.0f64 } else { ((w.ui.input.mouse_pos.x - r.x) / r.w).max(0.0).min(1.0).to_f64() }
+    let c = w.t0.to_f64() + span * at
+    w.t0 = (c - next * at).to_i64()
+    w.t1 = (c + next * (1.0 - at)).to_i64()
+    if !w.live { w.keep_in_recording() }
+}
+
+/// Keeps the view on the recording.
+priv fn PerfWindow.keep_in_recording(mut w: PerfWindow) {
+    let span = w.t1 - w.t0
+    let pad = span / 20
+    let a = w.from - pad
+    let b = w.end + pad - span
+    w.t0 = std.num.clamp(w.t0, std.num.min(a, b), std.num.max(a, b))
+    w.t1 = w.t0 + span
+}
+
+/// Left edge and width of the thumb on the axis of the scroll bar.
+priv fn PerfWindow.thumb(w: PerfWindow, ax: PwAxis) -> (f32, f32) {
+    let x = ax.at(w.t0)
+    let width = ax.at(w.t1) - x
+    if width >= PW_MIN_THUMB { return (x, width) }
+    // The shortest thumb still reaches both ends.
+    let room = std.num.max(ax.t1 - ax.t0 - (w.t1 - w.t0), 1).to_f64()
+    (ax.x + ((w.t0 - ax.t0).to_f64() / room).to_f32() * (ax.w - PW_MIN_THUMB), PW_MIN_THUMB)
+}
+
+/// Scroll bar of the timeline: all of the recording, with a line where the app worked. At its right
+/// end the view follows the newest time.
+pub fn PerfWindow.time_bar(mut w: PerfWindow, r: core.Rect) {
+    let th = w.ui.theme
+    let ax = PwAxis { x: r.x, w: r.w, t0: std.num.min(w.from, w.t0), t1: std.num.max(w.end, w.t1) }
+    let thumb = w.thumb(ax)
+    let id = w.ui.id("time bar")
+    let ia = w.ui.interact(id, r)
+    let mx = w.ui.input.mouse_pos.x
+    if ia.pressed { w.ui.drag_value = if mx >= thumb.0 && mx <= thumb.0 + thumb.1 { mx - thumb.0 } else { thumb.1 / 2.0 } }
+    if ia.active && (ia.pressed || w.ui.input.mouse_delta.x != 0.0) && r.w - thumb.1 > 0.5 {
+        let span = w.t1 - w.t0
+        let k = ((mx - w.ui.drag_value - r.x) / (r.w - thumb.1)).max(0.0).min(1.0)
+        w.t0 = ax.t0 + (k.to_f64() * (ax.t1 - ax.t0 - span).to_f64()).to_i64()
+        w.t1 = w.t0 + span
+        w.live = k == 1.0 && w.sel.is_none()
+        w.fit = false
+        thumb = w.thumb(ax)
+    }
+
+    // Work in steps of 2 pt, runs as one line.
+    let n = std.num.max((r.w / 2.0).to_u64(), 1)
+    let last = (n - 1).to_i64()
+    let used: Vec<bool> = Vec.filled(n, false)
+    for s in w.spans {
+        if s.span.depth > 0 || s.span.kind == .Wait || s.span.group == .Mark { continue }
+        let a = std.num.clamp(((ax.at(s.span.start) - r.x) / 2.0).to_i64(), 0, last)
+        let b = std.num.clamp(((ax.at(s.span.end) - r.x) / 2.0).to_i64(), a, last)
+        for i in a.to_u64()..b.to_u64() + 1 { used[i] = true }
+    }
+    w.ui.draw_hline(r.x - PW_LABEL_W, r.x + r.w + PW_PAD, r.y, th.separator)
+    let wide = w.ui.hover_fade(id, ia.hovered || ia.active)
+    w.ui.draw_rect(core.rect(thumb.0, r.y + 3.0, thumb.1, r.h - 6.0), core.WHITE.fade(0.08 + 0.06 * wide), radius: 4.0)
+    let i: u64 = 0
+    while i < n {
+        let from = i
+        while i < n && used[i] { i += 1 }
+        if i > from { w.ui.draw_rect(core.rect(r.x + from.to_f32() * 2.0, r.y + r.h / 2.0 - 1.0, (i - from).to_f32() * 2.0, 2.0), th.text_dim) }
+        i += 1
+    }
+}
+
+/// Height of the rows: photo marks, display, then the lanes that have spans.
+priv fn PerfWindow.rows_h(w: PerfWindow) -> f32 {
+    let total = 2.0 * (PW_ROW_H + PW_LANE_GAP)
+    for g in w.rows { for n in g { if n > 0 { total += n.to_f32() * PW_ROW_H + PW_LANE_GAP } } }
+    total
+}
+
+/// Height of the timeline that shows all rows.
+pub fn PerfWindow.lanes_h(w: PerfWindow) -> f32 { PW_RULER_H + w.rows_h() + 8.0 }
+
+pub fn PerfWindow.timeline(mut w: PerfWindow, r: core.Rect) needs { ui.Font } {
+    let th = w.ui.theme
+    let plot = core.rect(r.x + PW_LABEL_W, r.y, r.w - PW_LABEL_W - PW_PAD, r.h)
+    w.ui.draw_hline(r.x, r.x + r.w, r.y, th.separator)
+
+    let lanes = core.rect(plot.x, plot.y + PW_RULER_H, plot.w, (plot.h - PW_RULER_H).max(0.0))
+    let row = PW_ROW_H + PW_LANE_GAP
+    let total = w.rows_h()
+
+    let ia = w.ui.interact(w.ui.id("timeline"), plot)
+    w.axis_input(plot, ia)
+    w.lanes_y = w.lanes_y.min(total + 4.0 - lanes.h).max(0.0)
+    let ax = PwAxis { x: plot.x, w: plot.w, t0: w.t0, t1: w.t1 }
+
+    w.ui.push_clip(plot)
+    if w.selected() is .Some(f) {
+        let x = ax.at(f.start)
+        w.ui.draw_rect(core.rect(x, plot.y, ax.at(f.last()) - x, plot.h), core.WHITE.fade(0.006))
+    }
+    w.ruler(ax, plot)
+    w.ui.pop_clip()
+
+    w.ui.push_clip(core.rect(r.x, lanes.y, r.w, lanes.h))
+    let top = lanes.y + 4.0 - w.lanes_y
+    let label = core.rect(r.x + PW_PAD, top, PW_LABEL_W - PW_PAD, PW_ROW_H)
+    pw_text(mut w.ui, group_label(.Mark), label, th.text_dim)
+    label.y += row
+    pw_text(mut w.ui, "Display", label, th.text_dim)
+    label.y += row
+    let row_y: [[f32; 16]; 7] = [[0.0; 16]; 7]
+    for g in core.SpanGroup.values() {
+        let named = false
+        for lane in 0..core.MAX_LANES {
+            let n = w.rows[g.index()][lane]
+            if n == 0 { continue }
+            row_y[g.index()][lane] = label.y
+            if !named { pw_text(mut w.ui, group_label(g), label, th.text_dim) }
+            named = true
+            label.y += n.to_f32() * PW_ROW_H + PW_LANE_GAP
+        }
+    }
+    w.ui.pop_clip()
+
+    w.ui.push_clip(lanes)
+    w.display_row(ax, top + row, ia.hovered)
+    let hit = w.span_rows(ax, row_y, ia.hovered)
+    w.marks(ax, lanes, .Some(top))
+    w.ui.pop_clip()
+
+    let frame: Option<u64> = .None
+    if hit is .Some(i) {
+        let s = w.spans[i]
+        pw_tip(mut w.ui, s.text())
+        if s.span.group is .Main | .Gpu && w.frame_at(s.span.frame).is_some() { frame = .Some(s.span.frame) }
+    }
+    if ia.clicked { if frame is .Some(id) { w.select(id) } else { w.sel = .None } }
+}
+
+/// Ticks at 1, 2 or 5 times a power of ten, from the selected frame or the start of the recording.
+priv fn PerfWindow.ruler(mut w: PerfWindow, ax: PwAxis, plot: core.Rect) needs { ui.Font } {
+    let th = w.ui.theme
+    let width = plot.w.to_f64()
+    let span = (ax.t1 - ax.t0).to_f64()
+    let power = 10.0f64.pow((span / width * 90.0).log10().floor())
+    let step = power
+    for m in [1.0f64, 2.0, 5.0, 10.0] {
+        if power * m / span * width >= 80.0 {
+            step = power * m
+            break
+        }
+    }
+    step = step.max(1.0)
+    let origin = if w.selected() is .Some(f) { f.start } else { w.base }
+    let i = ((ax.t0 - origin).to_f64() / step).ceil()
+    while i * step <= (ax.t1 - origin).to_f64() {
+        // Not -0.
+        let t = i * step + 0.0
+        let x = ax.at(origin + t.to_i64())
+        w.ui.draw_vline(x, plot.y, plot.y + plot.h, th.separator.fade(0.55))
+        pw_text(mut w.ui, tick_text(t, step), core.rect(x + 4.0, plot.y, 80.0, PW_RULER_H), th.text_faint)
+        i += 1.0
+    }
+}
+
+priv fn tick_text(t: f64, step: f64) -> str {
+    let (unit, name, digits): (f64, str, u64) = if step >= 1.0e9 { (1.0e9, "s", 0) } else if step >= 1.0e8 { (1.0e9, "s", 1) } else if step >= 1.0e6 { (1.0e6, "ms", 0) } else if step >= 1.0e5 { (1.0e6, "ms", 1) } else { (1.0e6, "ms", 2) }
+    "${std.text.fmt_f64_fixed_ties_even(t / unit, digits)} $name"
+}
+
+/// One bar from each presented frame to the next: how long it stayed.
+priv fn PerfWindow.display_row(mut w: PerfWindow, ax: PwAxis, y: f32, hovered: bool) needs { ui.Font } {
+    let th = w.ui.theme
+    let last: Option<f32> = .None
+    let n = w.frames.len()
+    for back in 1..n + 1 {
+        let f = w.frames[n - back]
+        if f.shown == 0 { continue }
+        if f.shown < ax.t0 { break }
+        if f.interval == 0 || f.shown - f.interval > ax.t1 { continue }
+        let x0 = ax.at(f.shown - f.interval)
+        let x1 = ax.at(f.shown)
+        if last is .Some(l) && l - x0 < 1.0 { continue }
+        last = .Some(x0)
+        let bar = core.rect(x0, y, (x1 - x0 - 1.0).max(1.0), PW_ROW_H - 2.0)
+        w.ui.draw_rect(bar, if f.missed > 0 { PW_MISSED } else { th.track_dim }, radius: 2.0)
+        bar_label(mut w.ui, bar, [ms_text(f.interval)])
+        if hovered && core.rect(x0, y, (x1 - x0).max(3.0), PW_ROW_H).contains(w.ui.input.mouse_pos) { pw_tip(mut w.ui, frame_text(f)) }
+    }
+}
+
+/// The first of the names that fits into the bar.
+priv fn bar_label(mut u: ui.Ui, bar: core.Rect, names: [str]) needs { ui.Font } {
+    let c = u.current_clip()
+    let x0 = bar.x.max(c.x)
+    let x1 = (bar.x + bar.w).min(c.x + c.w)
+    if x1 - x0 < 24.0 { return }
+    for s in names {
+        if s == "" || pw_text_width(u, s) > x1 - x0 - 8.0 { continue }
+        pw_text(mut u, s, core.rect(x0 + 4.0, bar.y, x1 - x0 - 4.0, bar.h), core.WHITE)
+        return
+    }
+}
+
+/// The last bar that was drawn at a depth of a lane.
+@derive(Copy)
+priv struct PwDrawn { x1: f32 = 0.0, ns: i64 = 0, cmd: u64 = 0 }
+
+/// All spans in view. Gives the one under the mouse.
+priv fn PerfWindow.span_rows(mut w: PerfWindow, ax: PwAxis, row_y: [[f32; 16]; 7], hovered: bool) -> Option<u64> needs { ui.Font } {
+    let th = w.ui.theme
+    let clip = w.ui.current_clip()
+    let left = clip.x - 4.0
+    let right = clip.x + clip.w + 4.0
+    let m = w.ui.input.mouse_pos
+    let hit: Option<u64> = .None
+    let last: [[[PwDrawn; 8]; 16]; 7] = [[[PwDrawn {}; 8]; 16]; 7]
+    for i in w.first_span(ax.t0)..w.spans.len() {
+        let s = w.spans[i]
+        if s.span.group == .Mark || s.span.end < ax.t0 || s.span.start > ax.t1 { continue }
+        let g = s.span.group.index()
+        let y = row_y[g][s.span.lane] + s.span.depth.to_f32() * PW_ROW_H
+        if y > clip.y + clip.h || y + PW_ROW_H < clip.y { continue }
+        let x0 = ax.at(s.span.start).max(left)
+        let x1 = ax.at(s.span.end).min(right)
+        if hovered && m.y >= y && m.y < y + PW_ROW_H && m.x >= x0.min(x1 - 3.0) && m.x < x1.max(x0 + 3.0) { hit = .Some(i) }
+        // The whole frame is neutral.
+        let c = if s.span.group == .Main && s.span.depth == 0 && s.span.kind != .Wait { th.track_dim } else { kind_color(s.span.kind) }
+        // Spans that fall on a drawn one: the point takes the color of the longest.
+        let l = last[g][s.span.lane][s.span.depth]
+        let ns = s.span.end - s.span.start
+        if l.x1 != 0.0 && x1 < l.x1 + 0.5 {
+            if ns > l.ns {
+                last[g][s.span.lane][s.span.depth].ns = ns
+                if l.cmd < w.ui.dl.cmds.len() && w.ui.dl.cmds[l.cmd] is .Rect(b) { w.ui.dl.cmds[l.cmd] = .Rect(core.DrawRect { color: c, ..b }) }
+            }
+            continue
+        }
+        last[g][s.span.lane][s.span.depth] = PwDrawn { x1: x1.max(x0 + 1.0), ns, cmd: w.ui.dl.cmds.len() }
+        let gap = if x1 - x0 > 4.0 { 1.0 } else { 0.0 }
+        let bar = core.rect(x0, y, (x1 - x0 - gap).max(1.0), PW_ROW_H - 2.0)
+        w.ui.draw_rect(bar, c, radius: if bar.w > 6.0 { 2.0 } else { 0.0 })
+        if bar.w > 24.0 { bar_label(mut w.ui, bar, [if s.span.detail != "" { "${s.span.name}  ${s.span.detail}" } else { "" }, s.span.name.clone()]) }
+    }
+    if hit is .Some(i) {
+        let s = w.spans[i]
+        let x0 = ax.at(s.span.start).max(left)
+        let x1 = ax.at(s.span.end).min(right)
+        let y = row_y[s.span.group.index()][s.span.lane] + s.span.depth.to_f32() * PW_ROW_H
+        w.ui.draw_frame(core.rect(x0, y, (x1 - x0).max(2.0), PW_ROW_H - 2.0), th.text_strong, radius: 2.0)
+    }
+    hit
+}
+
+/// The tooltip of a span.
+pub fn PwSpan.text(s: PwSpan) -> str {
+    let length = s.span.end - s.span.start
+    let b = s.span.name.clone()
+    if s.span.detail != "" { b.push("   ${s.span.detail}") }
+    b.push("   ${ms_text(length)}")
+    if s.span.bytes > 0 { b.push("   ${decimal((s.span.bytes.to_f64() / 1.0e6).to_f32(), 1)} MB") }
+    if s.own < length * 95 / 100 { b.push("   self ${ms_text(s.own)}") }
+    if s.span.queued > 0 { b.push("   queued ${ms_text(std.num.max(s.span.start - s.span.queued, 0))}") }
+    b
+}
+
+/// Photo switch marks (timing.blood): lines through r, with names at the height names.
+pub fn PerfWindow.marks(mut w: PerfWindow, ax: PwAxis, r: core.Rect, names: Option<f32>) needs { ui.Font } {
+    let th = w.ui.theme
+    // End of the last name.
+    let free: f32 = -1.0e9
+    for i in w.first_span(ax.t0)..w.spans.len() {
+        let s = w.spans[i]
+        if s.span.group != .Mark || s.span.start < ax.t0 || s.span.start > ax.t1 { continue }
+        let x = ax.at(s.span.start)
+        let .Some(y) = names else {
+            w.ui.draw_vline(x, r.y, r.y + r.h, th.text_dim.fade(0.25))
+            continue
+        }
+        let named = x + 4.0 >= free
+        w.ui.draw_vline(x, if named { r.y } else { y + PW_ROW_H }, r.y + r.h, th.text_dim.fade(0.6))
+        if !named { continue }
+        let t = if s.span.detail != "" { s.span.detail } else { s.span.name }
+        let tw = pw_text_width(w.ui, t)
+        pw_text(mut w.ui, t, core.rect(x + 4.0, y, tw + 1.0, PW_ROW_H), th.text)
+        free = x + 12.0 + tw
+    }
+}
+
+test "the axis and its scroll bar" {
+    let ax = PwAxis { x: 100.0, w: 400.0, t0: 1000, t1: 2000 }
+    assert ax.at(1000) == 100.0 && ax.at(1500) == 300.0 && ax.at(2000) == 500.0
+    let w = PerfWindow { t0: 1990, t1: 2000 }
+    assert w.thumb(ax) == (476.0, PW_MIN_THUMB)
+    assert tick_text(2.5e9, 5.0e8) == "2.5 s" && tick_text(3.0e6, 1.0e6) == "3 ms" && tick_text(2.0e4, 1.0e4) == "0.02 ms"
+}

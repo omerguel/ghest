@@ -1,0 +1,208 @@
+/// The grid tools in the title row: sort, filters, cell size, layout and search.
+namespace app
+
+pub const TYPE_NAMES: [str; 6] = ["All", "RAW", "JPEG", "HEIC", "PNG", "TIFF"]
+
+/// The files of an entry of TYPE_NAMES.
+pub fn type_filter(i: u64) -> std.Flags<catalog.FileType> {
+    match i {
+        1 => catalog.raw_types()
+        2 => std.Flags.of(catalog.FileType.JPEG)
+        3 => std.Flags.of(catalog.FileType.HEIF)
+        4 => std.Flags.of(catalog.FileType.PNG)
+        5 => std.Flags.of(catalog.FileType.TIFF)
+        _ => std.Flags.empty()
+    }
+}
+
+priv const SORT_NAMES: [str; 4] = ["Capture Time", "File Name", "Rating", "Custom Order"]
+priv const SORT_KEYS: [catalog.SortKey; 4] = [catalog.SortKey.CaptureTime, catalog.SortKey.FileName, catalog.SortKey.Rating, catalog.SortKey.Custom]
+
+priv const TOOL_GAP: f32 = 8.0
+priv const TOOL_PAIR_GAP: f32 = 2.0
+priv const SORT_W: f32 = 112.0
+priv const STARS_W: f32 = 72.0
+priv const TYPE_W: f32 = 72.0
+priv const SIZE_W: f32 = 64.0
+priv const SEARCH_W: f32 = 180.0
+priv const SEARCH_MIN_W: f32 = 110.0
+
+/// A group of tools, left to right.
+@derive(Copy, Eq, std.Enum, std.BitFlags)
+priv enum ToolGroup { Sort, Stars, Flags, Type, Count, Size, Mode, Search }
+
+/// The groups that fit into the row, and their widths.
+struct ToolRow {
+    widths: [f32; 8]
+    shown: std.Flags<ToolGroup>
+}
+
+priv fn ToolRow.need(t: ToolRow) -> f32 {
+    let total = -TOOL_GAP
+    for g in ToolGroup.values() { if t.shown.contains(g) { total += t.widths[g.index()] + TOOL_GAP } }
+    total
+}
+
+/// Groups drop out from the least used when the row is narrow; first the search gets smaller.
+priv fn ToolRow.fit(mut t: ToolRow, w: f32) {
+    let search = ToolGroup.Search.index()
+    for g in [ToolGroup.Count, .Size, .Mode, .Type, .Stars, .Flags] {
+        if t.need() <= w { return }
+        if g == .Type && t.widths[search] > SEARCH_MIN_W {
+            t.widths[search] = SEARCH_MIN_W.max(t.widths[search] - (t.need() - w))
+            if t.need() <= w { return }
+        }
+        let _ = t.shown.remove(g)
+    }
+    // Keep the remaining fields apart when both side panels are open.
+    if t.need() > w { let _ = t.shown.remove(.Search) }
+}
+
+/// The next widget goes to x, which moves to its right edge.
+priv fn App.place_tool(mut a: App, mut x: f32, y: f32, w: f32, h: f32) {
+    let r = core.rect(x, y, w, h)
+    x += w
+    a.title_claim(r)
+    a.ui.set_next_rect(r)
+}
+
+pub fn App.filter_bar(mut a: App, r: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    let px = a.ui.px()
+    let h = th.button_h.min(r.h - 4.0)
+    let y = a.ui.snap(r.y + (r.h - h) / 2.0)
+    let count = "${a.ids.len()}"
+    let count_w = a.ui.measure(count, size: th.font_size_small).x
+    let pair = 2.0 * h + TOOL_PAIR_GAP
+    let row = ToolRow { widths: [SORT_W + TOOL_PAIR_GAP + h, STARS_W, pair, TYPE_W, count_w, SIZE_W, pair, SEARCH_W], shown: std.Flags.all() }
+    row.fit(r.w)
+    let sort_w = SORT_W.min(r.w - h - TOOL_PAIR_GAP)
+    if sort_w < 48.0 { return }
+
+    let x = r.x
+    a.place_tool(mut x, y, sort_w, h)
+    a.sort_dropdown()
+    x += TOOL_PAIR_GAP
+    a.place_tool(mut x, y, h, h)
+    if icon_button(mut a.ui, "sort dir", if a.sort.descending { .ArrowDown } else { .ArrowUp }, false) {
+        a.sort.descending = !a.sort.descending
+        a.query_dirty = true
+    }
+
+    if row.shown.contains(.Stars) {
+        x += TOOL_GAP
+        let sr = core.rect(x, y, STARS_W, h)
+        x += STARS_W
+        a.title_claim(sr)
+        a.ui.draw_rect(sr, th.inset, radius: th.radius, border: px, border_color: th.separator)
+        let rating = a.filter.min_rating.to_u64()
+        if star_row(mut a.ui, ui.inset(sr, 6.0, 0.0), rating, "min rating") is .Some(v) {
+            a.filter.min_rating = if v == rating { 0 } else { v.to_u8() }
+            a.query_dirty = true
+        }
+    }
+
+    if row.shown.contains(.Flags) {
+        x += TOOL_GAP
+        a.ui.draw_rect(core.rect(x, y, pair, h), th.inset, radius: th.radius, border: px, border_color: th.separator)
+        a.place_tool(mut x, y, h, h)
+        a.flag_filter("pick filter", .Flag, .Pick, "Picks")
+        x += TOOL_PAIR_GAP
+        a.place_tool(mut x, y, h, h)
+        a.flag_filter("reject filter", .Reject, .Reject, "Rejected")
+    }
+
+    if row.shown.contains(.Type) {
+        x += TOOL_GAP
+        a.place_tool(mut x, y, TYPE_W, h)
+        if a.ui.dropdown("type", TYPE_NAMES, mut a.lib.type_index) {
+            a.filter.types = type_filter(a.lib.type_index)
+            a.query_dirty = true
+        }
+    }
+
+    // Right side, from the right edge.
+    let rx = r.x + r.w
+    if row.shown.contains(.Search) {
+        let w = row.widths[ToolGroup.Search.index()]
+        rx -= w
+        let at = rx
+        a.place_tool(mut at, y, w, h)
+        let res = a.ui.text_field("search", mut a.search, "Search")
+        if res.changed { a.query_dirty = true }
+        if res.cancelled {
+            a.search = ""
+            a.ui.focus = ui.NO_ID
+            a.query_dirty = true
+        }
+        rx -= TOOL_GAP
+    }
+    if row.shown.contains(.Mode) {
+        rx -= pair
+        let at = rx
+        a.ui.draw_rect(core.rect(at, y, pair, h), th.inset, radius: th.radius, border: px, border_color: th.separator)
+        a.place_tool(mut at, y, h, h)
+        if icon_button(mut a.ui, "squares", .Grid, a.grid_mode == .Squares) { a.set_grid_mode(.Squares) }
+        at += TOOL_PAIR_GAP
+        a.place_tool(mut at, y, h, h)
+        if icon_button(mut a.ui, "rows", .Rows, a.grid_mode == .Rows) { a.set_grid_mode(.Rows) }
+        rx -= TOOL_GAP
+    }
+    if row.shown.contains(.Size) {
+        rx -= SIZE_W
+        let at = rx
+        // The knob and a small margin take presses; the rest of the row drags the window.
+        let sh = 2.0 * th.thumb_r + 8.0
+        a.place_tool(mut at, r.y + (r.h - sh) / 2.0, SIZE_W, sh)
+        let v = a.thumb_size
+        if a.ui.slider("cell size", mut v, CELL_MIN, CELL_MAX, bare: true, default: CELL_DEFAULT) { a.set_thumb_size(v) }
+        rx -= TOOL_GAP
+    }
+    if row.shown.contains(.Count) && rx - count_w >= x + TOOL_GAP {
+        a.ui.draw_text_rect(count, core.rect(rx - count_w, r.y, count_w + 1.0, r.h), th.text_faint, size: th.font_size_small)
+    }
+}
+
+/// The custom order is there only for collections.
+priv fn App.sort_dropdown(mut a: App) needs { AppSys } {
+    let n: u64 = if a.in_user_collection() { 4 } else { 3 }
+    let i = std.slice.find_index(SORT_KEYS[..n], { k => k == a.sort.key }) ?? 0
+    if a.ui.dropdown("sort", SORT_NAMES[..n], mut i) {
+        a.sort.key = SORT_KEYS[i]
+        a.query_dirty = true
+    }
+}
+
+priv fn App.flag_filter(mut a: App, label: str, icon: AppIcon, flag: catalog.Flag, tip: str) {
+    if icon_button(mut a.ui, label, icon, a.filter.flags.contains(flag)) {
+        let _ = a.filter.flags.toggle(flag)
+        a.query_dirty = true
+    }
+    a.ui.tooltip(tip)
+}
+
+pub fn App.set_grid_mode(mut a: App, m: GridMode) {
+    if a.grid_mode == m { return }
+    a.grid_mode = m
+    a.prefs_dirty = true
+    a.scroll_to_current = true
+}
+
+/// The place of the mouse in a row of five stars that starts at x; step from one to the next.
+pub fn star_at(mouse_x: f32, x: f32, step: f32) -> u64 { ((mouse_x - x) / step).max(0.0).min(4.0).to_u64() }
+
+/// Five stars in r. Gives the star that was clicked, 1..5.
+pub fn star_row(mut u: ui.Ui, r: core.Rect, value: u64, label: str) -> Option<u64> {
+    let th = u.theme
+    let id = u.id(label)
+    let ia = u.interact(id, r)
+    let star: f32 = 11.0
+    let gap = (r.w - 5.0 * star) / 4.0
+    let hover: Option<u64> = if ia.hovered { .Some(star_at(u.input.mouse_pos.x, r.x, star + gap)) } else { .None }
+    let lit = if hover is .Some(k) { k + 1 } else { value }
+    for i in 0..5u64 {
+        let sr = core.rect(r.x + i.to_f32() * (star + gap), r.y + (r.h - star) / 2.0, star, star)
+        if i < lit { u.draw_icon(.StarFilled, sr, if hover.is_some() { th.text } else { th.text_dim }) } else { u.draw_icon(.Star, sr, th.text_faint, 1.0) }
+    }
+    if ia.clicked && hover is .Some(k) { .Some(k + 1) } else { .None }
+}

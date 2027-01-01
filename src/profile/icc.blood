@@ -1,0 +1,628 @@
+/// ICC.1 profile parser (v2 and v4). All values are big-endian.
+///
+/// Tag types: XYZ, curv, para, mft1 (lut8), mft2 (lut16), mAB (lutAtoB), mBA (lutBtoA).
+/// Intent tags: Perceptual A2B0/B2A0, Relative A2B1/B2A1, Saturation A2B2/B2A2.
+/// Absolute uses the relative table and scales by media white / D50. A missing intent falls back to tag 0.
+/// A truncated or malformed profile, or a tag with an out-of-range offset, gives .None.
+namespace profile
+
+pub const MAX_CHANNELS: u64 = 8
+
+/// ICC PCS illuminant.
+pub const D50: [f64; 3] = [0.9642, 1.0, 0.8249]
+
+@derive(Copy, Eq, Hash, std.Enum)
+pub enum Intent { Perceptual, Relative, Saturation, Absolute }
+
+@derive(Copy, Eq, std.Enum)
+pub enum IccClass {
+    Unknown
+    /// scnr
+    Input
+    /// mntr
+    Display
+    /// prtr
+    Output
+    /// link
+    Link
+    /// abst
+    Abstract
+    /// spac
+    Colorspace
+    /// nmcl
+    Named
+}
+
+@derive(Copy, Eq, std.Enum)
+pub enum IccColorspace { Other, RGB, Gray, CMYK, Lab, XYZ }
+
+@derive(Copy, Eq, std.Enum)
+pub enum IccPcs { Unknown, XYZ, Lab }
+
+pub enum Curve {
+    Identity
+    Gamma(f64)
+    /// Two or more values, 0..1.
+    Table(Vec<f32>)
+    /// `para` in the form of type 4: x >= d ? (a x + b)^g + e : c x + f. The parameters are g a b c d e f.
+    Parametric([f64; 7])
+}
+
+/// Decides the PCS Lab encoding of the table.
+@derive(Copy, Eq, std.Enum)
+pub enum LutEncoding { Lut8, Lut16, V4 }
+
+pub struct Clut {
+    pub in_ch: u64
+    pub out_ch: u64
+    pub grid: [u64; 8]
+    /// 0..1, first input varies slowest.
+    pub values: Vec<f32>
+}
+
+pub enum LutStage {
+    Curves(Vec<Curve>)
+    /// 3x3 row-major, then 3 offsets.
+    Matrix([f64; 12])
+    Clut(Clut)
+}
+
+/// Stages run in order on values normalized to 0..1.
+pub struct Lut {
+    pub in_ch: u64
+    pub out_ch: u64
+    pub encoding: LutEncoding
+    pub stages: Vec<LutStage> = []
+}
+
+pub struct IccProfile {
+    /// Major, minor.bugfix.
+    pub version: [u8; 2] = [0, 0]
+    pub class: IccClass = IccClass.Unknown
+    pub colorspace: IccColorspace = IccColorspace.Other
+    pub colorspace_sig: [u8; 4] = [0; 4]
+    pub pcs: IccPcs = IccPcs.Unknown
+    /// Header PCS illuminant.
+    pub illuminant: [f64; 3] = D50
+    /// wtpt, else the illuminant.
+    pub white: [f64; 3] = D50
+    pub has_white: bool = false
+    /// Linear device RGB -> PCS XYZ (D50): the red, green and blue colorants are the columns.
+    pub matrix: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    pub has_matrix: bool = false
+    pub trc: Vec<Curve> = []
+    pub has_trc: bool = false
+    pub gray_trc: Option<Curve> = Option.None
+    /// By intent 0..2.
+    pub a2b: Vec<Option<Lut>> = []
+    pub b2a: Vec<Option<Lut>> = []
+}
+
+/// A profile that owns its memory.
+pub fn IccProfile.parse(data: [u8]) -> Option<IccProfile> {
+    if data.len() < 132 { return .None }
+    let size = be32(data, 0)
+    if size < 132 || size > data.len() { return .None }
+    let d = data[..size]
+    if signature(d, 36) != "acsp" { return .None }
+
+    let p = IccProfile { version: [d[8], d[9]], illuminant: xyz_number(d, 68) }
+    p.class = match signature(d, 12) {
+        "scnr" => .Input
+        "mntr" => .Display
+        "prtr" => .Output
+        "link" => .Link
+        "abst" => .Abstract
+        "spac" => .Colorspace
+        "nmcl" => .Named
+        _ => .Unknown
+    }
+    for i in 0..4 { p.colorspace_sig[i] = d[16 + i] }
+    p.colorspace = match signature(d, 16) {
+        "RGB " => .RGB
+        "GRAY" => .Gray
+        "CMYK" => .CMYK
+        "Lab " => .Lab
+        "XYZ " => .XYZ
+        _ => .Other
+    }
+    p.pcs = match signature(d, 20) {
+        "XYZ " => .XYZ
+        "Lab " => .Lab
+        _ => .Unknown
+    }
+    if p.illuminant == [0.0, 0.0, 0.0] { p.illuminant = D50 }
+    p.white = p.illuminant
+    for _ in 0..3 {
+        p.trc.push(.Identity)
+        p.a2b.push(.None)
+        p.b2a.push(.None)
+    }
+
+    let count = be32(d, 128)
+    if count > (size - 132) / 12 { return .None }
+    let found_xyz: [bool; 3] = [false; 3]
+    let found_trc: [bool; 3] = [false; 3]
+    for i in 0..count {
+        let e = 132 + i * 12
+        let off = be32(d, e + 4)
+        let len = be32(d, e + 8)
+        if off < 132 || len < 8 || off + len > size { return .None }
+        let end = off + len
+        let tag = signature(d, e)
+        match tag {
+            "rXYZ" | "gXYZ" | "bXYZ" | "wtpt" => {
+                if len < 20 || signature(d, off) != "XYZ " { return .None }
+                let v = xyz_number(d, off + 8)
+                if tag == "wtpt" {
+                    p.white = v
+                    p.has_white = true
+                } else {
+                    let c = rgb_index(tag)
+                    for r in 0..3 { p.matrix[r][c] = v[r] }
+                    found_xyz[c] = true
+                }
+            }
+            "rTRC" | "gTRC" | "bTRC" | "kTRC" => {
+                let (curve, _) = parse_curve(d, off, end)?
+                if tag == "kTRC" {
+                    p.gray_trc = .Some(move curve)
+                } else {
+                    let c = rgb_index(tag)
+                    p.trc[c] = move curve
+                    found_trc[c] = true
+                }
+            }
+            "A2B0" | "A2B1" | "A2B2" | "B2A0" | "B2A1" | "B2A2" => {
+                let b2a = d[e] == 'B'
+                let intent = (d[e + 3] - '0').to_u64()
+                let lut = parse_lut(d, off, end, b2a, p.pcs)?
+                if b2a { p.b2a[intent] = .Some(move lut) } else { p.a2b[intent] = .Some(move lut) }
+            }
+            _ => ()
+        }
+    }
+    p.has_matrix = found_xyz[0] && found_xyz[1] && found_xyz[2]
+    p.has_trc = found_trc[0] && found_trc[1] && found_trc[2]
+    .Some(p)
+}
+
+/// Colorant matrix + TRC and no A2B0.
+pub fn IccProfile.is_matrix_trc(p: IccProfile) -> bool { p.has_matrix && p.has_trc && p.a2b[0].is_none() }
+
+/// Device 0..1 -> PCS XYZ D50. A2B table, else matrix/TRC (or gray TRC).
+pub fn IccProfile.to_xyz(p: IccProfile, device: [f64; 3], intent: Intent) -> [f64; 3] {
+    let xyz: [f64; 3] = [0.0; 3]
+    if p.a2b[lut_index(p.a2b, intent)] is .Some(l) {
+        let v: [f64; 8] = [0.0; 8]
+        for i in 0..std.num.min(l.in_ch, 3) { v[i] = device[i] }
+        lut_eval(l, mut v)
+        xyz = pcs_decode(p.pcs, l.encoding, if l.out_ch < 3 { [v[0]; 3] } else { [v[0], v[1], v[2]] })
+    } else if p.has_matrix && p.has_trc {
+        let lin: [f64; 3] = [0.0; 3]
+        for i in 0..3 { lin[i] = curve_eval(p.trc[i], device[i]) }
+        xyz = transform(p.matrix, lin)
+    } else if p.gray_trc is .Some(gray) {
+        let y = curve_eval(gray, device[0])
+        for i in 0..3 { xyz[i] = D50[i] * y }
+    } else {
+        return xyz
+    }
+    if intent is .Absolute {
+        for i in 0..3 { xyz[i] *= p.white[i] / D50[i] }
+    }
+    xyz
+}
+
+@derive(Copy)
+pub struct Device {
+    /// 0..1, clamped.
+    pub color: [f64; 3] = [0.0; 3]
+    pub clipped: bool = false
+}
+
+/// PCS XYZ D50 -> device.
+pub fn IccProfile.from_xyz(p: IccProfile, xyz: [f64; 3], intent: Intent) -> Device {
+    let eps: f64 = 1e-5
+    let x = xyz
+    if intent is .Absolute && p.white[0] > 0.0 && p.white[1] > 0.0 && p.white[2] > 0.0 {
+        for i in 0..3 { x[i] *= D50[i] / p.white[i] }
+    }
+    if p.b2a[lut_index(p.b2a, intent)] is .Some(l) {
+        let enc = pcs_encode(p.pcs, l.encoding, x)
+        let v: [f64; 8] = [0.0; 8]
+        for i in 0..3 { v[i] = enc.color[i] }
+        lut_eval(l, mut v)
+        return Device { color: if l.out_ch < 3 { [v[0]; 3] } else { [v[0], v[1], v[2]] }, clipped: enc.clipped }
+    }
+    if p.has_matrix && p.has_trc {
+        let .Some(inv) = inverse(p.matrix) else { return Device { clipped: true } }
+        let lin = transform(inv, x)
+        let out = Device {}
+        for i in 0..3 {
+            if lin[i] < -eps || lin[i] > 1.0 + eps { out.clipped = true }
+            out.color[i] = curve_inverse(p.trc[i], lin[i].max(0.0).min(1.0))
+        }
+        return out
+    }
+    if p.gray_trc is .Some(gray) {
+        let g = curve_inverse(gray, x[1].max(0.0).min(1.0))
+        return Device { color: [g; 3], clipped: x[1] < -eps || x[1] > 1.0 + eps }
+    }
+    Device { clipped: true }
+}
+
+/// CIE Lab with the D50 PCS white.
+pub fn xyz_to_lab(xyz: [f64; 3]) -> [f64; 3] {
+    let f: [f64; 3] = [0.0; 3]
+    for i in 0..3 {
+        let t = xyz[i] / D50[i]
+        f[i] = if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 }
+    }
+    [116.0 * f[1] - 16.0, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2])]
+}
+
+pub fn lab_to_xyz(lab: [f64; 3]) -> [f64; 3] {
+    let fy = (lab[0] + 16.0) / 116.0
+    let f: [f64; 3] = [fy + lab[1] / 500.0, fy, fy - lab[2] / 200.0]
+    for i in 0..3 {
+        let t3 = f[i] * f[i] * f[i]
+        f[i] = D50[i] * if t3 > 216.0 / 24389.0 { t3 } else { (116.0 * f[i] - 16.0) / (24389.0 / 27.0) }
+    }
+    f
+}
+
+priv fn transform(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    let out: [f64; 3] = [0.0; 3]
+    for r in 0..3 { out[r] = m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2] }
+    out
+}
+
+/// .None for a matrix without an inverse.
+priv fn inverse(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let adjugate: [[f64; 3]; 3] = [
+        [m[1][1] * m[2][2] - m[2][1] * m[1][2], m[2][1] * m[0][2] - m[0][1] * m[2][2], m[0][1] * m[1][2] - m[1][1] * m[0][2]],
+        [m[2][0] * m[1][2] - m[1][0] * m[2][2], m[0][0] * m[2][2] - m[2][0] * m[0][2], m[1][0] * m[0][2] - m[0][0] * m[1][2]],
+        [m[1][0] * m[2][1] - m[2][0] * m[1][1], m[2][0] * m[0][1] - m[0][0] * m[2][1], m[0][0] * m[1][1] - m[1][0] * m[0][1]],
+    ]
+    let det = m[0][0] * adjugate[0][0] + m[0][1] * adjugate[1][0] + m[0][2] * adjugate[2][0]
+    if det.abs() < 1e-12 { return .None }
+    let k = 1.0 / det
+    for r in 0..3 {
+        for c in 0..3 { adjugate[r][c] *= k }
+    }
+    .Some(adjugate)
+}
+
+@inline
+priv fn be16(d: [u8], at: u64) -> u64 { std.bytes.load_u16_be(d, at).to_u64() }
+
+@inline
+priv fn be32(d: [u8], at: u64) -> u64 { std.bytes.load_u32_be(d, at).to_u64() }
+
+/// A signature as text; "" when it is not text.
+priv fn signature(d: [u8], at: u64) -> str { std.text.from_utf8_slice(d[at..at + 4]) ?? "" }
+
+/// The channel of a tag that starts with r, g or b.
+priv fn rgb_index(tag: str) -> u64 {
+    match tag.byte(0) {
+        'r' => 0
+        'g' => 1
+        _ => 2
+    }
+}
+
+priv fn s15(d: [u8], at: u64) -> f64 { std.bytes.load_u32_be(d, at).to_i32().to_f64() / 65536.0 }
+
+priv fn xyz_number(d: [u8], at: u64) -> [f64; 3] { [s15(d, at), s15(d, at + 4), s15(d, at + 8)] }
+
+/// 16 or 8 bit value at `at` as 0..1.
+@inline
+priv fn unit_value(d: [u8], at: u64, wide: bool) -> f32 {
+    if wide { be16(d, at).to_f32() / 65535.0 } else { d[at].to_f32() / 255.0 }
+}
+
+/// Perceptual 0, relative 1, saturation 2, absolute uses relative. Falls back to 0.
+priv fn lut_index(luts: Vec<Option<Lut>>, intent: Intent) -> u64 {
+    let i: u64 = if intent is .Absolute { 1 } else { intent.index() }
+    if luts[i].is_some() { i } else { 0 }
+}
+
+/// 0..1 table output -> PCS XYZ D50.
+priv fn pcs_decode(pcs: IccPcs, enc: LutEncoding, v: [f64; 3]) -> [f64; 3] {
+    if pcs is .Lab {
+        // Legacy 16-bit Lab: L 0..0xFF00, a/b v/256 - 128.
+        return lab_to_xyz(if enc is .Lut16 {
+            [v[0] * 65535.0 / 65280.0 * 100.0, v[1] * 65535.0 / 256.0 - 128.0, v[2] * 65535.0 / 256.0 - 128.0]
+        } else {
+            [v[0] * 100.0, v[1] * 255.0 - 128.0, v[2] * 255.0 - 128.0]
+        })
+    }
+    // u1Fixed15 XYZ: 0x8000 = 1.0.
+    let k: f64 = 65535.0 / 32768.0
+    [v[0] * k, v[1] * k, v[2] * k]
+}
+
+/// PCS XYZ D50 -> 0..1 table input, clamped.
+priv fn pcs_encode(pcs: IccPcs, enc: LutEncoding, xyz: [f64; 3]) -> Device {
+    let v = xyz
+    if pcs is .Lab {
+        let lab = xyz_to_lab(xyz)
+        v = if enc is .Lut16 {
+            [lab[0] / 100.0 * 65280.0 / 65535.0, (lab[1] + 128.0) * 256.0 / 65535.0, (lab[2] + 128.0) * 256.0 / 65535.0]
+        } else {
+            [lab[0] / 100.0, (lab[1] + 128.0) / 255.0, (lab[2] + 128.0) / 255.0]
+        }
+    } else {
+        for i in 0..3 { v[i] *= 32768.0 / 65535.0 }
+    }
+    let out = Device {}
+    for i in 0..3 {
+        if v[i] < -1e-6 || v[i] > 1.0 + 1e-6 { out.clipped = true }
+        out.color[i] = v[i].max(0.0).min(1.0)
+    }
+    out
+}
+
+@inline
+priv fn power(v: f64, g: f64) -> f64 { if v > 0.0 { v.pow(g) } else { 0.0 } }
+
+priv fn curve_eval(c: Curve, input: f64) -> f64 {
+    let x = input.max(0.0).min(1.0)
+    match c {
+        .Identity => x
+        .Gamma(g) => power(x, g)
+        .Table(t) => table_eval(t, x)
+        .Parametric(p) => (if x >= p[4] { power(p[1] * x + p[2], p[0]) + p[5] } else { p[3] * x + p[6] }).max(0.0).min(1.0)
+    }
+}
+
+@inline
+priv fn table_eval(t: [f32], x: f64) -> f64 {
+    let at = x * (t.len() - 1).to_f64()
+    let i = std.num.min(at.to_u64(), t.len() - 2)
+    let a = t[i].to_f64()
+    a + (t[i + 1].to_f64() - a) * (at - i.to_f64())
+}
+
+/// Inverse for monotone curves. y is 0..1.
+priv fn curve_inverse(c: Curve, y: f64) -> f64 {
+    let down = curve_eval(c, 0.0) > curve_eval(c, 1.0)
+    if y <= 0.0 { return if down { 1.0 } else { 0.0 } }
+    match c {
+        .Identity => return y
+        .Gamma(g) => if g > 0.0 { return power(y, 1.0 / g) }
+        .Table(t) => return bisect(down) { x => table_eval(t, x) < y }
+        .Parametric(p) => if p[0] > 0.0 {
+            // Compares a x + b with the root of y - e, so that a step needs no pow.
+            let root = power(y - p[5], 1.0 / p[0])
+            return bisect(down) { x => if x >= p[4] { (p[1] * x + p[2]).max(0.0) < root } else { p[3] * x + p[6] < y } }
+        }
+    }
+    bisect(down) { x => curve_eval(c, x) < y }
+}
+
+/// Where a monotone curve crosses a value: `below` tells if the curve is below it at x.
+@inline
+priv fn bisect(down: bool, below: f64 -> bool) -> f64 {
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    for _ in 0..48 {
+        let mid = (lo + hi) / 2.0
+        if below(mid) != down { lo = mid } else { hi = mid }
+    }
+    (lo + hi) / 2.0
+}
+
+/// Reads a curv or para element at [off, end): the curve and its size padded to 4 bytes.
+priv fn parse_curve(d: [u8], off: u64, end: u64) -> Option<(Curve, u64)> {
+    if off + 12 > end { return .None }
+    match signature(d, off) {
+        "curv" => {
+            let n = be32(d, off + 8)
+            if n > (end - off - 12) / 2 { return .None }
+            let c: Curve = match n {
+                0 => .Identity
+                1 => .Gamma(be16(d, off + 12).to_f64() / 256.0)
+                _ => .Table([unit_value(d, off + 12 + 2 * i, true) for i in 0..n])
+            }
+            .Some((move c, (12 + 2 * n + 3) & ~3))
+        }
+        "para" => {
+            let counts: [u64; 5] = [1, 3, 4, 5, 7]
+            let ptype = be16(d, off + 8)
+            if ptype > 4 { return .None }
+            let np = counts[ptype]
+            if off + 12 + 4 * np > end { return .None }
+            let p: [f64; 7] = [0.0; 7]
+            for i in 0..np { p[i] = s15(d, off + 12 + 4 * i) }
+            if ptype == 0 { p[1] = 1.0 }
+            if ptype == 2 {
+                p[5] = p[3]
+                p[3] = 0.0
+            }
+            .Some((Curve.Parametric(p), 12 + 4 * np))
+        }
+        _ => .None
+    }
+}
+
+/// The product of the grid sides and out_ch, .None if it is more than limit.
+priv fn clut_size(grid: [u64], out_ch: u64, limit: u64) -> Option<u64> {
+    let n = out_ch
+    for g in grid {
+        if g < 2 || n > limit / g { return .None }
+        n *= g
+    }
+    .Some(n)
+}
+
+priv fn parse_lut(d: [u8], off: u64, end: u64, b2a: bool, pcs: IccPcs) -> Option<Lut> {
+    if end - off < 32 { return .None }
+    let in_ch = d[off + 8].to_u64()
+    let out_ch = d[off + 9].to_u64()
+    if in_ch < 1 || in_ch > MAX_CHANNELS || out_ch < 1 || out_ch > MAX_CHANNELS { return .None }
+    // Channels on the PCS side must be 3.
+    if (if b2a { in_ch } else { out_ch }) != 3 { return .None }
+    match signature(d, off) {
+        "mft1" => parse_mft(d, off, end, b2a, pcs, false)
+        "mft2" => parse_mft(d, off, end, b2a, pcs, true)
+        "mAB " => if b2a { .None } else { parse_mab(d, off, end, false) }
+        "mBA " => if b2a { parse_mab(d, off, end, true) } else { .None }
+        _ => .None
+    }
+}
+
+/// One table of n values for each of the ch channels.
+priv fn table_curves(d: [u8], at: u64, ch: u64, n: u64, wide: bool) -> Vec<Curve> {
+    let es: u64 = if wide { 2 } else { 1 }
+    let out: Vec<Curve> = []
+    for c in 0..ch { out.push(.Table([unit_value(d, at + es * (c * n + i), wide) for i in 0..n])) }
+    out
+}
+
+/// lut8Type / lut16Type: [matrix] input tables, CLUT, output tables.
+priv fn parse_mft(d: [u8], off: u64, end: u64, b2a: bool, pcs: IccPcs, wide: bool) -> Option<Lut> {
+    let l = Lut { in_ch: d[off + 8].to_u64(), out_ch: d[off + 9].to_u64(), encoding: if wide { .Lut16 } else { .Lut8 } }
+    let head: u64 = if wide { 52 } else { 48 }
+    let bytes = end - off
+    if bytes < head { return .None }
+    let n: u64 = 256
+    let m: u64 = 256
+    if wide {
+        n = be16(d, off + 48)
+        m = be16(d, off + 50)
+        if n < 2 || m < 2 { return .None }
+    }
+    let grid: [u64; 8] = [0; 8]
+    for i in 0..l.in_ch { grid[i] = d[off + 10].to_u64() }
+    let points = clut_size(grid[..l.in_ch], l.out_ch, bytes)?
+    let es: u64 = if wide { 2 } else { 1 }
+    if head + es * (l.in_ch * n + points + l.out_ch * m) > bytes { return .None }
+
+    // The matrix applies only to XYZ PCS input.
+    if b2a && pcs is .XYZ {
+        let mat: [f64; 12] = [0.0; 12]
+        let identity = true
+        for i in 0..9 {
+            mat[i] = s15(d, off + 12 + 4 * i)
+            let want: f64 = if i % 4 == 0 { 1.0 } else { 0.0 }
+            if (mat[i] - want).abs() > 1e-6 { identity = false }
+        }
+        if !identity { l.stages.push(.Matrix(mat)) }
+    }
+
+    let at = off + head
+    l.stages.push(.Curves(table_curves(d, at, l.in_ch, n, wide)))
+    at += es * l.in_ch * n
+    let values: Vec<f32> = [unit_value(d, at + es * i, wide) for i in 0..points]
+    l.stages.push(.Clut(Clut { in_ch: l.in_ch, out_ch: l.out_ch, grid, values: move values }))
+    at += es * points
+    l.stages.push(.Curves(table_curves(d, at, l.out_ch, m, wide)))
+    .Some(l)
+}
+
+/// lutAtoBType: A, CLUT, M, matrix, B. lutBtoAType: B, matrix, M, CLUT, A.
+priv fn parse_mab(d: [u8], off: u64, end: u64, b2a: bool) -> Option<Lut> {
+    let l = Lut { in_ch: d[off + 8].to_u64(), out_ch: d[off + 9].to_u64(), encoding: .V4 }
+    let ob = be32(d, off + 12)
+    let om = be32(d, off + 16)
+    let oc = be32(d, off + 20)
+    let oclut = be32(d, off + 24)
+    let oa = be32(d, off + 28)
+    if ob == 0 { return .None }
+    if oclut == 0 && l.in_ch != l.out_ch { return .None }
+    if b2a {
+        l.stages.push(mab_curves(d, off + ob, end, 3)?)
+        if om != 0 { l.stages.push(mab_matrix(d, off + om, end)?) }
+        if oc != 0 { l.stages.push(mab_curves(d, off + oc, end, 3)?) }
+        if oclut != 0 { l.stages.push(mab_clut(d, off + oclut, end, l.in_ch, l.out_ch)?) }
+        if oa != 0 { l.stages.push(mab_curves(d, off + oa, end, l.out_ch)?) }
+    } else {
+        if oa != 0 { l.stages.push(mab_curves(d, off + oa, end, l.in_ch)?) }
+        if oclut != 0 { l.stages.push(mab_clut(d, off + oclut, end, l.in_ch, l.out_ch)?) }
+        if oc != 0 { l.stages.push(mab_curves(d, off + oc, end, 3)?) }
+        if om != 0 { l.stages.push(mab_matrix(d, off + om, end)?) }
+        l.stages.push(mab_curves(d, off + ob, end, 3)?)
+    }
+    .Some(l)
+}
+
+priv fn mab_curves(d: [u8], at: u64, end: u64, n: u64) -> Option<LutStage> {
+    let out: Vec<Curve> = []
+    let p = at
+    for _ in 0..n {
+        let (c, size) = parse_curve(d, p, end)?
+        out.push(move c)
+        p += size
+    }
+    .Some(.Curves(move out))
+}
+
+priv fn mab_matrix(d: [u8], at: u64, end: u64) -> Option<LutStage> {
+    if at + 48 > end { return .None }
+    let mat: [f64; 12] = [0.0; 12]
+    for i in 0..12 { mat[i] = s15(d, at + 4 * i) }
+    .Some(.Matrix(mat))
+}
+
+priv fn mab_clut(d: [u8], at: u64, end: u64, in_ch: u64, out_ch: u64) -> Option<LutStage> {
+    if at + 20 > end { return .None }
+    let grid: [u64; 8] = [0; 8]
+    for i in 0..in_ch { grid[i] = d[at + i].to_u64() }
+    let prec = d[at + 16].to_u64()
+    if prec != 1 && prec != 2 { return .None }
+    let points = clut_size(grid[..in_ch], out_ch, end - at)?
+    if at + 20 + prec * points > end { return .None }
+    let values: Vec<f32> = [unit_value(d, at + 20 + prec * i, prec == 2) for i in 0..points]
+    .Some(.Clut(Clut { in_ch, out_ch, grid, values: move values }))
+}
+
+priv fn lut_eval(l: Lut, mut v: [f64; 8]) {
+    for s in l.stages {
+        match s {
+            .Curves(cs) => for i in 0..cs.len() { v[i] = curve_eval(cs[i], v[i]) }
+            .Matrix(m) => {
+                let x = v[0]
+                let y = v[1]
+                let z = v[2]
+                for r in 0..3 { v[r] = (m[3 * r] * x + m[3 * r + 1] * y + m[3 * r + 2] * z + m[9 + r]).max(0.0).min(1.0) }
+            }
+            .Clut(c) => clut_eval(c, mut v)
+        }
+    }
+}
+
+/// Multilinear interpolation over the in_ch-dimensional grid.
+priv fn clut_eval(c: Clut, mut v: [f64; 8]) {
+    let n = c.in_ch
+    let base: [u64; 8] = [0; 8]
+    let stride: [u64; 8] = [0; 8]
+    let frac: [f64; 8] = [0.0; 8]
+    let step = c.out_ch
+    for back in 0..n {
+        let k = n - 1 - back
+        stride[k] = step
+        step *= c.grid[k]
+        let t = v[k].max(0.0).min(1.0) * (c.grid[k] - 1).to_f64()
+        base[k] = std.num.min(t.to_u64(), c.grid[k] - 2)
+        frac[k] = t - base[k].to_f64()
+    }
+    let out: [f64; 8] = [0.0; 8]
+    for corner in 0..1u64 << n {
+        let w: f64 = 1.0
+        let at: u64 = 0
+        for k in 0..n {
+            if (corner >> k) & 1 != 0 {
+                w *= frac[k]
+                at += (base[k] + 1) * stride[k]
+            } else {
+                w *= 1.0 - frac[k]
+                at += base[k] * stride[k]
+            }
+        }
+        if w == 0.0 { continue }
+        for o in 0..c.out_ch { out[o] += w * c.values[at + o].to_f64() }
+    }
+    for o in 0..c.out_ch { v[o] = out[o] }
+}

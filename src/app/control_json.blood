@@ -1,0 +1,181 @@
+/// The JSON of control requests and answers. Clients compare answers and keep revisions, so the text is that of the Odin
+/// version, byte for byte.
+namespace app
+
+/// Why a request was refused: the error text of its answer.
+struct Refused { text: str }
+
+// Parameters
+
+/// The text under key. None: no such key, or something else.
+fn param_text(p: std.json.Value, key: str) -> Option<view str> {
+    let .Some(v) = p.get_view(key) else { return .None }
+    v.as_str_view()
+}
+
+/// The text under key, "" without one.
+fn param_name(p: std.json.Value, key: str) -> str { if param_text(p, key) is .Some(s) { s.to_owned() } else { "" } }
+
+/// A finite number.
+fn json_finite(v: std.json.Value) -> Option<f64> {
+    let .Number { value } = v else { return .None }
+    let x = catalog.json_number(value.text)
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+/// The whole number under key.
+fn param_int(p: std.json.Value, key: str) -> Option<i64> {
+    let x = json_finite(p.get_view(key)?)?
+    if x == x.round() { .Some(x.to_i64()) } else { .None }
+}
+
+/// The whole number under key. None: no such key. Fails outside of lo..=hi.
+fn int_in(p: std.json.Value, key: str, lo: i64, hi: i64, error: str) -> Option<i64> fails { Refused } {
+    if p.get_view(key).is_none() { return .None }
+    let n = param_int(p, key)
+    if n is .Some(x) && x >= lo && x <= hi { n } else { fail Refused { text: error.clone() } }
+}
+
+/// The flag under key. None: no such key.
+fn flag_in(p: std.json.Value, key: str, error: str) -> Option<bool> fails { Refused } {
+    let .Some(v) = p.get_view(key) else { return .None }
+    let .Some(on) = v.as_bool() else { fail Refused { text: error.clone() } }
+    .Some(on)
+}
+
+/// The text under key. None: no such key.
+fn text_in(p: std.json.Value, key: str, error: str) -> Option<str> fails { Refused } {
+    if p.get_view(key).is_none() { return .None }
+    let .Some(s) = param_text(p, key) else { fail Refused { text: error.clone() } }
+    .Some(s.to_owned())
+}
+
+/// The object under key. None: no such key, or null.
+fn object_in(p: std.json.Value, key: str, error: str) -> Option<view std.json.Value> fails { Refused } {
+    let .Some(v) = p.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    if !v.is_object() { fail Refused { text: error.clone() } }
+    .Some(v)
+}
+
+/// The items of an array.
+fn json_items(v: std.json.Value) -> Option<[std.json.Value]> {
+    match v {
+        .List { items } => .Some(items.view_of())
+        _ => .None
+    }
+}
+
+/// White space of Odin's trim_space.
+priv const SPACES: str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{200b}\u{200e}\u{200f}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
+
+fn trimmed(s: str) -> str { std.text.trim_matches(s, SPACES) }
+
+/// A name as clients may write it: any case, with spaces around it.
+fn plain_name(s: str) -> str { std.text.lower(trimmed(s)) }
+
+/// An object has a key twice.
+fn has_twin_keys(v: std.json.Value) -> bool {
+    match v {
+        .List { items } => {
+            for x in items.view_of() { if has_twin_keys(x) { return true } }
+            false
+        }
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for k in keys.view_of() { if !seen.insert(k.clone()) { return true } }
+            for x in values.view_of() { if has_twin_keys(x) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+// Answers
+
+fn json_text(s: str) -> str {
+    let b = "\""
+    for c in s.chars() {
+        match c {
+            '"' => b.push("\\\"")
+            '\\' => b.push("\\\\")
+            '\n' => b.push("\\n")
+            '\r' => b.push("\\r")
+            '\t' => b.push("\\t")
+            _ => if c < ' ' { b.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") } else { std.text.push_scalar(mut b, c) }
+        }
+    }
+    b.push("\"")
+    b
+}
+
+fn json_id(id: u64) -> str { "\"${std.text.fmt_hex_u64(id, 16)}\"" }
+
+/// "[0.5, 1]"
+fn json_pair(v: [f32; 2]) -> str { "[${catalog.f32_text(v[0])}, ${catalog.f32_text(v[1])}]" }
+
+/// v as json.unparse of Odin writes it: no spaces, 16 decimals, everything outside of Latin-1 escaped. The reader of
+/// patches gets this text, so it rounds numbers like the Odin version.
+fn push_json(mut b: str, v: std.json.Value) {
+    match v {
+        .Null => b.push("null")
+        .Bool { value } => b.push("$value")
+        .Number { value } => std.text.push_f64_ties_even(mut b, catalog.json_number(value.text), 16)
+        .Str { value } => push_escaped(mut b, value)
+        .List { items } => {
+            b.push("[")
+            let n: u64 = 0
+            for x in items.view_of() {
+                if n > 0 { b.push(",") }
+                push_json(mut b, x)
+                n += 1
+            }
+            b.push("]")
+        }
+        .Object { keys, values } => {
+            b.push("{")
+            let i: u64 = 0
+            let n: u64 = 0
+            for x in values.view_of() {
+                let key = keys.get(i)
+                i += 1
+                // The Odin reader drops empty keys.
+                if key.is_empty() { continue }
+                if n > 0 { b.push(",") }
+                n += 1
+                push_escaped(mut b, key)
+                b.push(":")
+                push_json(mut b, x)
+            }
+            b.push("}")
+        }
+    }
+}
+
+priv fn push_escaped(mut b: str, s: str) {
+    b.push("\"")
+    for c in s.chars() {
+        match c {
+            '"' => b.push("\\\"")
+            '\\' => b.push("\\\\")
+            8 => b.push("\\b")
+            9 => b.push("\\t")
+            10 => b.push("\\n")
+            12 => b.push("\\f")
+            13 => b.push("\\r")
+            _ => {
+                if (c >= ' ' && c < 0x7f) || (c > 0xa0 && c <= 0xff && c != 0xad) {
+                    std.text.push_scalar(mut b, c)
+                } else if c > 0xffff {
+                    push_unicode(mut b, 0xd800 + ((c - 0x10000) >> 10))
+                    push_unicode(mut b, 0xdc00 + ((c - 0x10000) & 0x3ff))
+                } else {
+                    push_unicode(mut b, c)
+                }
+            }
+        }
+    }
+    b.push("\"")
+}
+
+priv fn push_unicode(mut b: str, c: u32) { b.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") }

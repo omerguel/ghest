@@ -1,0 +1,123 @@
+/// The sharp part of the lens blur on the photo (Round and Band): its handles and their drags. The shape is a gradient with
+/// the handles of the masks: an ellipse, or the two edges of a band.
+namespace app
+
+/// Amount that a first Round or Band starts with.
+priv const BLUR_START: f32 = 40.0
+
+pub struct BlurState {
+    /// The handles are on the photo.
+    pub active: bool = false
+    dragging: bool = false
+    drag: MaskDrag = MaskDrag {}
+}
+
+/// The handles show, and no other tool has the photo.
+fn App.blur_shown(a: App) -> bool { a.blur.active && !a.masks.active && !a.retouch.active && a.edit.params.blur_focus() != .Depth }
+
+/// Half the band across its direction, stored px, for a photo of size px.
+priv fn blur_across(p: core.EditParams, size: core.Vec2) -> core.Vec2 {
+    let (c, s) = develop.cos_sin(p.lens_blur_angle * develop.DEG)
+    core.v2(-s, c).scale(p.lens_blur_height * size.x)
+}
+
+/// The sharp part as a gradient. size: stored size of the photo, px. scale: 1 for the edge.
+fn blur_mask(p: core.EditParams, size: core.Vec2, scale: f32 = 1.0) -> core.Mask {
+    let m = core.Mask { kind: .RadialGradient, a: [p.lens_blur_x, p.lens_blur_y], b: [p.lens_blur_width * scale, p.lens_blur_height * scale], angle: p.lens_blur_angle }
+    if p.blur_focus() == .Band {
+        let center = core.v2(p.lens_blur_x, p.lens_blur_y)
+        let half = blur_across(p, size).scale(scale).div(size)
+        m.kind = .LinearGradient
+        m.a = center.sub(half).to_array()
+        m.b = center.add(half).to_array()
+    }
+    m
+}
+
+/// Takes the sharp part from a gradient of blur_mask.
+fn set_blur_mask(mut p: core.EditParams, m: core.Mask, size: core.Vec2) {
+    let center = m.a
+    let (width, height, angle) = (m.b[0], m.b[1], m.angle)
+    if m.kind == .LinearGradient {
+        let (a, b) = (core.v2(m.a[0], m.a[1]), core.v2(m.b[0], m.b[1]))
+        let half = b.sub(a).scale(0.5).mul(size)
+        center = a.add(b).scale(0.5).to_array()
+        width = p.lens_blur_width
+        height = half.length() / size.x
+        angle = half.y.atan2(half.x) / develop.DEG - 90.0
+    }
+    p.lens_blur_x = center[0].clamp(-1.0, 2.0)
+    p.lens_blur_y = center[1].clamp(-1.0, 2.0)
+    p.lens_blur_width = width.clamp(0.002, 4.0)
+    p.lens_blur_height = height.clamp(0.002, 4.0)
+    p.lens_blur_angle = angle - (angle / 360.0).round() * 360.0
+}
+
+/// A choice of the Focus row. The first Round or Band goes to the middle of the photo as it is on the screen, and starts
+/// the blur.
+fn App.blur_focus_set(mut a: App, focus: core.BlurFocus) needs { AppSys } {
+    let p = a.edit.params
+    p.lens_blur_focus = focus.index().to_f32()
+    a.blur.active = focus != .Depth
+    a.blur.dragging = false
+    if focus != .Depth {
+        // Its button is only there for Depth.
+        a.lens_depth = false
+        a.masks.active = false
+        a.retouch.active = false
+        if p.lens_blur_amount == 0.0 { p.lens_blur_amount = BLUR_START }
+        let d = core.EditParams {}
+        let fresh = p.lens_blur_x == d.lens_blur_x && p.lens_blur_y == d.lens_blur_y && p.lens_blur_width == d.lens_blur_width && p.lens_blur_height == d.lens_blur_height && p.lens_blur_angle == d.lens_blur_angle
+        let r = a.viewer.image_rect
+        if fresh && r.w > 0.0 && a.mask_space() is .Some(s) {
+            let size = s.placed.mask.w
+            let center = s.to_stored(core.v2(r.x + r.w / 2.0, r.y + r.h / 2.0))
+            let x = s.to_stored(core.v2(r.x + r.w * 0.75, r.y + r.h / 2.0)).sub(center).mul(size)
+            let y = s.to_stored(core.v2(r.x + r.w / 2.0, r.y + r.h * 0.65)).sub(center).mul(size)
+            let m = core.Mask { kind: .RadialGradient, a: center.to_array(), b: [x.length() / size.x, y.length() / size.x], angle: x.y.atan2(x.x) / develop.DEG }
+            set_blur_mask(mut p, m, size)
+        }
+    }
+    a.edit_set(p, "Lens Blur Focus")
+}
+
+/// Shows the handles and takes their drags. True while a handle is dragged (the caller then skips navigation).
+fn App.blur_view(mut a: App, area: core.Rect) -> bool needs { AppSys } {
+    if a.edit.photo.is_none() { return false }
+    let .Some(s) = a.mask_space() else { return false }
+    let size = s.placed.mask.w
+    let m = blur_mask(a.edit.params, size)
+    a.blur_outer(area, blur_mask(a.edit.params, size, 1.0 + develop.lens_feather(a.edit.params)), s)
+    let hit = if m.kind == .LinearGradient { a.linear_handles(area, m, s) } else { a.radial_handles(area, m, s) }
+    if !a.blur.dragging {
+        let .Some(handle) = hit else { return false }
+        if !a.photo_pressed(area) { return false }
+        let from = a.ui.input.mouse_pos
+        a.blur.drag = MaskDrag { handle, base: m, from, at: s.to_stored(from) }
+        a.blur.dragging = true
+    }
+    if !a.ui.input.mouse_down.contains(.Left) {
+        a.blur.dragging = false
+        a.redraw()
+        return false
+    }
+    let shift = a.ui.input.modifiers.contains(.Shift)
+    if m.kind == .LinearGradient { a.blur.drag.linear(mut m, a.ui.input.mouse_pos, shift, s) } else { a.blur.drag.radial(mut m, a.ui.input.mouse_pos, shift, s) }
+    set_blur_mask(mut a.edit.params, m, size)
+    a.redraw()
+    true
+}
+
+/// A faint line where the blur is full.
+priv fn App.blur_outer(mut a: App, area: core.Rect, m: core.Mask, s: MaskSpace) needs { AppSys } {
+    let color = a.ui.theme.accent.fade(0.4)
+    a.ui.push_clip(a.masks_clip(area))
+    if m.kind == .LinearGradient {
+        let line = s.linear(m)
+        let side = core.v2(-line.dir.y, line.dir.x).scale(area.w.max(area.h))
+        for at in [line.start, line.end] { a.ui.draw_line(at.sub(side), at.add(side), 1.0, color) }
+    } else if a.dev.source(a.viewer.src) is .Some(src) {
+        a.ui.draw_polyline(ellipse_line(src.radial_handles(m), s), 1.0, color)
+    }
+    a.ui.pop_clip()
+}

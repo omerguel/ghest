@@ -1,0 +1,147 @@
+/// Cold load: drops all that is made from the photos on screen, in memory and on disk, and their
+/// originals from the file cache of the system. They then load as at the first time: a message
+/// gives the time, and the Performance window records it. The loads make the files again. Edits,
+/// metadata and AI masks stay.
+namespace app
+
+@derive(Copy, Eq)
+priv enum ColdPhase {
+    None, Start
+    /// Running decodes and cache writes end.
+    Drain
+    /// A worker deletes the files.
+    Clear
+    Load
+}
+
+pub struct ColdLoad {
+    priv phase: ColdPhase = ColdPhase.None
+    /// Start of Drain.
+    priv since: i64 = 0
+    /// Time of the first request.
+    priv start: i64 = 0
+    /// The last load, 0 = none.
+    priv ns: i64 = 0
+    /// Time until the photo in the viewer was there, and in full resolution. 0 = not yet.
+    priv shown: i64 = 0
+    priv full: i64 = 0
+    /// The message with the time is out.
+    priv told: bool = false
+}
+
+/// A photo that loads again, and its cache files.
+pub struct ColdFile { pub path: str, pub preview: str, pub full: str, pub thumb: str }
+
+pub struct ColdFiles { pub files: Vec<ColdFile> }
+
+/// Decodes that do not stop (another tool) hold the start no longer than this.
+priv const DRAIN_S: f64 = 5.0
+
+/// Seconds that the message with the time shows.
+priv const COLD_TOAST_S: f32 = 8.0
+
+/// Deletes the files. Those of a photo whose disk is not there stay: nothing could make them again.
+pub fn ColdFiles.run(f: ColdFiles) needs { JobSys } {
+    let dir = Folders.dirs().ai
+    for x in f.files {
+        if !file_exists(x.path) { continue }
+        let _ = try std.sys.Fs.remove(x.preview)
+        let _ = try std.sys.Fs.remove(x.full)
+        let _ = try std.sys.Fs.remove(x.thumb)
+        develop.People.forget(x.path, dir)
+        decode.uncache_file(x.path)
+    }
+}
+
+pub fn App.cold_load_start(mut a: App) {
+    if !(a.cold.phase is .None | .Load) || a.ids.is_empty() { return }
+    a.cold.phase = .Start
+    a.redraw()
+}
+
+/// No photo loads now: its cache files are on their way out.
+pub fn App.cold_holding(a: App) -> bool { a.cold.phase is .Drain | .Clear }
+
+pub fn App.cold_running(a: App) -> bool { a.cold.phase != .None }
+
+/// Time until all on screen was loaded; still counting while it loads.
+pub fn App.cold_time(a: App) -> i64 { if a.cold.phase == .Load { core.now() - a.cold.start } else if a.cold.phase == .None { a.cold.ns } else { 0 } }
+
+/// In the frame, before anything asks for a photo.
+pub fn App.cold_update(mut a: App) needs { AppSys } {
+    if a.cold.phase == .Start {
+        a.cold.phase = .Drain
+        a.cold.since = core.now()
+        a.viewer_close()
+        a.sources_reset()
+        a.thumbs_reset()
+        a.redraw()
+    } else if a.cold.phase == .Drain {
+        let busy = decode.Pool.pending_count() > 0 || Io.pending() > 0 || Io.writes_pending() > 0
+        if busy && ms_since(a.cold.since) < DRAIN_S * 1000.0 {
+            a.wake_in(0.005)
+            return
+        }
+        let files: Vec<ColdFile> = []
+        for id in a.cold_photos() {
+            let .Some(p) = a.cat.photo(id) else { continue }
+            if p.missing { continue }
+            files.push(ColdFile { path: p.path.clone(), preview: a.cat.preview_path(p), full: a.cat.full_path(p), thumb: a.cat.thumb_cache_path(id) })
+            a.cat.thumb_drop(id)
+        }
+        a.cold.phase = .Clear
+        let _ = Jobs.start(.ColdClear(ColdFiles { files: move files }))
+    }
+}
+
+/// The photos on screen: thumbnails, the photo in the viewer, survey and compare.
+pub fn App.cold_photos(a: App) -> Vec<catalog.PhotoId> {
+    let out = a.thumbs_on_screen()
+    let more = a.group_ids()
+    if a.module is .Develop || a.loupe { more.push(a.current) }
+    for id in more { if !out.contains(id) { out.push(id) } }
+    out
+}
+
+pub fn App.cold_on_cleared(mut a: App) needs { AppSys } {
+    // The states of the preview and full resolution files, and their bytes.
+    a.sources_reset()
+    a.prune_caches()
+    a.cold = ColdLoad { phase: .Load }
+    a.perf_window_cold()
+    a.cold.start = core.now()
+    a.redraw()
+}
+
+/// After the frame: true once, when all on screen is loaded.
+pub fn App.cold_loaded(mut a: App) -> bool {
+    if a.cold.phase != .Load { return false }
+    let ns = core.now() - a.cold.start
+    if a.cold.shown == 0 && !a.viewer.src.is_none() { a.cold.shown = ns }
+    if a.cold.full == 0 && a.viewer.is_full() { a.cold.full = ns }
+    let photo = !a.viewer.photo.is_none()
+    let loading = a.viewer_loading()
+    let done = !loading && !a.thumbs_waiting()
+    // The time of the photo does not wait for the filmstrip.
+    if !a.cold.told && (done || (photo && !loading)) {
+        a.cold.told = true
+        a.ui.toast(a.cold_text(ns), ui.ToastOpts { duration: COLD_TOAST_S })
+        a.redraw()
+    }
+    if !done { return false }
+    a.cold.ns = ns
+    a.cold.phase = .None
+    true
+}
+
+/// "Preview 412 ms · Full 1310 ms", or "24 photos · 2100 ms" for a grid.
+pub fn App.cold_text(a: App, ns: i64) -> str {
+    let (shown, full) = (a.cold.shown, a.cold.full)
+    if a.viewer.photo.is_none() {
+        let n = a.thumbs_on_screen().len()
+        return "${if n == 1 { "1 photo" } else { "$n photos" }} · ${ms_text(ns)}"
+    }
+    if shown == 0 { return "Photo not loaded" }
+    if full == 0 { return "Preview ${ms_text(shown)}" }
+    if full == shown { "Full ${ms_text(full)}" } else { "Preview ${ms_text(shown)} · Full ${ms_text(full)}" }
+}

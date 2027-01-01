@@ -1,0 +1,22 @@
+/// The photo library: folders, the catalog file, edit sidecars, presets, LUTs, history,
+/// thumbnails and preview files, metadata and export.
+Package {
+    name: "catalog"
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "cubelut" },
+        Dep { name: "decode", allow_ffi: true },
+        Dep { name: "film" },
+        Dep { name: "lens" },
+        Dep { name: "text", allow_ffi: true },
+        Dep { name: "xml", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "CoTaskMemFree", "FindClose", "FindFirstFileExW", "FindNextFileW", "GetFullPathNameW", "GetLastError", "GetWindowsDirectoryW", "MoveFileExW", "SHGetKnownFolderPath", "lstrcpynW",
+            "fstatat", "realpath", "renamex_np", "setxattr",
+        ]
+        windows: Link { libs: ["kernel32", "ole32", "shell32"] }
+    }
+    test_caps: [.Fs, .Env, .Clock, .Process, .Stdio, .Scheduler, .Random]
+}

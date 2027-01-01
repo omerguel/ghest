@@ -1,0 +1,126 @@
+/// The sliders of the selected mask.
+namespace app
+
+/// A slider of the local adjustments.
+pub struct LocalSlider {
+    pub local: core.Local
+    pub label: str
+    pub lo: f32 = -100.0
+    pub hi: f32 = 100.0
+    pub default: f32 = 0.0
+    pub decimals: u64 = 0
+}
+
+pub const MASK_LOCAL_SLIDERS: [LocalSlider; 18] = [
+    LocalSlider { local: .Temperature, label: "Temp" },
+    LocalSlider { local: .Tint, label: "Tint" },
+    LocalSlider { local: .Exposure, label: "Exposure", lo: -5.0, hi: 5.0, decimals: 2 },
+    LocalSlider { local: .Contrast, label: "Contrast" },
+    LocalSlider { local: .Highlights, label: "Highlights" },
+    LocalSlider { local: .Shadows, label: "Shadows" },
+    LocalSlider { local: .Whites, label: "Whites" },
+    LocalSlider { local: .Blacks, label: "Blacks" },
+    LocalSlider { local: .Texture, label: "Texture" },
+    LocalSlider { local: .Clarity, label: "Clarity" },
+    LocalSlider { local: .Dehaze, label: "Dehaze" },
+    LocalSlider { local: .Hue, label: "Hue" },
+    LocalSlider { local: .Saturation, label: "Saturation" },
+    LocalSlider { local: .Sharpness, label: "Sharpness" },
+    LocalSlider { local: .Noise, label: "Noise", lo: 0.0 },
+    LocalSlider { local: .ColorHue, label: "Color", lo: 0.0, hi: 360.0 },
+    LocalSlider { local: .ColorSat, label: "Color Amount", lo: 0.0 },
+    LocalSlider { local: .Grain, label: "Grain" },
+]
+
+/// The most rows of each group of the section: the mask itself, then the groups of MASK_LOCAL_SLIDERS.
+priv const MASK_GROUP_ROWS: [f32; 5] = [6.0, 2.0, 6.0, 3.0, 7.0]
+
+/// Draws the slider for its value in v.
+pub fn LocalSlider.draw(s: LocalSlider, mut u: ui.Ui, mut v: core.LocalAdjust) -> bool needs { ui.Host } {
+    u.slider(s.label, mut v.v[s.local.index()], s.lo, s.hi, default: s.default, decimals: s.decimals, fine: 0.05)
+}
+
+/// Presets of the local adjustments. Custom changes nothing.
+priv const MASK_EFFECTS: [str; 5] = ["Custom", "Lighten", "Darken", "Warm", "Cool"]
+priv const MASK_OPS: [str; 3] = ["Add", "Subtract", "Intersect"]
+
+/// The tool in the inspector: the list, then the section of the selected mask.
+pub fn App.masks_inspector(mut a: App) needs { AppSys } {
+    a.masks_list()
+    a.masks_section()
+}
+
+/// A section like the other inspector panels, with the mask name as its title: the Effect and the Amount, then the settings
+/// of the selected component and the local adjustments. A wide panel has them in columns.
+fn App.masks_section(mut a: App) needs { AppSys } {
+    let .Some(gi) = a.masks_group_index(a.edit.params) else { return }
+    a.ui.push_id("masks inspector")
+    defer a.ui.pop_id()
+    if !a.ui.section_begin(ui.display_text(a.edit.params.mask_groups[gi].title())) { return }
+    defer a.ui.section_end()
+    // Only the first node adjusts the local values; the panels are the adjustment of the others.
+    let local = a.edit.params.node == 0
+    a.ui.columns_begin(if local { MASK_GROUP_ROWS[..] } else { MASK_GROUP_ROWS[..1] }, max_w: PANEL_COLUMN_MAX_W, gutter: a.ui.theme.revert_w)
+    defer a.ui.columns_end()
+    if local && a.ui.dropdown_row("Effect", MASK_EFFECTS, mut a.masks.effect) { a.masks_effect_apply(gi) }
+    let _ = a.ui.slider("Amount", mut a.edit.params.mask_groups[gi].amount, 0.0, 100.0, default: 100.0)
+    if a.masks_selected() is .Some((_, comp)) && component_rows(mut a.ui, mut a.edit.params.mask_groups[gi].masks[comp]) { a.masks_commit("Mask Blend") }
+    if !local { return }
+    for s in MASK_LOCAL_SLIDERS {
+        if s.local is .Temperature | .Exposure | .Texture | .Hue { a.ui.group_rule() }
+        let _ = s.draw(mut a.ui, mut a.edit.params.mask_groups[gi].adjust)
+    }
+}
+
+/// Replaces the local adjustments of a mask with the Effect.
+priv fn App.masks_effect_apply(mut a: App, gi: u64) needs { AppSys } {
+    let v = core.LocalAdjust {}
+    match a.masks.effect {
+        1 => {
+            v.set(.Exposure, 0.5)
+            v.set(.Shadows, 20.0)
+        }
+        2 => {
+            v.set(.Exposure, -0.5)
+            v.set(.Highlights, -20.0)
+        }
+        3 => v.set(.Temperature, 20.0)
+        4 => v.set(.Temperature, -20.0)
+        _ => return
+    }
+    a.edit.params.mask_groups[gi].adjust = v
+    a.masks_commit("Mask Effect")
+}
+
+/// The settings of a component. True when its blend mode changed.
+priv fn component_rows(mut u: ui.Ui, mut m: core.Mask) -> bool needs { ui.Host } {
+    let op = m.op.index()
+    let changed = u.dropdown_row("Blend", MASK_OPS, mut op)
+    m.op = core.MaskOp.at(op) ?? m.op
+    match m.kind {
+        .RadialGradient => { let _ = u.slider("Feather", mut m.feather, 0.0, 100.0, default: 50.0) }
+        .LuminanceRange => {
+            let _ = u.slider("Low", mut m.range[0], 0.0, 100.0, default: 50.0)
+            let _ = u.slider("High", mut m.range[1], 0.0, 100.0, default: 100.0)
+            let _ = u.slider("Feather", mut m.feather, 0.0, 100.0, default: 40.0)
+        }
+        .ColorRange => {
+            let _ = u.slider("Range", mut m.range[0], 0.0, 100.0, default: 50.0)
+            color_swatches(mut u, m)
+        }
+        .LinearGradient | .Brush | .Subject | .Background | .People | .Sky | .Objects => {}
+    }
+    let _ = u.toggle("Invert", mut m.invert, in_column: true)
+    changed
+}
+
+/// Picked colors of a color range, one swatch each.
+priv fn color_swatches(mut u: ui.Ui, m: core.Mask) {
+    let r = u.next_rect(14.0)
+    let w = r.w / core.MAX_RANGE_COLORS.to_f32()
+    for i in 0..m.ncolors.to_u64() {
+        let c = m.colors[i]
+        let color = core.rgba(c[0].to_f32() / 255.0, c[1].to_f32() / 255.0, c[2].to_f32() / 255.0, 1.0)
+        u.draw_rect(core.rect(r.x + i.to_f32() * w + 2.0, r.y + 2.0, w - 4.0, r.h - 4.0), color, radius: 2.0)
+    }
+}

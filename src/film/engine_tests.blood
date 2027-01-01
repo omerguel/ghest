@@ -1,0 +1,1149 @@
+/// The film engine on the GPU, against the limits of docs/film/DESIGN.md. Most tests render
+/// patches of one colour and read the mean of the middle of each patch. A test with a seed
+/// runs as 8 cases: each one takes its part of the stocks or controls, because the first
+/// render of a stock is slow in a test build.
+namespace film
+
+/// Scene-linear Rec.2020 in half floats, RGBA.
+priv struct Picture { w: u64, h: u64, px: Vec<u16> = [] }
+
+/// Cells of one colour, side px wide and high, across of them in a row.
+priv fn cells(colors: [[f64; 3]], across: u64, side: u64) -> Picture {
+    let rows = colors.len() / across
+    let px: Vec<u16> = Vec.with_capacity(4 * across * side * rows * side)
+    for j in 0..rows {
+        let row: Vec<u16> = Vec.with_capacity(4 * across * side)
+        for i in 0..across {
+            let c = colors[j * across + i]
+            let texel = [half_bits(c[0].to_f32()), half_bits(c[1].to_f32()), half_bits(c[2].to_f32()), half_bits(1.0)]
+            for _ in 0..side { for x in texel { row.push(x) } }
+        }
+        for _ in 0..side { px.append_copy(row) }
+    }
+    Picture { w: across * side, h: rows * side, px }
+}
+
+priv fn half_bits(x: f32) -> u16 { x.to_f16().to_bits() }
+
+priv fn patches(colors: [[f64; 3]], side: u64) -> Picture { cells(colors, colors.len(), side) }
+
+/// A colour at a number of stops from its value at 18 % gray.
+priv fn at_stops(c: [f64; 3], stops: f64) -> [f64; 3] { scale3(c, 0.18 * (2.0f64).pow(stops)) }
+
+/// Grays from -7 to +4 stops around the gray card; 28 is the gray card.
+priv fn gray_ramp() -> Picture { patches([at_stops([1.0; 3], -7.0 + 0.25 * i.to_f64()) for i in 0..45], 64) }
+
+const RAMP_MID: u64 = 28
+
+/// 21 grays in steps of 0.15 log H; 15 is the gray card.
+priv fn gray_wedge() -> Picture { patches([scale3([1.0; 3], 0.18 * exp10(wedge_log_h(i))) for i in 0..21], 48) }
+
+priv fn wedge_log_h(i: u64) -> f64 { -2.25 + 0.15 * i.to_f64() }
+
+/// Soft gradients over 8 stops.
+priv fn gradients(w: u64, h: u64) -> Picture {
+    let px: Vec<u16> = Vec.with_capacity(4 * w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let (u, v) = (x.to_f32() / w.to_f32(), y.to_f32() / h.to_f32())
+            let e = (2.0f32).pow(8.0 * u - 6.0)
+            for c in [e * (0.5 + 0.5 * (9.0 * v).sin()), e * (0.5 + 0.5 * (7.0 * v + u).cos()), e * (0.6 + 0.4 * (5.0 * u * v).sin()), 1.0] { px.push(half_bits(c)) }
+        }
+    }
+    Picture { w, h, px }
+}
+
+/// The whole picture as an export at um µm per px.
+priv fn frame_of(s: Picture, um: f32) -> Frame {
+    let (w, h) = (s.w.to_f32(), s.h.to_f32())
+    Frame {
+        geometry: FilmGeometry { um_per_px: um, scale: 1.0, frame_px: [w, h] }
+        c2p: [[1.0 / w, 0.0, 0.0, 0.0], [0.0, 1.0 / h, 0.0, 0.0]]
+        coarse_um: um, ..export_frame()
+    }
+}
+
+/// An engine with the textures of one view and film data of its own.
+priv struct FilmRig {
+    sys: System
+    e: Engine
+    q: mtl.Queue
+    luts: Luts = Luts {}
+    work: Work = Work {}
+    coarse: Coarse = Coarse {}
+    renders: u64 = 0
+}
+
+priv fn FilmRig.new() -> FilmRig needs { mtl.Gpu, Films } fails { mtl.GpuError } { FilmRig { sys: read { s => s.clone() }, e: Engine.new()?, q: mtl.Gpu.new_queue() } }
+
+priv fn FilmRig.release(mut r: FilmRig) needs { mtl.Gpu } {
+    r.coarse.release()
+    r.work.release()
+    r.luts.release()
+    r.e.release()
+    r.q.release()
+}
+
+/// Tables of p.
+priv fn FilmRig.prepare(mut r: FilmRig, p: core.FilmParams, f: Frame) -> bool needs { mtl.Gpu, std.sys.Stdio } {
+    let cmd = r.q.commands()
+    let ok = r.e.prepare_with(r.sys, cmd, mut r.luts, p, f)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    ok
+}
+
+/// The film on the whole picture, without the results of earlier renders.
+priv fn FilmRig.render(mut r: FilmRig, p: core.FilmParams, s: Picture, f: Frame) -> bool needs { mtl.Gpu, std.sys.Stdio } {
+    let pool = mtl.Gpu.pool_push()
+    defer mtl.Gpu.pool_pop(pool)
+    let cmd = r.q.commands()
+    defer cmd.release()
+    if !r.e.prepare_with(r.sys, cmd, mut r.luts, p, f) { return false }
+    r.work.ensure([s.w, s.h], f.exporting)
+    upload(cmd, s, r.work.scene)
+    r.coarse.release()
+    r.renders += 1
+    r.e.encode_coarse_with(r.sys, cmd, r.luts, mut r.coarse, .{ scene: r.work.scene, scene_key: r.renders }, p, f)
+    let _ = r.e.encode_with(r.sys, cmd, r.luts, mut r.work, r.coarse, p, f, .{})
+    cmd.commit()
+    cmd.wait()
+    cmd.status() == .Done
+}
+
+priv fn upload(cmd: mtl.CommandBuffer, s: Picture, dst: mtl.Texture) needs { mtl.Gpu } {
+    let b = mtl.Gpu.new_buffer(2 * s.px.len(), .Shared)
+    b.write_u16(0, s.px)
+    let e = cmd.blit()
+    e.from_buffer(b, 0, 8 * s.w, dst, mtl.Region { w: s.w, h: s.h })
+    e.end()
+    b.release()
+}
+
+/// Texels on the CPU, half or full floats.
+priv struct Texels { half: Vec<u16> = [], full: Vec<f32> = [] }
+
+priv fn Texels.at(t: Texels, i: u64) -> f64 { if t.full.is_empty() { std.f16.from_bits(t.half[i]).to_f64() } else { t.full[i].to_f64() } }
+
+/// Four values per texel.
+priv fn FilmRig.texels(r: FilmRig, t: mtl.Texture, a: mtl.Region) -> Texels needs { mtl.Gpu } {
+    let half = t.info().format == .RGBA16Float
+    let texel: u64 = if half { 8 } else { 16 }
+    let n = a.w * a.h * a.d
+    let b = mtl.Gpu.new_buffer(n * texel, .Shared)
+    let cmd = r.q.commands()
+    let e = cmd.blit()
+    e.to_buffer(t, a, b, 0, a.w * texel)
+    e.end()
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    let out = if half { Texels { half: b.to_u16(0, 4 * n) } } else { Texels { full: b.to_f32(0, 4 * n) } }
+    b.release()
+    out
+}
+
+priv fn FilmRig.all_texels(r: FilmRig, t: mtl.Texture) -> Texels needs { mtl.Gpu } {
+    let i = t.info()
+    r.texels(t, mtl.Region { w: i.width, h: i.height, d: i.depth })
+}
+
+/// The output as half floats.
+priv fn FilmRig.output(r: FilmRig) -> Vec<u16> needs { mtl.Gpu } { r.all_texels(r.work.out).half }
+
+/// Mean of the middle of each cell of the first row, like the aperture of a densitometer:
+/// one pixel would read the grain.
+priv fn FilmRig.means(r: FilmRig, t: mtl.Texture, side: u64) -> Vec<[f64; 3]> needs { mtl.Gpu } {
+    let w = t.info().width
+    let edge = side / 4
+    let n = side - 2 * edge
+    let v = r.texels(t, mtl.Region { y: edge, w, h: n })
+    let out: Vec<[f64; 3]> = []
+    for i in 0..w / side {
+        let sum: [f64; 3] = [0.0; 3]
+        for y in 0..n {
+            for x in 0..n {
+                let at = 4 * (y * w + i * side + edge + x)
+                for k in 0..3 { sum[k] += v.at(at + k) }
+            }
+        }
+        out.push(div3(sum, (n * n).to_f64()))
+    }
+    out
+}
+
+/// CIELAB of display-linear Rec.2020.
+priv fn lab_of(c: [f64; 3]) -> [f64; 3] { lab(REC2020_TO_XYZ.apply(c), D65_XYZ) }
+
+/// The means of the output in CIELAB.
+priv fn FilmRig.labs(r: FilmRig, side: u64) -> Vec<[f64; 3]> needs { mtl.Gpu } { [lab_of(c) for c in r.means(r.work.out, side)] }
+
+priv fn lab_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = sub3(a, b)
+    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+}
+
+/// Each eighth of the items, from the place that the seed of the test gives.
+priv fn part_of(ids: Vec<str>, seed: u64) -> Vec<str> { [ids[i].clone() for i in 0..ids.len() if i % 8 == seed % 8] }
+
+priv fn System.camera_ids(sys: System, seed: u64) -> Vec<str> { part_of([s.id.clone() for s in sys.stocks if s.is_camera()], seed) }
+
+/// The curves of the DIR model before the couplers act (C0) for the curves c, 4 values per
+/// sample.
+priv fn dir_c0(neg: Prepared, c: [f32], m: [[f32; 4]; 3]) -> Vec<[f64; 3]> {
+    let lo = neg.dom[0]
+    let step = (neg.dom[1] - lo) / (CURVE_N - 1).to_f64()
+    let xs: Vec<[f64; 3]> = []
+    for n in 0..CURVE_N {
+        let l = lo + n.to_f64() * step
+        let x: [f64; 3] = [l; 3]
+        for i in 0..3 {
+            for k in 0..3 {
+                let d = c[4 * n + k].to_f64()
+                x[i] -= m[i][k].to_f64() * (if neg.reversal { (neg.dye_max[k] - d).max(0.0) } else { d })
+            }
+            if n > 0 { x[i] = x[i].max(xs[n - 1][i]) }
+        }
+        xs.push(x)
+    }
+    let out: Vec<[f64; 3]> = Vec.filled(CURVE_N, [0.0; 3])
+    for i in 0..3 {
+        // The samples rise, so the place of the last one is the start for the next.
+        let a: u64 = 0
+        for n in 0..CURVE_N {
+            let x = lo + n.to_f64() * step
+            while a + 2 < CURVE_N && xs[a + 1][i] < x { a += 1 }
+            let gap = xs[a + 1][i] - xs[a][i]
+            let f = if x <= xs[0][i] { 0.0 } else if x >= xs[CURVE_N - 1][i] { 1.0 } else if gap > 0.0 { ((x - xs[a][i]) / gap).clamp(0.0, 1.0) } else { 1.0 }
+            out[n][i] = lerp(c[4 * a + i].to_f64(), c[4 * a + 4 + i].to_f64(), f)
+        }
+    }
+    out
+}
+
+/// Largest difference of a 3D table over the dye amounts lo..hi to its function.
+priv fn table_error(t: Texels, lo: [f32; 3], hi: [f32; 3], want: [f64; 3] -> [f64; 3]) -> f64 {
+    let worst: f64 = 0.0
+    for z in 0..9 {
+        for y in 0..9 {
+            for x in 0..9 {
+                let at: [u64; 3] = [8 * x, 8 * y, 8 * z]
+                let c: [f64; 3] = [0.0; 3]
+                for i in 0..3 { c[i] = lo[i].to_f64() + at[i].to_f64() * (hi[i] - lo[i]).to_f64() / (LUT_N - 1).to_f64() }
+                let v = want(c)
+                for i in 0..3 { worst = worst.max((t.at(4 * ((at[2] * LUT_N + at[1]) * LUT_N + at[0]) + i) - v[i]).abs()) }
+            }
+        }
+    }
+    worst
+}
+
+@target(os: "macos")
+test "the GPU tables equal the CPU" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        let f = export_frame()
+        let p = physics("kodak_portra_400", "kodak_endura_premier")
+        assert r.prepare(p, f)
+        let coef = r.all_texels(r.e.coef)
+        let table = r.all_texels(r.luts.exposure)
+        let t: view Tables = r.luts.tables
+        let (chroma_error, kernel, fit_error) = (0.0f64, 0.0f64, 0.0f64)
+        let side = (COEF_N - 1).to_f64()
+        for j in 0..15 {
+            for i in 0..15 {
+                let (s, g) = ((9 * i).to_f64() / side, (9 * j).to_f64() / side)
+                let b: [f64; 3] = [s * (1.0 - g), s * g, 1.0 - s]
+                let at = 4 * (9 * j * COEF_N + 9 * i)
+                let c: [f64; 3] = [coef.at(at), coef.at(at + 1), coef.at(at + 2)]
+                let fit = ReflectanceFit { c, z0: r.sys.upsampling.prior.logit(b), alpha: coef.at(at + 3) }
+                let h = fit.exposure(t.setup.scene_light, t.neg.sens, t.cal.k)
+                for k in 0..3 { kernel = kernel.max((table.at(at + k) - h[k]).abs() / h[k].max(1.0e-6)) }
+                if b[0].min(b[1]).min(b[2]) <= 0.05 { continue }
+                let (rgb, _) = r.sys.upsampling.refl_rgb(c, fit.z0)
+                let d = sub3(div3(rgb, sum3(rgb)), b)
+                chroma_error = chroma_error.max((d[0] * d[0] + d[1] * d[1]).sqrt())
+                if i % 2 == 0 && j % 2 == 0 {
+                    let own = r.sys.upsampling.fit(b).exposure(t.setup.scene_light, t.neg.sens, t.cal.k)
+                    for k in 0..3 { fit_error = fit_error.max((table.at(at + k) - own[k]).abs() / own[k].max(1.0e-3)) }
+                }
+            }
+        }
+        assert chroma_error < 0.01
+        assert kernel < 5.0e-4
+        assert fit_error < 0.01
+
+        // The dye curves, and the DIR curves before the couplers.
+        let curves = r.all_texels(r.luts.curves)
+        let c0 = dir_c0(t.neg, t.neg_curves, t.neg.dir_matrix(p.interlayer))
+        let (dye, before) = (0.0f64, 0.0f64)
+        for n in 0..CURVE_N {
+            for i in 0..3 {
+                dye = dye.max((curves.at(4 * n + i) - t.neg_curves[4 * n + i].to_f64()).abs())
+                before = before.max((curves.at(4 * (CURVE_N + n) + i) - c0[n][i]).abs())
+            }
+        }
+        assert dye < 1.0e-6
+        assert before < 5.0e-4
+
+        assert table_error(r.all_texels(r.luts.print_lut), t.neg_lo, t.neg_hi, { c => print_log_exposure(t.neg, t.prt, t.setup.lamp, c) }) < 2.0e-3
+        assert table_error(r.all_texels(r.luts.view_lut), t.prt_lo, t.prt_hi, { c =>
+            let x = r.sys.tables.view_xyz(t.prt, t.setup.view_light, c)
+            [-x[0].max(1.0e-12).log10(), -x[1].max(1.0e-12).log10(), -x[2].max(1.0e-12).log10()]
+        }) < 2.0e-3
+        let sw = ScanWeights.new(t.neg, t.setup.scanner)
+        assert table_error(r.all_texels(r.luts.scan_lut), t.neg_lo, t.neg_hi, { c => sw.density(t.neg, c) }) < 2.0e-3
+        r.release()
+    }
+}
+
+/// Light of the stock's balance illuminant, for sensitometry in Film balance.
+priv fn balance_kelvin(s: Stock) -> f32 {
+    match s.balance_illuminant {
+        "D50" => 5003.0
+        "D65" => 6504.0
+        name if name.ends_with("K") => (std.num.parse_f64(std.text.trim_matches(name, "K")) ?? 5503.0).to_f32()
+        _ => 5503.0
+    }
+}
+
+/// Steepest slope of a layer.
+priv fn steepest(p: Prepared, k: u64) -> f64 {
+    let peak: f64 = 0.0
+    let l = p.dom[0]
+    while l < p.dom[1] {
+        peak = peak.max(slope_at(p, k, l))
+        l += 0.05
+    }
+    peak
+}
+
+priv fn slope_at(p: Prepared, k: u64, l: f64) -> f64 { (p.net_density(k, l + 0.05) - p.net_density(k, l - 0.05)).abs() / 0.1 }
+
+/// The wedge on a stock in its own light: what is wrong, or nothing.
+priv fn FilmRig.wedge_problems(mut r: FilmRig, id: str, s: Picture, report: str) -> Vec<str> needs { mtl.Gpu, std.sys.Stdio } {
+    let bad: Vec<str> = []
+    let .Some(stock) = r.sys.find_stock_id(id) else { return [id.clone()] }
+    let (kind, light) = (stock.kind, balance_kelvin(stock))
+    for interlayer in [1.0f32, 0.0] {
+        if interlayer == 0.0 && kind == .BWNegative { continue }
+        let p = physics(id, "")
+        p.interlayer = interlayer
+        p.reciprocity = false
+        p.balance = .Film
+        let f = frame_of(s, 50.0)
+        f.scene_kelvin = light
+        if !r.render(p, s, f) {
+            bad.push("$id: no render")
+            continue
+        }
+        let d = r.means(r.work.d, 48)
+        let neg: view Prepared = r.luts.tables.neg
+        let worst: f64 = 0.0
+        for k in 0..3 {
+            if neg.mono && k != 1 { continue }
+            let peak = steepest(neg, k)
+            for i in 0..21 {
+                let l = wedge_log_h(i)
+                // The straight line: the toe and the shoulder are not in the limit.
+                if slope_at(neg, k, l) > 0.8 * peak { worst = worst.max((d[i][k] - neg.net_density(k, l)).abs()) }
+            }
+        }
+        if worst > 0.03 { bad.push("$id, interlayer $interlayer: off by $worst") }
+        // The slides have a gray scale that is neutral on the light table, not the one of
+        // the report.
+        if interlayer == 0.0 || kind == .Reversal { continue }
+        let .Some(want) = report_density(report, id) else { continue }
+        let (net, _) = neg.status_density(d[15])
+        let e = sub3(add3(net, neg.base_density()), want)
+        if largest(e) > 0.03 { bad.push("$id: gray card off by ${e[0]} ${e[1]} ${e[2]}") }
+    }
+    bad
+}
+
+@target(os: "macos")
+test "a step wedge gives the densities of the stock" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        // Sensitometry: the exposure is the one of the datasheet, not of a camera rating.
+        r.sys.neg_rating_ev = 0.0
+        let report = core.Assets.read("film/REPORT.md")?.to_str()?
+        let s = gray_wedge()
+        let bad: Vec<str> = []
+        for id in r.sys.camera_ids(seed) { for x in r.wedge_problems(id, s, report) { bad.push(x.clone()) } }
+        assert std.text.join(bad, "; ") == ""
+
+        // The print curves at contrast 1 are the curves of the stock.
+        for id in part_of([x.id.clone() for x in r.sys.stocks if x.kind is .PrintFilm | .Paper], seed) {
+            assert r.prepare(physics("kodak_portra_400", id), export_frame())
+            let prt: view Prepared = r.luts.tables.prt
+            let v = r.all_texels(r.luts.print_curves)
+            let worst: f64 = 0.0
+            for i in 0..CURVE_N / 7 {
+                let n = 7 * i
+                let l = prt.dom[0] + n.to_f64() * (prt.dom[1] - prt.dom[0]) / (CURVE_N - 1).to_f64()
+                for k in 0..3 { worst = worst.max((v.at(4 * n + k) - prt.net_density(k, l)).abs()) }
+            }
+            if worst >= 2.0e-3 { bad.push("$id: print curves off by $worst") }
+        }
+        assert std.text.join(bad, "; ") == ""
+        r.release()
+    }
+}
+
+/// How the gray test views a stock.
+@derive(Copy, Eq, std.Enum)
+priv enum GrayView { Print, Neutralized, NeutralHighlights, Scan, LightTable, LightTableAbsolute, LightTableBright }
+
+@target(os: "macos")
+test "a gray ramp is neutral on the display" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        let s = gray_ramp()
+        let bad: Vec<str> = []
+        for id in r.sys.camera_ids(seed) {
+            let .Some(stock) = r.sys.find_stock_id(id) else { continue }
+            let (kind, prt) = (stock.kind, stock.default_print.clone())
+            for view_as in GrayView.values() {
+                let fits = match view_as {
+                    .Print => kind != .Reversal && prt != ""
+                    .Neutralized | .NeutralHighlights => kind == .Negative && prt != ""
+                    .Scan => kind != .Reversal
+                    _ => kind == .Reversal
+                }
+                if !fits { continue }
+                let p = physics(id, if view_as is .Print | .Neutralized | .NeutralHighlights { prt } else { "" })
+                // A ramp has no scene to analyse, and the grain is not the subject.
+                p.auto_balance = 0.0
+                p.grain = 0.0
+                let f = frame_of(s, 14.06)
+                f.hdr_headroom = 1.0
+                match view_as {
+                    .Neutralized => p.neutralize = true
+                    .NeutralHighlights => {
+                        p.neutralize_amount = 1.0
+                        p.neutralize_mode = .Highlights
+                    }
+                    .LightTableAbsolute => p.display = .Absolute
+                    .LightTableBright => f.hdr_headroom = 4.0
+                    _ => {}
+                }
+                if !r.render(p, s, f) {
+                    bad.push("$id ${view_as.name()}: no render")
+                    continue
+                }
+                let v = r.labs(64)
+                let mid = v[RAMP_MID]
+                let high: f64 = 0.0
+                for c in v { if c[0] > 65.0 && c[0] < 95.0 { high = high.max(chroma(c)) } }
+                let ok = if kind == .BWNegative && view_as == .Print {
+                    // Silver image tone of the paper, by design.
+                    chroma(mid) < 3.0 && (mid[0] - 50.0).abs() < 1.5
+                } else {
+                    chroma(mid) < 1.0 && (view_as != .NeutralHighlights || high < 3.5)
+                }
+                if !ok { bad.push("$id ${view_as.name()}: gray card ${mid[0]} ${mid[1]} ${mid[2]}, highlights C $high") }
+            }
+        }
+        assert std.text.join(bad, "; ") == ""
+        r.release()
+    }
+}
+
+/// A frame for the scanner and the printer to analyse.
+@derive(Copy)
+priv struct AutoCase {
+    /// Light of the scene in Film balance; 0 = as shot.
+    kelvin: f32 = 0.0
+    /// Share of the frame covered with grass; below 0: share in deep shadow.
+    green: f64 = 0.0
+    ev: f64 = 0.0
+}
+
+/// 12 x 8 cells; the first is the gray card.
+priv fn auto_scene(a: AutoCase) -> Picture {
+    let seed: u32 = 12345
+    let colors: Vec<[f64; 3]> = []
+    for i in 0..96 { colors.push(scale3(if i == 0 { [0.18; 3] } else { auto_colour(a, mut seed) }, (2.0f64).pow(a.ev))) }
+    cells(colors, 12, 32)
+}
+
+priv fn auto_colour(a: AutoCase, mut seed: u32) -> [f64; 3] {
+    // The shadow side of a backlit subject.
+    if a.green < 0.0 && lcg(mut seed) < -a.green { return [0.02 * (0.5 + lcg(mut seed)); 3] }
+    if lcg(mut seed) < a.green { return scale3([0.05, 0.16, 0.03], 0.6 + 0.8 * lcg(mut seed)) }
+    // Muted colours and grays, 3 to 90 %.
+    let v = exp10(-1.5 + 1.45 * lcg(mut seed))
+    let sat = if lcg(mut seed) < 0.5 { 0.0 } else { 0.5 * lcg(mut seed) }
+    let hue = lcg(mut seed) * 6.283185307179586
+    [v * (1.0 + sat * hue.cos()), v * (1.0 + sat * (hue - 2.094).cos()), v * (1.0 + sat * (hue + 2.094).cos())]
+}
+
+/// Next of a row of random numbers, 0..1.
+priv fn lcg(mut s: u32) -> f64 {
+    s = s.wrapping_mul(1664525).wrapping_add(1013904223)
+    (s >> 8).to_f64() / 16777216.0
+}
+
+/// The gray card of the scene on a print and as a scan, each without and with the automatic
+/// balance. The print is read at one pixel, the scan over the cell.
+priv fn FilmRig.auto_cards(mut r: FilmRig, a: AutoCase) -> [[f64; 3]; 4] needs { mtl.Gpu, std.sys.Stdio } {
+    let s = auto_scene(a)
+    let out: [[f64; 3]; 4] = [[0.0; 3]; 4]
+    for i in 0..4 {
+        let p = physics("kodak_portra_400", if i < 2 { "kodak_endura_premier" } else { "" })
+        p.auto_balance = if i % 2 == 0 { 0.0 } else { 1.0 }
+        let f = frame_of(s, 14.06)
+        if i >= 2 {
+            p.scanner = .Frontier
+            if a.kelvin > 0.0 {
+                p.balance = .Film
+                f.scene_kelvin = a.kelvin
+            }
+        }
+        if !r.render(p, s, f) { continue }
+        if i < 2 {
+            let v = r.texels(r.work.out, mtl.Region { x: 16, y: 16, w: 1, h: 1 })
+            out[i] = lab_of([v.at(0), v.at(1), v.at(2)])
+        } else {
+            out[i] = r.labs(32)[0]
+        }
+    }
+    out
+}
+
+@target(os: "macos")
+test "the scanner and the printer balance a frame" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        // An average frame barely moves.
+        let c = r.auto_cards(AutoCase {})
+        assert (c[1][0] - c[0][0]).abs() < 4.0
+        assert (c[3][0] - c[2][0]).abs() < 6.0 && chroma(c[3]) < 3.0
+        // Tungsten light on daylight film: the scanner takes the cast out.
+        c = r.auto_cards(AutoCase { kelvin: 3200.0 })
+        assert chroma(c[3]) < 0.35 * chroma(c[2])
+        // 70 % grass: a dominant colour does not shift the gray.
+        c = r.auto_cards(AutoCase { green: 0.7 })
+        assert chroma(c[3]) < 4.0
+        c = r.auto_cards(AutoCase { ev: -1.5 })
+        assert c[1][0] > c[0][0] + 4.0 && c[3][0] > c[2][0] + 5.0
+        c = r.auto_cards(AutoCase { ev: 1.5 })
+        assert c[1][0] < c[0][0] - 4.0 && c[3][0] < c[2][0] - 5.0
+        // Backlit, 60 % deep shadow: the print is lighter.
+        c = r.auto_cards(AutoCase { green: -0.6 })
+        assert c[1][0] > c[0][0] + 4.0
+        r.release()
+    }
+}
+
+/// ColorChecker patches, sRGB.
+const CHECKER_SRGB: [[f64; 3]; 24] = [
+    [115.0, 82.0, 68.0], [194.0, 150.0, 130.0], [98.0, 122.0, 157.0], [87.0, 108.0, 67.0], [133.0, 128.0, 177.0], [103.0, 189.0, 170.0],
+    [214.0, 126.0, 44.0], [80.0, 91.0, 166.0], [193.0, 90.0, 99.0], [94.0, 60.0, 108.0], [157.0, 188.0, 64.0], [224.0, 163.0, 46.0],
+    [56.0, 61.0, 150.0], [70.0, 148.0, 73.0], [175.0, 54.0, 60.0], [231.0, 199.0, 31.0], [187.0, 86.0, 149.0], [8.0, 133.0, 161.0],
+    [243.0, 243.0, 242.0], [200.0, 200.0, 200.0], [160.0, 160.0, 160.0], [122.0, 122.0, 121.0], [85.0, 85.0, 85.0], [52.0, 52.0, 52.0],
+]
+
+const SRGB_TO_REC2020: Mat3d = Mat3d { m: [[0.627404, 0.329283, 0.043313], [0.069097, 0.919540, 0.011362], [0.016391, 0.088013, 0.895595]] }
+
+priv fn srgb_to_linear(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+
+/// The checker through the default path of each stock, as the Odin app renders it: mean
+/// distance in CIELAB, chroma of the 18 colours against the scene, L*, a*, b* of the patch
+/// next to the gray card.
+const CHECKER_VALUES: [(str, str, [f64; 5]); 50] = [
+    ("cinestill_800t", "kodak_endura_premier", [8.66, 1.081, 52.97, -0.87, 0.43]),
+    ("cinestill_800t", "", [6.05, 1.092, 51.25, -0.26, 0.21]),
+    ("fujifilm_c200", "fujifilm_crystal_archive_typeii", [9.81, 1.131, 52.70, -0.39, 0.88]),
+    ("fujifilm_c200", "", [13.56, 1.368, 51.28, -0.41, 0.64]),
+    ("fujifilm_pro_160ns", "fujifilm_crystal_archive_typeii", [7.42, 0.945, 52.36, 0.11, 0.70]),
+    ("fujifilm_pro_160ns", "", [6.29, 1.035, 51.08, 0.06, 0.65]),
+    ("fujifilm_pro_400h", "fujifilm_crystal_archive_typeii", [7.43, 0.970, 52.41, 0.15, 0.85]),
+    ("fujifilm_pro_400h", "", [7.16, 1.086, 51.13, 0.18, 0.81]),
+    ("fujifilm_provia_100f", "", [7.59, 1.041, 56.39, -0.34, 0.57]),
+    ("fujifilm_superia_xtra_400", "fujifilm_crystal_archive_typeii", [9.26, 1.094, 52.75, -0.28, 0.85]),
+    ("fujifilm_superia_xtra_400", "", [13.60, 1.358, 51.34, -0.30, 0.57]),
+    ("fujifilm_velvia_50", "", [11.72, 1.180, 56.54, -0.39, 0.73]),
+    ("ilford_delta_3200", "ilford_multigrade_rc", [35.23, 0.048, 51.13, 0.66, 2.10]),
+    ("ilford_delta_3200", "", [34.67, 0.0, 50.77, 0.0, -0.01]),
+    ("ilford_hp5_plus", "ilford_multigrade_rc", [35.21, 0.047, 52.68, 0.65, 2.06]),
+    ("ilford_hp5_plus", "", [34.57, 0.0, 50.67, 0.0, -0.01]),
+    ("ilford_xp2_super", "ilford_multigrade_rc", [34.77, 0.048, 51.39, 0.66, 2.09]),
+    ("ilford_xp2_super", "", [34.74, 0.0, 50.95, 0.0, -0.01]),
+    ("kodak_ektachrome_e100", "", [7.61, 1.034, 56.43, -0.34, 0.72]),
+    ("kodak_ektar_100", "kodak_endura_premier", [17.28, 1.389, 53.18, -0.51, 0.63]),
+    ("kodak_ektar_100", "", [14.45, 1.380, 51.18, -0.37, 0.41]),
+    ("kodak_gold_200", "kodak_endura_premier", [13.77, 1.275, 53.11, -0.38, 0.83]),
+    ("kodak_gold_200", "", [10.44, 1.236, 51.13, -0.32, 0.57]),
+    ("kodak_kodachrome_64", "", [11.49, 1.121, 56.30, -0.50, 0.75]),
+    ("kodak_portra_160", "kodak_endura_premier", [11.73, 1.173, 53.12, -0.23, 0.57]),
+    ("kodak_portra_160", "", [6.55, 1.037, 51.15, -0.14, 0.36]),
+    ("kodak_portra_400", "kodak_endura_premier", [11.28, 1.180, 53.16, -0.11, 0.55]),
+    ("kodak_portra_400", "", [7.27, 1.076, 51.15, -0.07, 0.33]),
+    ("kodak_portra_400nc", "kodak_endura_premier", [11.81, 1.169, 53.22, 0.25, 0.59]),
+    ("kodak_portra_400nc", "", [6.84, 1.027, 51.15, 0.06, 0.30]),
+    ("kodak_portra_400vc", "kodak_endura_premier", [14.74, 1.271, 53.39, 0.17, 0.64]),
+    ("kodak_portra_400vc", "", [9.05, 1.177, 51.24, -0.01, 0.35]),
+    ("kodak_portra_800", "kodak_endura_premier", [11.13, 1.191, 52.93, -0.08, 0.39]),
+    ("kodak_portra_800", "", [7.12, 1.086, 51.05, -0.06, 0.28]),
+    ("kodak_tmax_100", "ilford_multigrade_rc", [34.37, 0.049, 51.49, 0.66, 2.09]),
+    ("kodak_tmax_100", "", [34.58, 0.0, 50.96, 0.0, -0.01]),
+    ("kodak_tmax_400", "ilford_multigrade_rc", [34.98, 0.046, 51.95, 0.65, 2.08]),
+    ("kodak_tmax_400", "", [33.77, 0.0, 50.98, 0.0, -0.01]),
+    ("kodak_tri_x_400", "ilford_multigrade_rc", [34.81, 0.047, 51.63, 0.65, 2.09]),
+    ("kodak_tri_x_400", "", [34.08, 0.0, 50.75, 0.0, -0.01]),
+    ("kodak_ultramax_400", "kodak_endura_premier", [12.54, 1.238, 53.01, -0.24, 0.41]),
+    ("kodak_ultramax_400", "", [8.15, 1.157, 51.08, -0.18, 0.30]),
+    ("kodak_vision3_200t_5213", "kodak_2383", [9.46, 1.130, 50.16, -0.51, 1.04]),
+    ("kodak_vision3_200t_5213", "", [10.89, 1.279, 51.26, -0.35, 0.71]),
+    ("kodak_vision3_250d_5207", "kodak_2383", [7.72, 0.956, 50.03, 0.16, 0.45]),
+    ("kodak_vision3_250d_5207", "", [6.14, 1.036, 51.18, 0.43, 0.17]),
+    ("kodak_vision3_500t_5219", "kodak_2383", [7.60, 0.986, 50.00, 0.17, 0.47]),
+    ("kodak_vision3_500t_5219", "", [6.55, 1.099, 51.16, 0.39, 0.18]),
+    ("kodak_vision3_50d_5203", "kodak_2383", [8.70, 1.105, 50.06, -0.40, 0.93]),
+    ("kodak_vision3_50d_5203", "", [10.20, 1.254, 51.19, -0.24, 0.58]),
+]
+
+@target(os: "macos")
+test "a ColorChecker looks as in the Odin app" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        let colors = [SRGB_TO_REC2020.apply([srgb_to_linear(c[0] / 255.0), srgb_to_linear(c[1] / 255.0), srgb_to_linear(c[2] / 255.0)]) for c in CHECKER_SRGB]
+        let s = patches(colors, 48)
+        let ids = r.sys.camera_ids(seed)
+        // A new stock needs its values in the table.
+        let bad = [id.clone() for id in ids if !CHECKER_VALUES.any { v => v.0 == id }]
+        for (id, prt, want) in CHECKER_VALUES {
+            if !ids.contains(id) { continue }
+            let p = physics(id, prt)
+            p.auto_balance = 0.0
+            if !r.render(p, s, frame_of(s, 14.06)) {
+                bad.push("$id: no render")
+                continue
+            }
+            let v = r.labs(48)
+            let (distance, before, after) = (0.0f64, 0.0f64, 0.0f64)
+            for i in 0..24 {
+                let c = lab_of(colors[i])
+                distance += lab_distance(v[i], c) / 24.0
+                if i < 18 {
+                    before += chroma(c)
+                    after += chroma(v[i])
+                }
+            }
+            let got: [f64; 5] = [distance, after / before, v[21][0], v[21][1], v[21][2]]
+            for k in 0..5 { if (got[k] - want[k]).abs() > (if k == 1 { 0.01 } else { 0.1 }) { bad.push("$id on '$prt', value $k: ${got[k]}, was ${want[k]}") } }
+        }
+        assert std.text.join(bad, "; ") == ""
+        r.release()
+    }
+}
+
+/// The gray ramp through p, in CIELAB.
+priv fn FilmRig.ramp(mut r: FilmRig, p: core.FilmParams, s: Picture) -> Vec<[f64; 3]> needs { mtl.Gpu, std.sys.Stdio } {
+    let q = p
+    q.auto_balance = 0.0
+    q.grain = 0.0
+    if r.render(q, s, frame_of(s, 14.06)) { r.labs(64) } else { [] }
+}
+
+/// Largest step down of the lightness on a ramp that rises.
+priv fn largest_fall(v: [[f64; 3]]) -> f64 {
+    let out: f64 = 0.0
+    for i in 1..v.len() { out = out.max(v[i - 1][0] - v[i][0]) }
+    out
+}
+
+@target(os: "macos")
+test "a print style changes the tone of a gray ramp" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        let s = gray_ramp()
+        let base = physics("kodak_portra_400", "kodak_endura_premier")
+        let contact = r.ramp(base, s)
+        let pixels = r.output()
+        // Two stops below the gray card, one stop above.
+        let (shadow, light) = (20u64, 32u64)
+
+        // Full and CinemaLegacy do not read the style fields.
+        let p = base
+        p.print_tone_blend = 0.5
+        p.print_color_blend = 0.5
+        p.print_neutral_balance = 0.5
+        p.print_black_point = 0.2
+        let _ = r.ramp(p, s)
+        assert r.output() == pixels
+        p.pipeline_version = core.FILM_PIPELINE_VERSION
+        p.print_system = .CinemaLegacy
+        p.print_style = .Standard
+        let _ = r.ramp(p, s)
+        assert r.output() == pixels
+
+        p = base
+        p.print_style = .Standard
+        let standard = r.ramp(p, s)
+        assert standard[0][0] > contact[0][0]
+
+        // The finished Full print holds the shadows between the contact print and Standard.
+        p = base
+        p.pipeline_version = core.FILM_PIPELINE_VERSION
+        let finished = r.ramp(p, s)
+        assert finished[shadow][0] > contact[shadow][0] && finished[shadow][0] < standard[shadow][0]
+        assert (finished[RAMP_MID][0] - contact[RAMP_MID][0]).abs() < 1.0
+        assert largest_fall(finished) <= 0.05
+        for id in ["kodak_gold_200", "kodak_portra_400"] {
+            p = physics(id, "kodak_endura_premier")
+            p.pipeline_version = core.FILM_PIPELINE_VERSION
+            p.flare = 0.0
+            let plain = r.ramp(p, s)
+            for amount in [0.5f32, 1.0, 2.0] {
+                p.character = amount
+                let v = r.ramp(p, s)
+                assert largest_fall(v) < 0.05
+                // The look of the stock separates the shadows from the lights.
+                if amount == 1.0 { assert v[shadow][0] < plain[shadow][0] - 1.0 && v[light][0] > plain[light][0] + 1.0 }
+            }
+        }
+
+        // The gray card keeps its level.
+        for t in [-1.0f32, -0.5, 0.5, 1.0] {
+            p = base
+            p.print_style = .Custom
+            p.print_tone_blend = t
+            assert (r.ramp(p, s)[RAMP_MID][0] - contact[RAMP_MID][0]).abs() < 1.0
+        }
+        // 0 sends the black of the paper to the black of the display.
+        p = base
+        p.print_style = .Custom
+        p.print_black_point = 0.0
+        let black = r.ramp(p, s)[0][0]
+        p.print_black_point = 1.0
+        assert black < r.ramp(p, s)[0][0]
+
+        // A curve on the scene: it rises, grays stay gray, the gray card is near the print's.
+        p = base
+        p.print_system = .TelecineCurve
+        let telecine = r.ramp(p, s)
+        assert largest_fall(telecine) <= 0.05
+        for c in telecine { if c[0] > 10.0 && c[0] < 95.0 { assert chroma(c) < 1.5 } }
+        assert (telecine[RAMP_MID][0] - contact[RAMP_MID][0]).abs() < 2.0
+        r.release()
+    }
+}
+
+/// Print dye amounts of patches.
+priv fn FilmRig.print_dyes(mut r: FilmRig, p: core.FilmParams, s: Picture) -> Vec<[f64; 3]> needs { mtl.Gpu, std.sys.Stdio } {
+    let f = frame_of(s, 14.06)
+    f.debug_dye = true
+    if r.render(p, s, f) { r.means(r.work.out, 48) } else { [] }
+}
+
+/// Spread of dye amounts against the largest: 0 is neutral, 1 is one dye alone.
+priv fn dye_spread(c: [f64; 3]) -> f64 {
+    let top = c[0].max(c[1]).max(c[2])
+    if top > 1.0e-9 { (top - c[0].min(c[1]).min(c[2])) / top } else { 0.0 }
+}
+
+/// c without its neutral part.
+priv fn colour_part(c: [f64; 3]) -> [f64; 3] {
+    let m = sum3(c) / 3.0
+    [c[0] - m, c[1] - m, c[2] - m]
+}
+
+@target(os: "macos")
+test "the lab controls change the colour they are for" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        let base = physics("kodak_portra_400", "")
+        base.grain = 0.0
+        base.halation = 0.0
+        base.auto_balance = 0.0
+
+        // The neutral controls are the same as no lab at all.
+        let g = gradients(96, 96)
+        assert r.render(base, g, frame_of(g, 14.06))
+        let on = r.output()
+        let p = base
+        p.lab_enabled = false
+        assert r.render(p, g, frame_of(g, 14.06))
+        assert r.output() == on
+
+        let (light, red, card, shadow) = (0u64, 1u64, 2u64, 3u64)
+        let s = patches([[0.5, 0.5, 0.5], [0.6, 0.12, 0.08], [0.18, 0.18, 0.18], [0.03, 0.03, 0.03]], 48)
+        let plain = r.print_dyes(base, s)
+        p = base
+        p.lab_richness = 1.0
+        assert dye_spread(r.print_dyes(p, s)[red]) > dye_spread(plain[red])
+        // Bright saturated colours get darker, the gray card does not.
+        p = base
+        p.lab_hisat = 1.5
+        let v = r.print_dyes(p, s)
+        let darker = sum3(v[red]) - sum3(plain[red])
+        assert darker > 0.0 && darker > 2.0 * (sum3(v[card]) - sum3(plain[card])).abs()
+        p = base
+        p.lab_de_fog = 1.0
+        assert sum3(r.print_dyes(p, s)[shadow]) < sum3(plain[shadow])
+        // Split tone: opposite hues in the lights and in the shadows.
+        p = base
+        p.split_intensity = 1.0
+        p.split_high = 1.0
+        p.split_shadow = 1.0
+        p.split_hue = 0.0
+        v = r.print_dyes(p, s)
+        let a = colour_part(sub3(v[light], plain[light]))
+        let b = colour_part(sub3(v[shadow], plain[shadow]))
+        assert (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (length3(a) * length3(b)).max(1.0e-12) < -0.5
+        r.release()
+    }
+}
+
+/// The means of the output for patches of 64 px.
+priv fn FilmRig.view_patches(mut r: FilmRig, p: core.FilmParams, colors: [[f64; 3]]) -> Vec<[f64; 3]> needs { mtl.Gpu, std.sys.Stdio } {
+    let s = patches(colors, 64)
+    if r.render(p, s, frame_of(s, 14.06)) { r.means(r.work.out, 64) } else { [] }
+}
+
+/// Largest difference of two renders.
+priv fn far(a: Vec<[f64; 3]>, b: Vec<[f64; 3]>) -> f64 {
+    let out: f64 = 0.0
+    for i in 0..a.len() { out = out.max(largest(sub3(a[i], b[i]))) }
+    out
+}
+
+/// CIELAB distance of a patch between two renders.
+priv fn moved(a: Vec<[f64; 3]>, b: Vec<[f64; 3]>, i: u64) -> f64 { lab_distance(lab_of(a[i]), lab_of(b[i])) }
+
+/// Range of the hues in degrees.
+priv fn hue_spread(v: Vec<[f64; 3]>) -> f64 {
+    let (lo, hi) = (1.0e9f64, -1.0e9f64)
+    for x in v {
+        let c = lab_of(x)
+        if chroma(c) < 5.0 { continue }
+        let h = c[2].atan2(c[1]) * 57.29577951308232
+        lo = lo.min(h)
+        hi = hi.max(h)
+    }
+    hi - lo
+}
+
+@target(os: "macos")
+test "the density white balance acts where its weight says" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        let grays = [at_stops([1.0; 3], x) for x in [-4.0f64, -2.0, 0.0, 2.0]]
+        let (black, mid) = (0u64, 2u64)
+        for prt in ["", "kodak_endura_premier"] {
+            let base = physics("kodak_portra_400", prt)
+            base.auto_balance = 0.0
+            base.grain = 0.0
+            let plain = r.view_patches(base, grays)
+            let p = base
+            p.wb_density = [0.0, 0.0, 0.2]
+            // More yellow.
+            assert lab_of(r.view_patches(p, grays)[mid])[2] > lab_of(plain[mid])[2] + 0.5
+            // It takes no negative offset.
+            p = base
+            p.wb_mode = .AddDensity
+            p.wb_density = [-0.2, 0.0, 0.0]
+            assert far(plain, r.view_patches(p, grays)) == 0.0
+            p = base
+            p.wb_weight = .Mids
+            p.wb_density = [0.0, 0.0, 0.2]
+            let v = r.view_patches(p, grays)
+            assert moved(plain, v, mid) > 2.0 * moved(plain, v, black)
+        }
+
+        let base = physics("kodak_portra_400", "")
+        base.auto_balance = 0.0
+        base.grain = 0.0
+        let plain = r.view_patches(base, grays)
+        let p = base
+        p.wb_mode = .Neutral
+        p.render_mode = .Stock
+        p.balance_bound = 0.0
+        assert far(plain, r.view_patches(p, grays)) == 0.0
+        p = base
+        p.region_shadows = [0.0, 0.0, 0.2]
+        let v = r.view_patches(p, grays)
+        assert moved(plain, v, black) > 3.0 * moved(plain, v, mid)
+
+        // A warm colour from -5 to +2 stops: Dramatic turns its hue more than Clean.
+        let warm = [at_stops([1.0, 0.25, 0.08], -5.0 + i.to_f64()) for i in 0..8]
+        p = base
+        p.render_mode = .Dramatic
+        let dramatic = r.view_patches(p, warm)
+        p.render_mode = .Clean
+        let clean = r.view_patches(p, warm)
+        assert far(dramatic, clean) > 0.002 && hue_spread(clean) < hue_spread(dramatic)
+        // Auto: a frame around the gray card keeps the mix of the stock, a thin one is Clean.
+        let even = [at_stops([1.0; 3], -2.0 + i.to_f64()) for i in 0..5]
+        p.render_mode = .Stock
+        let stock_even = r.view_patches(p, even)
+        let stock_warm = r.view_patches(p, warm)
+        p.render_mode = .Auto
+        assert far(r.view_patches(p, even), stock_even) == 0.0
+        let auto_warm = r.view_patches(p, warm)
+        assert far(auto_warm, clean) == 0.0 && far(auto_warm, stock_warm) > 0.002
+
+        // The bound leaves a strong cast in the frame.
+        let tint = [at_stops([1.0, 0.8, 0.55], -2.0 + i.to_f64()) for i in 0..4]
+        p = base
+        p.auto_balance = 1.0
+        let free = chroma(lab_of(r.view_patches(p, tint)[1]))
+        p.balance_bound = 0.05
+        assert chroma(lab_of(r.view_patches(p, tint)[1])) > free + 0.5
+        r.release()
+    }
+}
+
+/// Density of a code of the negative view (95 + 500 D of 1023).
+priv fn code_density(x: f64) -> f64 { (x * 1023.0 - 95.0) / 500.0 }
+
+@target(os: "macos")
+test "the negative view gives scanner densities" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        // Sensitometry, as for the step wedge.
+        r.sys.neg_rating_ev = 0.0
+        let s = gray_wedge()
+        let f = frame_of(s, 50.0)
+        let full = physics("kodak_portra_400", "")
+        full.grain = 0.0
+        assert r.render(full, s, f)
+        let positive = r.output()
+        let p = full
+        p.mode = .NegativeOnly
+        assert r.render(p, s, f)
+        let negative = r.output()
+        let v = r.means(r.work.out, 48)
+        for i in 1..21 { for k in 0..3 { assert v[i][k] >= v[i - 1][k] } }
+        for k in 0..3 {
+            assert v[20][k] > v[0][k]
+            // The film base, then the gray card.
+            assert code_density(v[0][k]) < 0.15
+            assert code_density(v[15][k]) > 0.4 && code_density(v[15][k]) < 1.4
+        }
+
+        // The grain mean reads the same table.
+        p.grain = 1.0
+        assert r.render(p, s, f)
+        let card = r.means(r.work.out, 48)[15]
+        for k in 0..3 { assert code_density(card[k]) > 0.4 && code_density(card[k]) < 1.4 }
+
+        // On the print path the negative is the same.
+        p = physics("kodak_portra_400", "kodak_endura_premier")
+        p.grain = 0.0
+        p.mode = .NegativeOnly
+        assert r.render(p, s, f)
+        assert r.output() == negative
+
+        // The exact path is within 1 code of the table.
+        p = full
+        p.mode = .NegativeOnly
+        let exact = f
+        exact.reference = true
+        assert r.render(p, s, exact)
+        assert far(r.means(r.work.out, 48), v) * 1023.0 < 1.0
+
+        // Nothing is left of it in the next render.
+        assert r.render(full, s, f)
+        assert r.output() == positive
+
+        // A slide has no negative.
+        let slide = physics("fujifilm_provia_100f", "")
+        assert r.render(slide, s, f)
+        let table = r.output()
+        slide.mode = .NegativeOnly
+        assert r.render(slide, s, f)
+        assert r.output() == table
+        r.release()
+    }
+}
+
+/// One view of a photo, for renders that keep their results.
+priv struct View {
+    f: Frame
+    s: Picture
+    /// The whole frame at analysis scale.
+    small: mtl.Texture
+}
+
+priv fn FilmRig.view(r: FilmRig, f: Frame, w: u64, h: u64, coarse: [u64; 2]) -> View needs { mtl.Gpu } {
+    let small = work_texture(coarse, .RGBA16Float)
+    let cmd = r.q.commands()
+    upload(cmd, gradients(coarse[0], coarse[1]), small)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    View { f, s: gradients(w, h), small }
+}
+
+/// The whole frame of a 135 film.
+priv fn FilmRig.fit_view(r: FilmRig) -> View needs { mtl.Gpu } {
+    let um: f32 = 36000.0 / 448.0
+    let f = frame_of(Picture { w: 448, h: 336 }, um)
+    r.view(Frame { coarse_um: 2.0 * um, exporting: false, ..f }, 448, 336, [224, 168])
+}
+
+/// A region of a frame at 1:1.
+priv fn FilmRig.close_view(r: FilmRig) -> View needs { mtl.Gpu } {
+    let f = Frame {
+        geometry: FilmGeometry { um_per_px: 36000.0 / 2560.0, scale: 1.0, frame_px: [2560.0, 1600.0], origin_px: [16.0, 16.0] }
+        c2p: [[1.0 / 2560.0, 0.0, 0.0, 16.0], [0.0, 1.0 / 1600.0, 0.0, 16.0]]
+        coarse_um: 36000.0 / 256.0, anchored: true, exporting: false, ..export_frame()
+    }
+    r.view(f, 256, 192, [256, 160])
+}
+
+/// The film on a view, with what is still valid from the last render. key: the content of
+/// the scene. Gives the number of calls that a split render needs.
+priv fn FilmRig.draw(mut r: FilmRig, p: core.FilmParams, v: View, key: u64, o: EncodeOptions) -> u64 needs { mtl.Gpu, std.sys.Stdio } {
+    let pool = mtl.Gpu.pool_push()
+    defer mtl.Gpu.pool_pop(pool)
+    for calls in 1..9u64 {
+        let cmd = r.q.commands()
+        let ok = r.e.prepare_with(r.sys, cmd, mut r.luts, p, v.f)
+        r.work.ensure([v.s.w, v.s.h], v.f.exporting)
+        if r.work.scene_key != key {
+            upload(cmd, v.s, r.work.scene)
+            r.work.scene_key = key
+        }
+        r.e.encode_coarse_with(r.sys, cmd, r.luts, mut r.coarse, .{ scene: v.small, scene_key: key }, p, v.f)
+        let out = r.e.encode_with(r.sys, cmd, r.luts, mut r.work, r.coarse, p, v.f, o)
+        cmd.commit()
+        cmd.wait()
+        cmd.release()
+        if !ok { return 0 }
+        if !out.is_none() { return calls }
+    }
+    9
+}
+
+/// Changes each control of the part of a seed: the render that keeps the valid stages, in one
+/// call or split over several, has the pixels of a new render.
+priv fn FilmRig.stage_problems(mut r: FilmRig, v: View, seed: u64) -> Vec<str> needs { mtl.Gpu, std.sys.Stdio } {
+    let key: u64 = 1
+    let bad: Vec<str> = []
+    for c in Control.values() {
+        if c.index() % 8 != seed % 8 { continue }
+        for steps in 0..3u64 {
+            let p = physics("kodak_portra_400", "kodak_endura_premier")
+            p.border = .Rebate135
+            move_control(c, mut p, 0)
+            let _ = r.draw(p, v, key, .{})
+            move_control(c, mut p, 1 + steps)
+            let calls = r.draw(p, v, key, .{ split: steps > 0, split34: steps > 1 })
+            let kept = r.output()
+            // Another content of the scene: every stage runs.
+            key += 1
+            let _ = r.draw(p, v, key, .{})
+            if calls == 0 || calls > 4 { bad.push("${c.name()}: $calls calls") }
+            if kept != r.output() { bad.push("${c.name()}, split $steps: other pixels") }
+        }
+    }
+    bad
+}
+
+@target(os: "macos")
+test "a render after a change equals a new render" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        let v = r.fit_view()
+        assert std.text.join(r.stage_problems(v, seed), "; ") == ""
+        v.small.release()
+        r.release()
+    }
+}
+
+@target(os: "macos")
+test "a render after a change equals a new render at 1:1" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        let v = r.close_view()
+        assert std.text.join(r.stage_problems(v, seed), "; ") == ""
+        v.small.release()
+        r.release()
+    }
+}
+
+@target(os: "macos")
+test "an export keeps the coarse field of the view" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let r = FilmRig.new()?
+        let v = r.fit_view()
+        let p = physics("kodak_portra_400", "kodak_endura_premier")
+        assert r.draw(p, v, 1, .{}) == 1 && r.e.field_alive(r.coarse)
+        let builds = r.e.coarse_builds
+        // Controls of the print keep it, light in the emulsion does not.
+        p.print_exposure = 0.5
+        assert r.draw(p, v, 1, .{}) == 1 && r.e.coarse_builds == builds
+        p.halation = 1.5
+        assert r.draw(p, v, 1, .{}) == 1 && r.e.coarse_builds == builds + 1
+
+        // Exports have a slot of their own.
+        let mine = std.mem.replace(mut r.coarse, Coarse {})
+        let f = v.f
+        f.exporting = true
+        for i in 0..4u64 {
+            p.halation = 2.0 + i.to_f32()
+            assert r.render(p, v.s, f) && r.e.field_alive(r.coarse)
+        }
+        assert r.e.field_alive(mine)
+        // Three other views use up the slots of the views.
+        f.exporting = false
+        for i in 0..3u64 {
+            p.halation = 2.0 + i.to_f32()
+            assert r.render(p, v.s, f)
+        }
+        assert !r.e.field_alive(mine)
+        mine.release()
+        v.small.release()
+        r.release()
+    }
+}
+
+@target(os: "macos")
+test "a worker loads the engine" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal, Films.Live } {
+        let e = Engine {}
+        let p = physics("kodak_portra_400", "")
+        // Without a worker there is nothing to wait for.
+        assert !Films.stocks_ready() && !Films.wait_ready() && !e.acquire(true)
+
+        // Film data with one stock, so the worker has little to do.
+        let sys = System.new(parse_common(core.Assets.read("film/common.json")?)?, parse_prior(core.Assets.read("film/reflectance_prior.json")?)?)?
+        sys.add_stock(parse_stock("kodak_portra_400.json", core.Assets.read("film/stocks/kodak_portra_400.json")?)?)
+        Films.replace(move sys)
+        assert Films.stocks_ready() && resolve(p) is .Some(_) && stock_kind(core.stock_ref("kodak_gold_200")) is .None
+        let wakes: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        Films.start()
+        scope {
+            let w = fork { load_worker() { let _ = wakes.fetch_add(1, .AcqRel) } }
+            assert e.acquire(true) && Films.is_ready() && Films.take() is .None
+            std.tasks.Task.join_ok(move w)
+        }
+        assert wakes.load(.Acquire) == 2
+        assert e.acquire(false) && e.fitted
+
+        // A new stock is there for the engine too.
+        add_stock(parse_stock("kodak_gold_200.json", core.Assets.read("film/stocks/kodak_gold_200.json")?)?)
+        assert stock_kind(core.stock_ref("kodak_gold_200")) == .Some(.Negative) && resolve(p) is .Some(_)
+        let q = mtl.Gpu.new_queue()
+        let cmd = q.commands()
+        let luts = Luts {}
+        let f = export_frame()
+        assert e.prepare(cmd, mut luts, physics("kodak_gold_200", ""), f)
+        assert !e.prepare(cmd, mut luts, physics("no such stock", ""), f)
+        // An engine that is not loaded renders nothing.
+        let none = Engine {}
+        assert !none.prepare(cmd, mut luts, p, f)
+        cmd.commit()
+        cmd.wait()
+        cmd.release()
+        luts.release()
+        q.release()
+        e.release()
+    }
+}

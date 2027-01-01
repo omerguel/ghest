@@ -1,0 +1,341 @@
+/// The masking tool (Shift+W), laid out like Lightroom Classic. The inspector shows the mask list (masks_list.blood) and the
+/// sliders of the selected mask only (masks_inspector.blood). The photo shows the handles of the selected component, a pin
+/// per component (masks_photo.blood) and the overlay of the hovered or the selected mask. A mask ("Mask 1") is a group of
+/// components that combine with add, subtract or intersect; the group has one set of local adjustments (develop mask).
+///
+/// Changes go into the edit in place; a change that is not a drag is then recorded as a history step (masks_commit).
+namespace app
+
+/// Overlay colors (linear display P3), cycled with Shift+O.
+pub const MASK_OVERLAY_COLORS: [[f32; 3]; 4] = [[1.0, 0.12, 0.1], [0.1, 0.9, 0.25], [0.15, 0.45, 1.0], [1.0, 0.85, 0.1]]
+
+/// A mask or one of its components. No comp: the whole mask.
+@derive(Copy, Eq)
+struct MaskRef { group: u64, comp: Option<u64> }
+
+/// A component to add. No group: it makes a new mask.
+@derive(Copy)
+struct MaskAdd { kind: core.MaskKind = core.MaskKind.Brush, op: core.MaskOp = core.MaskOp.Add, group: Option<u64> = .None }
+
+pub struct MasksState {
+    pub active: bool = false
+    /// Selected mask.
+    pub group: u64 = 0
+    /// Selected component of the mask.
+    pub comp: u64 = 0
+    /// A mask handle is being dragged.
+    pub dragging: bool = false
+    drag: MaskDrag = MaskDrag {}
+    /// O: the selected mask tinted over the photo.
+    overlay: bool = false
+    /// Shift+O: index of MASK_OVERLAY_COLORS.
+    overlay_color: u64 = 0
+    /// What the mouse is over (rows, pins): the overlay shows it.
+    hover: Option<MaskRef> = .None
+    /// The hover of this frame.
+    hover_next: Option<MaskRef> = .None
+    /// The components of the mask are hidden.
+    pub collapsed: [bool; 16] = [false; 16]
+    /// A kind waits for its press on the photo (linear, radial, brush, objects).
+    pub pending: bool = false
+    /// The component that waits.
+    add: MaskAdd = MaskAdd {}
+    pub brush: bool = false
+    /// Size, feather, flow and density of brush A and B.
+    pub brush_sets: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    brush_slot: u64 = 0
+    /// Auto Mask: the brush paints only where the photo is like the stroke start.
+    brush_auto: bool = false
+    pub stroking: bool = false
+    stroke: BrushDrag = BrushDrag {}
+    list: MaskList = MaskList {}
+    /// The Effect dropdown of the inspector.
+    effect: u64 = 0
+}
+
+pub fn mask_kind_name(k: core.MaskKind) -> str {
+    match k {
+        .LinearGradient => "Linear Gradient"
+        .RadialGradient => "Radial Gradient"
+        .Brush => "Brush"
+        .LuminanceRange => "Luminance Range"
+        .ColorRange => "Color Range"
+        .Subject => "Subject"
+        .Background => "Background"
+        .People => "People"
+        .Sky => "Sky"
+        .Objects => "Objects"
+    }
+}
+
+/// A photo is in the viewer with its edit, and no other tool has it.
+fn App.masks_ready(a: App) -> bool { !a.crop.active && !a.viewer.src.is_none() && !a.edit.photo.is_none() }
+
+/// The mask groups of the active node, by index in mask_groups.
+pub fn App.masks_node_groups(a: App, p: core.EditParams) -> Vec<u64> {
+    [i for i in 0..p.mask_count if p.mask_groups[i].node == p.node]
+}
+
+/// The overlay of the hovered mask or component, else the selected mask when O is on.
+pub fn App.masks_overlay(a: App) -> develop.Overlay needs { AppSys } {
+    let color = MASK_OVERLAY_COLORS[a.masks.overlay_color]
+    if a.crop.active { return develop.Overlay {} }
+    if a.masks.active {
+        if a.masks.hover is .Some(h) && h.group < a.edit.params.mask_count && a.edit.params.mask_groups[h.group].node == a.edit.params.node {
+            return develop.Overlay { on: true, group: h.group, comp: h.comp, color }
+        }
+        if a.masks.overlay && a.masks_group_index(a.edit.params) is .Some(group) && a.edit.params.mask_groups[group].count > 0 { return develop.Overlay { on: true, group, color } }
+    }
+    // A hovered card of the Nodes panel shows its mask.
+    if a.nodes.hover_mask is .Some(g) && g < a.edit.params.mask_count {
+        let mg = a.edit.params.mask_groups[g]
+        if mg.count > 0 || mg.whole { return develop.Overlay { on: true, group: g, color } }
+    }
+    develop.Overlay {}
+}
+
+/// Once per frame before the photo is drawn: the hover of the last frame is the one the overlay shows; this frame's rows
+/// and pins set the next one.
+pub fn App.masks_hover_frame(mut a: App) needs { AppSys } {
+    if a.masks.hover != a.masks.hover_next { a.redraw() }
+    a.masks.hover = a.masks.hover_next
+    a.masks.hover_next = .None
+    // An undo can take the selected mask or component away.
+    if a.masks.active {
+        if a.masks_group_index(a.edit.params) is .Some(group) {
+            a.masks.group = group
+            a.masks.comp = std.num.min(a.masks.comp, a.edit.params.mask_groups[group].count.saturating_sub(1))
+        }
+    }
+}
+
+pub fn App.masks_hover_set(mut a: App, gi: u64, comp: Option<u64>) needs { AppSys } { a.masks.hover_next = .Some(MaskRef { group: gi, comp }) }
+
+/// O toggles the overlay; Shift+O cycles its color.
+pub fn App.masks_toggle_overlay(mut a: App, cycle_color: bool) needs { AppSys } {
+    if cycle_color { a.masks.overlay_color = (a.masks.overlay_color + 1) % MASK_OVERLAY_COLORS.len() }
+    a.masks.overlay = cycle_color || !a.masks.overlay
+    a.redraw()
+}
+
+/// Ends what the mouse does on the photo: a drag, a stroke, the brush, a kind that waits.
+fn MasksState.stop(mut m: MasksState) {
+    m.brush = false
+    m.pending = false
+    m.stroking = false
+    m.dragging = false
+}
+
+pub fn App.masks_toggle(mut a: App) needs { AppSys } {
+    if a.crop.active { return }
+    a.masks.active = !a.masks.active
+    a.masks.stop()
+    a.masks.list.renaming = .None
+    if a.masks.active { a.retouch.active = false }
+    a.redraw()
+}
+
+/// Escape steps back: a waiting kind or brush first, then the tool.
+pub fn App.masks_escape(mut a: App) needs { AppSys } {
+    // An open menu closes first (its own Escape runs in the panel); so does a name being typed.
+    if a.masks.list.renaming.is_some() || std.slice.any(a.ui.popups.values_view(), { st => st.open }) { return }
+    if a.masks.pending || a.masks.brush { a.masks.stop() } else { a.masks_toggle() }
+    a.redraw()
+}
+
+/// The selected mask of the active node, clamped to its masks.
+pub fn App.masks_group_index(a: App, p: core.EditParams) -> Option<u64> needs { AppSys } {
+    let groups = a.masks_node_groups(p)
+    if groups.is_empty() { return .None }
+    if groups.contains(a.masks.group) { return .Some(a.masks.group) }
+    .Some(groups[0])
+}
+
+/// The mask and the index there of the selected component of the edit.
+fn App.masks_selected(a: App) -> Option<(u64, u64)> needs { AppSys } {
+    let group = a.masks_group_index(a.edit.params)?
+    let count = a.edit.params.mask_groups[group].count
+    if count == 0 { .None } else { .Some((group, std.num.min(a.masks.comp, count - 1))) }
+}
+
+/// The kind of the selected component.
+fn App.masks_selected_kind(a: App) -> Option<core.MaskKind> needs { AppSys } {
+    let (group, comp) = a.masks_selected()?
+    .Some(a.edit.params.mask_groups[group].masks[comp].kind)
+}
+
+fn App.masks_select(mut a: App, group: u64, comp: u64) {
+    a.masks.group = group
+    a.masks.comp = comp
+    a.masks.dragging = false
+    a.redraw()
+}
+
+/// Records the edit as a history step.
+fn App.masks_commit(mut a: App, name: str) needs { AppSys } {
+    let p = a.edit.params
+    a.edit_set(p, name)
+}
+
+/// A component with its default values. Its geometry is in the middle of the oriented image.
+fn App.masks_component(a: App, kind: core.MaskKind, op: core.MaskOp) -> core.Mask {
+    let m = core.Mask { kind, op, visible: true, amount: 100.0 }
+    let .Some(s) = a.dev.source(a.viewer.src) else { return m }
+    let frame = s.mask_frame(a.edit.params)
+    match kind {
+        .RadialGradient => {
+            m.feather = 50.0
+            m.a = frame.from_unit(core.v2(0.5, 0.5)).to_array()
+            m.b = RADIAL_SIZE
+        }
+        .LuminanceRange => {
+            m.range = [50.0, 100.0]
+            m.feather = 40.0
+        }
+        .ColorRange => { m.range = [50.0, 0.0] }
+        .Brush => {}
+        .LinearGradient | .Subject | .Background | .People | .Sky | .Objects => {
+            m.a = frame.from_unit(core.v2(0.5, 0.35)).to_array()
+            m.b = frame.from_unit(core.v2(0.5, 0.65)).to_array()
+        }
+    }
+    m
+}
+
+/// Adds a component to a mask of the edit, or to a new mask when there is no such mask or it is full, and selects it.
+/// False when there is no room.
+fn App.masks_insert(mut a: App, group: Option<u64>, m: core.Mask) -> bool needs { AppSys } {
+    let count = a.edit.params.mask_count
+    let gi = if group is .Some(g) && g < count && a.edit.params.mask_groups[g].count < core.MAX_MASK_COMPONENTS { g } else { count }
+    if gi >= core.MAX_MASK_GROUPS { return false }
+    if gi == count { a.masks_new_group(core.MaskGroup { visible: true, amount: 100.0 }, "Mask ${gi + 1}") }
+    let comp = a.edit.params.mask_groups[gi].count
+    let store = a.cat.brush_ensure(a.edit.photo)
+    let strokes = a.cat.brushes.values_view_mut()
+    let uid = strokes[store].new_id()
+    a.edit.params.mask_groups[gi].masks[comp] = core.Mask { uid, ..m }
+    a.edit.params.mask_groups[gi].count += 1
+    a.masks.collapsed[gi] = false
+    a.masks_select(gi, comp)
+    true
+}
+
+/// Puts g after the other masks of the edit, in the active node. There must be room.
+priv fn App.masks_new_group(mut a: App, g: core.MaskGroup, title: str) {
+    let i = a.edit.params.mask_count
+    a.edit.params.mask_groups[i] = g
+    a.edit.params.mask_groups[i].node = a.edit.params.node
+    a.edit.params.mask_groups[i].set_title(title)
+    a.edit.params.mask_count += 1
+    a.masks.collapsed[i] = false
+}
+
+/// Adds a component of a kind.
+fn App.masks_add(mut a: App, kind: core.MaskKind, op: core.MaskOp, group: Option<u64>) needs { AppSys } {
+    if a.masks_ready() && a.masks_insert(group, a.masks_component(kind, op)) { a.masks_commit("Add ${mask_kind_name(kind)}") }
+}
+
+/// Waits for a press on the photo to create a component of a kind. Blend mode op; gi is the mask it joins (None: a new
+/// mask).
+pub fn App.masks_pending(mut a: App, kind: core.MaskKind, op: core.MaskOp, gi: Option<u64>) needs { AppSys } {
+    if !a.masks_ready() { return }
+    a.masks.stop()
+    a.masks.active = true
+    a.masks.brush = kind == .Brush
+    a.masks.pending = true
+    a.masks.add = MaskAdd { kind, op, group: gi }
+    a.retouch.active = false
+    a.redraw()
+}
+
+/// Replaces mask i of the edit with g and records the step.
+pub fn App.masks_group_apply(mut a: App, i: u64, g: core.MaskGroup, name: str) needs { AppSys } {
+    a.edit.params.mask_groups[i] = g
+    a.masks_commit(name)
+}
+
+/// Takes mask i out of the edit.
+priv fn App.masks_take_out(mut a: App, i: u64) {
+    let count = a.edit.params.mask_count
+    std.slice.rotate(mut a.edit.params.mask_groups, i, i + 1, count)
+    a.edit.params.mask_groups[count - 1] = core.MaskGroup {}
+    a.edit.params.mask_count -= 1
+    std.slice.rotate(mut a.masks.collapsed, i, i + 1, core.MAX_MASK_GROUPS)
+    a.masks.collapsed[core.MAX_MASK_GROUPS - 1] = false
+}
+
+pub fn App.masks_delete_group(mut a: App, i: u64) needs { AppSys } {
+    if i >= a.edit.params.mask_count { return }
+    a.masks_take_out(i)
+    a.masks.group = a.masks_group_index(a.edit.params) ?? 0
+    a.masks.comp = 0
+    a.masks_commit("Delete Mask")
+}
+
+/// Deletes the selected mask (Delete key). Nothing while a name is typed.
+pub fn App.masks_delete_selected(mut a: App) needs { AppSys } {
+    if a.masks.list.renaming.is_some() || a.edit.photo.is_none() { return }
+    if a.masks_group_index(a.edit.params) is .Some(i) { a.masks_delete_group(i) }
+}
+
+/// Removes the selected component; its mask goes with its last component.
+fn App.masks_delete_component(mut a: App) needs { AppSys } {
+    let .Some((gi, comp)) = a.masks_selected() else { return }
+    let g = a.edit.params.mask_groups[gi]
+    std.slice.rotate(mut g.masks, comp, comp + 1, g.count)
+    g.count -= 1
+    g.masks[g.count] = core.Mask {}
+    a.edit.params.mask_groups[gi] = g
+    if g.count == 0 && !g.whole { a.masks_take_out(gi) }
+    a.masks.dragging = false
+    a.masks_commit("Delete Mask Component")
+}
+
+/// A copy of mask i after it. The strokes in use are copied to the copies of the brush components (new uids, new stroke
+/// ids).
+pub fn App.masks_duplicate(mut a: App, i: u64) needs { AppSys } {
+    let count = a.edit.params.mask_count
+    if i >= count || count >= core.MAX_MASK_GROUPS { return }
+    let g = a.edit.params.mask_groups[i]
+    let rev = a.edit.params.brush_rev
+    let store = a.cat.brush_ensure(a.edit.photo)
+    a.cat.brushes.with_value_mut(store) { mut s =>
+        s.truncate(rev)
+        for k in 0..g.count {
+            let from = g.masks[k].uid
+            g.masks[k].uid = s.new_id()
+            if g.masks[k].kind == .Brush && copy_strokes(mut s, from, g.masks[k].uid) is .Some(last) { rev = last }
+        }
+    }
+    a.edit.params.brush_rev = rev
+    a.masks_new_group(g, "${g.title()} copy")
+    std.slice.rotate(mut a.edit.params.mask_groups, i + 1, count, count + 1)
+    std.slice.rotate(mut a.masks.collapsed, i + 1, count, count + 1)
+    a.masks_select(i + 1, 0)
+    a.masks_commit("Duplicate Mask")
+}
+
+/// Copies the base tile and the strokes of a brush component. The id of the last new stroke.
+priv fn copy_strokes(mut s: core.BrushStore, from: u32, to: u32) -> Option<u32> {
+    if s.tiles.find_index({ t => t.uid == from }) is .Some(i) {
+        let data = s.tiles[i].data.clone()
+        let _ = s.set_tile(to, s.tiles[i].w, s.tiles[i].h, data)
+    }
+    let last: Option<u32> = .None
+    for i in 0..s.strokes.len() {
+        let st = s.strokes[i]
+        if st.comp != from { continue }
+        let points = s.points[st.first.to_u64()..(st.first + st.count).to_u64()].to_vec()
+        last = .Some(s.add(core.BrushStroke { comp: to, ..st }, points))
+    }
+    last
+}
+
+/// Inverts every component of mask i (all take the inversion of the first).
+fn App.masks_invert_group(mut a: App, i: u64) needs { AppSys } {
+    let g = a.edit.params.mask_groups[i]
+    if g.count == 0 { return }
+    let invert = !g.masks[0].invert
+    for k in 0..g.count { g.masks[k].invert = invert }
+    a.masks_group_apply(i, g, "Invert Mask")
+}

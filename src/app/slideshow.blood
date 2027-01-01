@@ -1,0 +1,123 @@
+/// Slideshow (Cmd+Enter in the grid): the selection, or the whole grid when at most one photo is
+/// selected, full screen with develop renders. Left and Right step (photos wrap around), Space
+/// pauses, Esc ends. The slides load as the survey group (App.group_ids): the photo on screen
+/// and its neighbors.
+namespace app
+
+pub const SHOW_MIN_S: f32 = 1.0
+pub const SHOW_MAX_S: f32 = 10.0
+priv const SHOW_FADE_S: f64 = 0.8
+
+pub struct Slideshow {
+    pub active: bool = false
+    priv ids: Vec<catalog.PhotoId> = []
+    /// Photo on screen.
+    priv index: u64 = 0
+    /// Photo that fades out.
+    priv from: Option<u64> = .None
+    /// Time of the last step.
+    priv fade_at: f64 = 0.0
+    /// Seconds left on the current photo.
+    priv left: f64 = 0.0
+    /// Time of the last frame of the show.
+    priv last: f64 = 0.0
+    priv paused: bool = false
+    /// The photo on screen is drawn (or failed to load).
+    priv ready: bool = false
+    /// Photos whose sources load: on screen, next, previous, fading.
+    pub loaded: Vec<catalog.PhotoId> = []
+}
+
+pub fn App.slideshow_start(mut a: App) {
+    let ids = if a.selected.len() > 1 { [id for id in a.ids if a.is_selected(id)] } else { a.ids.clone() }
+    if ids.is_empty() { return }
+    let index = ids.find_index({ id => id == a.current }) ?? 0
+    a.slideshow = Slideshow { active: true, ids: move ids, index, left: a.show_seconds.to_f64(), last: a.ui.input.time }
+    a.redraw()
+}
+
+/// Ends the show and selects the photo on screen.
+priv fn App.slideshow_end(mut a: App) needs { AppSys } {
+    if a.slideshow.ids.get_cloned(a.slideshow.index) is .Some(id) { a.set_current(id) }
+    a.slideshow = Slideshow {}
+    a.group_cells_clear()
+    a.redraw()
+}
+
+/// Shows the next photo, or the previous one.
+priv fn App.slideshow_step(mut a: App, back: bool) {
+    let n = a.slideshow.ids.len()
+    if n == 0 { return }
+    let i = a.slideshow.index
+    a.slideshow.from = .Some(i)
+    a.slideshow.index = (i + (if back { n - 1 } else { 1 })) % n
+    a.slideshow.fade_at = a.ui.input.time
+    a.slideshow.left = a.show_seconds.to_f64()
+    a.slideshow.ready = false
+    a.redraw()
+}
+
+/// Keys while the show runs. Other keys do nothing.
+pub fn App.slideshow_keys(mut a: App, k: core.KeySet) needs { AppSys } {
+    if k.contains(.Escape) { a.slideshow_end() } else if k.contains(.Right) { a.slideshow_step(false) } else if k.contains(.Left) { a.slideshow_step(true) } else if k.contains(.Space) {
+        a.slideshow.paused = !a.slideshow.paused
+        a.redraw()
+    }
+}
+
+/// The photo on screen, the next, the previous and the fading one, without repeats.
+priv fn Slideshow.window(s: Slideshow) -> Vec<catalog.PhotoId> {
+    let n = s.ids.len()
+    let out: Vec<catalog.PhotoId> = []
+    for i in [s.index, (s.index + 1) % n, (s.index + n - 1) % n, s.from ?? s.index] { if !out.contains(s.ids[i]) { out.push(s.ids[i]) } }
+    out
+}
+
+/// Draws the show over the window r and advances it.
+pub fn App.slideshow_view(mut a: App, r: core.Rect) needs { AppSys } {
+    let now = a.ui.input.time
+    if a.slideshow.ids.is_empty() {
+        a.slideshow_end()
+        return
+    }
+    if !a.slideshow.paused && a.slideshow.ready { a.slideshow.left -= now - a.slideshow.last }
+    a.slideshow.last = now
+    let fade = now - a.slideshow.fade_at
+    if !a.show_fade || fade >= SHOW_FADE_S { a.slideshow.from = .None }
+    a.slideshow.loaded = a.slideshow.window()
+    a.group_cells_sync()
+
+    a.ui.draw_rect(r, core.BLACK)
+    let id = a.slideshow.ids[a.slideshow.index]
+    let alpha: f32 = 1.0
+    let from = a.slideshow.from
+    if from is .Some(i) {
+        alpha = (fade / SHOW_FADE_S).to_f32().max(0.0).min(1.0)
+        let old = a.slideshow.ids[i]
+        let _ = a.group_render(r, old)
+    }
+    let drawn = a.group_render(r, id, alpha: alpha).is_some()
+    if !drawn {
+        // Until the render is ready, the thumbnail.
+        let t = a.thumb_get(id, PRIO_VISIBLE)
+        if !t.tex.is_none() { let _ = draw_thumb(mut a.ui, t, r, .Fit, 0.0, alpha) }
+    }
+    a.slideshow.ready = drawn || (a.srcs.entry(id) is .Some(e) && e.preview_failed())
+
+    if a.slideshow.paused { return }
+    if a.slideshow.ready && from.is_none() && a.slideshow.left <= 0.0 { a.slideshow_step(false) } else if from.is_some() { a.redraw() } else {
+        let left = if a.slideshow.ready { a.slideshow.left } else { 0.02 }
+        a.wake_in(left)
+    }
+}
+
+/// Settings rows: slide length and cross-fade.
+pub fn App.slideshow_settings_rows(mut a: App) needs { AppSys } {
+    a.ui.row(a.ui.theme.button_h, [.Fixed(SETTINGS_LABEL_W), .Fill, .Fixed(SETTINGS_VALUE_W)])
+    a.ui.label("Slide seconds", dim: true)
+    if a.ui.slider("slide seconds", mut a.show_seconds, SHOW_MIN_S, SHOW_MAX_S, bare: true, default: 4.0, decimals: 0) { a.prefs_dirty = true }
+    a.ui.label("${a.show_seconds.to_i64()} s", dim: true, align: .Right)
+
+    a.ui.row(a.ui.theme.button_h, [.Fill])
+    if a.ui.toggle("Cross-fade", mut a.show_fade) { a.prefs_dirty = true }
+}

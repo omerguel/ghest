@@ -1,0 +1,172 @@
+namespace mtl
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct Params { scale: [f32; 2], count: u32, on: bool }
+
+@target(os: "macos")
+test "compute reads uniform bytes and buffers" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), MetalSys, Gpu.Metal } {
+        let pool = Gpu.pool_push()
+        defer Gpu.pool_pop(pool)
+        assert Gpu.device_name() != ""
+        let q = Gpu.new_queue()
+        let lib = Gpu.new_library("mtl")?
+        let p = Gpu.new_pipeline(lib, "scale_add")?
+        let xs: Vec<f32> = [i.to_f32() for i in 0..1000]
+        let a = new_buffer_f32(xs)
+        let b = Gpu.new_buffer(4000, .Shared)
+        let c = q.commands()
+        let e = c.compute()
+        e.pipeline(p)
+        e.value(Params { scale: [2.0, 0.5], count: 1000, on: true }, 0)
+        e.buffer(a, 1)
+        e.buffer(b, 2)
+        e.threads([1000, 1, 1], [p.simd_width(), 1, 1])
+        e.end()
+        c.commit()
+        c.wait()
+        assert c.status() == .Done
+        assert c.gpu_end() >= c.gpu_start() && c.queue() == q
+        let out = b.to_f32(0, 1000)
+        assert out[0] == 0.5 && out[999] == 1998.5
+        assert b.to_f32(400, 1)[0] == 200.5
+        c.release()
+        a.release()
+        b.release_large()
+        p.release()
+        lib.release()
+        q.release()
+        assert (try Gpu.new_library("no such file")).is_err()
+    }
+}
+
+@target(os: "macos")
+test "textures go through a sampler, a render pass and a blit" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), MetalSys, Gpu.Metal } {
+        let pool = Gpu.pool_push()
+        defer Gpu.pool_pop(pool)
+        let q = Gpu.new_queue()
+        let lib = Gpu.new_library("mtl")?
+        let resample = Gpu.new_pipeline(lib, "resample")?
+        let quads = Gpu.new_render_pipeline(lib, "quad_vertex", "quad_fragment", .RGBA32Float, .Over)?
+        let near = Gpu.new_sampler(SamplerDesc { filter: .Nearest })
+        let src = Gpu.new_texture(TextureDesc { format: .RGBA8Unorm, width: 2, height: 1, storage: .Shared })
+        let px: Vec<u8> = [255, 0, 0, 255, 0, 0, 255, 255]
+        src.write(Region { w: 2, h: 1 }, 0, px.view_of(), 8)
+        let dst = Gpu.new_texture(TextureDesc { format: .RGBA32Float, width: 4, height: 2, write: true, target: true })
+        let info = dst.info()
+        assert info.width == 4 && info.height == 2 && info.format == .RGBA32Float && info.kind == .D2
+        let out = Gpu.new_buffer(4 * 2 * 16, .Shared)
+        let c = q.commands()
+        let e = c.compute()
+        e.pipeline(resample)
+        e.texture(src, 0)
+        e.texture(dst, 1)
+        e.sampler(near, 0)
+        e.groups([1, 1, 1], [8, 8, 1])
+        e.end()
+        // Half green over the left half of the target.
+        let rects: Vec<f32> = [-1.0, -1.0, 0.0, 1.0]
+        let rect_buf = new_buffer_f32(rects)
+        let r = c.render(dst, .Load)
+        r.pipeline(quads)
+        r.vertex_buffer(rect_buf, 0, 0)
+        let tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+        r.fragment_value(tint, 0)
+        r.draw_instances(.TriangleStrip, 0, 4, 1, 0)
+        r.end()
+        let b = c.blit()
+        b.to_buffer(dst, Region { w: 4, h: 2 }, out, 0, 64)
+        b.end()
+        c.commit()
+        c.wait()
+        assert c.status() == .Done
+        let v = out.to_f32(0, 32)
+        assert v[0] == 0.5 && v[1] == 0.5 && v[2] == 0.0 && v[3] == 1.0
+        assert v[12] == 0.0 && v[13] == 0.0 && v[14] == 1.0 && v[15] == 1.0
+        c.release()
+        rect_buf.release()
+        out.release()
+        dst.release_large()
+        src.release()
+        near.release()
+        quads.release()
+        resample.release()
+        lib.release()
+        q.release()
+    }
+}
+
+/// The first n values of b, copied by the GPU. n is even.
+priv fn gpu_values(q: Queue, b: Buffer, n: u64) -> Vec<u16> needs { Gpu } {
+    let out = Gpu.new_buffer(n * 2, .Shared)
+    let c = q.commands()
+    let e = c.blit()
+    e.copy_buffer(b, 0, out, 0, n * 2)
+    e.end()
+    c.commit()
+    c.wait()
+    assert c.status() == .Done
+    let xs = out.to_u16(0, n)
+    c.release()
+    out.release()
+    xs
+}
+
+@target(os: "macos")
+test "a buffer over the memory of a vector" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), MetalSys, Gpu.Metal } {
+        let pool = Gpu.pool_push()
+        defer Gpu.pool_pop(pool)
+        let q = Gpu.new_queue()
+        // 3 MB and a part of a page.
+        let n: u64 = 1_500_002
+        let xs: Vec<u16> = [(i * 7 % 65536).to_u16() for i in 0..n]
+        let b = buffer_over_u16(xs)
+        assert !b.is_none() && b.size() >= n * 2 && b.size() % 4096 == 0
+        // Not a copy: the GPU reads a value that came later.
+        xs[n - 1] = 4242
+        assert gpu_values(q, b, n) == xs && xs[n - 1] == 4242
+        b.release()
+
+        // The start of the vector is a buffer too. A part from inside of a page is not, and
+        // no part from another page: the block of memory does not start there.
+        let first = buffer_over_u16(xs[0..n / 2 + 1])
+        assert !first.is_none() && gpu_values(q, first, 1000) == xs[0..1000]
+        first.release()
+        assert buffer_over_u16(xs[1..]).is_none() && buffer_over_u16(xs[1000..]).is_none()
+        for k in 1..5u64 { assert buffer_over_u16(xs[k * 8192..]).is_none() }
+
+        // Small ones: a correct buffer or none.
+        assert buffer_over_u16([]).is_none()
+        for m in [2u64, 16, 1000, 2048, 2050, 8190, 8192, 8194, 16384, 30000, 65536, 100000, 300000] {
+            let ys: Vec<u16> = [(i * 31 % 65536).to_u16() for i in 0..m]
+            let s = buffer_over_u16(ys)
+            if s.is_none() { continue }
+            assert s.size() >= m * 2 && gpu_values(q, s, m) == ys
+            s.release()
+        }
+        q.release()
+    }
+}
+
+/// The memory of a released buffer goes to the next vector while the driver still unmaps
+/// it on another thread.
+@target(os: "macos")
+test "buffers over vectors that come and go" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets"), MetalSys, Gpu.Metal } {
+        let pool = Gpu.pool_push()
+        defer Gpu.pool_pop(pool)
+        let q = Gpu.new_queue()
+        for k in 0..40u64 {
+            let xs: Vec<u16> = Vec.filled(2_000_000, (k + 1).to_u16())
+            let b = buffer_over_u16(xs)
+            assert !b.is_none()
+            let got = gpu_values(q, b, 2_000_000)
+            b.release_large()
+            assert got == xs
+        }
+        q.release()
+    }
+}

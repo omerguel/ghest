@@ -1,0 +1,64 @@
+/// Virtual copies: catalog photos that show the file of another photo (the master) with their
+/// own edit, history and marks. The file is never copied.
+namespace catalog
+
+/// Id of copy number no of the master. It stays the same when the master moves.
+pub fn copy_id(master: PhotoId, no: u32) -> PhotoId {
+    let k = std.hash.fnv1a("copy:${std.text.fmt_hex_u64(master.raw, 16)}:$no")
+    PhotoId { raw: if k == 0 { 1 } else { k } }
+}
+
+/// Next free copy number of the master.
+priv fn next_copy_no(c: Catalog, master: PhotoId) -> u32 {
+    let n: u32 = 0
+    for p in c.photos { if p.master == master { n = std.num.max(n, p.copy_no) } }
+    n + 1
+}
+
+/// Adds a virtual copy of each photo (a copy of a copy adds to its master). The copy starts
+/// with the edit, rating, flag, label and info of the master. Returns the new ids in order.
+pub fn Catalog.create_virtual_copies(mut c: Catalog, ids: [PhotoId]) -> Vec<PhotoId> needs { std.sys.Fs, Writer, lens.Profiles } {
+    let out: Vec<PhotoId> = []
+    for id in ids {
+        let i = c.at(id) ?? continue
+        let master = if c.photos[i].master.is_none() { id } else { c.photos[i].master }
+        let m = c.at(master) ?? continue
+        let no = next_copy_no(c, master)
+        let cid = copy_id(master, no)
+        if c.at(cid).is_some() { continue }
+        let p = c.photos[m].clone()
+        p.id = cid
+        p.master = master
+        p.copy_no = no
+        p.thumb_key = 0
+        p.dup = false
+        p.stack = NO_PHOTO
+        p.stack_collapsed = false
+        p.has_edits = false
+        p.edit_hash = 0
+        let _ = insert_photo(mut c, move p)
+        let (params, edited) = c.load_edit(master)
+        if edited { let _ = c.save_edit(cid, params) }
+        out.push(cid)
+    }
+    if !out.is_empty() { c.mark_user() }
+    out
+}
+
+/// Name that the grid and the info panel show: "IMG_1.jpg Copy 2" for a virtual copy.
+pub fn photo_name(p: Photo) -> str { if p.master.is_none() { p.name().to_owned() } else { "${p.name()} Copy ${p.copy_no}" } }
+
+/// Copies the file state of each master to its virtual copies (after a scan).
+priv fn sync_copies(mut c: Catalog) {
+    for i in 0..c.photos.len() {
+        if c.photos[i].master.is_none() { continue }
+        let .Some(m) = c.at(c.photos[i].master) else {
+            c.photos[i].missing = true
+            continue
+        }
+        let (source, missing, size, mtime) = (c.photos[m].source, c.photos[m].missing, c.photos[m].size, c.photos[m].mtime)
+        c.photos[i].source = source
+        c.photos[i].missing = missing
+        if c.photos[i].size != size || c.photos[i].mtime != mtime { file_changed(mut c.photos[i], size, mtime) }
+    }
+}

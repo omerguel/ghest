@@ -1,0 +1,533 @@
+/// No test opens a window or starts SDL video. The queue tests send events through SDL.
+namespace platform
+
+priv const WINDOW: core.Vec2 = core.Vec2 { x: 1200.0, y: 800.0 }
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 1.0e-4 }
+
+/// An event with words at byte offsets of the C struct.
+priv fn raw(kind: u32, words: [(u64, u32)]) -> RawEvent {
+    let e = RawEvent { kind }
+    for (at, v) in words { e.body[(at - 16) / 4] = v }
+    e
+}
+
+priv fn bits(v: f32) -> u32 { std.f32.to_bits(v) }
+priv fn low(v: u64) -> u32 { (v & 0xffff_ffff).to_u32() }
+priv fn high(v: u64) -> u32 { (v >> 32).to_u32() }
+
+priv fn motion(x: f32, y: f32, dx: f32, dy: f32, window: u32) -> RawEvent {
+    raw(0x400, [(16, window), (28, bits(x)), (32, bits(y)), (36, bits(dx)), (40, bits(dy))])
+}
+
+priv fn mouse(button: u8, down: bool, clicks: u32, x: f32, y: f32) -> RawEvent {
+    raw(if down { 0x401 } else { 0x402 }, [(24, button.to_u32() | (if down { 256 } else { 0 }) | (clicks << 16)), (28, bits(x)), (32, bits(y))])
+}
+
+priv fn wheel(x: f32, y: f32, mark: u32) -> RawEvent {
+    let e = raw(0x403, [(24, bits(x)), (28, bits(y))])
+    e.reserved = mark
+    e
+}
+
+priv fn key(k: u32, down: bool, repeat: bool) -> RawEvent {
+    raw(if down { 0x300 } else { 0x301 }, [(28, k), (36, (if down { 1 } else { 0 }) | (if repeat { 256 } else { 0 }))])
+}
+
+priv fn send(e: RawEvent) needs { Sdl } {
+    let own = e
+    Sdl.push(mut own)
+}
+
+priv fn mods(list: [core.Modifier]) -> std.Flags<core.Modifier> {
+    let m: std.Flags<core.Modifier> = std.Flags.empty()
+    for x in list { m.insert(x) }
+    m
+}
+
+test "sizes of the C structs" {
+    assert std.mem.size_of<RawEvent>() == 128
+    assert std.mem.size_of<SdlFilter>() == 16
+    assert std.mem.size_of<SdlRect>() == 16
+    // SDL_DisplayMode up to the refresh rate at 20.
+    assert std.mem.size_of<SdlMode>() == 24
+    assert std.mem.size_of<Placement>() == 44 && Placement {}.length == 44
+    assert std.mem.size_of<Margins>() == 16
+}
+
+// Title row hit test at 150 %: widget rects are interface points, presses come in window
+// coordinates.
+test "title row at 150 %" {
+    let k: f32 = 1.5
+    let h = title_row_height(k)
+    let gear = core.rect(600.0, (h - 20.0) / 2.0, 20.0, 20.0)
+    let s = Shared {}
+    set_row(mut s, h, [gear])
+    let c = gear.center()
+    assert !row_drags(s, c.scale(k), k)
+    assert row_drags(s, c, k)
+    assert row_drags(s, core.v2(300.0, 5.0), k)
+    assert !row_drags(s, core.v2(300.0, h * k + 1.0), k)
+    assert !row_drags(s, core.v2(300.0, -1.0), k) && !row_drags(s, core.v2(300.0, 5.0), 0.0)
+    if std.os.target() is .Windows {
+        assert h == TITLEBAR_H && window_buttons_width(k) == 12.0 && window_buttons_right_width() == 138.0
+    } else {
+        // The native height and width.
+        assert near(h * k, TITLEBAR_H) && near(window_buttons_width(k) * k, 80.0) && window_buttons_right_width() == 0.0
+    }
+    set_row(mut s, 0.0, [])
+    assert !row_drags(s, core.v2(300.0, 0.0), k)
+}
+
+test "the title row keeps at most 64 rects" {
+    let many: Vec<core.Rect> = []
+    for i in 0..70 { many.push(core.rect(i.to_f32() * 10.0, 0.0, 5.0, 40.0)) }
+    let s = Shared {}
+    set_row(mut s, 40.0, many)
+    assert s.count == 64
+    assert !row_free(s, core.v2(632.0, 1.0)) && row_free(s, core.v2(642.0, 1.0))
+}
+
+test "hit test of the borderless window" {
+    let s = Shared {}
+    set_row(mut s, 40.0, [core.rect(600.0, 10.0, 20.0, 20.0)])
+    // x, y, flags, SDL_HitTestResult. The window buttons are 1062 to 1200.
+    for (x, y, flags, want) in [
+        (2.0f32, 2.0f32, 0u64, 2i32), (300.0, 2.0, 0, 3), (1198.0, 2.0, 0, 4), (1198.0, 400.0, 0, 5), (1198.0, 798.0, 0, 6),
+        (600.0, 798.0, 0, 7), (2.0, 798.0, 0, 8), (2.0, 400.0, 0, 9),
+        // Free row, app widget, below the row, a button at the top border and in the row.
+        (300.0, 20.0, 0, 1), (610.0, 20.0, 0, 0), (300.0, 400.0, 0, 0), (1100.0, 2.0, 0, 0), (1100.0, 20.0, 0, 0),
+        // No resize borders when maximized; nothing in full screen.
+        (2.0, 2.0, MAXIMIZED, 1), (1198.0, 2.0, MAXIMIZED, 0), (600.0, 798.0, MAXIMIZED, 0), (2.0, 2.0, FULLSCREEN, 0), (300.0, 20.0, FULLSCREEN, 0),
+    ] {
+        let p = core.v2(x, y)
+        s.hover = button_at(s, p, WINDOW.x, flags)
+        assert hit(s, p, WINDOW, flags) == want
+    }
+    // Without buttons the whole row drags.
+    s.buttons_visible = 0
+    s.hover = button_at(s, core.v2(1100.0, 20.0), WINDOW.x, 0)
+    assert s.hover == NO_BUTTON && hit(s, core.v2(1100.0, 20.0), WINDOW, 0) == 1
+}
+
+test "window buttons act on release over the same button" {
+    let s = Shared {}
+    set_row(mut s, 40.0, [])
+    let close = button_at(s, core.v2(1160.0, 10.0), WINDOW.x, 0)
+    let minimize = button_at(s, core.v2(1070.0, 10.0), WINDOW.x, 0)
+    assert minimize == 0 && close == 2 && button_at(s, core.v2(1160.0, 41.0), WINDOW.x, 0) == NO_BUTTON
+    assert button_click(mut s, BUTTON_LEFT, true, close) == .Taken && s.pressed == close
+    assert button_click(mut s, BUTTON_LEFT, false, close) == .Act(.Close) && s.pressed == NO_BUTTON
+    button_click(mut s, BUTTON_LEFT, true, minimize)
+    assert button_click(mut s, BUTTON_LEFT, false, minimize) == .Act(.Minimize)
+    // Released on another button or on the app: no action, and the app does not see it.
+    button_click(mut s, BUTTON_LEFT, true, minimize)
+    assert button_click(mut s, BUTTON_LEFT, false, close) == .Taken
+    button_click(mut s, BUTTON_LEFT, true, close)
+    assert button_click(mut s, BUTTON_LEFT, false, NO_BUTTON) == .Taken
+    // Other mouse buttons do nothing there.
+    assert button_click(mut s, BUTTON_RIGHT, true, close) == .Taken && s.pressed == NO_BUTTON
+    assert button_click(mut s, BUTTON_RIGHT, false, close) == .Taken
+    // On the app.
+    assert button_click(mut s, BUTTON_LEFT, true, NO_BUTTON) == .Pass
+    assert button_click(mut s, BUTTON_LEFT, false, NO_BUTTON) == .Pass
+    assert button_click(mut s, BUTTON_LEFT, false, close) == .Taken
+}
+
+test "keys and modifiers" {
+    assert map_key('a') == .A && map_key('q') == .Q && map_key('z') == .Z && map_key('0') == .Num0 && map_key('9') == .Num9
+    for (k, want) in [
+        (0x1bu32, core.Key.Escape), (0x0d, .Enter), (0x4000_0058, .Enter), (0x09, .Tab), (0x08, .Backspace), (0x7f, .Delete), (0x20, .Space),
+        (0x4000_0050, .Left), (0x4000_004f, .Right), (0x4000_0052, .Up), (0x4000_0051, .Down), (0x4000_004a, .Home), (0x4000_004d, .End),
+        (0x4000_004b, .PageUp), (0x4000_004e, .PageDown), (0x2d, .Minus), (0x3d, .Equals), (0x5b, .LeftBracket), (0x5d, .RightBracket),
+        (0x5c, .Backslash), (0x2c, .Comma), (0x2e, .Period), (0x2f, .Slash), (0x27, .Apostrophe),
+        (0, .None), ('A', .None), ('`', .None), ('{', .None), (':', .None), (KEY_F11, .None),
+    ] { assert map_key(k) == want }
+
+    assert map_mods(0).is_empty()
+    assert map_mods(0x001) == mods([.Shift]) && map_mods(0x002) == mods([.Shift]) && map_mods(0x100) == mods([.Alt]) && map_mods(0x200) == mods([.Alt])
+    if std.os.target() is .Windows {
+        assert map_mods(0x040) == mods([.Cmd]) && map_mods(0x080) == mods([.Cmd]) && map_mods(0xc00).is_empty()
+    } else {
+        assert map_mods(0x040) == mods([.Ctrl]) && map_mods(0x080) == mods([.Ctrl])
+        assert map_mods(0x400) == mods([.Cmd]) && map_mods(0x800) == mods([.Cmd])
+        assert map_mods(0xfff) == mods([.Shift, .Ctrl, .Alt, .Cmd])
+    }
+}
+
+test "menu tags and key equivalents" {
+    for k in core.Key.values() {
+        for m in 0..16 {
+            let i = MenuItem { title: "x", key: k, mods: std.Flags.from_bits_truncate(m), command: 4_000_000_000, disabled: m % 2 == 1 }
+            assert unpack_tag(pack_tag(i)) == MenuTag { key: k, mods: i.mods, command: i.command, disabled: i.disabled }
+        }
+    }
+    assert key_equivalent(.A) == "a" && key_equivalent(.Z) == "z" && key_equivalent(.Num0) == "0" && key_equivalent(.Num9) == "9"
+    assert key_equivalent(.Comma) == "," && key_equivalent(.Backslash) == "\\" && key_equivalent(.Enter) == "\r" && key_equivalent(.Escape) == "\u{1b}"
+    assert key_equivalent(.None) == "" && key_equivalent(.Left) == "" && key_equivalent(.Delete) == ""
+}
+
+test "shortcuts of system actions on Windows" {
+    let actions = [
+        MenuItem { title: "Quit Ghest", key: .Q, mods: mods([.Cmd]), selector: "terminate:" },
+        MenuItem { title: "Full Screen", key: .F, mods: mods([.Cmd, .Ctrl]), selector: "toggleFullScreen:" },
+    ]
+    assert key_action(actions, 'q', mods([.Cmd])) == "terminate:"
+    assert key_action(actions, 'q', mods([])) == "" && key_action(actions, 'q', mods([.Cmd, .Shift])) == ""
+    assert key_action(actions, 'f', mods([.Cmd])) == "" && key_action(actions, 0, mods([])) == ""
+    assert key_action(actions, KEY_F11, mods([])) == "toggleFullScreen:" && key_action(actions, KEY_F11, mods([.Shift])) == ""
+}
+
+test "saved window frames on Windows" {
+    let r = WinRect { left: -1280, top: 20, right: 160, bottom: 920 }
+    assert frame_text(r, true) == "-1280 20 160 920 1\n"
+    let .Some((back, maximized)) = parse_frame(frame_text(r, true)) else { assert false; return }
+    assert back.left == -1280 && back.top == 20 && back.right == 160 && back.bottom == 920 && maximized
+    let .Some((_, plain)) = parse_frame(frame_text(r, false)) else { assert false; return }
+    assert !plain
+    for bad in ["", "1 2 3 4", "0 0 800 600 0 7", "0 0 800 x 0", "0 0 99 600 0", "0 0 800 99 0", "800 600 0 0 0", "0 0 99999999999 600 0"] { assert parse_frame(bad).is_none() }
+    assert same_path([67, 58, 92, 65], [99, 58, 92, 97]) && !same_path([65], [65, 66]) && !same_path([65], [66]) && !same_path([0x5b], [0x7b])
+}
+
+test "C strings end at the first NUL" {
+    provide { std.mem.Arena } {
+        for (s, want) in [("", ""), ("Ömer 照", "Ömer 照"), ("a\0b", "a"), ("\0", ""), ("a long title that does not fit into a small string\0x", "a long title that does not fit into a small string")] {
+            assert (c_str(s).to_str() ?? "?") == want
+        }
+    }
+}
+
+/// Runs f with a Platform without a window and an empty queue.
+priv fn with_queue(f: (mut Platform, mut core.Input) -> ()) needs { Native, Wake, std.sys.Fs, std.sys.Env } fails { PlatformError } {
+    let p = Platform.headless(WINDOW.x, WINDOW.y)?
+    let input = core.Input {}
+    p.poll_input(mut input, true)
+    f(mut p, mut input)
+    Platform.shutdown(move p)
+}
+
+test "one frame of mouse events" {
+    provide { Native, Wake.Live, std.sys.MemFs, std.sys.Env.Test } {
+        with_queue() { mut p, mut input =>
+            send(motion(100.0, 50.0, 4.0, 2.0, 0))
+            send(motion(110.0, 60.0, 10.0, 10.0, 0))
+            send(mouse(BUTTON_LEFT, true, 1, 111.0, 61.0))
+            send(mouse(BUTTON_LEFT, false, 1, 112.0, 62.0))
+            send(mouse(BUTTON_RIGHT, true, 1, 113.0, 63.0))
+            // The side buttons are not for the app.
+            send(mouse(4, true, 1, 1.0, 1.0))
+            p.poll_input(mut input, true)
+            assert input.mouse_pos == core.v2(113.0, 63.0) && input.mouse_delta == core.v2(14.0, 12.0)
+            assert input.mouse_pressed.contains(.Left) && input.mouse_released.contains(.Left) && !input.mouse_down.contains(.Left)
+            assert input.mouse_down.contains(.Right) && !input.double_click
+            assert input.window_size == WINDOW && input.dpi_scale == 1.0
+
+            // The next frame keeps only the position and what is down.
+            p.poll_input(mut input, true)
+            assert input.mouse_pos == core.v2(113.0, 63.0) && input.mouse_delta == core.Vec2 {}
+            assert input.mouse_pressed.is_empty() && input.mouse_released.is_empty() && input.mouse_down.contains(.Right)
+            assert input.dt >= 0.0 && input.time >= input.dt.to_f64()
+
+            // Every second click of the left button is a double click.
+            for (button, clicks, want) in [(BUTTON_LEFT, 2u32, true), (BUTTON_LEFT, 3, false), (BUTTON_LEFT, 4, true), (BUTTON_MIDDLE, 2, false)] {
+                send(mouse(button, true, clicks, 5.0, 5.0))
+                p.poll_input(mut input, true)
+                assert input.double_click == want
+            }
+
+            // 200 %: the points are half of the window coordinates.
+            p.set_ui_scale(2.0)
+            send(motion(110.0, 60.0, 10.0, 4.0, 0))
+            p.poll_input(mut input, true)
+            assert input.mouse_pos == core.v2(55.0, 30.0) && input.mouse_delta == core.v2(5.0, 2.0)
+            assert input.window_size == core.v2(600.0, 400.0) && input.dpi_scale == 2.0
+        }?
+    }
+}
+
+test "wheel, trackpad and pinch" {
+    provide { Native, Wake.Live, std.sys.MemFs, std.sys.Env.Test } {
+        with_queue() { mut p, mut input =>
+            // A notched wheel: the ticks lose the acceleration.
+            send(wheel(0.0, 7.0, 0))
+            send(wheel(-3.0, 1.0, 0))
+            p.poll_input(mut input, true)
+            assert input.scroll == core.v2(120.0, 320.0) && input.wheel_ticks == core.v2(1.0, 2.0)
+            assert !input.scroll_precise && !input.scroll_momentum
+
+            // Parts of a line come from a trackpad.
+            send(wheel(0.5, -0.25, 0))
+            p.poll_input(mut input, true)
+            let k = precise_scroll()
+            assert input.scroll == core.v2(-0.5 * k, -0.25 * k) && input.wheel_ticks == core.Vec2 {} && input.scroll_precise && !input.scroll_momentum
+
+            if !(std.os.target() is .Windows) {
+                // The event watch knows better: whole numbers of a trackpad, then momentum.
+                send(wheel(0.0, 2.0, WHEEL_MARK | WHEEL_PRECISE))
+                p.poll_input(mut input, true)
+                assert input.scroll == core.v2(0.0, 20.0) && input.scroll_precise && !input.scroll_momentum && input.wheel_ticks == core.Vec2 {}
+                send(wheel(0.0, 2.0, WHEEL_MARK | WHEEL_PRECISE | WHEEL_MOMENTUM))
+                send(wheel(0.0, 1.0, WHEEL_MARK | WHEEL_PRECISE))
+                p.poll_input(mut input, true)
+                assert input.scroll == core.v2(0.0, 30.0) && input.scroll_momentum
+                // An accelerated wheel can report parts of a line.
+                send(wheel(0.0, 1.5, WHEEL_MARK))
+                p.poll_input(mut input, true)
+                assert input.scroll == core.v2(0.0, 60.0) && !input.scroll_precise && input.wheel_ticks == core.v2(0.0, 1.0)
+            }
+
+            send(raw(0x711, [(16, bits(1.25))]))
+            send(raw(0x711, [(16, bits(0.5))]))
+            p.poll_input(mut input, true)
+            assert near(input.pinch, -0.25)
+        }?
+    }
+}
+
+test "keys, text, files and focus" {
+    provide { Native, Wake.Live, std.sys.MemFs, std.sys.Env.Test } {
+        with_queue() { mut p, mut input =>
+            send(key('a', true, false))
+            send(key(0x4000_0050, true, false))
+            send(key('a', false, false))
+            send(key('`', true, false))
+            p.poll_input(mut input, true)
+            assert input.keys_pressed.contains(.A) && input.keys_pressed.contains(.Left) && !input.keys_pressed.contains(.None)
+            assert !input.keys_down.contains(.A) && input.keys_down.contains(.Left)
+            // Key repeat is a press again.
+            send(key(0x4000_0050, true, true))
+            p.poll_input(mut input, true)
+            assert input.keys_pressed.contains(.Left) && !input.keys_pressed.contains(.A)
+            p.poll_input(mut input, true)
+            assert input.keys_pressed.is_empty() && input.keys_down.contains(.Left)
+
+            let text = [Sdl.strdup(c"Öm"), Sdl.strdup(c"er 照"), Sdl.strdup(c"/photos/a b.arw"), Sdl.strdup(c"/photos/ü")]
+            send(raw(0x303, [(24, low(text[0])), (28, high(text[0]))]))
+            send(raw(0x303, [(24, low(text[1])), (28, high(text[1]))]))
+            send(raw(0x1000, [(40, low(text[2])), (44, high(text[2]))]))
+            send(raw(0x1000, [(40, low(text[3])), (44, high(text[3]))]))
+            send(raw(0x1000, []))
+            p.poll_input(mut input, true)
+            assert input.text == "Ömer 照"
+            assert input.dropped_paths == ["/photos/a b.arw", "/photos/ü"]
+            for at in text { Sdl.free(at) }
+
+            // The focus leaves in the middle of a press.
+            send(mouse(BUTTON_LEFT, true, 1, 5.0, 5.0))
+            send(raw(0x20f, []))
+            send(raw(0x20e, []))
+            p.poll_input(mut input, true)
+            assert input.text == "" && input.dropped_paths.is_empty()
+            assert input.keys_down.is_empty() && input.mouse_down.is_empty() && input.mouse_pressed.contains(.Left)
+            assert p.take_focus_gained() && !p.take_focus_gained()
+
+            assert !input.quit_requested
+            send(raw(0x210, []))
+            p.poll_input(mut input, true)
+            assert input.quit_requested
+            p.poll_input(mut input, true)
+            assert !input.quit_requested
+            send(raw(QUIT_EVENT, []))
+            p.poll_input(mut input, true)
+            assert input.quit_requested
+        }?
+    }
+}
+
+test "without the pump the events wait" {
+    provide { Native, Wake.Live, std.sys.MemFs, std.sys.Env.Test } {
+        with_queue() { mut p, mut input =>
+            send(key('g', true, false))
+            Wake.request_redraw()
+            p.poll_input(mut input, false)
+            assert input.keys_pressed.is_empty() && !Wake.requested() && p.wait_events(0)
+            p.poll_input(mut input, true)
+            assert input.keys_pressed.contains(.G) && !p.wait_events(0)
+        }?
+    }
+}
+
+priv fn click(i: MenuItem) needs { Sdl } { send(user_event(MENU_EVENT, 0, pack_tag(i), 0)) }
+
+test "clicked menu items" {
+    provide { Native, Wake.Live, std.sys.MemFs, std.sys.Env.Test } {
+        with_queue() { mut p, mut input =>
+            click(MenuItem { title: "Undo", key: .Z, mods: mods([.Cmd]) })
+            click(MenuItem { title: "Add Folder…", command: 1 })
+            click(MenuItem { title: "Import LUTs…", command: 11 })
+            p.poll_input(mut input, true)
+            assert input.keys_pressed.contains(.Z) && input.keys_down.is_empty() && input.modifiers == mods([.Cmd])
+            assert p.poll_menu_command() == .Some(1) && p.poll_menu_command() == .Some(11) && p.poll_menu_command().is_none()
+            p.poll_input(mut input, true)
+            assert input.keys_pressed.is_empty() && !input.modifiers.contains(.Cmd)
+        }?
+    }
+}
+
+/// An array of C strings with a NULL at the end, as SDL gives it to the callback.
+priv fn file_list(files: [u64]) -> u64 needs { Sdl } {
+    let list = Sdl.calloc(files.len() + 1, 8)
+    for i in 0..files.len() { write_address(list + i * 8, files[i]) }
+    list
+}
+
+test "results of file dialogs" {
+    provide { Native, Wake.Live, std.sys.MemFs, std.sys.Env.Test } {
+        with_queue() { mut p, mut input =>
+            // No dialogs without a window.
+            assert !p.open_folder_dialog("") && !p.save_file_dialog(DialogOptions {}) && !p.open_files_dialog(DialogOptions {}) && p.poll_dialog().is_none()
+
+            let files = [Sdl.strdup(c"/photos/a b.arw"), Sdl.strdup(c"/photos/ü.dng")]
+            let list = file_list(files)
+            assert begin(mut p.dialog, .OpenFile) && !begin(mut p.dialog, .SaveFile)
+            assert p.poll_dialog().is_none()
+            send_result(list)
+            for at in files { Sdl.free(at) }
+            Sdl.free(list)
+            assert p.wait_events(0)
+            p.poll_input(mut input, true)
+            // Open until the app has the result.
+            assert !begin(mut p.dialog, .SaveFile)
+            let .Some(r) = p.poll_dialog() else { assert false; return }
+            assert r.kind == .OpenFile && r.paths == ["/photos/a b.arw", "/photos/ü.dng"] && !r.canceled && !r.error
+            assert p.poll_dialog().is_none()
+
+            assert begin(mut p.dialog, .OpenFolder)
+            let none = file_list([])
+            send_result(none)
+            Sdl.free(none)
+            p.poll_input(mut input, true)
+            let .Some(c) = p.poll_dialog() else { assert false; return }
+            assert c.kind == .OpenFolder && c.paths.is_empty() && c.canceled && !c.error
+
+            assert begin(mut p.dialog, .SaveFile)
+            send_result(0)
+            p.poll_input(mut input, true)
+            let .Some(e) = p.poll_dialog() else { assert false; return }
+            assert e.kind == .SaveFile && e.paths.is_empty() && !e.canceled && e.error
+
+            // The filter stays in the memory of C until the next dialog.
+            assert set_filter(mut p.dialog, DialogOptions {}) == 0 && p.dialog.filter == 0
+            assert set_filter(mut p.dialog, DialogOptions { filter_pattern: "jpg;jpeg" }) == 1
+            assert text_at(read_address(p.dialog.filter)) == "jpg;jpeg" && text_at(read_address(p.dialog.filter + 8)) == "jpg;jpeg"
+            assert set_filter(mut p.dialog, DialogOptions { filter_name: "LUT", filter_pattern: "cube" }) == 1
+            assert text_at(read_address(p.dialog.filter)) == "LUT" && text_at(read_address(p.dialog.filter + 8)) == "cube"
+        }?
+    }
+}
+
+test "events of the second window stay apart" {
+    provide { Native, Wake.Live, std.sys.MemFs, std.sys.Env.Test } {
+        with_queue() { mut p, mut input =>
+            assert p.aux_poll() && p.aux_open("Performance", 100, 100).is_none()
+            p.aux = Aux { window: 1, id: 77 }
+            assert !p.aux_poll() && !p.aux_take_work()
+            // More than one batch of the queue.
+            for i in 0..200 { send(motion(i.to_f32(), 0.0, 1.0, 0.0, if i % 4 == 3 { 77 } else { 5 })) }
+            assert p.aux_poll() && p.aux_take_work() && !p.aux_take_work()
+            let e = RawEvent {}
+            let last: f32 = -1.0
+            let n: u64 = 0
+            while Sdl.poll(mut e) {
+                assert window_of(e) == 5 && float(e, 28) > last
+                last = float(e, 28)
+                n += 1
+            }
+            assert n == 150 && last == 198.0
+            let a = p.aux_take_input()
+            assert a.mouse_pos == core.v2(199.0, 0.0) && a.mouse_delta == core.v2(50.0, 0.0)
+
+            send(raw(0x300, [(16, 77), (28, 'p'), (36, 1)]))
+            send(raw(0x403, [(16, 77), (24, bits(1.0)), (28, bits(-2.0))]))
+            send(raw(0x711, [(16, bits(1.5)), (20, 77)]))
+            send(raw(0x210, [(16, 77)]))
+            // For all windows: not for this one.
+            send(raw(QUIT_EVENT, []))
+            p.poll_input(mut input, true)
+            assert input.quit_requested && input.keys_pressed.is_empty() && input.scroll == core.Vec2 {} && input.pinch == 0.0
+            assert p.aux_take_closed() && !p.aux_take_closed()
+            let b = p.aux_take_input()
+            assert b.keys_pressed.contains(.P) && b.keys_down.contains(.P) && b.scroll == core.v2(-40.0, -80.0) && near(b.pinch, 0.5) && b.mouse_delta == core.Vec2 {}
+            assert b.time >= a.time && !b.quit_requested
+            send(raw(0x20d, [(16, 77)]))
+            send(raw(0x20f, [(16, 77)]))
+            assert !p.aux_poll()
+            let c = p.aux_take_input()
+            assert c.mouse_pos == core.v2(-1.0, -1.0) && c.keys_down.is_empty() && c.keys_pressed.is_empty()
+            // A redraw request is work for the main window.
+            Wake.request_redraw()
+            assert p.aux_poll()
+            // poll_input asks this for events that came after aux_poll.
+            assert aux_takes(mut p, motion(8.0, 9.0, 1.0, 1.0, 77)) && !aux_takes(mut p, motion(1.0, 1.0, 1.0, 1.0, 5)) && !aux_takes(mut p, RawEvent { kind: QUIT_EVENT })
+            assert p.aux_take_input().mouse_pos == core.v2(8.0, 9.0)
+            p.aux = Aux {}
+            assert !aux_takes(mut p, motion(8.0, 9.0, 1.0, 1.0, 0))
+        }?
+    }
+}
+
+test "a thread wakes the main loop" {
+    provide { Native, Wake.Live, std.sys.MemFs, std.sys.Env.Test, std.tasks.PoolTasks } {
+        with_queue() { mut p, mut input =>
+            // A request before the wait ends it. Many requests are one event.
+            assert !Wake.requested() && !p.wait_events(0)
+            for i in 0..5 { Wake.request_redraw() }
+            assert p.wait_events(-1)
+            let e = RawEvent {}
+            assert Sdl.poll(mut e) && e.kind == WAKE_EVENT && !Sdl.poll(mut e)
+            p.poll_input(mut input, true)
+            assert !Wake.requested() && !p.wait_events(0) && !p.wait_events(2)
+
+            for i in 0..20 {
+                scope {
+                    let t = fork { Wake.request_redraw() }
+                    assert p.wait_events(-1)
+                    std.tasks.Task.join_ok(move t)
+                }
+                p.poll_input(mut input, true)
+            }
+            assert !Wake.requested()
+        }?
+    }
+}
+
+test "state of a run without a window" {
+    provide { Native, Wake.Live, std.sys.MemFs, std.sys.Env.Test } {
+        with_queue() { mut p, mut input =>
+            assert p.is_headless() && p.metal_layer() == 0 && p.drawable_size() == WINDOW && p.refresh_rate() == 0.0 && p.hdr() == Hdr {}
+            assert !p.is_fullscreen() && !p.is_maximized() && p.window_buttons().is_none()
+            // None of these may touch SDL video.
+            p.show_window()
+            p.set_title("x")
+            p.set_cursor(.Hand)
+            p.set_menu_bar([])
+            p.set_window_buttons_visible(false)
+            p.remember_window_frame("Ghest")
+            p.set_ui_scale(0.0)
+            assert !Wake.requested()
+            p.set_ui_scale(1.25)
+            assert Wake.requested()
+
+            p.set_title_row(32.0, [core.rect(100.0, 0.0, 50.0, 32.0)])
+            assert p.title_row_drags(core.v2(10.0, 10.0), 1.0) && !p.title_row_drags(core.v2(110.0, 10.0), 1.0)
+            assert load_shared(p.shared_at).ui_scale == 1.25
+            p.poll_input(mut input, true)
+            assert input.window_size == core.v2(960.0, 640.0)
+        }?
+    }
+}
+
+test "two runs in one process" {
+    provide { Native, Wake.Live, std.sys.MemFs, std.sys.Env.Test } {
+        for i in 0..2 {
+            with_queue() { mut p, mut input =>
+                assert p.dpi_scale() == 1.0
+                p.set_ui_scale(2.0)
+                assert p.wait_events(-1)
+                click(MenuItem { title: "Add", command: 3 })
+                p.poll_input(mut input, true)
+                assert p.poll_menu_command() == .Some(3) && input.dpi_scale == 2.0 && !p.wait_events(0)
+            }?
+        }
+    }
+}

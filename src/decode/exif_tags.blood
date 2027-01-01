@@ -1,0 +1,116 @@
+/// Raw EXIF tags of a file for export: IFD0, the Exif sub-IFD and the GPS IFD. Values are
+/// copied and converted to little endian.
+namespace decode
+
+@derive(Copy, Eq)
+pub enum ExifIfd { Main, Exif, Gps }
+
+pub struct ExifTag {
+    pub ifd: ExifIfd
+    pub tag: u16
+    /// TIFF type 1..12.
+    pub kind: u16
+    pub count: u32
+    /// Little endian, type size * count bytes.
+    pub value: Vec<u8>
+}
+
+/// Larger values (maker notes, DNG private data, strip tables) are skipped.
+const EXIF_TAG_MAX: i64 = 32 << 10
+
+/// Reads the EXIF tags of JPEG, HEIF, PNG, TIFF and TIFF-based raw files. Empty when the file
+/// has no readable EXIF. Pointer tags (Exif, GPS, Interop IFD offsets) are not returned.
+pub fn read_exif_tags(path: str) -> Vec<ExifTag> needs { std.sys.Fs } {
+    let kind = file_type_from_path(path)
+    match kind {
+        .Unknown | .WebP => []
+        .HEIF => {
+            let .Ok(f) = try std.sys.Fs.open(path, .Read) else { return [] }
+            let blob: Option<Vec<u8>> = .None
+            if heif_read_meta(f) is .Some(h) { blob = heif_exif_blob(f, h) }
+            std.sys.Fs.close_quiet(move f)
+            collect_exif_tags(blob ?? [])
+        }
+        _ => with_file(path) { d => exif_tags_of(kind, d) } ?? []
+    }
+}
+
+priv fn exif_tags_of(kind: FileType, d: [u8]) -> Vec<ExifTag> {
+    match kind {
+        .JPEG => {
+            let m = jpeg_scan_markers(d)
+            if m.width > 0 { collect_exif_tags(m.exif) } else { [] }
+        }
+        .PNG => collect_exif_tags(png_exif(d))
+        // TIFF and TIFF-based raws (DNG, NEF, ARW, CR2...): the file is the TIFF.
+        _ => collect_exif_tags(d)
+    }
+}
+
+/// The first eXIf chunk of a PNG file, empty when there is none before the pixels.
+priv fn png_exif(d: [u8]) -> [u8] from { d } {
+    if !is_png(d) { return d[0..0] }
+    let pos: u64 = 8
+    while pos + 12 <= d.len() {
+        let n = std.bytes.load_u32_be(d, pos).to_u64()
+        let kind = d[pos + 4..pos + 8]
+        if std.bytes.eq(kind, b"IDAT") || pos + 12 + n > d.len() { break }
+        if std.bytes.eq(kind, b"eXIf") { return d[pos + 8..pos + 8 + n] }
+        pos += 12 + n
+    }
+    d[0..0]
+}
+
+priv fn is_png(d: [u8]) -> bool { d.len() >= 33 && std.bytes.eq(d[1..4], b"PNG") }
+
+priv fn collect_exif_tags(tiff: [u8]) -> Vec<ExifTag> {
+    let tags: Vec<ExifTag> = []
+    let .Some(r) = tiff_reader(tiff) else { return tags }
+    if tr_u16(r, 2) != .Some(42) { return tags }
+    let ifd0 = (tr_u32(r, 4) ?? 0).to_i64()
+    let (exif, gps) = collect_ifd(r, ifd0, .Main, mut tags)
+    if exif > 0 { let _ = collect_ifd(r, exif, .Exif, mut tags) }
+    if gps > 0 { let _ = collect_ifd(r, gps, .Gps, mut tags) }
+    tags
+}
+
+/// Returns the offsets of the Exif and the GPS IFD, 0 when there is none.
+priv fn collect_ifd(r: TiffReader, ifd: i64, kind: ExifIfd, mut tags: Vec<ExifTag>) -> (i64, i64) {
+    let .Some(n) = tr_u16(r, ifd) else { return (0, 0) }
+    let exif: i64 = 0
+    let gps: i64 = 0
+    for i in 0..n.to_i64() {
+        let .Some(e) = tr_entry(r, ifd, i) else { continue }
+        if kind == .Main && e.tag == 0x8769 {
+            exif = tr_number(r, e).to_i64()
+            continue
+        }
+        if kind == .Main && e.tag == 0x8825 {
+            gps = tr_number(r, e).to_i64()
+            continue
+        }
+        if e.tag == 0xA005 { continue }
+        let size = TIFF_TYPE_SIZE[e.kind.to_u64()] * e.count.to_i64()
+        if size <= 0 || size > EXIF_TAG_MAX { continue }
+        let value = r.data[e.value_off.to_u64()..(e.value_off + size).to_u64()].to_vec()
+        if r.be { swap_to_le(mut value, e.kind) }
+        tags.push(ExifTag { ifd: kind, tag: e.tag, kind: e.kind, count: e.count, value: move value })
+    }
+    (exif, gps)
+}
+
+/// Byte-swaps each element of a TIFF value in place.
+priv fn swap_to_le(mut v: Vec<u8>, kind: u16) {
+    // Rationals are two LONGs.
+    let elem = if kind == 5 || kind == 10 { 4 } else { TIFF_TYPE_SIZE[kind.to_u64()].to_u64() }
+    if elem <= 1 { return }
+    for at in 0..v.len() / elem {
+        for k in 0..elem / 2 {
+            let a = at * elem + k
+            let b = at * elem + elem - 1 - k
+            let x = v[a]
+            v[a] = v[b]
+            v[b] = x
+        }
+    }
+}

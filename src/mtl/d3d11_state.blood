@@ -1,0 +1,469 @@
+/// Objects and state of the Direct3D 11 layer. One mutex holds all of it: an op takes
+/// the lock once, and the functions here get the state and never lock.
+namespace mtl
+
+// Kinds of objects, a part of their ids.
+priv const DX_IS_QUEUE: u64 = 1
+priv const DX_IS_BUFFER: u64 = 2
+priv const DX_IS_TEXTURE: u64 = 3
+priv const DX_IS_SAMPLER: u64 = 4
+priv const DX_IS_LIBRARY: u64 = 5
+priv const DX_IS_KERNEL: u64 = 6
+priv const DX_IS_PIPELINE: u64 = 7
+priv const DX_IS_COMMANDS: u64 = 8
+priv const DX_IS_SURFACE: u64 = 9
+priv const DX_IS_DRAWABLE: u64 = 10
+
+/// Objects by id: index in bits 0..24, kind in 24..28, generation in 32..64. The id
+/// of a freed object is never valid again, so an op on a stale handle does nothing.
+priv struct DxTable<T> {
+    kind: u64
+    items: Vec<T> = []
+    refs: Vec<u32> = []
+    gens: Vec<u32> = []
+    free: Vec<u64> = []
+}
+
+/// Adds an object with one reference and gives its id.
+priv fn dx_put<T>(mut t: DxTable<T>, move x: T) -> u64 {
+    let i = t.items.len()
+    if (try t.free.pop()).ok() is .Some(k) {
+        i = k
+        t.items[k] = x
+        t.refs[k] = 1
+    } else {
+        assert i <= 0xffffff
+        t.items.push(x)
+        t.refs.push(1)
+        t.gens.push(1)
+    }
+    (t.gens[i].to_u64() << 32) | (t.kind << 24) | i
+}
+
+/// The index of a live object.
+@inline
+priv fn dx_at<T>(t: DxTable<T>, id: u64) -> Option<u64> {
+    let i = id & 0xffffff
+    if (id >> 24) & 0xff != t.kind || i >= t.items.len() { return .None }
+    if t.refs[i] == 0 || t.gens[i].to_u64() != id >> 32 { return .None }
+    .Some(i)
+}
+
+/// Drops a reference. The index of the object when that was the last one: the
+/// caller then takes it out with dx_take.
+priv fn dx_drop<T>(mut t: DxTable<T>, id: u64) -> Option<u64> {
+    let .Some(i) = dx_at(t, id) else { return .None }
+    t.refs[i] -= 1
+    if t.refs[i] == 0 { .Some(i) } else { .None }
+}
+
+priv fn dx_take<T: std.Storable>(mut t: DxTable<T>, i: u64, move empty: T) -> T {
+    // Generation 0 is not used: an id is never 0.
+    t.gens[i] = if t.gens[i] == 0xffffffff { 1 } else { t.gens[i] + 1 }
+    t.free.push(i)
+    std.mem.replace(mut t.items[i], empty)
+}
+
+/// The two views of a buffer that begin at a byte offset, 0 = not made yet. used: the
+/// number of the last draw or dispatch that needed them.
+@derive(Copy)
+priv struct DxView { at: u64, read: u64 = 0, write: u64 = 0, used: u64 = 0 }
+
+/// A copy of a buffer that the CPU can map.
+@derive(Copy)
+priv struct DxStage {
+    res: u64
+    /// The command buffer that filled it, 0 = none.
+    serial: u64 = 0
+    /// Its address while it is mapped.
+    map: u64 = 0
+    /// Threads that copy from the mapping now.
+    readers: u32 = 0
+}
+
+/// Texels on the way to a buffer: a staging texture and where its rows go.
+@derive(Copy)
+priv struct DxRows {
+    res: u64
+    serial: u64
+    key: DxStagingKey
+    /// Offset of the first row in the buffer and bytes from row to row.
+    at: u64
+    row: u64
+}
+
+/// Shape of a staging texture. d = 0: a 2D texture.
+@derive(Copy, Eq)
+priv struct DxStagingKey { format: PixelFormat, w: u64, h: u64, d: u64 }
+
+priv struct DxBuffer {
+    res: u64 = 0
+    size: u64 = 0
+    /// Bytes of res, a multiple of 16.
+    room: u64 = 0
+    shared: bool = false
+    /// GPU writes come back only on fetch().
+    deferred: bool = false
+    /// Nothing used the GPU copy yet: its bytes are not known.
+    fresh: bool = true
+    /// The CPU copy (calloc), 0 = not made yet.
+    cpu: u64 = 0
+    /// Bytes of the CPU copy that the GPU copy lacks.
+    lo: u64 = 0
+    hi: u64 = 0
+    /// The last command buffer that wrote the GPU copy.
+    wrote: u64 = 0
+    /// The CPU copy has the GPU writes of all command buffers up to this one.
+    merged: u64 = 0
+    /// The first command buffer whose stage was filled again before it was read, 0 = none.
+    lost: u64 = 0
+    stages: Vec<DxStage> = []
+    rows: Vec<DxRows> = []
+    views: Vec<DxView> = []
+    /// Copy for a kernel that reads and writes the buffer.
+    shadow: u64 = 0
+    shadow_views: Vec<DxView> = []
+}
+
+@derive(Copy)
+priv struct DxTexture {
+    res: u64 = 0
+    format: PixelFormat = PixelFormat.RGBA8Unorm
+    kind: TextureKind = TextureKind.D2
+    // Of this texture or view.
+    w: u64 = 0
+    h: u64 = 0
+    d: u64 = 1
+    layers: u64 = 1
+    levels: u64 = 1
+    /// First level and slice in res, and the levels of res; 0 = the back buffer of a surface.
+    level: u64 = 0
+    slice: u64 = 0
+    res_levels: u64 = 1
+    // Views of res; write and target show the first level.
+    read: u64 = 0
+    write: u64 = 0
+    target: u64 = 0
+    can_mips: bool = false
+    /// A view keeps its texture alive, 0 = not a view.
+    parent: u64 = 0
+    /// Bytes in allocated_bytes.
+    size: u64 = 0
+    /// Copy for a kernel that reads and writes the texture.
+    shadow: u64 = 0
+    shadow_read: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum DxBindKind { Const, BufferRead, BufferWrite, TextureRead, TextureWrite, Sampler }
+
+/// One resource that a shader uses, from its reflection.
+@derive(Copy, Eq)
+priv struct DxSlot {
+    kind: DxBindKind
+    /// HLSL register and Metal index.
+    slot: u64
+    index: u64
+    /// Bytes of a cbuffer.
+    size: u64 = 0
+}
+
+priv struct DxShader {
+    com: u64 = 0
+    slots: Vec<DxSlot> = []
+    /// The names of the vertex inputs that are not system values.
+    inputs: Vec<str> = []
+    group: [u64; 3] = [1; 3]
+    /// It reads WM_Dispatch (b13).
+    grid: bool = false
+}
+
+priv struct DxLibrary { name: str = "", source: Vec<u8> = [] }
+
+priv struct DxPipeline {
+    vertex: DxShader = DxShader {}
+    fragment: DxShader = DxShader {}
+    /// Input layout, 0 = no vertex streams.
+    layout: u64 = 0
+    blend: Blend = Blend.Off
+}
+
+/// What an encoder has at a buffer index: a buffer from an offset, or bytes of the
+/// command buffer.
+@derive(Copy, Eq)
+priv struct DxArg { id: u64 = 0, at: u64 = 0, n: u64 = 0, bytes: bool = false }
+
+/// A resource of one draw or dispatch.
+@derive(Copy)
+priv struct DxBound {
+    kind: DxBindKind
+    fragment: bool
+    slot: u64
+    size: u64
+    arg: DxArg
+}
+
+@derive(Copy)
+priv enum DxOp {
+    Dispatch { pipe: u64, from: u64, n: u64, groups: [u64; 3], grid: [u64; 3] }
+    Indirect { pipe: u64, from: u64, n: u64, args: u64, at: u64 }
+    CopyAll { src: u64, dst: u64 }
+    CopyRegion { src: u64, src_level: u64, r: Region, dst: u64, dst_level: u64, to: [u64; 3] }
+    ToBuffer { src: u64, level: u64, r: Region, dst: u64, at: u64, row: u64 }
+    FromBuffer { src: u64, at: u64, row: u64, dst: u64, level: u64, r: Region }
+    CopyBuffer { src: u64, src_at: u64, dst: u64, dst_at: u64, n: u64 }
+    Fill { dst: u64, at: u64, n: u64, value: u8 }
+    Mips(u64)
+    Pass { target: u64, load: Load }
+    Draw(DxDraw)
+    PassEnd
+}
+
+@derive(Copy)
+priv struct DxDraw { pipe: u64, from: u64, n: u64, scissor: [u64; 4], shape: Shape, first: u64, count: u64, instances: u64, base: u64 }
+
+/// The recorded part of a command buffer. It is empty after commit.
+priv struct DxRecord {
+    ops: Vec<DxOp> = []
+    binds: Vec<DxBound> = []
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Objects that it keeps alive until commit.
+    held: Vec<u64> = []
+    /// Deferred buffers to bring back.
+    fetch: Vec<u64> = []
+    /// Surfaces to present.
+    show: Vec<u64> = []
+}
+
+/// The state of the open encoder.
+@derive(Copy)
+priv struct DxEncoder {
+    pipe: u64 = 0
+    /// Buffers and bytes of the compute or vertex stage, then of the fragment stage.
+    args: [DxArg; 64] = [DxArg {}; 64]
+    textures: [u64; 96] = [0; 96]
+    samplers: [u64; 8] = [0; 8]
+    /// x, y, w, h; cut to the target.
+    scissor: [u64; 4] = [0, 0, 0xffffffff, 0xffffffff]
+    /// The binds of the last draw, valid while nothing changed.
+    from: u64 = 0
+    n: u64 = 0
+    changed: bool = true
+}
+
+priv struct DxCommands {
+    queue: u64 = 0
+    status: Status = Status.Open
+    serial: u64 = 0
+    start: f64 = 0.0
+    end: f64 = 0.0
+    error: str = ""
+    record: DxRecord = DxRecord {}
+    encoder: DxEncoder = DxEncoder {}
+}
+
+/// A committed command buffer that is not done.
+@derive(Copy)
+priv struct DxFlight {
+    id: u64
+    serial: u64
+    event: u64
+    disjoint: u64
+    t0: u64
+    t1: u64
+    /// Seconds of clock() at commit.
+    sent: f64
+}
+
+priv struct DxSurface {
+    swap: u64 = 0
+    /// Handle that is signaled when the display took a frame.
+    ready: u64 = 0
+    /// The texture of the back buffer. Its id stays the same after a resize.
+    back: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    readable: bool = false
+    /// A frame was presented since the last wait.
+    shown: bool = false
+}
+
+/// A dynamic constant buffer and what it holds.
+@derive(Copy)
+priv struct DxConst { res: u64 = 0, key: u64 = 0, filled: u64 = 0 }
+
+/// A small raw buffer for bytes that a shader reads as ByteAddressBuffer.
+@derive(Copy)
+priv struct DxRaw { res: u64, read: u64, size: u64, used: u64, key: u64 }
+
+@derive(Copy)
+priv struct DxStaging { res: u64, key: DxStagingKey }
+
+priv struct DxState {
+    /// Why there is no usable GPU.
+    problem: str = ""
+    name: str = ""
+    dev: u64 = 0
+    ctx: u64 = 0
+    factory: u64 = 0
+    /// Message queue of the debug layer, 0 = off.
+    info: u64 = 0
+    /// Directory of the compiled shaders, "" = no cache.
+    cache: str = ""
+    /// The samplers s8..s11.
+    samplers: [u64; 4] = [0; 4]
+    over: u64 = 0
+    raster: u64 = 0
+    allocated: u64 = 0
+
+    queues: DxTable<bool> = DxTable { kind: DX_IS_QUEUE }
+    buffers: DxTable<DxBuffer> = DxTable { kind: DX_IS_BUFFER }
+    textures: DxTable<DxTexture> = DxTable { kind: DX_IS_TEXTURE }
+    filters: DxTable<u64> = DxTable { kind: DX_IS_SAMPLER }
+    libraries: DxTable<DxLibrary> = DxTable { kind: DX_IS_LIBRARY }
+    kernels: DxTable<DxShader> = DxTable { kind: DX_IS_KERNEL }
+    pipelines: DxTable<DxPipeline> = DxTable { kind: DX_IS_PIPELINE }
+    commands: DxTable<DxCommands> = DxTable { kind: DX_IS_COMMANDS }
+    surfaces: DxTable<DxSurface> = DxTable { kind: DX_IS_SURFACE }
+    drawables: DxTable<u64> = DxTable { kind: DX_IS_DRAWABLE }
+
+    /// Command buffers get serials 1, 2, ... in commit order. They are done up to done.
+    serial: u64 = 0
+    done: u64 = 0
+    flight: Vec<DxFlight> = []
+    /// Why the device is gone.
+    lost: str = ""
+    // Free queries and records.
+    events: Vec<u64> = []
+    stamps: Vec<u64> = []
+    disjoints: Vec<u64> = []
+    records: Vec<DxRecord> = []
+    /// clock() minus the GPU clock in seconds, and whether it is known.
+    offset: f64 = 0.0
+    synced: bool = false
+
+    /// Constant buffers: 2 stages x 14 slots x 5 sizes. Dynamic ones for bytes, then
+    /// ones that the GPU fills from buffers.
+    consts: Vec<DxConst> = []
+    /// Raw buffers for bytes, and the number of the running draw or dispatch.
+    raws: Vec<DxRaw> = []
+    draw: u64 = 0
+    staging: Vec<DxStaging> = []
+    /// Buffers that the running command buffer wrote.
+    written: Vec<u64> = []
+    /// Vertex buffer with 0, 1, 2, ... and its length.
+    counting: u64 = 0
+    counted: u64 = 0
+}
+
+/// Takes one more reference. false = no such object.
+priv fn dx_retain(mut s: DxState, id: u64) -> bool {
+    match (id >> 24) & 0xff {
+        DX_IS_QUEUE => dx_keep(mut s.queues, id)
+        DX_IS_BUFFER => dx_keep(mut s.buffers, id)
+        DX_IS_TEXTURE => dx_keep(mut s.textures, id)
+        DX_IS_SAMPLER => dx_keep(mut s.filters, id)
+        DX_IS_LIBRARY => dx_keep(mut s.libraries, id)
+        DX_IS_KERNEL => dx_keep(mut s.kernels, id)
+        DX_IS_PIPELINE => dx_keep(mut s.pipelines, id)
+        DX_IS_COMMANDS => dx_keep(mut s.commands, id)
+        DX_IS_SURFACE => dx_keep(mut s.surfaces, id)
+        DX_IS_DRAWABLE => dx_keep(mut s.drawables, id)
+        _ => false
+    }
+}
+
+priv fn dx_keep<T>(mut t: DxTable<T>, id: u64) -> bool {
+    let .Some(i) = dx_at(t, id) else { return false }
+    t.refs[i] += 1
+    true
+}
+
+/// Gives back a reference and frees the object with the last one.
+priv fn dx_release(mut s: DxState, id: u64) needs { Dx } {
+    match (id >> 24) & 0xff {
+        DX_IS_QUEUE => { if dx_drop(mut s.queues, id) is .Some(i) { let _ = dx_take(mut s.queues, i, false) } }
+        DX_IS_BUFFER => {
+            if dx_drop(mut s.buffers, id) is .Some(i) {
+                let b = dx_take(mut s.buffers, i, DxBuffer {})
+                s.allocated -= b.room
+                dx_free_buffer(s, b)
+            }
+        }
+        DX_IS_TEXTURE => {
+            if dx_drop(mut s.textures, id) is .Some(i) {
+                let t = dx_take(mut s.textures, i, DxTexture {})
+                s.allocated -= t.size
+                dx_free_views(t)
+                if t.parent == 0 { dx_free(t.res) } else { dx_release(mut s, t.parent) }
+            }
+        }
+        DX_IS_SAMPLER => { if dx_drop(mut s.filters, id) is .Some(i) { dx_free(dx_take(mut s.filters, i, 0)) } }
+        DX_IS_LIBRARY => { if dx_drop(mut s.libraries, id) is .Some(i) { let _ = dx_take(mut s.libraries, i, DxLibrary {}) } }
+        DX_IS_KERNEL => { if dx_drop(mut s.kernels, id) is .Some(i) { dx_free(dx_take(mut s.kernels, i, DxShader {}).com) } }
+        DX_IS_PIPELINE => {
+            if dx_drop(mut s.pipelines, id) is .Some(i) {
+                let p = dx_take(mut s.pipelines, i, DxPipeline {})
+                dx_free(p.vertex.com)
+                dx_free(p.fragment.com)
+                dx_free(p.layout)
+            }
+        }
+        DX_IS_COMMANDS => {
+            if dx_drop(mut s.commands, id) is .Some(i) {
+                let c = dx_take(mut s.commands, i, DxCommands {})
+                dx_release(mut s, c.queue)
+                dx_recycle(mut s, std.mem.replace(mut c.record, DxRecord {}))
+            }
+        }
+        DX_IS_SURFACE => {
+            if dx_drop(mut s.surfaces, id) is .Some(i) {
+                let f = dx_take(mut s.surfaces, i, DxSurface {})
+                dx_release(mut s, f.back)
+                dx_free(f.swap)
+                if f.ready != 0 { let _ = Dx.close_handle(f.ready) }
+                // Direct3D frees later. The window gets a new swap chain only after that.
+                Dx.run(dx_fn(s.ctx, DX_FLUSH), s.ctx)
+            }
+        }
+        DX_IS_DRAWABLE => { if dx_drop(mut s.drawables, id) is .Some(i) { let _ = dx_take(mut s.drawables, i, 0) } }
+        _ => {}
+    }
+}
+
+/// Releases what a record holds, empties it and keeps its memory for the next one.
+priv fn dx_recycle(mut s: DxState, move r: DxRecord) needs { Dx } {
+    for i in 0..r.held.len() { dx_release(mut s, r.held[i]) }
+    r.ops.clear()
+    r.binds.clear()
+    r.bytes.clear()
+    r.held.clear()
+    r.fetch.clear()
+    r.show.clear()
+    if s.records.len() < 16 && r.bytes.cap() <= 1048576 { s.records.push(r) }
+}
+
+priv fn dx_free_buffer(s: DxState, b: DxBuffer) needs { Dx } {
+    for v in b.views {
+        dx_free(v.read)
+        dx_free(v.write)
+    }
+    for v in b.shadow_views { dx_free(v.read) }
+    for x in b.stages {
+        if x.map != 0 { Dx.unmap(dx_fn(s.ctx, DX_UNMAP), s.ctx, x.res, 0) }
+        dx_free(x.res)
+    }
+    for r in b.rows { dx_free(r.res) }
+    dx_free(b.shadow)
+    dx_free(b.res)
+    if b.cpu != 0 { Dx.free(b.cpu) }
+}
+
+/// The views of a texture and its shadow, not the texture.
+priv fn dx_free_views(t: DxTexture) needs { Dx } {
+    dx_free(t.read)
+    dx_free(t.write)
+    dx_free(t.target)
+    dx_free(t.shadow_read)
+    dx_free(t.shadow)
+}

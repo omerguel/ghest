@@ -1,0 +1,171 @@
+/// The film data for all threads, and the hand-over of the engine from the worker that
+/// loads it at the start of the app.
+///
+/// Start of the app: `film.Films.start()`, then `fork` a function that calls
+/// `film.load_worker() { platform.Wake.request_redraw() }`. The owner of the GPU state
+/// (develop) keeps `film: film.Engine = film.Engine {}` and asks `d.film.acquire(wait)`
+/// before it renders. All encoding is on the main thread.
+namespace film
+
+/// The film data and the hand-over of the engine. Any thread can call it.
+pub shareable service Films {
+    /// The stocks and the spectral data. The first caller loads them, others wait for it.
+    /// An empty System (no stocks) when they cannot be read. The caller releases it: use
+    /// read().
+    fn share() -> std.sync.Shared<System>
+    /// True when share() does not wait.
+    fn stocks_ready() -> bool
+    /// The System of all later calls (tests, user stocks).
+    fn replace(move sys: System)
+    /// A worker loads the engine: wait_ready() waits from now on. Call it before the fork.
+    fn start()
+    /// End of the load. None: it failed.
+    fn finish(move e: Option<Engine>)
+    /// The loaded engine, one time.
+    fn take() -> Option<Engine>
+    /// The engine is loaded.
+    fn is_ready() -> bool
+    /// Waits for the end of the load. False when it failed or was not started.
+    fn wait_ready() -> bool
+    /// The MTF fits of the stocks, which the worker makes when the engine is ready.
+    fn put_fits(move fits: Map<core.StockRef, MtfFit>)
+    fn take_fits() -> Option<Map<core.StockRef, MtfFit>>
+}
+
+priv linear struct FilmData { sys: Option<std.sync.Shared<System>> }
+
+priv fn FilmData.share(mut d: FilmData) -> std.sync.Shared<System> needs { core.Assets, std.sys.Stdio, std.tasks.Tasks } {
+    if d.sys is .Some(s) { return s.share() }
+    let sys = System.load() catch {
+        BadData { issues } => {
+            for i in issues { std.sys.Stdio.eprintln("film: $i") }
+            System {}
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("film: cannot read $path")
+            System {}
+        }
+    }
+    let s = std.sync.Shared.new(move sys)
+    let out = s.share()
+    d.set(move s)
+    out
+}
+
+priv fn FilmData.set(mut d: FilmData, move s: std.sync.Shared<System>) { drop_system(std.mem.replace(mut d.sys, .Some(move s))) }
+
+priv fn drop_system(move s: Option<std.sync.Shared<System>>) {
+    match move s {
+        .Some(x) => std.sync.Shared.release(move x)
+        .None => {}
+    }
+}
+
+priv fn drop_film_data(move m: std.sync.Mutex<FilmData>) {
+    let FilmData { sys } = std.sync.Mutex.into_inner(move m)
+    drop_system(move sys)
+}
+
+@derive(Copy, Eq)
+priv enum LoadState { Off, Loading, Ready, Failed }
+
+priv struct EngineSlot { state: LoadState = LoadState.Off, engine: Option<Engine> = .None, fits: Option<Map<core.StockRef, MtfFit>> = .None }
+
+pub layer Films.Live: Films needs { core.Assets, std.sys.Stdio, std.tasks.Tasks } {
+    let data: std.sync.Mutex<FilmData> = std.sync.Mutex.new(FilmData { sys: .None })
+    defer drop_film_data(move data)
+    let loaded: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let slot: std.sync.Mutex<EngineSlot> = std.sync.Mutex.new(EngineSlot {})
+    let ended: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+    // Others that ask during the load wait for it here.
+    fn share() -> std.sync.Shared<System> {
+        let s = data.with { mut d => d.share() }
+        loaded.store(true, .Release)
+        s
+    }
+    fn stocks_ready() -> bool { loaded.load(.Acquire) }
+    fn replace(move sys: System) {
+        data.with { mut d => d.set(std.sync.Shared.new(move sys)) }
+        loaded.store(true, .Release)
+    }
+    fn start() { slot.with { mut s => if s.state == .Off { s.state = .Loading } } }
+    fn finish(move e: Option<Engine>) {
+        slot.with { mut s =>
+            s.state = if e is .Some(_) { .Ready } else { .Failed }
+            s.engine = move e
+        }
+        ended.notify_all()
+    }
+    fn take() -> Option<Engine> { slot.with { mut s => std.mem.take(mut s.engine) } }
+    fn is_ready() -> bool { slot.with { s => s.state == .Ready } }
+    fn wait_ready() -> bool {
+        while slot.with({ s => s.state == .Loading }) { let _ = ended.wait_timeout(1_000_000_000) }
+        slot.with { s => s.state == .Ready }
+    }
+    fn put_fits(move fits: Map<core.StockRef, MtfFit>) { slot.with { mut s => s.fits = .Some(move fits) } }
+    fn take_fits() -> Option<Map<core.StockRef, MtfFit>> { slot.with { mut s => std.mem.take(mut s.fits) } }
+}
+
+/// Runs f on the stocks and the spectral data; waits until they are loaded. Examples:
+/// `film.read { sys => sys.find_stock(ref) is .Some(_) }`, `film.read { sys => sys.style_soft(p) }`.
+pub fn read<R>(f: System -> R from { f }) -> R needs { Films } {
+    let sys = Films.share()
+    let out = std.sync.Shared.with(sys, f)
+    std.sync.Shared.release(move sys)
+    out
+}
+
+/// Loads the stocks, then the engine, then the MTF fits of all stocks (a stock switch does
+/// not pay for its first fit). wake: called when the stocks and when the engine are ready (or
+/// failed), so that the main loop draws again.
+pub fn load_worker(wake: () -> ()) needs { mtl.Gpu, Films, std.sys.Stdio } {
+    Films.start()
+    let pool = mtl.Gpu.pool_push()
+    defer mtl.Gpu.pool_pop(pool)
+    std.sync.Shared.release(Films.share())
+    wake()
+    match try Engine.new() {
+        .Ok(e) => Films.finish(.Some(move e))
+        .Err(e) => {
+            std.sys.Stdio.eprintln("film: ${e.what}")
+            Films.finish(.None)
+        }
+    }
+    wake()
+    if Films.is_ready() { Films.put_fits(read { sys => mtf_fits(sys.stocks) }) }
+}
+
+/// Adds a stock, or replaces the one with the same id (tests, user stocks).
+pub fn add_stock(move s: Stock) needs { Films } {
+    let sys = read { x => x.clone() }
+    sys.add_stock(move s)
+    Films.replace(move sys)
+}
+
+/// Stocks of a parameter set and the path they take. None: no film.
+pub fn resolve(p: core.FilmParams) -> Option<Pair> needs { Films } { read { sys => sys.resolve(p) } }
+
+/// None: no such stock.
+pub fn stock_kind(ref: core.StockRef) -> Option<StockKind> needs { Films } {
+    read { sys => if sys.find_stock(ref) is .Some(s) { .Some(s.kind) } else { .None } }
+}
+
+/// Film margin for a region: the fine DIR blur reach plus room for the spatial passes.
+pub fn margin_px(p: core.FilmParams, um_per_px: f32) -> u64 needs { Films } { read { sys => sys.margin_px(p, um_per_px) } }
+
+/// Radius of the fine DIR blur of a camera stock at inhibitor_radius 1.
+priv fn System.dir_radius_um(sys: System, ref: core.StockRef) -> f32 {
+    if sys.find_stock(ref) is .Some(s) && s.dir.radius_um > 0.0 { s.dir.radius_um } else { DIR_RADIUS_UM }
+}
+
+pub fn System.margin_px(sys: System, p: core.FilmParams, um_per_px: f32) -> u64 {
+    let dir = 3.0 * sys.dir_radius_um(p.stock) * p.inhibitor_radius.max(0.05)
+    let spatial = 150.0 * p.acutance_radius.max(0.25)
+    (dir.max(spatial) / um_per_px.max(1.0e-3)).ceil().to_u64() + 2
+}
+
+/// Reach of the DIR blur alone, in px.
+pub fn System.dir_reach_px(sys: System, p: core.FilmParams, um_per_px: f32) -> u64 {
+    (3.0 * sys.dir_radius_um(p.stock) * p.inhibitor_radius.max(0.05) / um_per_px).ceil().to_u64() + 4
+}

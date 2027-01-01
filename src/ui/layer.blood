@@ -1,0 +1,178 @@
+namespace ui
+
+// Cached layers.
+//
+// layer_begin emits LayerBegin with hash 0. layer_end hashes every command
+// emitted since (positions relative to the layer origin, glyph quads, polyline
+// points, texture ids) and patches the Begin command. The renderer reuses its
+// cached pixels when hash and pixel size match the previous frame. Opacity is
+// not part of the hash: fades reuse the cached pixels.
+//
+// Layers can nest. An image whose texture content changes under the same id
+// must pass a version (draw_image / image) so the hash changes.
+
+@derive(Copy)
+priv struct LayerFrame {
+    /// The command list, see Ui.target.
+    target: u64
+    index: u64
+    origin: core.Vec2
+    salt: u64
+}
+
+pub fn Ui.layer_begin<K: Key>(mut u: Ui, key: K, r: core.Rect, opacity: f32 = 1.0) {
+    let id = u.id(key)
+    let s = u.snap_rect(r)
+    u.layers.push(LayerFrame { target: u.target, index: u.dl.cmds.len(), origin: s.pos(), salt: 0 })
+    u.dl.layer_begin(core.DrawLayer { id: id.n, rect: s, opacity: clamped(opacity, 0.0, 1.0) })
+}
+
+/// Ends the innermost layer. height >= 0 replaces the rect height given to
+/// layer_begin (for content whose height is known only at the end).
+pub fn Ui.layer_end(mut u: Ui, height: f32 = -1.0) {
+    let last = u.layers.len() - 1
+    let f = u.layers[last]
+    u.layers.truncate(last)
+    // The layer ends in the list where it began.
+    assert f.target == u.target
+    let h = hash_range(u.dl, f.index + 1, f.origin, f.salt ^ u.scale.to_bits().to_u64())
+    let begin = u.dl.cmds[f.index]
+    if begin is .LayerBegin(b) {
+        let l = b
+        if height >= 0.0 { l.rect.h = u.snap(l.rect.y + height) - l.rect.y }
+        l.hash = if h == 0 { 1 } else { h }
+        u.dl.cmds[f.index] = .LayerBegin(l)
+    }
+    u.dl.layer_end()
+}
+
+/// Mixes extra state (texture versions) into every open layer.
+priv fn layer_salt(mut u: Ui, v: u64) {
+    for l in mut u.layers { l.salt = mixed(l.salt, v) }
+}
+
+/// Hash of the last finished layer with the given id, 0 if none. For tests and debugging.
+pub fn layer_hash(dl: core.DrawList, id: Id) -> u64 {
+    for c in dl.cmds {
+        if c is .LayerBegin(b) && b.id == id.n { return b.hash }
+    }
+    0
+}
+
+/// h with v mixed in.
+@inline @overflow(wrap)
+priv fn mixed(h: u64, v: u64) -> u64 { (h ^ v) * FNV_PRIME }
+
+@inline
+priv fn mix(mut h: u64, v: u64) { h = mixed(h, v) }
+
+/// Positions are quantized to 1/64 pt so that float noise from moving a layer
+/// does not change the hash of its relative content.
+@inline
+priv fn mix_pos(mut h: u64, v: f32) { mix(mut h, (v * 64.0).round().to_i64().to_u64()) }
+
+@inline
+priv fn mix_f32(mut h: u64, v: f32) { mix(mut h, v.to_bits().to_u64()) }
+
+priv fn mix_point(mut h: u64, p: core.Vec2, o: core.Vec2) {
+    mix_pos(mut h, p.x - o.x)
+    mix_pos(mut h, p.y - o.y)
+}
+
+priv fn mix_rect(mut h: u64, r: core.Rect, o: core.Vec2) {
+    mix_pos(mut h, r.x - o.x)
+    mix_pos(mut h, r.y - o.y)
+    mix_pos(mut h, r.w)
+    mix_pos(mut h, r.h)
+}
+
+priv fn mix_color(mut h: u64, c: core.Color) {
+    mix_f32(mut h, c.r)
+    mix_f32(mut h, c.g)
+    mix_f32(mut h, c.b)
+    mix_f32(mut h, c.a)
+}
+
+/// Hash of the commands from first to the end of dl, relative to o.
+pub fn hash_range(dl: core.DrawList, first: u64, o: core.Vec2, seed: u64) -> u64 {
+    let h = FNV_OFFSET ^ seed
+    for i in first..dl.cmds.len() {
+        match dl.cmds[i] {
+            .Rect(v) => {
+                mix(mut h, 1)
+                mix_rect(mut h, v.rect, o)
+                mix_color(mut h, v.color)
+                mix_f32(mut h, v.radius)
+                mix_f32(mut h, v.border_width)
+                mix_color(mut h, v.border_color)
+            }
+            .Image(v) => {
+                mix(mut h, 2)
+                mix_rect(mut h, v.rect, o)
+                mix(mut h, v.texture.id.to_u64())
+                mix_rect(mut h, v.uv, core.Vec2 {})
+                mix_color(mut h, v.tint)
+                mix_f32(mut h, v.radius)
+                mix(mut h, v.revision)
+            }
+            .Glyphs(v) => {
+                mix(mut h, 3)
+                mix(mut h, v.atlas.id.to_u64())
+                mix(mut h, v.revision)
+                mix_color(mut h, v.color)
+                mix(mut h, v.count.to_u64())
+                let at = v.first.to_u64()
+                for k in at..at + v.count.to_u64() {
+                    let q = dl.glyphs[k]
+                    mix_rect(mut h, q.rect, o)
+                    mix_f32(mut h, q.uv.x)
+                    mix_f32(mut h, q.uv.y)
+                }
+            }
+            .Line(v) => {
+                mix(mut h, 4)
+                mix_point(mut h, v.a, o)
+                mix_point(mut h, v.b, o)
+                mix_f32(mut h, v.width)
+                mix_color(mut h, v.color)
+            }
+            .Polyline(v) => {
+                mix(mut h, 5)
+                mix_f32(mut h, v.width)
+                mix_color(mut h, v.color)
+                mix(mut h, if v.fill { 1 } else { 0 })
+                mix_pos(mut h, v.fill_base_y - o.y)
+                mix(mut h, v.count.to_u64())
+                let at = v.first.to_u64()
+                for k in at..at + v.count.to_u64() { mix_point(mut h, dl.points[k], o) }
+            }
+            .Circle(v) => {
+                mix(mut h, 10)
+                mix_point(mut h, v.center, o)
+                mix_f32(mut h, v.radius)
+                mix_color(mut h, v.color)
+                mix_f32(mut h, v.border_width)
+                mix_color(mut h, v.border_color)
+            }
+            .Triangle(v) => {
+                mix(mut h, 11)
+                for p in v.p { mix_point(mut h, p, o) }
+                mix_color(mut h, v.color)
+            }
+            .ClipPush(r) => {
+                mix(mut h, 6)
+                mix_rect(mut h, r, o)
+            }
+            .ClipPop => mix(mut h, 7),
+            .LayerBegin(v) => {
+                mix(mut h, 8)
+                mix(mut h, v.id)
+                mix(mut h, v.hash)
+                mix_rect(mut h, v.rect, o)
+                mix_f32(mut h, v.opacity)
+            }
+            .LayerEnd => mix(mut h, 9),
+        }
+    }
+    h
+}

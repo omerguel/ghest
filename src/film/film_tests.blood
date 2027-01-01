@@ -1,0 +1,676 @@
+/// The stock files and the film model on the CPU. A test collects the stocks that fail, so
+/// one message names all of them.
+namespace film
+
+/// The physics tests measure the contact print at datasheet grain, as viewed in a lit
+/// room, with the printer's dodge and without the stock character.
+priv fn physics(stock: str, print: str) -> core.FilmParams {
+    core.FilmParams {
+        enabled: true
+        stock: core.stock_ref(stock)
+        print: if print == "" { core.NO_STOCK } else { core.stock_ref(print) }
+        pipeline_version: 4
+        print_style: .Full
+        grain: 1.0
+        dodge: 1.0
+        flare: 1.0
+        character: 0.0
+    }
+}
+
+priv fn export_frame() -> Frame {
+    Frame {
+        geometry: FilmGeometry { um_per_px: 14.06, scale: 1.0, frame_px: [64.0, 64.0] }
+        c2p: [[1.0 / 64.0, 0.0, 0.0, 0.0], [0.0, 1.0 / 64.0, 0.0, 0.0]]
+        coarse_um: 14.06
+        shutter_s: 1.0 / 125.0
+        scene_kelvin: 5500.0
+        exporting: true
+    }
+}
+
+priv fn named(sys: System, id: str) -> view Stock from { sys } fails { NotFound } {
+    let .Some(s) = sys.find_stock_id(id) else { fail NotFound {} }
+    s
+}
+
+priv fn largest(d: [f64; 3]) -> f64 { d[0].abs().max(d[1].abs()).max(d[2].abs()) }
+
+test "structs have the size of the shader structs" {
+    assert std.mem.size_of<BuildUniforms>() == 192
+    assert std.mem.size_of<Uniforms>() == 1024
+    assert std.mem.size_of<GpuPrior>() == 12816
+    assert std.mem.size_of<GpuSpectra>() == 7776
+    assert std.mem.size_of<RefTables>() == 9136
+}
+
+test "the stock files are complete" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let c: view Common = sys.common
+        let bad: Vec<str> = []
+        for l in c.illuminants { if l.spd[80] <= 0.0 || l.spd[36] < 99.0 || l.spd[36] > 101.0 { bad.push("${l.id}: not 100 at 560 nm") } }
+        for d in c.densitometers {
+            for row in d.response {
+                let peak: f32 = 0.0
+                for x in row { peak = peak.max(x) }
+                if (peak - 1.0).abs() > 1.0e-3 { bad.push("${d.id}: peak $peak") }
+            }
+        }
+        for d in Densitometry.values() { if d != .APD && c.densitometer(d) is .None { bad.push("no densitometer ${d.name()}") } }
+
+        let files = [f.clone() for f in core.Assets.list("film/stocks")? if f.ends_with(".json")]
+        assert sys.stocks.len() == files.len() && !files.is_empty()
+        for s in sys.stocks {
+            let id = s.id.clone()
+            if s.default_print != "" {
+                if sys.find_stock_id(s.default_print) is .Some(p) {
+                    if !p.is_print() { bad.push("$id: default print ${p.id} is not a print stock") }
+                } else {
+                    bad.push("$id: no default print ${s.default_print}")
+                }
+            }
+            if c.illuminant(s.balance_illuminant) is .None { bad.push("$id: no illuminant ${s.balance_illuminant}") }
+            if c.illuminant(s.viewing_illuminant) is .None { bad.push("$id: no illuminant ${s.viewing_illuminant}") }
+            if s.densitometry != .APD && c.densitometer(s.densitometry) is .None { bad.push("$id: no densitometer") }
+            if s.layers == 0 { bad.push("$id: no layers") }
+            if s.is_mono() && s.densitometry != .Visual { bad.push("$id: B&W stock with ${s.densitometry.name()}") }
+            if s.kind == .BWPaper && s.grades.is_empty() { bad.push("$id: B&W paper without grades") }
+            if s.is_camera() && s.log_h_ref_source == "" { bad.push("$id: no log_h_ref_abs") }
+        }
+        assert std.text.join(bad, "; ") == ""
+    }
+}
+
+/// The issues that parse_stock gives for the text of a file, one per line.
+priv fn issues_of(name: str, text: str) -> str {
+    match try parse_stock(name, text) {
+        .Ok(_) => ""
+        .Err(e) => std.text.join(e.issues, "\n")
+    }
+}
+
+test "a stock file with a problem is refused" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets") } {
+        let name = "kodak_portra_400.json"
+        let text = core.Assets.read("film/stocks/$name")?.to_str()?
+        assert issues_of(name, text) == ""
+        assert issues_of("other.json", text) == "id \"kodak_portra_400\" does not match the file name"
+        assert issues_of(name, text[..text.len() / 2].clone()).starts_with("not valid json, byte ")
+        assert issues_of(name, "[]") == "top level is not an object"
+        let named = std.text.replace(text, "\"C41\"", "\"C42\"")
+        assert named != text && issues_of(name, named) == "process: unknown name \"C42\""
+        let renamed = std.text.replace(text, "\"rms48\"", "\"rms49\"")
+        assert issues_of(name, renamed) == "granularity: missing key \"rms48\""
+        let print = std.text.replace(text, "\"kodak_endura_premier\"", "\"kodak_portra_400\"")
+        assert print != text && issues_of(name, print) == "default_print is the stock itself"
+    }
+}
+
+test "the data hash is the one of the file" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let bad: Vec<str> = []
+        for s in sys.stocks {
+            let file = "${s.id}.json"
+            let again = parse_stock(file, core.Assets.read("film/stocks/$file")?)?
+            if s.data_hash == 0 || again.data_hash != s.data_hash || sys.stock_data_hash(s.ref) != s.data_hash { bad.push(s.id.clone()) }
+        }
+        assert std.text.join(bad, " ") == ""
+        assert sys.stock_data_hash(core.stock_ref("no such stock")) == 0
+    }
+}
+
+test "every camera stock has a colour system" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let bad = [s.id.clone() for s in sys.stocks if s.is_camera() && s.system() is .None]
+        assert std.text.join(bad, " ") == ""
+        assert named(sys, "kodak_portra_400")?.system() == .Some(.PhotoC41)
+        assert named(sys, "ilford_hp5_plus")?.system() == .Some(.PhotoBW)
+        assert named(sys, "fujifilm_velvia_50")?.system() == .Some(.PhotoE6)
+        assert named(sys, "kodak_vision3_500t_5219")?.system() == .Some(.CinemaVision3)
+        // A slide has no negative to show.
+        assert SystemId.PhotoE6.has_mode(.Full) && !SystemId.PhotoE6.has_mode(.NegativeOnly)
+        assert SystemId.PhotoC41.has_mode(.Full) && SystemId.PhotoC41.has_mode(.NegativeOnly)
+    }
+}
+
+/// The path of a pair of stocks and the id of the print that it renders with.
+priv fn resolved(sys: System, stock: str, print: str, version: u32) -> str {
+    let p = physics(stock, print)
+    p.pipeline_version = version
+    let .Some(pair) = sys.resolve(p) else { return "no film" }
+    let id = if sys.find_stock(pair.prt) is .Some(s) { s.id.clone() } else { "nothing" }
+    "${pair.path.name()} on $id"
+}
+
+test "a print that does not fit the negative is replaced" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        assert resolved(sys, "kodak_portra_400", "kodak_endura_premier", 4) == "print on kodak_endura_premier"
+        assert resolved(sys, "kodak_portra_400", "", 4) == "scan on nothing"
+        assert resolved(sys, "kodak_portra_400", "ilford_multigrade_rc", 4) == "print on kodak_endura_premier"
+        assert resolved(sys, "ilford_hp5_plus", "kodak_endura_premier", 4) == "print on ilford_multigrade_rc"
+        assert resolved(sys, "fujifilm_velvia_50", "fujifilm_crystal_archive_typeii", 4) == "slide on nothing"
+        // Edits from before v2 keep the pair they were made with.
+        assert resolved(sys, "kodak_portra_400", "ilford_multigrade_rc", core.FILM_PIPELINE_LEGACY) == "print on ilford_multigrade_rc"
+        assert resolved(sys, "ilford_hp5_plus", "kodak_endura_premier", core.FILM_PIPELINE_LEGACY) == "print on kodak_endura_premier"
+        assert resolved(sys, "ilford_hp5_plus", "kodak_endura_premier", core.FILM_PIPELINE_VERSION) == "print on ilford_multigrade_rc"
+        // A print, or a stock that is not there, takes no photo.
+        assert resolved(sys, "kodak_endura_premier", "", 4) == "no film" && resolved(sys, "no such stock", "", 4) == "no film"
+        let t = Tables {}
+        assert (try t.prepare(sys, core.FilmParams {}, export_frame())).is_err()
+
+        let portra = named(sys, "kodak_portra_400")?
+        let endura = named(sys, "kodak_endura_premier")?
+        let paper = named(sys, "ilford_multigrade_rc")?
+        assert pair_problem(portra, endura) is .None && pair_problem(named(sys, "ilford_hp5_plus")?, paper) is .None
+        assert pair_problem(portra, paper) == .Some("colour negative on B&W paper")
+        assert pair_problem(named(sys, "ilford_hp5_plus")?, endura) == .Some("B&W negative on colour print")
+        assert pair_problem(named(sys, "fujifilm_velvia_50")?, endura) == .Some("a reversal takes no print")
+        assert pair_problem(portra, portra) == .Some("not a print stock")
+    }
+}
+
+test "a fitted reflectance has the colour of the fit" {
+    provide { std.sys.SystemFs, core.Assets.Dir("build/assets") } {
+        let sys = System.new(parse_common(core.Assets.read("film/common.json")?)?, parse_prior(core.Assets.read("film/reflectance_prior.json")?)?)?
+        let worst: f64 = 0.0
+        let side = (COEF_N - 1).to_f64()
+        for j in 0..15 {
+            for i in 0..15 {
+                let (s, t) = ((9 * i).to_f64() / side, (9 * j).to_f64() / side)
+                let b: [f64; 3] = [s * (1.0 - t), s * t, 1.0 - s]
+                if b[0].min(b[1]).min(b[2]) <= 0.05 { continue }
+                let fit = sys.upsampling.fit(b)
+                let (rgb, _) = sys.upsampling.refl_rgb(fit.c, fit.z0)
+                let d = sub3(div3(rgb, sum3(rgb)), b)
+                worst = worst.max((d[0] * d[0] + d[1] * d[1]).sqrt())
+                assert (fit.alpha * sum3(rgb) - 1.0).abs() < 1.0e-12
+            }
+        }
+        assert worst < 0.01
+    }
+}
+
+/// The densities at log H 0 (B, G, R) that data/film/REPORT.md gives for a stock.
+priv fn report_density(report: str, id: str) -> Option<[f64; 3]> {
+    let here = false
+    let key = "density at log H = 0 (B, G, R): "
+    for line in std.text.lines(report) {
+        if line.starts_with("### ") { here = line.contains("(`$id`)") }
+        if !here || !line.contains(key) { continue }
+        let at = (std.text.find(line, key) ?? 0) + key.len()
+        let v = [std.num.parse_f64(std.text.trim_matches(x, ".")) ?? -1.0 for x in std.text.split(line[at..].clone(), " / ")]
+        if v.len() == 3 { return .Some([v[0], v[1], v[2]]) }
+    }
+    .None
+}
+
+test "a stock at log H 0 reads as in the report" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let report = core.Assets.read("film/REPORT.md")?.to_str()?
+        let bad: Vec<str> = []
+        for s in sys.stocks {
+            let .Some(p) = Prepared.new(sys.tables, s) else {
+                bad.push("${s.id}: not usable")
+                continue
+            }
+            let .Some(want) = report_density(report, s.id) else {
+                bad.push("${s.id}: not in the report")
+                continue
+            }
+            let (net, _) = p.status_density(p.net3(0.0))
+            let d = sub3(add3(net, p.base_density()), want)
+            if largest(d) > 0.03 { bad.push("${s.id}: off by ${d[0]} ${d[1]} ${d[2]}") }
+            // The other way: the dye amounts of these densities.
+            let c = sub3(p.dye_for_density(net, .None), p.net3(0.0))
+            if largest(c) > 1.0e-6 { bad.push("${s.id}: dye off by ${c[0]} ${c[1]} ${c[2]}") }
+        }
+        assert std.text.join(bad, "; ") == ""
+    }
+}
+
+test "neutral settings give the curves of the stock" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let bad: Vec<str> = []
+        for s in sys.stocks {
+            let .Some(p) = Prepared.new(sys.tables, s) else { continue }
+            let out: Vec<f32> = []
+            let shares: Vec<f32> = []
+            if s.is_camera() { p.neg_targets(0.0, 1.0, mut out, mut shares) } else { p.print_targets(p.net3(0.0), 1.0, mut out) }
+            assert out.len() == 4 * CURVE_N
+            let worst: f64 = 0.0
+            for k in 0..CURVE_N / 7 {
+                let n = 7 * k
+                let l = curve_log_h(p, n)
+                for i in 0..3 { worst = worst.max((out[4 * n + i].to_f64() - p.net_density(i, l)).abs()) }
+                if !shares.is_empty() {
+                    for i in 0..3 {
+                        let at = 12 * n + 4 * i
+                        worst = worst.max((shares[at] + shares[at + 1] + shares[at + 2] - 1.0).abs().to_f64())
+                    }
+                }
+            }
+            if worst > 1.0e-6 { bad.push("${s.id}: $worst") }
+        }
+        assert std.text.join(bad, "; ") == ""
+    }
+}
+
+/// Print dye amounts of negative dye amounts c, with the lights of u and the print curves of t.
+priv fn print_dye(t: Tables, u: Uniforms, c: [f64; 3]) -> [f64; 3] {
+    let l = print_log_exposure(t.neg, t.prt, t.setup.lamp, c)
+    let d: [f64; 3] = [0.0; 3]
+    for j in 0..3 {
+        let x = ((l[j] + u.print_off[j].to_f64() - u.curve_dom[2].to_f64()) * u.curve_dom[3].to_f64()).clamp(0.0, (CURVE_N - 2).to_f64())
+        let n = x.to_u64()
+        // A multigrade curve is in the first value, for all three slots.
+        let i = 4 * n + (if t.mg.is_ok() { 0 } else { j })
+        d[j] = lerp(t.print_curves[i].to_f64(), t.print_curves[i + 4].to_f64(), x - n.to_f64())
+    }
+    d
+}
+
+/// CIELAB of viewed dye amounts c, the white of the medium as display white.
+priv fn viewed_lab(t: Tables, sys: System, c: [f64; 3]) -> [f64; 3] {
+    let w = t.cal.white_xyz
+    let x = if t.path() == .Print { sys.tables.view_xyz(t.prt, t.setup.view_light, c) } else { sys.tables.view_xyz(t.neg, t.setup.view_light, c) }
+    lab(adapt(div3(w, w[1]), D65_XYZ).apply(div3(x, w[1])), D65_XYZ)
+}
+
+priv fn chroma(c: [f64; 3]) -> f64 { (c[1] * c[1] + c[2] * c[2]).sqrt() }
+
+test "the gray card is neutral on print and light table" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let f = export_frame()
+        let bad: Vec<str> = []
+        let t = Tables {}
+        for s in sys.stocks {
+            if !s.is_camera() || (s.kind != .Reversal && s.default_print == "") { continue }
+            for mode in 0..3 {
+                if mode > 0 && s.kind != .Negative { continue }
+                let p = physics(s.id, s.default_print)
+                if mode == 1 { p.neutralize = true }
+                if mode == 2 {
+                    p.neutralize_amount = 1.0
+                    p.neutralize_mode = .Highlights
+                }
+                let _ = t.prepare(sys, p, f)?
+                if t.path() == .Slide {
+                    let c = viewed_lab(t, sys, t.cal.neg_gray)
+                    if chroma(c) > 1.0 { bad.push("${s.id}: light table ${c[0]} ${c[1]} ${c[2]}") }
+                    continue
+                }
+                let u = t.uniforms(sys, false, p, f)
+                let mid = viewed_lab(t, sys, print_dye(t, u, t.cal.neg_gray))
+                // Silver image tone of the paper, by design.
+                let limit = if t.prt.mono { 3.0 } else { 1.0 }
+                let aim = if t.prt.stock.kind == .PrintFilm { FILM_AIM } else { PAPER_AIM }
+                let want = lab([0.0, (10.0f64).pow(-aim), 0.0], [1.0; 3])[0]
+                if chroma(mid) > limit || (mid[0] - want).abs() > 1.5 { bad.push("${s.id} $mode: print ${mid[0]} ${mid[1]} ${mid[2]}, want L $want") }
+                // Neutralize: the lighter half of a gray ramp, too.
+                if mode == 0 { continue }
+                let high: f64 = 0.0
+                for i in 0..45 {
+                    let c = viewed_lab(t, sys, print_dye(t, u, t.neg.net3(t.neg.log_h_ref + t.cal.rating + STOP * (-7.0 + 0.25 * i.to_f64()))))
+                    if c[0] > 65.0 && c[0] < 95.0 { high = high.max(chroma(c)) }
+                }
+                if high > 3.5 { bad.push("${s.id} $mode: highlights C $high") }
+            }
+        }
+        assert std.text.join(bad, "; ") == ""
+    }
+}
+
+test "one stop of print exposure is 12 points of light" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let f = export_frame()
+        let p = physics("kodak_vision3_250d_5207", "kodak_2383")
+        p.flare = 0.0
+        let t = Tables {}
+        let _ = t.prepare(sys, p, f)?
+        let points = p
+        points.printer_lights = [37.0; 3]
+        let stop = p
+        stop.print_exposure = 1.0
+        let d: [f64; 3] = [0.0; 3]
+        let i: u64 = 0
+        for q in [p, points, stop] {
+            let l = viewed_lab(t, sys, print_dye(t, t.uniforms(sys, false, q, f), t.cal.neg_gray))[0]
+            d[i] = -lstar_to_y(l).log10()
+            i += 1
+        }
+        assert (d[0] - FILM_AIM).abs() < 0.01
+        assert (d[2] - d[1]).abs() < 0.01 && d[1] > d[0] + 0.3
+    }
+}
+
+test "two emulsions fit the grades of a multigrade paper" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let bad: Vec<str> = []
+        let papers: u64 = 0
+        for s in sys.stocks {
+            if s.kind != .BWPaper { continue }
+            let .Some(m) = sys.multigrades.get_view(s.ref) else {
+                bad.push("${s.id}: no fit")
+                continue
+            }
+            papers += 1
+            for g in m.grades { if g.rms >= 0.1 || g.max >= 0.3 { bad.push("${s.id} grade ${g.grade}: rms ${g.rms}, max ${g.max}") } }
+            // A harder grade has a shorter exposure range.
+            let last: f64 = 1.0e9
+            for i in 0..12 {
+                let grade = -0.5 + 0.5 * i.to_f64()
+                let c: Vec<f64> = Vec.filled(801, 0.0)
+                m.grade_curve(grade, 0.6, -4.0, 0.01, mut c)
+                let r = iso_range(c, 0.01)
+                if r > last { bad.push("${s.id} grade $grade: range $r after $last") }
+                last = r
+            }
+        }
+        assert std.text.join(bad, "; ") == "" && papers == 2
+    }
+}
+
+/// 100 x log H range from Dmin + 0.04 to 0.9 Dmax (ISO 6846) of a print curve.
+priv fn iso_range(d: [f64], step: f64) -> f64 {
+    let top = max_of(d)
+    let lo: u64 = 0
+    while d[lo] < 0.04 { lo += 1 }
+    let hi = lo
+    while d[hi] < 0.9 * top { hi += 1 }
+    100.0 * step * (hi - lo).to_f64()
+}
+
+/// The controls of the film panel, and what else changes a table.
+@derive(Copy, Eq, std.Enum)
+priv enum Control {
+    StockSwitch, StockAB, Exposure, Push, Interlayer, InhibitorRadius, NegContrast, Acutance, Sharpness, Halation, HalationRadius, Scatter
+    Bloom, Vignette, Grain, GrainSize, GrainSoftness, GrainRoughness, GrainColor, BleachBypass, PrinterLights, PrintExposure, PrintContrast
+    Preflash, PaperBlack, Flare, Neutralize, AutoBalance, Scanner, Grade
+    ViewingLight, NeutralizeMode, NeutralBalance, SceneLight, Toning, LensFilter, Slide, SlideInterlayer, SlideLight, Paths
+}
+
+/// Moves a control to its position i.
+priv fn move_control(c: Control, mut p: core.FilmParams, i: u64) {
+    let x = (i % 8).to_f32() / 8.0
+    match c {
+        .StockSwitch => p = physics(["kodak_ektar_100", "cinestill_800t", "fujifilm_superia_xtra_400"][i % 3], "kodak_endura_premier")
+        .StockAB => p.stock = core.stock_ref(if i % 2 == 0 { "kodak_ektar_100" } else { "cinestill_800t" })
+        .Exposure => p.exposure = 0.1 * x
+        .Push => p.push = 0.1 * x
+        .Interlayer => p.interlayer = 1.0 + 0.1 * x
+        .InhibitorRadius => p.inhibitor_radius = 1.0 + 0.1 * x
+        .NegContrast => p.contrast = 1.0 + 0.05 * x
+        .Acutance => p.acutance = 1.0 + 0.1 * x
+        .Sharpness => p.sharpness = 1.0 + 0.1 * x
+        .Halation => p.halation = 1.0 + 0.1 * x
+        .HalationRadius => p.halation_radius = 1.0 + 0.1 * x
+        .Scatter => p.scatter = 1.0 + 0.1 * x
+        .Bloom => {
+            p.bloom_filter = .ProMist
+            p.bloom = 0.5 + 0.1 * x
+        }
+        .Vignette => p.vignette = 10.0 * x
+        .Grain => p.grain = 1.0 + 0.1 * x
+        .GrainSize => p.grain_size = 1.0 + 0.1 * x
+        .GrainSoftness => p.grain_softness = 1.0 + 0.1 * x
+        .GrainRoughness => p.grain_roughness = 0.1 * x
+        .GrainColor => p.grain_color = 1.0 - 0.1 * x
+        .BleachBypass => p.bleach_bypass = 0.1 * x
+        .PrinterLights => p.printer_lights[0] = 25.0 + x
+        .PrintExposure => p.print_exposure = 0.1 * x
+        .PrintContrast => p.print_contrast = 1.0 + 0.05 * x
+        .Preflash => p.preflash = 0.01 * x
+        .PaperBlack => p.paper_black = 1.0 - 0.1 * x
+        .Flare => p.flare = 1.0 + 0.5 * x
+        .Neutralize => p.neutralize_amount = 0.5 * x
+        .AutoBalance => p.auto_balance = 1.0 - 0.2 * x
+        .Scanner => {
+            p.print = core.NO_STOCK
+            p.scanner = if i % 2 == 0 { .Frontier } else { .Noritsu }
+        }
+        .Grade => {
+            p = physics("kodak_tri_x_400", "ilford_multigrade_rc")
+            p.bw_grade = 2.0 + 0.5 * x
+        }
+        .ViewingLight => p.viewing_light = if i % 2 == 0 { .D50 } else { .D65 }
+        .NeutralizeMode => {
+            p.neutralize_amount = 1.0
+            p.neutralize_mode = if i % 2 == 0 { .Highlights } else { .All }
+        }
+        .NeutralBalance => {
+            p.print_style = .Custom
+            p.print_neutral_balance = 0.5 * x
+        }
+        .SceneLight => p.balance = if i % 2 == 0 { .AsShot } else { .Film }
+        .Toning => {
+            p = physics("kodak_tri_x_400", "ilford_multigrade_rc")
+            p.toning = if i % 2 == 0 { .None } else { .Sepia }
+        }
+        .LensFilter => {
+            p = physics("kodak_tri_x_400", "")
+            p.bw_filter = if i % 2 == 0 { .None } else { .Red25 }
+        }
+        .Slide => p = physics("fujifilm_velvia_50", "")
+        .SlideInterlayer => {
+            p = physics("fujifilm_velvia_50", "")
+            p.interlayer = 1.0 + 0.1 * x
+        }
+        .SlideLight => {
+            p = physics("fujifilm_velvia_50", "")
+            p.viewing_light = if i % 2 == 0 { .Stock } else { .D65 }
+        }
+        // Light table, B&W paper, scan, colour paper.
+        .Paths => p = match i % 4 {
+            0 => physics("fujifilm_provia_100f", "")
+            1 => physics("ilford_hp5_plus", "ilford_multigrade_rc")
+            2 => physics("ilford_hp5_plus", "")
+            _ => physics("kodak_gold_200", "kodak_endura_premier")
+        }
+    }
+}
+
+priv fn same_bytes<T: mtl.Raw>(a: T, b: T) -> bool { std.slice.eq(mtl.raw_bytes(a).view_of(), mtl.raw_bytes(b).view_of()) }
+
+/// True when two table sets give the GPU the same data for p.
+priv fn same_data(a: Tables, b: Tables, sys: System, p: core.FilmParams, f: Frame) -> bool {
+    if a.pair != b.pair || a.neg_curves != b.neg_curves || a.neg_shares != b.neg_shares { return false }
+    if a.path() == .Print && (a.print_curves != b.print_curves || a.print_sys != b.print_sys) { return false }
+    if a.path() != .Slide && a.cal.scan_tab != b.cal.scan_tab { return false }
+    same_bytes(a.uniforms(sys, true, p, f), b.uniforms(sys, true, p, f)) && same_bytes(a.spectra, b.spectra) && same_bytes(a.reference, b.reference)
+}
+
+test "tables after a change equal new tables" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let f = export_frame()
+        let bad: Vec<str> = []
+        let kept = Tables {}
+        for c in Control.values() {
+            let p = physics("kodak_portra_400", "kodak_endura_premier")
+            for i in 0..3 {
+                // The last step goes back.
+                move_control(c, mut p, i % 2)
+                let _ = kept.prepare(sys, p, f)?
+                if i == 2 { continue }
+                let fresh = Tables {}
+                let _ = fresh.prepare(sys, p, f)?
+                if !same_data(kept, fresh, sys, p, f) { bad.push("${c.name()} $i") }
+            }
+        }
+        assert std.text.join(bad, "; ") == ""
+    }
+}
+
+/// The tables that a change from p to q builds, by name.
+priv fn rebuilt(mut t: Tables, sys: System, p: core.FilmParams, q: core.FilmParams) -> str {
+    let f = export_frame()
+    let _ = try t.prepare(sys, p, f)
+    let before = t.builds
+    let dirty = (try t.prepare(sys, q, f)).unwrap_or(std.Flags.all())
+    let out: Vec<str> = []
+    for k in LutKind.values() {
+        let built = t.builds[k.index()] != before[k.index()]
+        if built != dirty.contains(k) { out.push("wrong count") }
+        if built { out.push(k.name().clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+test "a control builds only the tables that it changes" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let t = Tables {}
+        let p = physics("kodak_portra_400", "kodak_endura_premier")
+        assert rebuilt(mut t, sys, core.FilmParams {}, p) == "prepare calibrate scene exposure curves print_curves print viewed scan scan_curves"
+
+        let q = p
+        q.printer_lights = [30.0, 22.0, 27.0]
+        q.print_exposure = 0.7
+        q.preflash = 0.02
+        q.bleach_bypass = 0.5
+        q.paper_black = 0.8
+        q.flare = 2.0
+        q.exposure = 1.3
+        q.paper_white = .Absolute
+        q.display = .Absolute
+        assert rebuilt(mut t, sys, p, q) == ""
+        q = p
+        q.print_contrast = 1.2
+        assert rebuilt(mut t, sys, p, q) == "print_curves"
+        q = p
+        q.push = 1.0
+        assert rebuilt(mut t, sys, p, q) == "curves"
+        q = p
+        q.balance = .Film
+        assert rebuilt(mut t, sys, p, q) == "scene exposure"
+        q = p
+        q.viewing_light = .D65
+        assert rebuilt(mut t, sys, p, q) == "calibrate print_curves viewed scan_curves"
+        // The scan path keeps its own key.
+        q = p
+        q.print = core.NO_STOCK
+        assert rebuilt(mut t, sys, p, q) == "prepare calibrate scene exposure curves scan scan_curves"
+        // The interactive tables are half float: all of them are new.
+        let _ = t.prepare(sys, p, export_frame())?
+        let live = export_frame()
+        live.exporting = false
+        assert t.prepare(sys, p, live)?.count() == 10
+        assert t.prepare(sys, p, live)?.is_empty()
+    }
+}
+
+/// True when p and q give the same pixels: the same uniforms, and no table to build.
+priv fn same_pixels(mut t: Tables, sys: System, p: core.FilmParams, q: core.FilmParams) -> bool {
+    if rebuilt(mut t, sys, p, q) != "" { return false }
+    let f = export_frame()
+    same_bytes(t.uniforms(sys, true, p, f), t.uniforms(sys, true, q, f))
+}
+
+test "neutral controls change nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let t = Tables {}
+        let p = physics("kodak_portra_400", "kodak_endura_premier")
+        // Full and CinemaLegacy do not read the style fields.
+        let q = p
+        q.print_tone_blend = 0.5
+        q.print_color_blend = 0.5
+        q.print_neutral_balance = 0.5
+        q.print_black_point = 0.2
+        assert same_pixels(mut t, sys, p, q)
+        q.pipeline_version = core.FILM_PIPELINE_VERSION
+        q.print_system = .CinemaLegacy
+        q.print_style = .Standard
+        assert same_pixels(mut t, sys, p, q)
+        q.print_system = .Cinema
+        assert !same_pixels(mut t, sys, p, q)
+
+        q = p
+        q.lab_enabled = false
+        assert same_pixels(mut t, sys, p, q)
+        q.lab_enabled = true
+        q.lab_richness = 1.0
+        assert !same_pixels(mut t, sys, p, q)
+
+        // AddDensity takes no negative offset.
+        q = p
+        q.wb_mode = .AddDensity
+        q.wb_density = [-0.2, 0.0, 0.0]
+        assert same_pixels(mut t, sys, p, q)
+        q.wb_density = [0.2, 0.0, 0.0]
+        assert !same_pixels(mut t, sys, p, q)
+
+        // A slide has no negative to show.
+        assert core.FilmParams {}.mode == .Full
+        q = p
+        q.mode = .NegativeOnly
+        assert !same_pixels(mut t, sys, p, q)
+        let slide = physics("fujifilm_velvia_50", "")
+        q = slide
+        q.mode = .NegativeOnly
+        assert same_pixels(mut t, sys, slide, q)
+    }
+}
+
+test "the scanner gives the exposure of a negative back" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let bad: Vec<str> = []
+        let t = Tables {}
+        for s in sys.stocks {
+            if !(s.kind is .Negative | .BWNegative) { continue }
+            let _ = t.prepare(sys, physics(s.id, ""), export_frame())?
+            let sw = ScanWeights.new(t.neg, t.setup.scanner)
+            let worst: f64 = 0.0
+            for i in 0..9 {
+                let l = t.cal.rating - 1.0 + 0.25 * i.to_f64()
+                let back = t.cal.scan_log_h(sw.density(t.neg, t.neg.net3(l)))
+                worst = worst.max(largest(sub3(back, [l, l, l])))
+            }
+            if worst > 0.01 { bad.push("${s.id}: $worst") }
+        }
+        assert std.text.join(bad, "; ") == ""
+    }
+}
+
+test "the scanner profiles are the fit of their stocks" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, core.Assets.Dir("build/assets") } {
+        let sys = System.load()?
+        let bad: Vec<str> = []
+        for ft in ScanFilmType.values() {
+            let sets: Vec<Tables> = []
+            let slope: [f64; 3] = [0.0; 3]
+            for s in sys.stocks {
+                // CineStill 800T uses the ECN-2 profile, but is not in its fit.
+                if s.kind != .Negative || s.scan_film_type() != ft || s.scan_process != .C41 { continue }
+                let t = Tables {}
+                let _ = t.prepare(sys, core.FilmParams { stock: s.ref }, export_frame())?
+                slope = add3(slope, t.cal.scan_slope)
+                sets.push(move t)
+            }
+            assert sets.len() == (if ft == .C41 { 12 } else { 4 })
+            slope = div3(slope, sets.len().to_f64())
+            let samples: Vec<ScanSample> = []
+            for t in sets {
+                let dir: [[f64; 3]; 3] = [[0.0; 3]; 3]
+                for i in 0..3 { for k in 0..3 { dir[i][k] = t.neg.dir_gain * t.neg.stock.dir.coupling[k][i].to_f64() } }
+                let dev = DevModel.new(t.neg, dir)
+                for x in sys.scan_samples(t.neg, t.setup, t.cal, .Some(slope), .Some(dev)) { samples.push(x) }
+            }
+            let m = scan_matrix_fit(samples)
+            let want = scan_profile(ft)
+            if largest(sub3(slope, want.gamma)) > 1.0e-4 { bad.push("${ft.name()} gamma ${slope[0]} ${slope[1]} ${slope[2]}") }
+            for r in 0..3 { if largest(sub3(m.m[r], want.m.m[r])) > 1.0e-4 { bad.push("${ft.name()} row $r ${m.m[r][0]} ${m.m[r][1]} ${m.m[r][2]}") } }
+        }
+        assert std.text.join(bad, "; ") == ""
+    }
+}

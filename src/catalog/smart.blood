@@ -1,0 +1,49 @@
+/// Saved smart collections: a set of rules that all or any photo must match. Each query reads
+/// the rules, so the collections change with the library.
+namespace catalog
+
+/// Adds a saved smart collection. Returns its index.
+pub fn Catalog.smart_add(mut c: Catalog, def: SmartDef) -> u64 {
+    c.smart.push(def.clone())
+    c.mark_user()
+    c.smart.len() - 1
+}
+
+/// Replaces the rules and name of a saved smart collection.
+pub fn Catalog.smart_update(mut c: Catalog, index: u64, def: SmartDef) {
+    if index >= c.smart.len() { return }
+    c.smart[index] = def.clone()
+    c.mark_user()
+}
+
+/// Removes a saved smart collection. The indexes after it go down by one.
+pub fn Catalog.smart_remove(mut c: Catalog, index: u64) { if c.smart.try_remove(index).is_some() { c.mark_user() } }
+
+/// A rule with empty text, or with a range that is open at both ends, matches every photo.
+priv fn smart_match(p: Photo, def: SmartDef) -> bool {
+    if def.any { def.rules.is_empty() || def.rules.any({ r => smart_rule_match(p, r) }) } else { def.rules.all({ r => smart_rule_match(p, r) }) }
+}
+
+priv fn smart_rule_match(p: Photo, r: SmartRule) -> bool {
+    match r.field {
+        .Rating => p.rating.to_i64() >= r.value
+        .Flag => p.flag.index().to_i64() == r.value
+        .Label => p.label.index().to_i64() == r.value
+        .Keyword => r.text.is_empty() || p.info.keywords.any({ k => contains_fold(k, r.text) })
+        .FileType => r.types.is_empty() || r.types.contains(p.kind)
+        .Camera => r.text.is_empty() || (p.has_meta && (contains_fold(p.meta.camera_model, r.text) || contains_fold(p.meta.camera_make, r.text)))
+        .Lens => r.text.is_empty() || (p.has_meta && contains_fold(p.meta.lens, r.text))
+        .ISO => in_range(if p.has_meta { p.meta.iso.to_f64() } else { 0.0 }, r.lo, r.hi)
+        .Date => in_range(p.capture_seconds().to_f64(), r.lo, r.hi)
+        .Edited => p.has_edits == (r.value == 1) && (r.value == 0 || r.value == 1)
+        .FileName => r.text.is_empty() || contains_fold(p.name(), r.text)
+    }
+}
+
+priv fn in_range(v: f64, lo: f64, hi: f64) -> bool { (lo <= 0.0 || v >= lo) && (hi <= 0.0 || v <= hi) }
+
+/// Capture time in unix seconds, else the time of the file.
+pub fn Photo.capture_seconds(p: Photo) -> i64 {
+    let t = p.capture_time()
+    if t != 0 { t } else { p.mtime / 1_000_000_000 }
+}

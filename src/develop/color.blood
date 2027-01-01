@@ -1,0 +1,515 @@
+/// Colour math of the edits: RGB spaces, white balance, calibration, the display tone,
+/// tone curves and OkLab.
+namespace develop
+
+pub const D65: [f64; 2] = [0.3127, 0.3290]
+pub const D50: [f64; 2] = [0.3457, 0.3585]
+
+/// Radians per degree.
+priv const RAD: f64 = 0.017453292519943295
+
+/// xy chromaticities of an RGB space.
+@derive(Copy, Eq)
+pub struct PrimariesDef { pub r: [f64; 2], pub g: [f64; 2], pub b: [f64; 2], pub white: [f64; 2] }
+
+pub fn primaries_def(p: core.Primaries) -> PrimariesDef {
+    match p {
+        .SRGB => PrimariesDef { r: [0.640, 0.330], g: [0.300, 0.600], b: [0.150, 0.060], white: D65 }
+        .DisplayP3 => PrimariesDef { r: [0.680, 0.320], g: [0.265, 0.690], b: [0.150, 0.060], white: D65 }
+        .Rec2020 => PrimariesDef { r: [0.708, 0.292], g: [0.170, 0.797], b: [0.131, 0.046], white: D65 }
+        .ProPhoto => PrimariesDef { r: [0.7347, 0.2653], g: [0.1596, 0.8404], b: [0.0366, 0.0001], white: D50 }
+        .AdobeRGB => PrimariesDef { r: [0.640, 0.330], g: [0.210, 0.710], b: [0.150, 0.060], white: D65 }
+    }
+}
+
+pub fn xy_to_xyz(c: [f64; 2]) -> [f64; 3] { [c[0] / c[1], 1.0, (1.0 - c[0] - c[1]) / c[1]] }
+
+pub fn rgb_to_xyz(d: PrimariesDef) -> Mat3 {
+    let r = xy_to_xyz(d.r)
+    let g = xy_to_xyz(d.g)
+    let b = xy_to_xyz(d.b)
+    let m = Mat3 { m: [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]] }
+    let s = m.inverse().apply(xy_to_xyz(d.white))
+    Mat3 {
+        m: [
+            [r[0] * s[0], g[0] * s[1], b[0] * s[2]],
+            [r[1] * s[0], g[1] * s[1], b[1] * s[2]],
+            [r[2] * s[0], g[2] * s[1], b[2] * s[2]],
+        ]
+    }
+}
+
+pub const BRADFORD: Mat3 = Mat3 { m: [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]] }
+
+/// Bradford chromatic adaptation between two XYZ white points.
+pub fn adapt(src_white: [f64; 3], dst_white: [f64; 3]) -> Mat3 {
+    let s = BRADFORD.apply(src_white)
+    let d = BRADFORD.apply(dst_white)
+    BRADFORD.inverse().mul(diagonal([d[0] / s[0], d[1] / s[1], d[2] / s[2]])).mul(BRADFORD)
+}
+
+/// Linear p RGB to linear Rec.2020 (D65), with Bradford adaptation for D50 spaces.
+pub fn to_rec2020(p: core.Primaries) -> Mat3 {
+    let d = primaries_def(p)
+    let m = rgb_to_xyz(d)
+    if d.white != D65 { m = adapt(xy_to_xyz(d.white), xy_to_xyz(D65)).mul(m) }
+    rgb_to_xyz(primaries_def(.Rec2020)).inverse().mul(m)
+}
+
+pub fn from_rec2020(p: core.Primaries) -> Mat3 { to_rec2020(p).inverse() }
+
+/// Luminance weights of linear p RGB.
+pub fn luma_of(p: core.Primaries) -> [f32; 4] {
+    let y = rgb_to_xyz(primaries_def(p)).m[1]
+    [y[0].to_f32(), y[1].to_f32(), y[2].to_f32(), 0.0]
+}
+
+/// Luminance weights of linear Rec.2020.
+pub const REC2020_LUMA: [f64; 3] = [0.2627, 0.6780, 0.0593]
+
+/// Rec.2020 luminance weights of linear p RGB.
+pub fn rec2020_luma_from(p: core.Primaries) -> [f32; 3] {
+    let m = to_rec2020(p).m
+    let l = REC2020_LUMA
+    let w: [f32; 3] = [0.0; 3]
+    for j in 0..3 { w[j] = (l[0] * m[0][j] + l[1] * m[1][j] + l[2] * m[2][j]).to_f32() }
+    w
+}
+
+/// Planckian locus chromaticity (Kim et al. 2002), valid 1667..25000 K.
+pub fn kelvin_to_xy(kelvin: f64) -> [f64; 2] {
+    let t = kelvin.clamp(1667.0, 25000.0)
+    let t2 = t * t
+    let t3 = t * t * t
+    let x = if t <= 4000.0 {
+        -0.2661239e9 / t3 - 0.2343589e6 / t2 + 0.8776956e3 / t + 0.179910
+    } else {
+        -3.0258469e9 / t3 + 2.1070379e6 / t2 + 0.2226347e3 / t + 0.240390
+    }
+    let x2 = x * x
+    let x3 = x * x * x
+    let y = if t <= 2222.0 {
+        -1.1063814 * x3 - 1.34811020 * x2 + 2.18555832 * x - 0.20219683
+    } else if t <= 4000.0 {
+        -0.9549476 * x3 - 1.37418593 * x2 + 2.09137015 * x - 0.16748867
+    } else {
+        3.0817580 * x3 - 5.87338670 * x2 + 3.75112997 * x - 0.37001483
+    }
+    [x, y]
+}
+
+/// CIE 1960 uv of a chromaticity.
+priv fn xy_to_uv(c: [f64; 2]) -> [f64; 2] {
+    let d = -2.0 * c[0] + 12.0 * c[1] + 3.0
+    [4.0 * c[0] / d, 6.0 * c[1] / d]
+}
+
+/// v / |v|.
+@inline
+priv fn unit2(v: [f64; 2]) -> [f64; 2] {
+    let l = (v[0] * v[0] + v[1] * v[1]).sqrt()
+    [v[0] / l, v[1] / l]
+}
+
+/// White point for a color temperature with a tint offset perpendicular to the
+/// Planckian locus in CIE 1960 uv. Positive duv is green.
+pub fn white_xy(kelvin: f64, duv: f64) -> [f64; 2] {
+    let uv = xy_to_uv(kelvin_to_xy(kelvin))
+    let hi = xy_to_uv(kelvin_to_xy(kelvin + 10.0))
+    let lo = xy_to_uv(kelvin_to_xy(kelvin - 10.0))
+    let n = unit2([-(hi[1] - lo[1]), hi[0] - lo[0]])
+    if n[1] < 0.0 { n = [-n[0], -n[1]] }
+    let u = uv[0] + n[0] * duv
+    let v = uv[1] + n[1] * duv
+    let d = 2.0 * u - 8.0 * v + 4.0
+    [3.0 * u / d, 2.0 * v / d]
+}
+
+/// duv per tint unit.
+pub const TINT_DUV: f64 = 0.00025
+
+/// A primary's chromaticity with its hue and saturation sliders.
+priv fn turn_primary(c: [f64; 2], white: [f64; 2], hue: f32, sat: f32) -> [f64; 2] {
+    let a = hue.to_f64() / 100.0 * 20.0 * RAD
+    let dx = c[0] - white[0]
+    let dy = c[1] - white[1]
+    let rx = a.cos() * dx - a.sin() * dy
+    let ry = a.sin() * dx + a.cos() * dy
+    let k = 1.0 + sat.to_f64() / 100.0 * 0.2
+    [white[0] + rx * k, white[1] + ry * k]
+}
+
+/// Calibration (Lightroom's primaries): each camera primary's chromaticity turns
+/// around the white point by its hue slider (up to 20 degrees) and moves away
+/// from it by its saturation slider (up to 20 %). The primaries are those of
+/// Rec.2020, the working space of the develop matrices; the white stays fixed.
+/// Returns a Rec.2020 matrix applied before the white balance.
+pub fn calibration_matrix(p: core.EditParams) -> Mat3 {
+    if p.calib_red_hue == 0.0 && p.calib_red_sat == 0.0 && p.calib_green_hue == 0.0 && p.calib_green_sat == 0.0 && p.calib_blue_hue == 0.0 && p.calib_blue_sat == 0.0 { return Mat3 {} }
+    let base = primaries_def(.Rec2020)
+    let turned = PrimariesDef {
+        r: turn_primary(base.r, base.white, p.calib_red_hue, p.calib_red_sat)
+        g: turn_primary(base.g, base.white, p.calib_green_hue, p.calib_green_sat)
+        b: turn_primary(base.b, base.white, p.calib_blue_hue, p.calib_blue_sat)
+        white: base.white
+    }
+    rgb_to_xyz(base).inverse().mul(rgb_to_xyz(turned))
+}
+
+/// Offsets in slider units.
+@derive(Copy, Eq)
+pub struct LookDelta { pub contrast: f32 = 0.0, pub saturation: f32 = 0.0, pub vibrance: f32 = 0.0 }
+
+/// Camera profile look at the profile amount (0..200 %).
+pub fn profile_look_delta(look: core.ProfileLook, amount: f32) -> LookDelta {
+    let d = match look {
+        .Standard | .Camera => LookDelta {}
+        .Neutral => LookDelta { contrast: -8.0 }
+        .Vivid => LookDelta { contrast: 10.0, saturation: 12.0, vibrance: 10.0 }
+        .Landscape => LookDelta { contrast: 6.0, saturation: 4.0, vibrance: 12.0 }
+        .Portrait => LookDelta { saturation: -3.0, vibrance: -6.0 }
+        .Monochrome => LookDelta { contrast: 6.0, saturation: -100.0 }
+    }
+    let k = amount / 100.0
+    LookDelta { contrast: d.contrast * k, saturation: d.saturation * k, vibrance: d.vibrance * k }
+}
+
+/// White balance as a Rec.2020 matrix, relative to the as-shot balance.
+pub fn white_balance(p: core.EditParams, is_raw: bool, as_shot: f32) -> Mat3 {
+    if p.temperature == 0.0 && p.tint == 0.0 { return Mat3 {} }
+    let base: f64 = if is_raw && as_shot > 0.0 { as_shot.to_f64() } else { 6500.0 }
+    let target = base
+    if is_raw {
+        if p.temperature != 0.0 { target = p.temperature.to_f64() }
+    } else {
+        // Relative -100..100 for rendered images, in mired steps.
+        let mired = 1.0e6 / base - p.temperature.to_f64() * 1.1
+        target = 1.0e6 / mired.max(40.0)
+    }
+    // The light was `src` while the image was balanced for `dst`.
+    let src = xy_to_xyz(white_xy(target, p.tint.to_f64() * TINT_DUV))
+    let dst = xy_to_xyz(white_xy(base, 0.0))
+    let to_xyz = rgb_to_xyz(primaries_def(.Rec2020))
+    to_xyz.inverse().mul(adapt(src, dst)).mul(to_xyz)
+}
+
+/// Display tone parameters: shoulder mapping input white w to output white t.
+@derive(Copy, Eq, Hash, mtl.Raw)
+@repr(C)
+pub struct Tone {
+    pub k: f32 = 0.0
+    pub w: f32 = 0.0
+    pub t: f32 = 0.0
+    pub p: f32 = 0.0
+    pub mode: u32 = 0
+}
+
+pub fn tone_params(w: f64, t: f64, is_raw: bool) -> Tone {
+    if (w - t).abs() < 1.0e-4 * t { return Tone { k: t.to_f32(), w: w.to_f32(), t: t.to_f32(), p: 1.0, mode: 0 } }
+    let r = (w / t).log2().abs()
+    let k = t * (1.0 - 0.4 * r).clamp(0.45, 0.98)
+    if w > t {
+        if is_raw { k = k.min(0.7 * t) }
+        let p = (w - k) / (t - k)
+        return Tone { k: k.to_f32(), w: w.to_f32(), t: t.to_f32(), p: p.to_f32(), mode: 1 }
+    }
+    k = k.min(0.8 * w)
+    let p = (w - k) / (t - k)
+    Tone { k: k.to_f32(), w: w.to_f32(), t: t.to_f32(), p: p.to_f32(), mode: 2 }
+}
+
+pub fn curve_is_identity(c: core.ToneCurve) -> bool {
+    if c.count < 2 { return true }
+    for i in 0..c.count { if (c.points[i].x - c.points[i].y).abs() > 1.0e-6 { return false } }
+    true
+}
+
+/// Monotone cubic (Fritsch-Carlson) evaluation of a point curve, sampled into out.
+pub fn bake_curve(c: core.ToneCurve, mut out: [f32]) {
+    let n = std.num.min(c.count, core.MAX_CURVE_POINTS)
+    let len = out.len()
+    if n < 2 {
+        for i in 0..len { out[i] = i.to_f32() / (len - 1).to_f32() }
+        return
+    }
+    let xs: [f64; 16] = [0.0; 16]
+    let ys: [f64; 16] = [0.0; 16]
+    for i in 0..n {
+        xs[i] = c.points[i].x.to_f64()
+        ys[i] = c.points[i].y.to_f64()
+    }
+    // Insertion sort by x.
+    for i in 1..n {
+        let j = i
+        while j > 0 && xs[j] < xs[j - 1] {
+            let x = xs[j]
+            let y = ys[j]
+            xs[j] = xs[j - 1]
+            ys[j] = ys[j - 1]
+            xs[j - 1] = x
+            ys[j - 1] = y
+            j -= 1
+        }
+    }
+    let d: [f64; 16] = [0.0; 16]
+    let m: [f64; 16] = [0.0; 16]
+    for i in 0..n - 1 { d[i] = (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]).max(1.0e-9) }
+    m[0] = d[0]
+    m[n - 1] = d[n - 2]
+    for i in 1..n - 1 { m[i] = if d[i - 1] * d[i] <= 0.0 { 0.0 } else { (d[i - 1] + d[i]) / 2.0 } }
+    for i in 0..n - 1 {
+        if d[i] == 0.0 {
+            m[i] = 0.0
+            m[i + 1] = 0.0
+            continue
+        }
+        let a = m[i] / d[i]
+        let b = m[i + 1] / d[i]
+        let s = a * a + b * b
+        if s > 9.0 {
+            let t = 3.0 / s.sqrt()
+            m[i] = t * a * d[i]
+            m[i + 1] = t * b * d[i]
+        }
+    }
+    let seg: u64 = 0
+    for i in 0..len {
+        let x = i.to_f64() / (len - 1).to_f64()
+        let y = ys[0]
+        if x >= xs[n - 1] && x > xs[0] {
+            y = ys[n - 1]
+        } else if x > xs[0] {
+            while seg < n - 2 && x > xs[seg + 1] { seg += 1 }
+            let h = (xs[seg + 1] - xs[seg]).max(1.0e-9)
+            let t = (x - xs[seg]) / h
+            let t2 = t * t
+            let t3 = t * t * t
+            y = (2.0 * t3 - 3.0 * t2 + 1.0) * ys[seg] + (t3 - 2.0 * t2 + t) * h * m[seg] + (-2.0 * t3 + 3.0 * t2) * ys[seg + 1] + (t3 - t2) * h * m[seg + 1]
+        }
+        out[i] = y.clamp(0.0, 1.0).to_f32()
+    }
+}
+
+/// Entries of the curve table.
+pub const LUT_SIZE: u64 = 4096
+
+/// Entries of each color curve table.
+pub const COLOR_CURVE_SIZE: u64 = 256
+
+/// Floats of the five color curve tables (HueHue, HueSat, HueLum, LumSat, SatSat).
+pub const COLOR_CURVE_FLOATS: u64 = 5 * COLOR_CURVE_SIZE
+
+/// Bytes of the five color curve tables after the four tone tables.
+pub const COLOR_CURVE_BYTES: u64 = COLOR_CURVE_FLOATS * 4
+
+/// The curve table: per entry r, g, b, master, then the five color curves.
+pub fn bake_lut(p: core.EditParams) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(4 * LUT_SIZE + COLOR_CURVE_FLOATS, 0.0)
+    let tmp: Vec<f32> = Vec.filled(LUT_SIZE, 0.0)
+    for ch in 0..4 {
+        let c = match ch { 0 => p.curve_r, 1 => p.curve_g, 2 => p.curve_b, _ => p.curve_rgb }
+        bake_curve(c, mut tmp)
+        for i in 0..LUT_SIZE { out[4 * i + ch] = tmp[i] }
+    }
+    let cc = bake_color_curves(p)
+    for i in 0..COLOR_CURVE_FLOATS { out[4 * LUT_SIZE + i] = cc[i] }
+    out
+}
+
+/// True for a curve that changes nothing: empty, or all points on the middle line.
+pub fn color_curve_identity(k: u64, c: core.ToneCurve) -> bool {
+    let n = std.num.min(c.count, core.MAX_CURVE_POINTS)
+    if n == 0 || (k < 3 && n < 2) { return true }
+    for i in 0..n { if (c.points[i].y - 0.5).abs() > 1.0e-6 { return false } }
+    true
+}
+
+/// Color curves baked to effects, 256 entries each: hue shifts in degrees, factors - 1,
+/// and luminance stops for HueLum. Neutral is 0.
+pub fn bake_color_curves(p: core.EditParams) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(COLOR_CURVE_FLOATS, 0.0)
+    for k in 0..5u64 {
+        if !color_curve_identity(k, p.color_curves[k]) { bake_color_curve(k, p.color_curves[k], k * COLOR_CURVE_SIZE, mut out) }
+    }
+    out
+}
+
+/// Writes the effect table of one color curve at out[base..base+256].
+priv fn bake_color_curve(k: u64, c: core.ToneCurve, base: u64, mut out: [f32]) {
+    let xs: [f64; 18] = [0.0; 18]
+    let ys: [f64; 18] = [0.0; 18]
+    let n0 = std.num.min(c.count, core.MAX_CURVE_POINTS)
+    for i in 0..n0 {
+        xs[i] = c.points[i].x.to_f64()
+        ys[i] = c.points[i].y.to_f64()
+    }
+    for i in 1..n0 {
+        let j = i
+        while j > 0 && xs[j] < xs[j - 1] {
+            let t = xs[j]
+            xs[j] = xs[j - 1]
+            xs[j - 1] = t
+            let t = ys[j]
+            ys[j] = ys[j - 1]
+            ys[j - 1] = t
+            j -= 1
+        }
+    }
+    let hue = k < 3
+    let n: u64 = 0
+    if hue {
+        n = n0
+    } else {
+        let (px, py) = (xs, ys)
+        if n0 == 0 || px[0] > 1.0e-6 {
+            xs[n] = 0.0
+            ys[n] = 0.5
+            n += 1
+        }
+        for i in 0..n0 {
+            xs[n] = px[i]
+            ys[n] = py[i]
+            n += 1
+        }
+        if xs[n - 1] < 1.0 - 1.0e-6 {
+            xs[n] = 1.0
+            ys[n] = 0.5
+            n += 1
+        }
+    }
+    if n < 2 { return }
+    let d: [f64; 18] = [0.0; 18]
+    let m: [f64; 18] = [0.0; 18]
+    if hue {
+        for i in 0..n {
+            let j = (i + 1) % n
+            let dx = if j == 0 { xs[0] + 1.0 - xs[i] } else { xs[j] - xs[i] }
+            d[i] = (ys[j] - ys[i]) / dx.max(1.0e-9)
+        }
+        for i in 0..n {
+            let prev = (i + n - 1) % n
+            let next = (i + 1) % n
+            if d[prev] * d[i] <= 0.0 {
+                m[i] = 0.0
+            } else {
+                let h0 = if i == 0 { xs[0] + 1.0 - xs[n - 1] } else { xs[i] - xs[i - 1] }
+                let h1 = if next == 0 { xs[0] + 1.0 - xs[i] } else { xs[next] - xs[i] }
+                let w1 = 2.0 * h1 + h0
+                let w2 = h1 + 2.0 * h0
+                m[i] = (w1 + w2) / (w1 / d[prev] + w2 / d[i])
+            }
+        }
+    } else {
+        for i in 0..n - 1 { d[i] = (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]).max(1.0e-9) }
+        m[0] = d[0]
+        m[n - 1] = d[n - 2]
+        for i in 1..n - 1 {
+            if d[i - 1] * d[i] <= 0.0 {
+                m[i] = 0.0
+            } else {
+                let h0 = xs[i] - xs[i - 1]
+                let h1 = xs[i + 1] - xs[i]
+                let w1 = 2.0 * h1 + h0
+                let w2 = h1 + 2.0 * h0
+                m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+            }
+        }
+    }
+    for i in 0..COLOR_CURVE_SIZE {
+        let x = i.to_f64() / 255.0
+        let q = if hue && i == COLOR_CURVE_SIZE - 1 { 0.0 } else if hue { x.min(0.999999) } else { x }
+        let y = if hue {
+            let seg: u64 = n - 1
+            if q >= xs[0] && q < xs[n - 1] {
+                seg = 0
+                while seg + 2 < n && q >= xs[seg + 1] { seg += 1 }
+            }
+            let x0 = xs[seg]
+            let next = (seg + 1) % n
+            let x1 = if next == 0 { xs[0] + 1.0 } else { xs[next] }
+            let qq = if q < x0 { q + 1.0 } else { q }
+            hermite_eval(x0, x1, ys[seg], ys[next], m[seg], m[next], qq)
+        } else {
+            eval_monotone(xs[0..n], ys[0..n], m[0..n], x)
+        }
+        let fx = match k {
+            0 => (y - 0.5) * 120.0
+            2 => (y - 0.5) * 2.4
+            _ => y * 2.0 - 1.0
+        }
+        out[base + i] = fx.to_f32()
+    }
+}
+
+/// Monotone cubic Hermite on one segment.
+priv fn hermite_eval(x0: f64, x1: f64, y0: f64, y1: f64, m0: f64, m1: f64, x: f64) -> f64 {
+    let h = (x1 - x0).max(1.0e-9)
+    let t = ((x - x0) / h).clamp(0.0, 1.0)
+    let t2 = t * t
+    let t3 = t2 * t
+    (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (t3 - 2.0 * t2 + t) * h * m0 + (-2.0 * t3 + 3.0 * t2) * y1 + (t3 - t2) * h * m1
+}
+
+/// Monotone cubic Hermite on sorted points, flat at the ends.
+priv fn eval_monotone(xs: [f64], ys: [f64], m: [f64], x: f64) -> f64 {
+    let n = xs.len()
+    if x <= xs[0] { return ys[0] }
+    if x >= xs[n - 1] { return ys[n - 1] }
+    let seg: u64 = 0
+    while seg + 2 < n && x > xs[seg + 1] { seg += 1 }
+    hermite_eval(xs[seg], xs[seg + 1], ys[seg], ys[seg + 1], m[seg], m[seg + 1], x)
+}
+
+/// Linear sRGB -> OkLab LMS.
+pub const OKLAB_M1: Mat3 = Mat3 {
+    m: [
+        [0.4122214708, 0.5363325363, 0.0514459929],
+        [0.2119034982, 0.6806995451, 0.1073969566],
+        [0.0883024619, 0.2817188376, 0.6299787005],
+    ]
+}
+
+/// Cube roots of OkLab LMS -> OkLab.
+pub const OKLAB_M2: Mat3 = Mat3 {
+    m: [
+        [0.2104542553, 0.7936177850, -0.0040720468],
+        [1.9779984951, -2.4285922050, 0.4505937099],
+        [0.0259040371, 0.7827717662, -0.8086757660],
+    ]
+}
+
+/// OkLab of a linear sRGB color.
+pub fn oklab_from_srgb_linear(c: [f64; 3]) -> [f64; 3] {
+    let lms = OKLAB_M1.apply(c)
+    OKLAB_M2.apply([lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()])
+}
+
+/// Linear value of an sRGB encoded one.
+pub fn srgb_decode(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+
+/// Full saturation and value, hue in degrees.
+pub fn hsv_to_rgb(h_deg: f64) -> [f64; 3] {
+    let h = (h_deg % 360.0) / 60.0
+    if h < 0.0 { h += 6.0 }
+    let x = 1.0 - ((h % 2.0) - 1.0).abs()
+    match h.to_u64() {
+        0 => [1.0, x, 0.0]
+        1 => [x, 1.0, 0.0]
+        2 => [0.0, 1.0, x]
+        3 => [0.0, x, 1.0]
+        4 => [x, 0.0, 1.0]
+        _ => [1.0, 0.0, x]
+    }
+}
+
+/// OkLab hue (radians, 0..2pi) and unit ab direction of a fully saturated HSV hue.
+pub fn oklab_hue_of(h_deg: f64) -> (f64, [f64; 2]) {
+    let c = hsv_to_rgb(h_deg)
+    let lab = oklab_from_srgb_linear([srgb_decode(c[0]), srgb_decode(c[1]), srgb_decode(c[2])])
+    let hue = lab[2].atan2(lab[1])
+    if hue < 0.0 { hue += std.f64.TAU }
+    (hue, unit2([lab[1], lab[2]]))
+}
+
+/// HSV hue of each core.HslBand.
+pub const HSL_HSV_HUES: [f64; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0]

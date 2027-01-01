@@ -1,0 +1,84 @@
+namespace lens
+
+/// Share of words two word lists have in common (Jaccard, multiset counts).
+priv fn similarity(a: [Word], b: [Word]) -> f32 {
+    let common: u64 = 0
+    for x in a {
+        for y in b {
+            if x.hash == y.hash {
+                common += 1
+                break
+            }
+        }
+    }
+    let total = a.len() + b.len() - common
+    if total > 0 { common.to_f32() / total.to_f32() } else { 0.0 }
+}
+
+/// Index of the camera of the EXIF make and model: the best similarity, at least 0.5.
+pub fn Database.match_camera(db: Database, make: str, model: str) -> Option<u64> {
+    let words = words_of(make, model)
+    let best: f32 = 0.5
+    let found: Option<u64> = .None
+    for i in 0..db.cameras.len() {
+        let s = similarity(words, db.cameras[i].words)
+        if s >= best {
+            best = s
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Whether the lens works on a camera mount ("" = unknown: any).
+pub fn Database.mount_fits(db: Database, l: Lens, cam_mount: str) -> bool {
+    if cam_mount == "" || l.mounts.is_empty() { return true }
+    for m in l.mounts { if m == cam_mount { return true } }
+    if db.accepts.get_view_str(cam_mount) is .Some(accepted) {
+        for m in l.mounts { if accepted.contains(m) { return true } }
+    }
+    false
+}
+
+priv fn has(words: [Word], w: Word) -> bool {
+    for x in words { if x.hash == w.hash { return true } }
+    false
+}
+
+/// Every number of the EXIF string (focal range, f-number) must be in the lens name.
+priv fn numbers_in(words: [Word], lens_words: [Word]) -> bool {
+    for w in words { if w.number && !has(lens_words, w) { return false } }
+    true
+}
+
+/// Index of the lens of the EXIF lens string at a focal length. The similarity of the
+/// words must reach 0.6 and every number must be in the name; the focal range (with
+/// 0.5 mm slack) and the camera mount must fit.
+pub fn Database.match_lens(db: Database, lens_text: str, focal: f32, cam_mount: str) -> Option<u64> {
+    let words = words_of("", lens_text)
+    if words.is_empty() { return .None }
+    let best: f32 = 0.6
+    let found: Option<u64> = .None
+    for i in 0..db.lenses.len() {
+        let l: view Lens = db.lenses[i]
+        if l.focal_min > 0.0 && (focal < l.focal_min - 0.5 || focal > l.focal_max + 0.5) { continue }
+        // The mount is last: it compares strings.
+        let s = similarity(words, l.words)
+        if s < best || !numbers_in(words, l.words) || !db.mount_fits(l, cam_mount) { continue }
+        best = s
+        found = .Some(i)
+    }
+    found
+}
+
+/// The profile of a photo from its EXIF: the index of the lens (.None when none
+/// matches) and the numbers the calibration needs.
+pub fn Database.match_shot(db: Database, make: str, model: str, lens_text: str, focal: f32, aperture: f32, distance: f32) -> (Option<u64>, Shot) {
+    let shot = Shot { focal, aperture, distance }
+    if db.match_camera(make, model) is .Some(i) {
+        shot.crop = db.cameras[i].crop
+        shot.mount = db.cameras[i].mount.clone()
+    }
+    let found = db.match_lens(lens_text, focal, shot.mount)
+    (found, shot)
+}

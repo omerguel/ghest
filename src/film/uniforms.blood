@@ -1,0 +1,415 @@
+/// Per frame uniforms of the colour stages.
+namespace film
+
+/// Where the working image lies on the film.
+@derive(Copy, Eq, Hash)
+pub struct FilmGeometry {
+    /// Film µm per working pixel.
+    pub um_per_px: f32 = 0.0
+    /// Region origin in oriented uncropped source pixels (working scale).
+    pub origin_px: [f32; 2] = [0.0; 2]
+    /// Working pixels per source pixel.
+    pub scale: f32 = 0.0
+    /// Uncropped oriented frame size in source pixels.
+    pub frame_px: [f32; 2] = [0.0; 2]
+    /// Photo seed (catalog id hash) ^ FilmParams.grain_seed.
+    pub seed: u32 = 0
+}
+
+/// Everything the engine needs to know about one render.
+@derive(Copy, Eq, Hash)
+pub struct Frame {
+    /// Of the working region.
+    pub geometry: FilmGeometry = FilmGeometry {}
+    /// Border mask geometry (frame = the image the border goes around); frame_px 0 = geometry.
+    pub border: FilmGeometry = FilmGeometry {}
+    /// Working px -> coarse uv (whole uncropped frame).
+    pub c2p: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    /// Film µm per coarse px.
+    pub coarse_um: f32 = 0.0
+    pub shutter_s: f32 = 0.0
+    /// Scene light, used by the Film balance.
+    pub scene_kelvin: f32 = 0.0
+    /// The scene is balanced by the camera's own WB measurement (raw, or a camera JPEG / HEIC, as shot).
+    pub camera_wb: bool = false
+    /// Display luminance the median should keep (the film-off render), 0 = none.
+    pub meter_y: f32 = 0.0
+    /// Low-key frame (0-1): meter_y is (in part) the highlight point's, the lit subject.
+    pub meter_key: f32 = 0.0
+    /// RGBA32F working textures.
+    pub exporting: bool = false
+    /// Per pixel spectral kernels.
+    pub reference: bool = false
+    /// Tests: write print dye amounts instead of colour.
+    pub debug_dye: bool = false
+    /// Max linear value of the display; <= 1 = SDR.
+    pub hdr_headroom: f32 = 0.0
+    /// Zoomed view region: c2p[i][3] hold the integer anchor; canvas-sized textures are read in texel units.
+    pub anchored: bool = false
+}
+
+/// Long side of the film frame in µm.
+pub fn format_um(f: core.FilmFormat) -> f32 {
+    match f {
+        .F135 => 36000.0
+        .HalfFrame => 24000.0
+        .F645 | .F6x6 => 56000.0
+        .F6x7 => 69500.0
+        .F6x9 => 84000.0
+        .F4x5 => 121000.0
+        .F8x10 => 245000.0
+        .Super8 => 5790.0
+        .F16 => 10260.0
+        .Super16 => 12520.0
+        .Cine35 => 24890.0
+    }
+}
+
+// Bits of Uniforms.flags (film.metal FF_).
+pub const FLAG_REVERSAL: u32 = 0x1
+/// Write sublayer shares.
+pub const FLAG_SUB: u32 = 0x2
+/// Coarse DIR tail present.
+pub const FLAG_TAIL: u32 = 0x4
+pub const FLAG_BORDER: u32 = 0x8
+pub const FLAG_PREFLASH: u32 = 0x10
+/// Output the print dye amounts (tests).
+pub const FLAG_DEBUG_DYE: u32 = 0x20
+/// Hardware linear filtering of the curves and LUTs (proxy).
+pub const FLAG_HW_FILTER: u32 = 0x40
+/// Multigrade paper: print curve x is the grade curve (z = 0), lights come from the grade.
+pub const FLAG_MULTIGRADE: u32 = 0x80
+/// Subtract the grain mean shift (film_grain_bias).
+pub const FLAG_GRAIN_BIAS: u32 = 0x100
+/// B&W negative on the scan path: white point from the frame's highlights.
+pub const FLAG_BW_SCAN: u32 = 0x1000
+/// Toned B&W print: print dye slots are silver, silver, toned silver.
+pub const FLAG_TONE: u32 = 0x2000
+/// Frame.anchored.
+pub const FLAG_ANCHORED: u32 = 0x4000
+
+/// Film_Uniforms of film.metal, 1024 bytes. Layers are B, G, R.
+@derive(Copy, mtl.Raw)
+@repr(C)
+pub struct Uniforms {
+    pub recip: [f32; 4] = [0.0; 4]
+    pub dir_m: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub qmax: [f32; 4] = [0.0; 4]
+    pub curve_dom: [f32; 4] = [0.0; 4]
+    pub neg_lo: [f32; 4] = [0.0; 4]
+    pub neg_scale: [f32; 4] = [0.0; 4]
+    pub prt_lo: [f32; 4] = [0.0; 4]
+    pub prt_scale: [f32; 4] = [0.0; 4]
+    pub print_off: [f32; 4] = [0.0; 4]
+    pub preflash: [f32; 4] = [0.0; 4]
+    pub white_m: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    pub lift: [f32; 4] = [0.0; 4]
+    pub c2p: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    /// Scan tables: density lo, 1 / step (row 0); log exposure lo, 1 / step (row 1).
+    pub scan_dom: [f32; 4] = [0.0; 4]
+    /// Illuminant axis in (R - G, B - G) log exposure, the cast limit and sigma on it.
+    pub scan_auto: [f32; 4] = [0.0; 4]
+    pub scan_off: [f32; 4] = [0.0; 4]
+    pub scan_tone: [f32; 4] = [0.0; 4]
+    /// Layer log exposures (R, G, B) -> scene log10 Rec.2020 relative to the gray card.
+    pub scan_m: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    /// Scanner densities -> dye estimates.
+    pub scan_u: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    /// Display adaptation (ViewAdaptation): surround exponent, highlight knee, log2 expansion at white, gain; 0 = off.
+    pub view_adapt: [f32; 4] = [0.0; 4]
+    /// 0..2 print path: printing gamma of the negative per layer (auto timing); 3 frame analysis: green-magenta cast limit (log).
+    pub print_auto: [f32; 4] = [0.0; 4]
+    /// Grain mean correction: region origin mod block, block (px).
+    pub gbias: [f32; 4] = [0.0; 4]
+    /// B&W print toning: amount, toner (1 selenium, 2 sepia, 3 gold), 0, 1 / paper Dmax (silver).
+    pub tone: [f32; 4] = [0.0; 4]
+    /// Scan path, colour negative: 1 / scanner gamma per layer, 1 = the shared profile (scan.blood ScanProfile).
+    pub scan_fix: [f32; 4] = [0.0; 4]
+    /// Scanner densities of the gray card: the gray point; 3 per-channel share of the tone.
+    pub scan_gd: [f32; 4] = [0.0; 4]
+    /// Shared profile: stock scanner gamma / profile gamma, frame analysis -> profile units.
+    pub scan_rel: [f32; 4] = [0.0; 4]
+    /// Median target: display Y (0 = off); print: camera log H of a gray at that Y (nominal lights); film exposure (log); rating of the negative (log).
+    pub meter: [f32; 4] = [0.0; 4]
+    /// 0: share of the highlight point (97 %) in the metered point (Frame.meter_key).
+    pub meter_key: [f32; 4] = [0.0; 4]
+    pub gain: f32 = 0.0
+    pub sigma_px: f32 = 0.0
+    pub radius: i32 = 0
+    pub tail_w: f32 = 0.0
+    pub auto_balance: f32 = 0.0
+    pub scan_sat: f32 = 0.0
+    /// Path.
+    pub path: u32 = 0
+    /// FLAG_ bits.
+    pub flags: u32 = 0
+    // Pipeline v2 stages (engine.md); all zero = identity. Layout per stage in its file.
+    /// lab.blood, shaders/lab.h.
+    pub lab: [[f32; 4]; 4] = [[0.0; 4]; 4]
+    /// style.blood, shaders/style.h.
+    pub style: [[f32; 4]; 6] = [[0.0; 4]; 6]
+    /// style.blood: print exposure remap, 16 knots.
+    pub style_curve: [[f32; 4]; 4] = [[0.0; 4]; 4]
+    /// wb.blood, shaders/wb.h.
+    pub wb: [[f32; 4]; 6] = [[0.0; 4]; 6]
+    /// mode.blood, shaders/mode.h.
+    pub mode: [f32; 4] = [0.0; 4]
+    /// look.blood, shaders/look.h.
+    pub look: [[f32; 4]; 4] = [[0.0; 4]; 4]
+}
+
+@inline
+pub fn Uniforms.has(u: Uniforms, flag: u32) -> bool { (u.flags & flag) != 0 }
+
+@inline
+pub fn Uniforms.set(mut u: Uniforms, flag: u32, on: bool) { u.flags = if on { u.flags | flag } else { u.flags & ~flag } }
+
+/// True when the DIR matrix has a value: the development needs the inhibitor passes.
+pub fn Uniforms.has_dir(u: Uniforms) -> bool { u.dir_m != [[0.0; 4]; 3] }
+
+@derive(Copy, Eq)
+pub struct ScannerPreset {
+    /// Tone exponent; mid log slope = 0.82 * contrast.
+    pub contrast: f32
+    pub black: f32 = 0.0
+    pub white: f32 = 1.0
+    pub saturation: f32
+    /// Scanner density offsets B, G, R (positive = more of that colour).
+    pub offset: [f32; 3] = [0.0; 3]
+    /// Cyan-blue shadows: log exposure taken from red (half of it added to blue), full at 1.2 log under the gray card.
+    pub shadow: f32 = 0.0
+}
+
+/// Lab references: Frontier cooler with cyan-blue shadows and a soft rich
+/// black; Noritsu warmer and a little magenta, denser and richer colour. Saturation on top
+/// of the shared profile (whose matrix takes out the average interimage saturation).
+pub fn scanner_preset(s: core.Scanner) -> ScannerPreset {
+    match s {
+        .Neutral => ScannerPreset { contrast: 1.22, saturation: 1.15 }
+        .Frontier => ScannerPreset { contrast: 1.30, black: 0.001, saturation: 1.15, offset: [0.010, 0.004, -0.006], shadow: 0.04 }
+        .Noritsu => ScannerPreset { contrast: 1.28, black: 0.0006, saturation: 1.2, offset: [-0.006, -0.003, 0.006] }
+        .Flextight => ScannerPreset { contrast: 1.12, white: 1.06, saturation: 1.1 }
+    }
+}
+
+/// Frame analysis on camera-balanced raws (log exposure along the illuminant axis).
+const AXIS_MAX_CAMERA_WB: f32 = 0.04
+const AXIS_SIGMA_CAMERA_WB: f32 = 0.10
+
+pub const DIR_RADIUS_UM: f32 = 20.0
+pub const DIR_TAIL_UM: f32 = 200.0
+pub const DIR_TAIL_WEIGHT: f32 = 0.06
+
+/// Viewing flare of the medium at flare = 1.
+priv fn Tables.stock_flare(t: Tables) -> f64 {
+    match t.path() {
+        // Glossy print in a lit room; the display adds its own surround flare.
+        .Print => if t.prt.stock.kind == .PrintFilm { 0.002 } else { 0.0035 }
+        .Slide => 0.002
+        .Scan => 0.0
+    }
+}
+
+/// The uniforms of a render. tail: the coarse DIR tail is there.
+pub fn Tables.uniforms(t: Tables, sys: System, tail: bool, p: core.FilmParams, f: Frame) -> Uniforms {
+    let u = Uniforms { path: t.path().index().to_u32() }
+    let path = t.path()
+    let r: [f64; 3] = [0.0; 3]
+    if p.reciprocity { r = t.neg.stock.reciprocity_offset(f.shutter_s.to_f64()) }
+    u.recip = [r[0].to_f32(), r[1].to_f32(), r[2].to_f32(), t.neg.log_h_ref.to_f32()]
+    u.dir_m = t.neg.dir_matrix(p.interlayer)
+    u.qmax = vec4(t.neg.dye_max)
+    let nd = t.neg.curve_dom()
+    u.curve_dom = [nd[0], 1.0 / nd[1], 0.0, 1.0]
+    if path == .Print {
+        let pd = t.prt.curve_dom()
+        u.curve_dom[2] = pd[0]
+        u.curve_dom[3] = 1.0 / pd[1]
+    }
+    let n1 = (LUT_N - 1).to_f32()
+    for i in 0..3 {
+        u.neg_lo[i] = t.neg_lo[i]
+        u.neg_scale[i] = n1 / (t.neg_hi[i] - t.neg_lo[i])
+        u.prt_lo[i] = t.prt_lo[i]
+        u.prt_scale[i] = if t.prt_hi[i] > t.prt_lo[i] { n1 / (t.prt_hi[i] - t.prt_lo[i]) } else { 0.0 }
+    }
+    // Push: the film is rated at EI x 2^push (prepare.blood push_morph).
+    u.gain = ((2.0f64).pow((p.exposure - p.push).to_f64()) * (10.0f64).pow(t.neg_rating(sys))).to_f32()
+    u.set(FLAG_REVERSAL, t.neg.reversal)
+    u.set(FLAG_BORDER, p.border != .None)
+
+    // DIR
+    let dir = t.neg.stock.dir
+    let radius_um = if dir.radius_um > 0.0 { dir.radius_um } else { DIR_RADIUS_UM }
+    u.sigma_px = radius_um * p.inhibitor_radius.max(0.05) / f.geometry.um_per_px.max(1.0e-3)
+    // 2.5 sigma holds 98.8 % of the Gaussian and keeps radii up to 3.2 px (45 um on a 135
+    // proxy at 2560 px) in the fused kernel.
+    u.radius = (2.5 * u.sigma_px).ceil().to_i32()
+    if tail && u.has_dir() {
+        u.set(FLAG_TAIL, true)
+        u.tail_w = if dir.tail_um > 0.0 || dir.tail_weight > 0.0 { dir.tail_weight } else { DIR_TAIL_WEIGHT }
+        u.c2p = f.c2p
+    }
+
+    // Print
+    let beta = p.bleach_bypass.clamp(0.0, 1.0) * 0.6
+    // A slide is both negative and print: its silver always darkens the view.
+    if p.bleach_target == .Negative && path != .Slide { u.lift[2] = beta } else { u.lift[3] = beta }
+    let mg = t.mg.is_ok()
+    let off = t.print_offsets()
+    for j in 0..3 {
+        // Lights are R, G, B; print layers B, G, R. Filtration of a multigrade paper comes from the grade.
+        let pts = if mg { 25.0 } else { p.printer_lights[2 - j] }
+        u.print_off[j] = off[j].to_f32() + 0.025 * (pts - 25.0) + 0.30103 * p.print_exposure
+    }
+    u.set(FLAG_MULTIGRADE, mg)
+    if path == .Print && t.prt.stock.kind == .BWPaper && p.toning != .None && p.toning_amount > 0.0 {
+        u.set(FLAG_TONE, true)
+        u.tone = [p.toning_amount.clamp(0.0, 1.0), p.toning.index().to_f32(), 0.0, (1.0 / t.prt.dye_max[0].max(1.0e-3)).to_f32()]
+    }
+    if p.preflash > 0.0 && path == .Print {
+        u.set(FLAG_PREFLASH, true)
+        for j in 0..3 { u.preflash[j] = (p.preflash.to_f64() * (10.0f64).pow(t.cal.print_aim[j])).to_f32() }
+    }
+
+    // White, black and flare.
+    if path != .Scan {
+        let w = if p.paper_white == .Absolute { t.cal.light_xyz } else { t.cal.white_xyz }
+        let sc = 1.0 / w[1]
+        u.white_m = REC2020_TO_XYZ.inverse().mul(adapt(div3(w, w[1]), D65_XYZ)).mul(diagonal([sc, sc, sc])).rows4()
+        // Lift that puts the darkest patch at paper_black * Dmax.
+        let ymax = (10.0f64).pow(-t.dmax_view)
+        let pb = p.paper_black.to_f64().clamp(0.1, 1.0)
+        let fb = (((10.0f64).pow(-pb * t.dmax_view) - ymax) / (1.0 - ymax).max(1.0e-6)).max(0.0)
+        let ff = p.flare.to_f64().clamp(0.0, 10.0) * t.stock_flare()
+        let lift = 1.0 - (1.0 - fb) * (1.0 - ff)
+        // Absolute white keeps the paper below display white.
+        u.lift[0] = lift.to_f32()
+        u.lift[1] = (1.0 - lift).to_f32()
+    }
+    if path != .Slide {
+        // Frame analysis tables, scan path and printer auto timing.
+        u.scan_dom = [t.cal.scan_lo.to_f32(), (1.0 / t.cal.scan_step).to_f32(), t.cal.scan_llo.to_f32(), (1.0 / t.cal.scan_lstep).to_f32()]
+        // Colour cast along the illuminant axis: up to 0.8 log, every near-axis pixel votes.
+        // A raw with the As Shot balance has been balanced by the camera's measurement of
+        // the light: only a small residual is corrected, and saturated blue or amber areas
+        // (sky, sea, sand) do not vote as grays with a cast. The camera's balance measures
+        // tint too: the green-magenta cast gets the same small limit (it was 0.15 log at 60 %).
+        let camera = f.camera_wb && p.balance == .AsShot
+        u.print_auto[3] = if camera { AXIS_MAX_CAMERA_WB } else { 0.15 }
+        u.scan_auto = [
+            t.cal.scan_axis[0].to_f32(), t.cal.scan_axis[1].to_f32(), if camera { AXIS_MAX_CAMERA_WB } else { 0.8 },
+            if camera { AXIS_SIGMA_CAMERA_WB } else { 0.0 },
+        ]
+        u.scan_u = t.cal.scan_u.rows4()
+        u.auto_balance = p.auto_balance.clamp(0.0, 1.0)
+    }
+    if path == .Print { for j in 0..3 { u.print_auto[j] = t.cal.print_gamma[j].to_f32() } }
+    if path == .Scan {
+        u.lift[1] = 1.0
+        let sp = scanner_preset(p.scanner)
+        u.scan_off = [sp.offset[0], sp.offset[1], sp.offset[2], sp.shadow]
+        u.scan_m = t.cal.scan_m.rows4()
+        if t.cal.scan_fixed {
+            let g = t.cal.scan_gamma
+            u.scan_fix = [(1.0 / g[0]).to_f32(), (1.0 / g[1]).to_f32(), (1.0 / g[2]).to_f32(), 1.0]
+            u.scan_gd = [t.cal.scan_gray[0].to_f32(), t.cal.scan_gray[1].to_f32(), t.cal.scan_gray[2].to_f32(), sys.scan_channel_tone]
+            for j in 0..3 { u.scan_rel[j] = (t.cal.scan_slope[j] / g[j]).to_f32() }
+        }
+        let pe = sp.contrast.max(1.02)
+        let m = (0.18f32).pow(pe)
+        u.scan_tone = [pe, m * (1.0 - 0.18) / 0.18, sp.black, 1.0 / sp.white]
+        u.scan_sat = sp.saturation
+        u.set(FLAG_BW_SCAN, t.neg.mono)
+    }
+    if t.display_adaptation(p, f.hdr_headroom) is .Some(a) { u.view_adapt = [a.gamma, a.knee, a.expand, a.gain] }
+    // First-pick meter (frame analysis): the median keeps the film-off brightness.
+    if f.meter_y > 0.0 && path != .Slide && !t.neg.reversal {
+        u.meter = [f.meter_y, 0.0, (STOP * p.exposure.to_f64()).to_f32(), 0.0]
+        u.meter_key = [f.meter_key.clamp(0.0, 1.0), 0.0, 0.0, 0.0]
+        if path == .Print { u.meter[1] = t.metered_log_h(u, f.meter_y.to_f64()).to_f32() }
+    }
+    u.meter[3] = t.cal.rating.to_f32()
+    u.set(FLAG_DEBUG_DYE, f.debug_dye)
+    // Half float tables use hardware trilinear / linear filtering; float tables keep the
+    // exact tetrahedral and linear interpolation.
+    u.set(FLAG_HW_FILTER, t.half)
+    u.set(FLAG_ANCHORED, f.anchored)
+    lab_uniforms(t, mut u, p)
+    style_uniforms(t, mut u, p)
+    wb_uniforms(t, mut u, p)
+    mode_uniforms(t, mut u, p)
+    look_uniforms(t, mut u, p)
+    u
+}
+
+/// Camera log H of a gray that the print system shows at display luminance y: its gray
+/// scale inverted (flare lift taken out first).
+priv fn Tables.metered_log_h(t: Tables, u: Uniforms, y: f64) -> f64 {
+    let v = y
+    // Display adaptation below its knee.
+    if u.view_adapt[3] > 0.0 { v = (v / u.view_adapt[3].to_f64()).pow(1.0 / u.view_adapt[0].to_f64()) }
+    let ty = ((v - u.lift[0].to_f64()) / u.lift[1].to_f64().max(1.0e-6)).max(1.0e-6).log10()
+    let s = t.print_sys
+    if ty >= s[PRINT_SYS_N - 1] { return PRINT_SYS_LO + (PRINT_SYS_N - 1).to_f64() * PRINT_SYS_STEP }
+    if ty > s[0] {
+        for k in 0..PRINT_SYS_N - 1 {
+            if ty <= s[k + 1] { return PRINT_SYS_LO + (k.to_f64() + (ty - s[k]) / (s[k + 1] - s[k]).max(1.0e-9)) * PRINT_SYS_STEP }
+        }
+    }
+    PRINT_SYS_LO
+}
+
+/// Mid gray of a projected print film on the display in Viewing mode: L* ~47.6, as a
+/// reflection print of the gray card (0.18) a little darker.
+pub const VIEW_MID: f64 = 0.165
+/// Slides: the gray card at the slide films' own colorimetric level on the light table (L*
+/// 54, about 0.66 D above the clear film: E100 and Velvia put it there), so a slide is not
+/// darkened toward the print aim and keeps its colour; a stock with a lighter gray (Provia,
+/// Kodachrome) is exposed down to it.
+pub const VIEW_MID_SLIDE: f64 = 0.22
+/// Surround compensation to the dim surround of a display: one power on luminance per
+/// viewing condition, the same for every stock. Projection in a dark cinema:
+/// Bartleson-Breneman dark -> dim, ~0.8. A slide on a light table is surrounded by the
+/// bright table (an average surround): 1, which also keeps every slide black at or below
+/// its colorimetric value.
+pub const VIEW_SURROUND_PROJECTION: f32 = 0.8
+pub const VIEW_SURROUND_SLIDE: f32 = 1.0
+/// Peak of the clear film above paper white on EDR displays in Viewing mode.
+pub const VIEW_PEAK_SLIDE: f32 = 3.0
+pub const VIEW_PEAK_PROJECTION: f32 = 2.0
+
+@derive(Copy, Eq)
+pub struct ViewAdaptation {
+    /// Surround exponent.
+    pub gamma: f32
+    /// Exposure: the gray card of the medium at VIEW_MID.
+    pub gain: f32
+    /// Medium luminance where the highlight expansion starts (one stop over the gray card).
+    pub knee: f32
+    /// log2 of the expansion at the medium's white: white lands at the peak.
+    pub expand: f32
+    /// Output of the medium's white (1 = display white).
+    pub peak: f32
+}
+
+/// Viewing mode for media seen by transmitted light (print film projected in a dark room,
+/// slides on a light table); None for the others. Two parts: an exposure gain that puts the
+/// medium's gray card at VIEW_MID / VIEW_MID_SLIDE (a denser stock is a darker exposure, not
+/// a softer one) and the surround exponent, the same for all stocks, so the mid-tone
+/// contrast changes the same way for every stock. Above one stop over the gray card the
+/// highlights move smoothly to the medium's white at display white (SDR) or at the clear
+/// film's peak (EDR, within the headroom).
+pub fn Tables.display_adaptation(t: Tables, p: core.FilmParams, headroom: f32) -> Option<ViewAdaptation> {
+    let slide = t.path() == .Slide
+    let projected = t.path() == .Print && t.prt.stock.kind == .PrintFilm
+    if !(slide || projected) || p.display != .Viewing { return .None }
+    let mid = t.cal.mid_y.clamp(0.01, 0.5)
+    let gamma = if slide { VIEW_SURROUND_SLIDE } else { VIEW_SURROUND_PROJECTION }
+    let gain = ((if slide { VIEW_MID_SLIDE } else { VIEW_MID }) / mid.pow(gamma.to_f64())).to_f32()
+    let peak = headroom.clamp(1.0, if slide { VIEW_PEAK_SLIDE } else { VIEW_PEAK_PROJECTION })
+    .Some(ViewAdaptation { gamma, gain, knee: (2.0 * mid).min(0.7).to_f32(), expand: sp_log2(peak / gain), peak })
+}
+
+/// Brightest output value of the film for a display headroom (1 = SDR white).
+pub fn Tables.output_white(t: Tables, p: core.FilmParams, headroom: f32) -> f32 { if t.display_adaptation(p, headroom) is .Some(a) { a.peak } else { 1.0 } }

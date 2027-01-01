@@ -1,0 +1,196 @@
+/// The color picker (I, or Alt held): the color of the source and of the edited photo under the mouse. A click copies it, the
+/// wheel changes the format.
+namespace app
+
+/// Precise scroll of a trackpad, in points, that counts as one step of a wheel.
+priv const PICKER_SCROLL_STEP: f32 = 30.0
+/// Seconds that "Copied" shows.
+priv const PICKER_COPIED: f64 = 0.8
+
+/// The pixel under the mouse. The same pixel has the same color until the view renders again.
+@derive(Copy, Eq)
+struct PickedPixel {
+    src: develop.SourceId
+    /// The render on screen.
+    texture: core.TextureId
+    rev: u64
+    /// Texel of the source.
+    source: [u64; 2]
+    /// Texel of the render.
+    edited: [i64; 2]
+}
+
+/// Linear sRGB.
+@derive(Copy)
+struct PickedColors { pixel: PickedPixel, source: [f32; 3], edited: [f32; 3] }
+
+/// A click whose color is not known yet.
+@derive(Copy)
+struct PickerCopy { photo: catalog.PhotoId, at: core.Vec2 }
+
+pub struct ColorPicker {
+    /// On without the Alt key.
+    pub latched: bool = false
+    /// Shows the source, not the edited photo.
+    priv source: bool = false
+    priv format: colorinspect.Format = colorinspect.Format.Hex
+    pub probe: develop.ColorProbe = develop.ColorProbe {}
+    /// The pixel that the probe reads.
+    priv asked: Option<PickedPixel> = .None
+    priv colors: Option<PickedColors> = .None
+    /// The last place of the mouse on the photo.
+    priv point: Option<core.Vec2> = .None
+    priv copy: Option<PickerCopy> = .None
+    priv copied_until: f64 = 0.0
+    priv scroll: f32 = 0.0
+}
+
+pub fn App.color_picker_enabled(a: App) -> bool {
+    // Alt subtracts and erases in the masking tool, so it does not hold the picker there.
+    let held = a.ui.input.modifiers.contains(.Alt) && !a.masks.active
+    (a.picker.latched || a.picker.copy.is_some() || held) && !a.edit.eyedropper && !a.space_pan && !a.any_modal_open() && a.ui.focus.is_none()
+}
+
+priv fn ColorPicker.forget(mut p: ColorPicker) {
+    p.point = .None
+    p.copy = .None
+    p.colors = .None
+}
+
+pub fn App.color_picker_toggle(mut a: App) {
+    a.picker.latched = !a.picker.latched
+    a.picker.forget()
+}
+
+/// True while the picker has the mouse. The box with the values stays in the corner, so the mouse can go to it and the color
+/// of the last pixel stays.
+pub fn App.color_picker_view(mut a: App, area: core.Rect) -> bool needs { AppSys } {
+    if !a.color_picker_enabled() {
+        a.picker.forget()
+        // Takes an old answer, so the next request can start at once.
+        let _ = a.picker.probe.poll()
+        return false
+    }
+    a.viewer_request_full()
+    let box = core.rect(area.x + 10.0, area.y + area.h - 96.0, (area.w - 20.0).min(332.0), 86.0)
+    if box.w <= 0.0 || area.h < 106.0 { return true }
+    a.picker_mouse(box)
+    let pixel = a.picked_pixel()
+    a.picker_read(pixel)
+    if a.picker.copy.is_some() {
+        if pixel.is_none() { a.picker.copy = .None } else if a.picked_color(pixel) is .Some(c) { a.picker_copy(c) }
+    }
+    a.picker_box(box, pixel)
+    true
+}
+
+/// The mouse on the photo picks the pixel and a click copies its color. The wheel changes the format.
+priv fn App.picker_mouse(mut a: App, box: core.Rect) {
+    let mouse = a.ui.input.mouse_pos
+    if a.picker.copy is .Some(c) && c.photo != a.viewer.photo { a.picker.copy = .None }
+    let over_box = a.ui.hoverable(box)
+    let over_photo = a.ui.hoverable(a.viewer.shown.dst) && a.viewer.shown.view_rect.contains(mouse) && !over_box
+    if over_photo {
+        if a.picker.copy.is_none() { a.picker.point = .Some(mouse) }
+        a.platform_cursor(.Crosshair)
+        if a.ui.input.mouse_pressed.contains(.Left) { a.picker.copy = .Some(PickerCopy { photo: a.viewer.photo, at: mouse }) }
+    }
+    if !over_photo && !over_box { return }
+    let step = a.ui.input.wheel_ticks.y
+    if step == 0.0 && a.ui.input.scroll_precise && !a.ui.input.scroll_momentum {
+        a.picker.scroll += a.ui.input.scroll.y
+        if a.picker.scroll.abs() >= PICKER_SCROLL_STEP {
+            step = a.picker.scroll
+            a.picker.scroll = 0.0
+        }
+    }
+    if step != 0.0 { a.picker.next_format(step > 0.0) }
+}
+
+priv fn ColorPicker.next_format(mut p: ColorPicker, forward: bool) {
+    let n = colorinspect.Format.values().len()
+    p.format = colorinspect.Format.at((p.format.index() + if forward { 1 } else { n - 1 }) % n) ?? .Hex
+}
+
+/// None: no photo there.
+priv fn App.picked_pixel(a: App) -> Option<PickedPixel> needs { AppSys } {
+    let at = if a.picker.copy is .Some(c) { c.at } else { a.picker.point? }
+    let shown = a.viewer.shown
+    if !shown.ok || shown.src != a.viewer.src || shown.view.tinted() || !shown.dst.contains(at) { return .None }
+    let tex = a.gpu.get_texture(shown.id)
+    if tex.is_none() { return .None }
+    // The center of the device pixel under the mouse.
+    let s = a.ui.input.dpi_scale
+    let origin = shown.view_rect.pos()
+    let px = at.sub(origin).scale(s)
+    let center = core.v2(px.x.floor() + 0.5, px.y.floor() + 0.5)
+    let source = a.dev.view_source_pixel(shown.src, shown.params, shown.view, center)?
+    let on = origin.add(center.div(core.v2(s, s))).sub(shown.dst.pos()).div(shown.dst.size())
+    let size = tex.info()
+    let edited = [
+        ((shown.uv.x + on.x * shown.uv.w) * size.width.to_f32()).floor().to_i64()
+        ((shown.uv.y + on.y * shown.uv.h) * size.height.to_f32()).floor().to_i64()
+    ]
+    .Some(PickedPixel { src: shown.src, texture: shown.id, rev: shown.rev, source, edited })
+}
+
+/// Reads the color of a pixel from the GPU. The answer comes some frames later.
+priv fn App.picker_read(mut a: App, pixel: Option<PickedPixel>) needs { AppSys } {
+    if a.picker.probe.poll() is .Some(c) && pixel is .Some(p) && a.picker.asked == pixel && c.edited[3] > 0.0 {
+        let to_srgb = develop.from_rec2020(.SRGB)
+        a.picker.colors = .Some(PickedColors { pixel: p, source: picked_rgb(to_srgb, c.source), edited: picked_rgb(to_srgb.mul(develop.to_rec2020(.DisplayP3)), c.edited) })
+    }
+    let known = a.picker.colors is .Some(c) && pixel == .Some(c.pixel)
+    if !known && a.picker.probe.cmd.is_none() && pixel is .Some(p) {
+        let tex = a.gpu.get_texture(p.texture)
+        if a.dev.color_probe_begin(mut a.picker.probe, a.cmd, p.src, p.source, tex, p.edited) { a.picker.asked = pixel }
+    }
+    if !a.picker.probe.cmd.is_none() { a.wake_in(0.008) }
+}
+
+priv fn picked_rgb(m: develop.Mat3, c: [f32; 4]) -> [f32; 3] {
+    let v = m.apply([c[0].to_f64(), c[1].to_f64(), c[2].to_f64()])
+    [v[0].to_f32(), v[1].to_f32(), v[2].to_f32()]
+}
+
+/// None: the color of the pixel is not known yet.
+priv fn App.picked_color(a: App, pixel: Option<PickedPixel>) -> Option<[f32; 3]> {
+    let c = a.picker.colors?
+    if pixel != .Some(c.pixel) { return .None }
+    .Some(if a.picker.source { c.source } else { c.edited })
+}
+
+priv fn App.picker_copy(mut a: App, color: [f32; 3]) needs { AppSys } {
+    let _ = ui.Clipboard.set(colorinspect.value(color, a.picker.format))
+    a.picker.copy = .None
+    a.picker.copied_until = a.ui.input.time + PICKER_COPIED
+    a.wake_in(PICKER_COPIED)
+}
+
+/// The box with the color, its text, and the choice of the photo and the format.
+priv fn App.picker_box(mut a: App, box: core.Rect, pixel: Option<PickedPixel>) needs { AppSys } {
+    let th = a.ui.theme
+    a.ui.draw_rect(box, th.backdrop, radius: 9.0)
+    let r = core.rect(box.x + 8.0, box.y + 5.0, 62.0, 24.0)
+    if a.workspace_button("Source##picker", r, a.picker.source, true) { a.picker.source = true }
+    r.x += r.w
+    if a.workspace_button("Edited##picker", r, !a.picker.source, true) { a.picker.source = false }
+    r.x += r.w + 8.0
+    r.w = box.right() - r.x - 8.0
+    if a.workspace_button(a.picker.format.label(), r, false, true) { a.picker.next_format(true) }
+
+    let color = a.picked_color(pixel)
+    let text_r = core.rect(box.x + 44.0, box.y + 31.0, box.w - 54.0, 36.0)
+    let ia = a.ui.interact(a.ui.id("copy color"), text_r)
+    if color is .Some(c) {
+        let e = colorinspect.encoded(c)
+        a.ui.draw_rect(core.rect(box.x + 10.0, box.y + 36.0, 26.0, 26.0), core.rgba(e[0], e[1], e[2], 1.0), radius: 4.0, border: a.ui.px(), border_color: th.separator)
+        a.ui.draw_text_rect(colorinspect.value(c, a.picker.format), text_r, th.text, font: .Mono, size: th.font_size_small)
+        if ia.clicked { a.picker_copy(c) }
+    } else {
+        a.ui.draw_text_rect("—", text_r, th.text_dim, font: .Mono, size: th.font_size_small)
+    }
+    let transfer = a.picker.format.transfer()
+    let label = if a.picker.copied_until > a.ui.input.time { "Copied" } else if a.viewer.is_full() { transfer } else { "Preview · $transfer" }
+    a.ui.draw_text_rect(label, core.rect(box.x + 44.0, box.y + 62.0, box.w - 54.0, 18.0), th.text_dim, size: th.font_size_small)
+}

@@ -1,0 +1,171 @@
+/// The lens blur, a stage of the canvas between the detail and the film, so the view, thumbnails and exports have it. What
+/// stays sharp is a depth range, an ellipse or a band (core.BlurFocus).
+///
+/// Depth map of a photo (the depth model of package ai, relative
+/// inverse depth: 1 = nearest). The map is R8 at the AI tile size (stored normalized
+/// coordinates like the masks), so the kernels sample it through the same
+/// photo-to-stored map as the canvas (resample_warp).
+namespace develop
+
+/// Lens blur radius of the full amount, fraction of the long edge of the image.
+pub const LENS_BLUR_MAX: f32 = 0.03
+
+/// Median depth of the center box of the map (the subject of a centered photo), 0..1.
+pub fn center_depth(data: [u8], w: u64, h: u64) -> f32 {
+    let hist: [u64; 256] = [0; 256]
+    let n: u64 = 0
+    for y in h * 2 / 5..h * 3 / 5 {
+        for x in w * 2 / 5..w * 3 / 5 {
+            hist[data[y * w + x].to_u64()] += 1
+            n += 1
+        }
+    }
+    if n == 0 { return 0.5 }
+    let acc: u64 = 0
+    for i in 0..256 {
+        acc += hist[i]
+        if 2 * acc >= n { return i.to_f32() / 255.0 }
+    }
+    0.5
+}
+
+/// Copies the depth map of the source (w x h texels, R8).
+pub fn Develop.set_depth(mut d: Develop, id: SourceId, data: [u8], w: u64, h: u64) needs { mtl.Gpu } {
+    if data.len() != w * h || w == 0 || h == 0 { return }
+    if d.sources.index_of_opt(id) is .Some(i) {
+        let vs = d.sources.values_view_mut()
+        let tex = mtl.Gpu.new_texture(mtl.TextureDesc { format: .R8Unorm, width: w, height: h, storage: .Shared })
+        tex.write(mtl.Region { w, h }, 0, data, w)
+        vs[i].depth_focus = center_depth(data, w, h)
+        vs[i].depth.release()
+        vs[i].depth = tex
+        vs[i].depth_gen += 1
+        d.target.invalidate(mut vs[i], false)
+    }
+}
+
+/// True when the source has a depth map.
+pub fn Develop.has_depth(d: Develop, id: SourceId) -> bool { if d.source(id) is .Some(s) { !s.depth.is_none() } else { false } }
+
+/// Canvas px per px of the copy that blurs of this radius are gathered on. The factors divide REGION_ALIGN, so all anchored
+/// regions have the same copy.
+priv fn blur_factor(radius: f32) -> u64 { if radius <= 8.0 { 1 } else if radius <= 24.0 { 2 } else if radius <= 48.0 { 4 } else { 8 } }
+
+/// Canvas px a lens blur reads beyond its pixel (the anchored margin of the region).
+pub fn lens_reach(p: core.EditParams, g: Geometry, scale: f32) -> i64 {
+    if p.lens_blur_amount <= 0.0 { return 0 }
+    let radius = p.lens_blur_amount / 100.0 * LENS_BLUR_MAX * g.oriented.x.max(g.oriented.y) * scale
+    radius.ceil().to_i64() + 2 * blur_factor(radius).to_i64() + 2
+}
+
+/// The blur of p can run: Depth waits for the map.
+pub fn Source.lens_blur_on(s: Source, p: core.EditParams) -> bool { p.lens_blur_amount > 0.0 && (p.blur_focus() != .Depth || !s.depth.is_none()) }
+
+/// Folds the lens blur of an edit into a cache key.
+pub fn mix_lens_blur(mut key: u64, p: core.EditParams) {
+    mix_f32(mut key, [p.lens_blur_amount, p.lens_blur_shape, p.lens_blur_near, p.lens_blur_far, p.lens_blur_focus])
+    mix_f32(mut key, [p.lens_blur_x, p.lens_blur_y, p.lens_blur_width, p.lens_blur_height, p.lens_blur_angle, p.lens_blur_feather])
+}
+
+/// Widest feather, in radii of the sharp part.
+pub const LENS_FEATHER_MAX: f32 = 3.0
+
+/// Distance from the edge of the sharp part to the full blur, in radii of the sharp part.
+pub fn lens_feather(p: core.EditParams) -> f32 { (p.lens_blur_feather / 100.0).clamp(0.0, 1.0) * LENS_FEATHER_MAX + 0.02 }
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct LensCocUniforms {
+    /// Radius of the full blur (canvas px), sharp depth from and to, index of the core.BlurFocus.
+    range: [f32; 4]
+    /// Round and Band: center and unit x axis, stored px.
+    place: [f32; 4]
+    /// 1 / radii (stored px), 1 / feather.
+    size: [f32; 4]
+    /// Stored size, px.
+    full: [f32; 4]
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct LensBlurUniforms {
+    /// The image in canvas px [lo, hi).
+    lo: [i32; 2]
+    hi: [i32; 2]
+    /// Frame px of canvas px (0, 0).
+    origin: [i32; 2]
+    shape: i32
+    factor: i32
+}
+
+pub fn Canvas.release_lens_blur(mut c: Canvas) needs { mtl.Gpu } {
+    release_texture(mut c.coc)
+    release_texture(mut c.blur)
+    for i in 0..2 { release_texture(mut c.blur_small[i]) }
+}
+
+/// Blurs detail into blur and makes it the color of the canvas. Call it only when lens_blur_on.
+pub fn Canvas.encode_lens_blur(mut c: Canvas, k: Kernels, cmd: mtl.CommandBuffer, s: Source, p: core.EditParams, g: Geometry, r: Region) needs { mtl.Gpu } {
+    let size = c.size
+    ensure_texture(mut c.coc, size[0], size[1], .R16Float)
+    ensure_texture(mut c.blur, size[0], size[1], .RGBA16Float)
+    let (frame_from_canvas, anchor) = r.canvas_affine()
+    let w = Warp { proj: g.oriented_from_frame.mul(frame_from_canvas.to_proj()), lens: g.lens, src: g.src_from_oriented }
+    // The sharp band is the subject depth, widened by Near (nearer) and Far (farther).
+    let near = p.lens_blur_near.clamp(0.0, 100.0) / 100.0 * core.LENS_BLUR_RANGE
+    let far = p.lens_blur_far.clamp(0.0, 100.0) / 100.0 * core.LENS_BLUR_RANGE
+    let full = s.stored_size()
+    let (cs, sn) = cos_sin(p.lens_blur_angle * DEG)
+    let radius = p.lens_blur_amount / 100.0 * LENS_BLUR_MAX * g.frame.x.max(g.frame.y) * r.scale
+    let factor = blur_factor(radius)
+    let coc = LensCocUniforms {
+        range: [radius, s.depth_focus - near, s.depth_focus + far, p.blur_focus().index().to_f32()]
+        place: [p.lens_blur_x * full.x, p.lens_blur_y * full.y, cs, sn]
+        size: [1.0 / (p.lens_blur_width * full.x).max(1.0), 1.0 / (p.lens_blur_height * full.x).max(1.0), 1.0 / lens_feather(p), 0.0]
+        full: [full.x, full.y, 0.0, 0.0]
+    }
+    // A film border is not a part of the photo.
+    let image = if g.image.x > 0.0 { g.image } else { g.frame }
+    let lo = [(g.border_lo.x * r.scale).round().to_i64() - r.origin[0], (g.border_lo.y * r.scale).round().to_i64() - r.origin[1]]
+    let u = LensBlurUniforms {
+        lo: [lo[0].to_i32(), lo[1].to_i32()]
+        hi: [(lo[0] + (image.x * r.scale).round().to_i64()).to_i32(), (lo[1] + (image.y * r.scale).round().to_i64()).to_i32()]
+        origin: [r.origin[0].to_i32(), r.origin[1].to_i32()]
+        shape: std.num.clamp((p.lens_blur_shape + 0.5).to_i64(), 0, 2).to_i32()
+        factor: factor.to_i32()
+    }
+    let enc = cmd.compute()
+    enc.texture(if s.depth.is_none() { c.detail } else { s.depth }, 0)
+    enc.texture(c.coc, 1)
+    enc.sampler(k.sampler, 0)
+    enc.value(s.resample_uniforms(w, size, 1.0, anchor), 0)
+    enc.value(coc, 1)
+    k.dispatch(enc, .LensCoc, size[0], size[1])
+    enc.value(u, 0)
+    if factor > 1 {
+        let small = [(size[0] + factor - 1) / factor, (size[1] + factor - 1) / factor]
+        for i in 0..2 { ensure_texture(mut c.blur_small[i], small[0], small[1], .RGBA16Float) }
+        enc.texture(c.detail, 0)
+        enc.texture(c.coc, 1)
+        enc.texture(c.blur_small[0], 2)
+        k.dispatch(enc, .LensDown, small[0], small[1])
+        enc.texture(c.blur_small[0], 0)
+        enc.texture(c.blur_small[1], 1)
+        k.dispatch(enc, .LensGather, small[0], small[1])
+    }
+    enc.texture(c.detail, 0)
+    enc.texture(c.coc, 1)
+    enc.texture(c.blur, 2)
+    enc.texture(if factor > 1 { c.blur_small[1] } else { c.detail }, 3)
+    k.dispatch(enc, .LensBlur, size[0], size[1])
+    enc.end()
+    c.color = c.blur
+}
+
+/// Shows the depth map instead of the photo (View.lens_depth). Off without a depth map.
+pub fn Source.fill_lens_depth(s: Source, mut u: DevelopUniforms, p: core.EditParams) {
+    if s.depth.is_none() { return }
+    u.lens_blur[3] = 4.0
+    let m = s.mask_frame(p)
+    u.lens_depth_q = m.fwd.mul(affine_scale(core.v2(1.0 / m.o.x, 1.0 / m.o.y), core.Vec2 {})).rows()
+}

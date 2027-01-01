@@ -1,0 +1,322 @@
+/// One value of an edit by its path, for scripts and tests: the names of the fields of
+/// core.EditParams, a color band by its name, an item of a list by its index. "exposure",
+/// "film.grain", "film.printer_lights.0", "hsl.red.hue", "curve_rgb.points.1.y", "crop.rect.x",
+/// "mask_groups.0.adjust.exposure".
+namespace catalog
+
+/// Sets a value. Flags are on from 0.5, whole numbers and enums are rounded. False when there is
+/// no such value.
+pub fn set_field(mut p: core.EditParams, path: str, v: f32) -> bool { field_at(mut p, path.split("."), v, false).is_some() }
+
+/// The range of the slider of a value; without a slider, what the value can hold. None when
+/// there is no such value.
+pub fn field_range(path: str, is_raw: bool) -> Option<(f32, f32)> {
+    let p = core.EditParams {}
+    field_at(mut p, path.split("."), 0.0, is_raw)
+}
+
+priv const PERCENT: (f32, f32) = (0.0, 100.0)
+priv const SIGNED: (f32, f32) = (-100.0, 100.0)
+priv const UNIT: (f32, f32) = (0.0, 1.0)
+
+/// Sets the value at path, and returns its range.
+priv fn field_at(mut p: core.EditParams, path: [str], v: f32, is_raw: bool) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    let key = path[0]
+    let rest = path[1..]
+    if Scalar.from_name(key) is .Some(f) {
+        if !rest.is_empty() { return .None }
+        f.set(mut p, v)
+        return .Some(f.range(is_raw))
+    }
+    match key {
+        "curve_rgb" => curve_field(mut p.curve_rgb, rest, v)
+        "curve_r" => curve_field(mut p.curve_r, rest, v)
+        "curve_g" => curve_field(mut p.curve_g, rest, v)
+        "curve_b" => curve_field(mut p.curve_b, rest, v)
+        "hue_hue" => curve_field(mut p.color_curves[0], rest, v)
+        "hue_sat" => curve_field(mut p.color_curves[1], rest, v)
+        "hue_lum" => curve_field(mut p.color_curves[2], rest, v)
+        "lum_sat" => curve_field(mut p.color_curves[3], rest, v)
+        "sat_sat" => curve_field(mut p.color_curves[4], rest, v)
+        "hsl" => {
+            if rest.is_empty() { return .None }
+            let band = find_case<core.HslBand>(rest[0])?
+            color_field(mut p.hsl[band.index()], rest[1..], v)
+        }
+        "grade_shadows" => wheel_field(mut p.grade_shadows, rest, v)
+        "grade_midtones" => wheel_field(mut p.grade_midtones, rest, v)
+        "grade_highlights" => wheel_field(mut p.grade_highlights, rest, v)
+        "grade_global" => wheel_field(mut p.grade_global, rest, v)
+        "profile_look" => put_case(mut p.profile_look, rest, v)
+        "camera_profile_id" => put_count(mut p.camera_profile_id, rest, v, u64.MAX)
+        "points" => {
+            let i = list_index(rest, p.points.len())?
+            sample_field(mut p.points[i], rest[1..], v)
+        }
+        "point_count" => put_count(mut p.point_count, rest, v, core.MAX_POINT_SAMPLES)
+        "crop" => crop_field(mut p.crop, rest, v)
+        "rotate_quarters" => put_count(mut p.rotate_quarters, rest, v, 3)
+        "flip_h" => put_flag(mut p.flip_h, rest, v)
+        "defringe_purple_hue" => put_item(mut p.defringe_purple_hue, rest, v, PERCENT)
+        "defringe_green_hue" => put_item(mut p.defringe_green_hue, rest, v, PERCENT)
+        "lens_profile_enable" => put_flag(mut p.lens_profile_enable, rest, v)
+        "lens_profile_ca" => put_flag(mut p.lens_profile_ca, rest, v)
+        "lens_profile_id" => put_count(mut p.lens_profile_id, rest, v, u64.MAX)
+        "tf_constrain" => put_flag(mut p.tf_constrain, rest, v)
+        "film" => film_field(mut p.film, rest, v)
+        "lut" => lut_field(mut p.lut, rest, v)
+        "mask_groups" => {
+            let i = list_index(rest, p.mask_groups.len())?
+            group_field(mut p.mask_groups[i], rest[1..], v)
+        }
+        "mask_count" => put_count(mut p.mask_count, rest, v, core.MAX_MASK_GROUPS)
+        "brush_rev" => put_u32(mut p.brush_rev, rest, v)
+        "spots" => {
+            let i = list_index(rest, p.spots.len())?
+            spot_field(mut p.spots[i], rest[1..], v)
+        }
+        "spot_count" => put_count(mut p.spot_count, rest, v, core.MAX_SPOTS)
+        _ => .None
+    }
+}
+
+priv fn put(mut x: f32, path: [str], v: f32, range: (f32, f32)) -> Option<(f32, f32)> {
+    if !path.is_empty() { return .None }
+    x = v
+    .Some(range)
+}
+
+priv fn put_flag(mut x: bool, path: [str], v: f32) -> Option<(f32, f32)> {
+    if !path.is_empty() { return .None }
+    x = v >= 0.5
+    .Some(UNIT)
+}
+
+/// A whole number in 0..max.
+priv fn put_count(mut x: u64, path: [str], v: f32, max: u64) -> Option<(f32, f32)> {
+    if !path.is_empty() { return .None }
+    x = std.num.min(v.round().to_u64(), max)
+    .Some((0.0, max.to_f32()))
+}
+
+priv fn put_u32(mut x: u32, path: [str], v: f32) -> Option<(f32, f32)> {
+    let n: u64 = 0
+    let range = put_count(mut n, path, v, 0xffff_ffff)?
+    x = n.to_u32()
+    .Some(range)
+}
+
+priv fn put_u8(mut x: u8, path: [str], v: f32, max: u64) -> Option<(f32, f32)> {
+    let n: u64 = 0
+    let range = put_count(mut n, path, v, max)?
+    x = n.to_u8()
+    .Some(range)
+}
+
+/// A case of an enum, by its number.
+priv fn put_case<E: std.Variants>(mut x: E, path: [str], v: f32) -> Option<(f32, f32)> {
+    if !path.is_empty() { return .None }
+    x = E.at(v.round().to_u64())?
+    .Some((0.0, (E.count() - 1).to_f32()))
+}
+
+/// The index at the start of path, below n.
+priv fn list_index(path: [str], n: u64) -> Option<u64> {
+    if path.is_empty() { return .None }
+    let i = (try path[0].parse_u64()).ok()?
+    if i < n { .Some(i) } else { .None }
+}
+
+priv fn put_item(mut xs: [f32], path: [str], v: f32, range: (f32, f32)) -> Option<(f32, f32)> {
+    let i = list_index(path, xs.len())?
+    put(mut xs[i], path[1..], v, range)
+}
+
+priv fn curve_field(mut c: core.ToneCurve, path: [str], v: f32) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    let rest = path[1..]
+    if path[0] == "count" { return put_count(mut c.count, rest, v, core.MAX_CURVE_POINTS) }
+    if path[0] != "points" || rest.len() != 2 { return .None }
+    let i = list_index(rest, c.points.len())?
+    match rest[1] {
+        "x" => c.points[i].x = v
+        "y" => c.points[i].y = v
+        _ => return .None
+    }
+    .Some(UNIT)
+}
+
+priv fn color_field(mut h: core.HslAdjust, path: [str], v: f32) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    match path[0] {
+        "hue" => put(mut h.hue, path[1..], v, SIGNED)
+        "saturation" => put(mut h.saturation, path[1..], v, SIGNED)
+        "luminance" => put(mut h.luminance, path[1..], v, SIGNED)
+        _ => .None
+    }
+}
+
+priv fn wheel_field(mut w: core.GradeWheel, path: [str], v: f32) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    match path[0] {
+        "hue" => put(mut w.hue, path[1..], v, (0.0, 360.0))
+        "saturation" => put(mut w.saturation, path[1..], v, PERCENT)
+        "luminance" => put(mut w.luminance, path[1..], v, SIGNED)
+        _ => .None
+    }
+}
+
+priv fn sample_field(mut s: core.PointSample, path: [str], v: f32) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    match path[0] {
+        "lab" => put_item(mut s.lab, path[1..], v, NO_LIMIT)
+        "shift" => put_item(mut s.shift, path[1..], v, SIGNED)
+        "range" => put_item(mut s.range, path[1..], v, PERCENT)
+        "variance" => put(mut s.variance, path[1..], v, PERCENT)
+        _ => .None
+    }
+}
+
+priv fn crop_field(mut c: core.Crop, path: [str], v: f32) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    let rest = path[1..]
+    match path[0] {
+        "angle_deg" => put(mut c.angle_deg, rest, v, (-45.0, 45.0))
+        "aspect" => put(mut c.aspect, rest, v, (0.0, std.f32.INFINITY))
+        "rect" => {
+            if rest.is_empty() { return .None }
+            match rest[0] {
+                "x" => put(mut c.rect.x, rest[1..], v, UNIT)
+                "y" => put(mut c.rect.y, rest[1..], v, UNIT)
+                "w" => put(mut c.rect.w, rest[1..], v, UNIT)
+                "h" => put(mut c.rect.h, rest[1..], v, UNIT)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn film_field(mut f: core.FilmParams, path: [str], v: f32) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    let rest = path[1..]
+    let fld = FilmField.from_name(path[0])?
+    let range = fld.range() ?? NO_LIMIT
+    match fld.get(f) {
+        .Num(old) => {
+            let x = old
+            put(mut x, rest, v, range)?
+            fld.set(mut f, .Num(x))
+        }
+        .Triple(old) => {
+            let xs = old
+            put_item(mut xs, rest, v, range)?
+            fld.set(mut f, .Triple(xs))
+        }
+        .Flag(old) => {
+            let x = old
+            range = put_flag(mut x, rest, v)?
+            fld.set(mut f, .Flag(x))
+        }
+        .Count(old) => {
+            let x = old
+            range = put_u32(mut x, rest, v)?
+            fld.set(mut f, .Count(x))
+        }
+        .Stock(old) => {
+            let x = old.id
+            range = put_u32(mut x, rest, v)?
+            fld.set(mut f, .Stock(core.StockRef { id: x }))
+        }
+        .Choice(_) => {
+            let count: u64 = 0
+            while fld.choice(count).is_some() { count += 1 }
+            let i = v.round().to_u64()
+            if !rest.is_empty() || i >= count { return .None }
+            range = (0.0, (count - 1).to_f32())
+            fld.set(mut f, .Choice(i))
+        }
+    }
+    .Some(range)
+}
+
+priv fn lut_field(mut l: core.LutRef, path: [str], v: f32) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    match path[0] {
+        "id" => put_count(mut l.id, path[1..], v, u64.MAX)
+        "amount" => put(mut l.amount, path[1..], v, PERCENT)
+        "space" => put_case(mut l.space, path[1..], v)
+        _ => .None
+    }
+}
+
+priv fn group_field(mut g: core.MaskGroup, path: [str], v: f32) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    let rest = path[1..]
+    match path[0] {
+        "visible" => put_flag(mut g.visible, rest, v)
+        "whole" => put_flag(mut g.whole, rest, v)
+        "amount" => put(mut g.amount, rest, v, PERCENT)
+        "count" => put_count(mut g.count, rest, v, core.MAX_MASK_COMPONENTS)
+        "masks" => {
+            let i = list_index(rest, g.masks.len())?
+            mask_field(mut g.masks[i], rest[1..], v)
+        }
+        "adjust" => {
+            if rest.is_empty() { return .None }
+            let l = core.Local.from_name(rest[0])?
+            put(mut g.adjust.v[l.index()], rest[1..], v, (LOCALS[l.index()].2, LOCALS[l.index()].3))
+        }
+        "curve" => curve_field(mut g.curve, rest, v)
+        _ => .None
+    }
+}
+
+priv fn mask_field(mut m: core.Mask, path: [str], v: f32) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    let rest = path[1..]
+    match path[0] {
+        "kind" => put_case(mut m.kind, rest, v)
+        "op" => put_case(mut m.op, rest, v)
+        "invert" => put_flag(mut m.invert, rest, v)
+        "visible" => put_flag(mut m.visible, rest, v)
+        "amount" => put(mut m.amount, rest, v, PERCENT)
+        "feather" => put(mut m.feather, rest, v, PERCENT)
+        "a" => put_item(mut m.a, rest, v, NO_LIMIT)
+        "b" => put_item(mut m.b, rest, v, NO_LIMIT)
+        "angle" => put(mut m.angle, rest, v, NO_LIMIT)
+        "ai_soften" => put(mut m.ai_soften, rest, v, PERCENT)
+        "ai_expand" => put(mut m.ai_expand, rest, v, (-64.0, 64.0))
+        "range" => put_item(mut m.range, rest, v, PERCENT)
+        "colors" => {
+            let i = list_index(rest, m.colors.len())?
+            let k = list_index(rest[1..], m.colors[i].len())?
+            put_u8(mut m.colors[i][k], rest[2..], v, 255)
+        }
+        "ncolors" => put_u8(mut m.ncolors, rest, v, core.MAX_RANGE_COLORS)
+        "uid" => put_u32(mut m.uid, rest, v)
+        _ => .None
+    }
+}
+
+priv fn spot_field(mut s: core.RetouchSpot, path: [str], v: f32) -> Option<(f32, f32)> {
+    if path.is_empty() { return .None }
+    let rest = path[1..]
+    match path[0] {
+        "kind" => put_case(mut s.kind, rest, v)
+        "center" => put_item(mut s.center, rest, v, NO_LIMIT)
+        "radius" => put(mut s.radius, rest, v, (0.0, SPOT_RADIUS_MAX))
+        "feather" => put(mut s.feather, rest, v, PERCENT)
+        "opacity" => put(mut s.opacity, rest, v, PERCENT)
+        "source" => put_item(mut s.source, rest, v, NO_LIMIT)
+        "pupil" => put(mut s.pupil, rest, v, PERCENT)
+        "darken" => put(mut s.darken, rest, v, PERCENT)
+        "path" => {
+            let i = list_index(rest, s.path.len())?
+            put_item(mut s.path[i], rest[1..], v, NO_LIMIT)
+        }
+        "path_n" => put_count(mut s.path_n, rest, v, core.STROKE_POINTS)
+        _ => .None
+    }
+}

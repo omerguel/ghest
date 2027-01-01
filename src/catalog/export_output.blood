@@ -1,0 +1,159 @@
+/// Output sharpening and text watermark. They run on the finished 16-bit pixels (after the
+/// resize) and change them in place. CPU code: the blur needs the neighbors of each pixel, and
+/// the export tiles do not overlap.
+namespace catalog
+
+/// Unsharp strength for Low, Standard and High: out = in + k * (in - blur).
+priv fn sharpen_strength(media: ExportSharpenMedia, amount: ExportSharpenAmount) -> f32 {
+    let k: [f32; 3] = match media {
+        .Off => [0.0, 0.0, 0.0]
+        .Screen => [0.25, 0.45, 0.7]
+        .MattePaper => [0.5, 0.8, 1.2]
+        .GlossyPaper => [0.35, 0.6, 0.9]
+    }
+    k[amount.index()]
+}
+
+/// Applies the sharpening and the watermark of the settings to buf.
+pub fn output_effects(mut buf: core.PixelBuffer, s: ExportSettings) needs { std.sys.Fs, std.tasks.Tasks, Native, text.Native } {
+    if s.sharpen_media != .Off { sharpen_output(mut buf, sharpen_strength(s.sharpen_media, s.sharpen_amount)) }
+    if !s.watermark.is_empty() { watermark_draw(mut buf, s) }
+}
+
+/// Bands of rows that threads sharpen. Each keeps copies of the rows at its edges.
+priv const SHARPEN_BANDS: u64 = 48
+
+/// Unsharp mask with a 3 x 3 binomial blur (weights 1 2 1 in each direction), on RGB. Alpha is
+/// kept. Edge pixels use their own column and row for the missing neighbors. Rows are read
+/// through copies of the originals, so the blur never sees a sharpened pixel.
+pub fn sharpen_output(mut buf: core.PixelBuffer, amount: f32) needs { std.tasks.Tasks } {
+    let w = buf.width
+    let h = buf.height
+    if amount <= 0.0 || w < 2 || h < 2 { return }
+    let n = w * 4
+    let rows = std.num.max(parts_of(h, SHARPEN_BANDS), 8)
+    // The rows around each band before any change: the last row above it, the first row below it.
+    let bands = parts_of(h, rows)
+    let edges: Vec<u16> = Vec.filled(bands * 2 * n, 0)
+    for i in 0..bands {
+        let above = std.num.max(i * rows, 1) - 1
+        let below = std.num.min((i + 1) * rows, h - 1)
+        std.slice.copy_from(mut edges.items.slice_mut(i * 2 * n, (i * 2 + 1) * n), buf.pixels.view_of()[above * n..(above + 1) * n])
+        std.slice.copy_from(mut edges.items.slice_mut((i * 2 + 1) * n, (i * 2 + 2) * n), buf.pixels.view_of()[below * n..(below + 1) * n])
+    }
+    let kept = edges.view_of()
+    std.tasks.par_for_chunks_mut(mut buf.pixels.items.slice_mut(0, n * h), rows * n) { i, mut band =>
+        sharpen_band(mut band, kept[i * 2 * n..(i * 2 + 1) * n], kept[(i * 2 + 1) * n..(i * 2 + 2) * n], n, amount)
+    }
+}
+
+/// n: values of one row.
+priv fn sharpen_band(mut band: [u16], first_above: [u16], last_below: [u16], n: u64, amount: f32) {
+    let rows = band.len() / n
+    let above = first_above.to_vec()
+    let cur = band[..n].to_vec()
+    for r in 0..rows {
+        let below = if r + 1 < rows { band[(r + 1) * n..(r + 2) * n].to_vec() } else { last_below.to_vec() }
+        sharpen_row(above, cur, below, amount, mut band[r * n..(r + 1) * n])
+        above = move cur
+        cur = move below
+    }
+}
+
+@overflow(wrap)
+priv fn sharpen_row(above: [u16], cur: [u16], below: [u16], amount: f32, mut dst: [u16]) {
+    let n = dst.len()
+    if n < 8 || above.len() < n || cur.len() < n || below.len() < n { return }
+    for i in 4..n - 4 {
+        let sum = column_blur(above, i - 4, i, i + 4) + 2 * column_blur(cur, i - 4, i, i + 4) + column_blur(below, i - 4, i, i + 4)
+        dst[i] = unsharp(cur[i], sum, amount)
+    }
+    for k in 0..3 {
+        let left = column_blur(above, k, k, k + 4) + 2 * column_blur(cur, k, k, k + 4) + column_blur(below, k, k, k + 4)
+        dst[k] = unsharp(cur[k], left, amount)
+        let i = n - 4 + k
+        let right = column_blur(above, i - 4, i, i) + 2 * column_blur(cur, i - 4, i, i) + column_blur(below, i - 4, i, i)
+        dst[i] = unsharp(cur[i], right, amount)
+    }
+    for x in 0..n / 4 { dst[x * 4 + 3] = cur[x * 4 + 3] }
+}
+
+/// Weights 1 2 1. An integer: 16 values of 16 bits are exact in f32 too.
+@inline
+@overflow(wrap)
+priv fn column_blur(row: [u16], left: u64, at: u64, right: u64) -> u32 { row[left].to_u32() + 2 * row[at].to_u32() + row[right].to_u32() }
+
+@inline
+priv fn unsharp(x: u16, sum: u32, amount: f32) -> u16 {
+    let c = x.to_f32()
+    let v = c + amount * (c - sum.to_f32() / 16.0)
+    (v.max(0.0).min(65535.0) + 0.5).to_u16()
+}
+
+/// The font of the watermark, captions and page numbers: the first file that exists. Close it
+/// with close.
+pub fn watermark_font() -> Option<text.BitmapFont> needs { std.sys.Fs, Native, text.Native } {
+    let files: Vec<str> = if std.os.target() is .Windows {
+        let windir = system_folder()
+        ["$windir/Fonts/segoeui.ttf", "$windir/Fonts/arial.ttf"]
+    } else {
+        ["/System/Library/Fonts/Helvetica.ttc", "/Library/Fonts/Arial.ttf"]
+    }
+    for path in files { if path_exists(path) { return text.BitmapFont.open(path, 0) } }
+    .None
+}
+
+/// Draws the watermark text in white at its grid position. The font size is watermark_size
+/// percent of the width. Coverage from stb_truetype blends into the pixels with
+/// watermark_opacity; kerning is not applied.
+pub fn watermark_draw(mut buf: core.PixelBuffer, s: ExportSettings) needs { std.sys.Fs, Native, text.Native } {
+    let .Some(font) = watermark_font() else { return }
+    let w = buf.width.to_f32()
+    let h = buf.height.to_f32()
+    let scale = font.scale(w * std.num.clamp(s.watermark_size, 1, 50).to_f32() / 100.0)
+    let line_h = (font.ascent - font.descent).to_f32() * scale
+    let text_w = text_width(font, s.watermark, scale)
+    let inset = w * std.num.clamp(s.watermark_inset, 0, 50).to_f32() / 100.0
+    let pos = std.num.clamp(s.watermark_pos, 0, 8)
+    let x = match pos % 3 {
+        0 => inset
+        1 => (w - text_w) / 2.0
+        _ => w - inset - text_w
+    }
+    let y = match pos / 3 {
+        0 => inset
+        1 => (h - line_h) / 2.0
+        _ => h - inset - line_h
+    }
+    let alpha = std.num.clamp(s.watermark_opacity, 0, 100).to_f32() / 100.0
+    draw_text(mut buf, font, s.watermark, scale, x, y + font.ascent.to_f32() * scale, 65535.0, alpha)
+    text.BitmapFont.close(move font)
+}
+
+priv fn text_width(font: text.BitmapFont, s: str, scale: f32) -> f32 needs { text.Native } {
+    let w: f32 = 0.0
+    for c in s.chars() { w += font.advance(c).to_f32() * scale }
+    w
+}
+
+/// One line of text in a gray, 0..65535, from the pen position x on the baseline.
+priv fn draw_text(mut buf: core.PixelBuffer, font: text.BitmapFont, s: str, scale: f32, x: f32, baseline: f32, ink: f32, alpha: f32) needs { text.Native } {
+    let pen = x
+    for c in s.chars() {
+        if font.bitmap(scale, c) is .Some(b) {
+            for j in 0..b.height {
+                let py = baseline.to_i64() + b.y + j.to_i64()
+                if py < 0 || py >= buf.height.to_i64() { continue }
+                for i in 0..b.width {
+                    let px = pen.to_i64() + b.x + i.to_i64()
+                    if px < 0 || px >= buf.width.to_i64() { continue }
+                    let a = b.coverage[j * b.width + i].to_f32() / 255.0 * alpha
+                    if a <= 0.0 { continue }
+                    let at = (py.to_u64() * buf.width + px.to_u64()) * 4
+                    for k in 0..3 { buf.pixels[at + k] = (buf.pixels[at + k].to_f32() * (1.0 - a) + ink * a + 0.5).to_u16() }
+                }
+            }
+        }
+        pen += font.advance(c).to_f32() * scale
+    }
+}

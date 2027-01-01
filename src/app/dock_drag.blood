@@ -1,0 +1,121 @@
+/// The drag of a tab to another place of the Develop workspace.
+namespace app
+
+/// So near to the edge of the workspace a panel goes beside all others.
+priv const DOCK_EDGE: f32 = 18.0
+
+/// Where a dragged tab goes.
+@derive(Copy)
+enum DockDrop {
+    /// A side of the workspace.
+    Edge(DockSide)
+    /// A side of one leaf.
+    Side { leaf: u64, side: DockSide }
+    /// Before the tab with this index.
+    Tabs { leaf: u64, index: u64 }
+}
+
+/// Moves a panel. False when it is there already.
+fn DockTree.move_panel(mut t: DockTree, p: Panel, to: DockDrop) -> bool {
+    let .Some((from, k)) = t.find(p) else { return false }
+    match to {
+        .Edge(side) => {
+            t.remove(p)
+            let root = t.root
+            t.insert_side(root, side, p)
+        }
+        .Side { leaf, side } => {
+            t.remove(p)
+            t.insert_side(leaf, side, p)
+        }
+        .Tabs { leaf, index } => {
+            if leaf == from && t.nodes[leaf].tabs.len() == 1 { return false }
+            t.remove(p)
+            t.insert_tab(leaf, p, if leaf == from && index > k { index - 1 } else { index })
+        }
+    }
+    true
+}
+
+/// Part k of a rect at one of its sides.
+priv fn side_rect(r: core.Rect, side: DockSide, k: f32) -> core.Rect {
+    match side {
+        .Left => core.rect(r.x, r.y, r.w * k, r.h)
+        .Right => core.rect(r.x + r.w * (1.0 - k), r.y, r.w * k, r.h)
+        .Top => core.rect(r.x, r.y, r.w, r.h * k)
+        .Bottom => core.rect(r.x, r.y + r.h * (1.0 - k), r.w, r.h * k)
+    }
+}
+
+/// The side of a rect that is nearest to a place in it, 0 to 1.
+priv fn nearest_side(u: f32, v: f32) -> DockSide {
+    let best = DockSide.Left
+    let d = u
+    for (side, x) in [(DockSide.Right, 1.0 - u), (DockSide.Top, v), (DockSide.Bottom, 1.0 - v)] {
+        if x < d {
+            best = side
+            d = x
+        }
+    }
+    best
+}
+
+/// The place under the mouse for a panel of leaf `from`, and the rect that shows it.
+priv fn App.dock_drop_at(a: App, area: core.Rect, from: u64) -> Option<(DockDrop, core.Rect)> {
+    let m = a.ui.input.mouse_pos
+    if !area.contains(m) { return .None }
+    let edge: Option<DockSide> = if m.x < area.x + DOCK_EDGE { .Some(.Left) } else if m.x > area.x + area.w - DOCK_EDGE { .Some(.Right) }
+        else if m.y > area.y + area.h - DOCK_EDGE { .Some(.Bottom) } else { .None }
+    if edge is .Some(side) { return .Some((.Edge(side), side_rect(ui.inset(area, DOCK_GAP, DOCK_GAP), side, 0.2))) }
+    let t = a.dock.tree()
+    let leaf = t.nodes.find_index({ n => n.shown && !n.tabs.is_empty() && n.rect.contains(m) })?
+    let n: view DockNode = t.nodes[leaf]
+    let r = n.rect
+    let u = (m.x - r.x) / r.w
+    let v = (m.y - r.y) / r.h
+    let on_strip = m.y < r.y + DOCK_STRIP_H
+    let fixed = n.tabs[0] == .Photo || n.is_film()
+    if !fixed && (on_strip || (u > 0.28 && u < 0.72 && v > 0.28 && v < 0.72)) {
+        let index = n.tabs.len()
+        if on_strip {
+            index = n.tabs.find_index({ p =>
+                let c = a.dock.tab_rects[p.index()]
+                c.w > 0.0 && m.x < c.x + c.w / 2.0
+            }) ?? index
+        }
+        return .Some((.Tabs { leaf, index }, r))
+    }
+    if leaf == from && n.tabs.len() == 1 { return .None }
+    let side = nearest_side(u, v)
+    .Some((.Side { leaf, side }, side_rect(r, side, 0.5)))
+}
+
+/// Shows where the dragged tab goes, and moves it when the mouse is up.
+fn App.dock_drag_frame(mut a: App, area: core.Rect) needs { AppSys } {
+    let .Some(p) = a.dock.drag else { return }
+    let th = a.ui.theme
+    a.redraw()
+    if a.ui.key_pressed(.Escape) {
+        a.dock.drag = .None
+        return
+    }
+    let .Some((from, _)) = a.dock_find(p) else { return }
+    let target = a.dock_drop_at(area, from)
+    if target is .Some((to, hint)) {
+        a.ui.draw_rect(hint, th.accent.fade(0.16), radius: th.radius, border: 1.5, border_color: th.accent)
+        if to is .Tabs { leaf, index } && index < a.dock.tree().nodes[leaf].tabs.len() {
+            let c = a.dock.tab_rects[a.dock.tree().nodes[leaf].tabs[index].index()]
+            if c.w > 0.0 { a.ui.draw_rect(core.rect(c.x - 1.0, c.y + 3.0, 2.0, c.h - 6.0), th.accent) }
+        }
+    }
+    let name = panel_name(p)
+    let m = a.ui.input.mouse_pos
+    let tag = core.rect(m.x + 10.0, m.y + 8.0, a.ui.measure(name, font: .Medium).x + 20.0, 24.0)
+    let px = a.ui.px()
+    a.ui.draw_rect(tag, th.raised, radius: th.radius, border: px, border_color: th.accent)
+    a.ui.draw_text_rect(name, tag, th.text_strong, align: .Center, font: .Medium)
+    if a.ui.input.mouse_down.contains(.Left) { return }
+    a.dock.drag = .None
+    let cur = a.dock.current
+    if target is .Some((to, _)) && a.dock.layouts[cur].tree.move_panel(p, to) { a.dock_changed() }
+}

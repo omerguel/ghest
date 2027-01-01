@@ -1,0 +1,18 @@
+/// Characters as coverage.
+namespace text
+
+test "characters as coverage" {
+    provide { Native } {
+        assert BitmapFont.open("/nothing.ttf", 0).is_none()
+        let path = if std.os.target() is .Windows { "C:/Windows/Fonts/segoeui.ttf" } else { "/System/Library/Fonts/Helvetica.ttc" }
+        let .Some(f) = BitmapFont.open(path, 0) else { assert false; return }
+        let scale = f.scale(40.0)
+        assert f.ascent > 0 && f.descent < 0 && f.advance(std.text.Char('W')) > f.advance(std.text.Char('i'))
+        assert f.bitmap(scale, std.text.Char(' ')).is_none()
+        let .Some(b) = f.bitmap(scale, std.text.Char('H')) else { assert false; return }
+        // A capital stands on the baseline.
+        assert b.y == -b.height.to_i64() && b.height > 20 && b.height < 40
+        assert b.coverage.len() == b.width * b.height && b.coverage.any({ x => x == 255 })
+        BitmapFont.close(move f)
+    }
+}

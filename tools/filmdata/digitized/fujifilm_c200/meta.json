@@ -1,0 +1,78 @@
+{
+  "stock_id": "fujifilm_c200",
+  "name": "Fujicolor C200",
+  "maker": "Fujifilm",
+  "documents": [
+    {
+      "title": "AF3-0249E",
+      "url": "https://asset.fujifilm.com/www/uk/files/2019-09/cce1e1943550fc3e76c22411066f0100/films_c200_datasheet_01.pdf",
+      "revision": "2018-11 (PDF date; Ref. AF3-0249E, 17.05-BX)",
+      "pages": [
+        1,
+        2,
+        5,
+        6
+      ]
+    }
+  ],
+  "method": "raster tracing: the plots on p6 are built from several embedded image pieces, so the page area was rendered at 400 dpi and traced; axes from grid lines in the render (tools/filmdata/digitize_color.py)",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": null,
+  "facts": {
+    "iso": 200,
+    "iso_filtered": [
+      {
+        "light": "tungsten 3200 K",
+        "filter": "Wratten 80A (or LBB-12)",
+        "iso": 50
+      }
+    ],
+    "base_type": "cellulose triacetate",
+    "base_thickness_um": {
+      "135": 122
+    },
+    "antihalation": "antihalation layer between the lowest interlayer and the base (film structure diagram, p5)",
+    "process": "C-41 / CN-16",
+    "densitometry": "Status M",
+    "rms_granularity": 4,
+    "rms48_at_1": 4,
+    "rms_note": "diffuse RMS granularity 4, 48 um aperture, density 1.0 above D-min, Fujifilm measurement; not comparable with reversal film values",
+    "resolving_power_lpmm": {
+      "1.6:1": 50,
+      "1000:1": 125
+    },
+    "reciprocity": [
+      {
+        "t_s": 0.00025,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 2,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 4,
+        "stops": 0.333,
+        "filter": ""
+      },
+      {
+        "t_s": 16,
+        "stops": 0.667,
+        "filter": ""
+      },
+      {
+        "t_s": 64,
+        "stops": 1.0,
+        "filter": ""
+      }
+    ],
+    "pgi": null,
+    "gray_card_density": null
+  },
+  "rms_x": null,
+  "mtf_note": "mtf.csv has ONE curve (column S): Fujifilm prints a single MTF curve without layer/colour labels",
+  "sensitivity_note": "RELATIVE log sensitivity: the plot has no absolute y scale, only a bar marked 1.0 (one log unit). y = 0 is put at the lower end of that bar (arbitrary zero). Only shapes and relative offsets between layers are valid.",
+  "notes": "p1: ISO, base (production number C74 and above); p2: reciprocity; p5: structure, RMS 4, resolving power; p6: plots. Characteristic curves: daylight 1/125 s, CN-16, Status M, no Log H Ref, x axis -4.0 .. +0.5. Expected error about 0.01 density / 0.01 log H / 1 nm (400 dpi render, thick lines). Spectral sensitivity: density 1.0 above D-min, relative scale (see sensitivity_note); x grid lines are slightly uneven (fit residual 0.3 nm); cells empty for ~5 nm at the two curve crossings. Dye x grid lines are uneven (700 nm line ~2 nm off a linear 400/500/600 scale; least-squares fit, residual 0.9 nm)."
+}

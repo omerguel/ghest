@@ -1,0 +1,178 @@
+/// The machine and the other programs on it: memory, clipboard, file manager, editors.
+namespace platform
+
+/// MEMORYSTATUSEX
+@derive(Copy)
+@repr(C)
+priv struct MemoryStatus { size: u32 = 64, load: u32 = 0, total: u64 = 0, rest: [u64; 6] = [0; 6] }
+
+/// u64 values of a rusage_info_v4 (sys/resource.h) and the places of two of them.
+priv const RUSAGE_V4_LEN: u64 = 37
+priv const PHYS_FOOTPRINT: u64 = 9
+priv const LIFETIME_MAX_PHYS_FOOTPRINT: u64 = 30
+priv const SW_SHOWNORMAL: i32 = 1
+/// COINIT_APARTMENTTHREADED and COINIT_DISABLE_OLE1DDE: the shell functions need this mode.
+priv const SHELL_COM: u32 = 6
+
+priv shareable extern service Machine {
+    @target(os: "macos") fn sysctl(name: std.ffi.CStr, mut value: u64, mut size: u64, new_value: u64, new_size: u64) -> i32 = "sysctlbyname"
+    @target(os: "macos") fn sysctl_text(name: std.ffi.CStr, @ptr mut value: [u8], mut size: u64, new_value: u64, new_size: u64) -> i32 = "sysctlbyname"
+    @target(os: "macos") fn this_task() -> u32 = "task_self_trap"
+    @target(os: "macos") fn set_task_policy(task: u32, flavor: i32, mut value: i32, count: u32) -> i32 = "task_policy_set"
+    @target(os: "macos") fn usage(pid: i32, flavor: i32, @ptr mut info: [u64]) -> i32 = "proc_pid_rusage"
+
+    @target(os: "windows") fn memory(mut s: MemoryStatus) -> i32 = "GlobalMemoryStatusEx"
+    @target(os: "windows") fn com_begin(reserved: u64, flags: u32) -> i32 = "CoInitializeEx"
+    @target(os: "windows") fn com_end() = "CoUninitialize"
+    @target(os: "windows") fn item_of(@ptr path: [u16]) -> u64 = "ILCreateFromPathW"
+    @target(os: "windows") fn last_part(item: u64) -> u64 = "ILFindLastID"
+    @target(os: "windows") fn item_free(item: u64) = "ILFree"
+    @target(os: "windows") fn select_items(folder: u64, n: u32, @ptr items: [u64], flags: u32) -> i32 = "SHOpenFolderAndSelectItems"
+    @target(os: "windows") fn execute(window: u64, verb: u64, @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW"
+}
+
+/// macOS gives this role to an app with a window. Without it a busy machine stops the main
+/// thread for up to 300 ms, so the times of an offscreen run would not be those of the app.
+priv fn mac_foreground_role() needs { Native } {
+    let role: i32 = 1 // TASK_FOREGROUND_APPLICATION
+    let _ = Machine.set_task_policy(Machine.this_task(), 1, mut role, 1) // TASK_CATEGORY_POLICY
+}
+
+priv fn mac_memory() -> u64 needs { Native } {
+    let total: u64 = 0
+    let size: u64 = 8
+    provide { std.mem.Arena } { let _ = Machine.sysctl(c_str("hw.memsize"), mut total, mut size, 0, 0) }
+    total
+}
+
+priv fn mac_text(name: str) -> str needs { Native } {
+    let b: Vec<u8> = Vec.filled(128, 0)
+    let size: u64 = 128
+    let ok = false
+    provide { std.mem.Arena } { ok = Machine.sysctl_text(c_str(name), mut b, mut size, 0, 0) == 0 }
+    if !ok || size == 0 || size > 128 { return "" }
+    // Without the zero at the end.
+    std.text.from_utf8_lossy(b[..size - 1])
+}
+
+/// "Apple M3 Pro, macOS 26.1"
+pub fn system_name() -> str needs { Native } {
+    if std.os.target() is .Windows { return "Windows" }
+    "${mac_text("machdep.cpu.brand_string")}, macOS ${mac_text("kern.osproductversion")}"
+}
+
+priv fn win_memory() -> u64 needs { Native } {
+    let s = MemoryStatus {}
+    if Machine.memory(mut s) != 0 { s.total } else { 4 << 30 }
+}
+
+/// Bytes of RAM.
+pub fn system_memory() -> u64 needs { Native } { if std.os.target() is .Windows { win_memory() } else { mac_memory() } }
+
+priv fn mac_footprint(pid: u32) -> (u64, u64) needs { Native } {
+    let info: Vec<u64> = Vec.filled(RUSAGE_V4_LEN, 0)
+    if Machine.usage(pid.to_i32(), 4, mut info) != 0 { return (0, 0) }
+    (info[PHYS_FOOTPRINT], info[LIFETIME_MAX_PHYS_FOOTPRINT])
+}
+
+/// Memory of this process as Activity Monitor counts it, and the most it ever was. 0 on Windows:
+/// not measured there.
+pub fn memory_footprint() -> (u64, u64) needs { Native, std.sys.Process } {
+    if std.os.target() is .Windows { (0, 0) } else { mac_footprint(std.sys.Process.pid()) }
+}
+
+/// Runs /usr/bin/open. False when it fails.
+priv fn run_open(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/open")
+    for a in args { std.sys.arg(mut cmd, a) }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    ran.is_some()
+}
+
+priv fn mac_reveal(paths: [str]) needs { Native, std.sys.Process } {
+    let args: Vec<str> = ["-R"]
+    for p in paths { args.push(p.clone()) }
+    let _ = run_open(args)
+}
+
+priv fn win_reveal(paths: [str]) needs { Native, std.sys.Process } {
+    // The item functions do not take a '/'.
+    let files: Vec<str> = [core.clean_path(p) for p in paths]
+    let dir = core.parent_path(files[0])
+    let com = Machine.com_begin(0, SHELL_COM)
+    let wide = std.sys.utf8_to_utf16_nul(dir)
+    let folder = Machine.item_of(wide)
+    let shown = false
+    if folder != 0 {
+        let items: Vec<u64> = []
+        let parts: Vec<u64> = []
+        for p in files {
+            if !std.text.eq_ignore_ascii_case(core.parent_path(p), dir) { continue }
+            let item = Machine.item_of(std.sys.utf8_to_utf16_nul(p))
+            if item == 0 { continue }
+            items.push(item)
+            parts.push(Machine.last_part(item))
+        }
+        shown = !parts.is_empty() && Machine.select_items(folder, parts.len().to_u32(), parts, 0) >= 0
+        for i in items { Machine.item_free(i) }
+        Machine.item_free(folder)
+    }
+    if !shown { let _ = Machine.execute(0, 0, wide, [0], 0, SW_SHOWNORMAL) }
+    if com >= 0 { Machine.com_end() }
+}
+
+/// Shows the files in Finder or Explorer.
+pub fn reveal_files(paths: [str]) needs { Native, std.sys.Process } {
+    if paths.is_empty() { return }
+    if std.os.target() is .Windows { win_reveal(paths) } else { mac_reveal(paths) }
+}
+
+priv fn mac_launch(app: str, files: [str]) -> bool needs { Native, std.sys.Process } {
+    let args: Vec<str> = ["-a", app.clone()]
+    for f in files { args.push(f.clone()) }
+    run_open(args)
+}
+
+priv fn win_launch(app: str, files: [str]) -> bool needs { Native, std.sys.Process } {
+    let args = ""
+    for f in files { args.push("\"$f\" ") }
+    let com = Machine.com_begin(0, SHELL_COM)
+    // Above 32 = it worked.
+    let ok = Machine.execute(0, 0, std.sys.utf8_to_utf16_nul(app), std.sys.utf8_to_utf16_nul(args), 0, SW_SHOWNORMAL) > 32
+    if com >= 0 { Machine.com_end() }
+    ok
+}
+
+/// Opens the files with the app at path app: an app bundle on macOS, an exe on Windows. False
+/// when it does not start.
+pub fn launch_editor(app: str, files: [str]) -> bool needs { Native, std.sys.Process } {
+    if std.os.target() is .Windows { win_launch(app, files) } else { mac_launch(app, files) }
+}
+
+/// Shows why the app cannot start. Waits for the user.
+pub fn show_start_error(text: str) needs { Native } {
+    let error: u32 = 0x10 // SDL_MESSAGEBOX_ERROR
+    provide { std.mem.Arena } { let _ = Sdl.message_box(error, c_str("Ghest"), c_str(text), 0) }
+}
+
+/// The text of the system clipboard, "" when it has none. Needs a window.
+pub fn clipboard_text() -> str needs { Native } {
+    let at = Sdl.clipboard()
+    let text = text_at(at)
+    Sdl.free(at)
+    text
+}
+
+pub fn set_clipboard_text(text: str) needs { Native } { provide { std.mem.Arena } { Sdl.set_clipboard(c_str(text)) } }
+
+test "memory of the machine and of this process" {
+    provide { Native, std.sys.SystemProcess } {
+        assert system_memory() >= 1 << 30
+        let (now, peak) = memory_footprint()
+        if std.os.target() is .Windows { assert now == 0 && peak == 0 } else { assert now > 1 << 20 && peak >= now }
+    }
+}
+
+test "an editor that is not there" {
+    provide { Native, std.sys.SystemProcess } { assert !launch_editor("/nowhere/No Such App.app", []) }
+}

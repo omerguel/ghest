@@ -1,0 +1,324 @@
+/// The Nodes panel: a free canvas of grade nodes with their pictures, mixers, pins and wires.
+/// node_view.blood has the geometry, node_input.blood the mouse, node_draw.blood the painting,
+/// node_menu.blood the menus, node_actions.blood what the commands do, node_pictures.blood the
+/// pictures, node_icons.blood the glyphs.
+///
+/// The canvas draws Nodes.shown: the graph of the edit, with cards that glide to their places.
+namespace app
+
+const NODE_TOPBAR_H: f32 = 34.0
+/// Approach rates in 1/s of the cards and of the view.
+const CARD_SPEED: f32 = 20.0
+const VIEW_SPEED: f32 = 18.0
+
+@derive(Copy, Eq, std.Enum)
+enum NodeDragKind { None, Card, Wire, Pan }
+
+@derive(Copy)
+struct NodeDrag {
+    pub kind: NodeDragKind = NodeDragKind.None
+    pub slot: u64 = 0
+    pub moved: bool = false
+    pub press: core.Vec2 = core.Vec2 {}
+    /// Card drag: its place in columns and rows, not snapped.
+    pub at: core.Vec2 = core.Vec2 {}
+    /// Offset from the place of the card to the mouse, in canvas points.
+    pub grab: core.Vec2 = core.Vec2 {}
+    /// Wire drag: where the wire comes from and the input pin it was taken from.
+    pub from: core.Wire = core.Wire.None
+    pub orig_pin: Option<core.Pin> = .None
+    pub key_out: bool = false
+    /// Wire drag: the input that takes the wire. Card drag: the wire under the card.
+    pub insert: Option<core.Pin> = .None
+    /// Pan drag.
+    pub button: core.MouseButton = core.MouseButton.Left
+    pub pan_from: core.Vec2 = core.Vec2 {}
+    pub pan_offset: core.Vec2 = core.Vec2 {}
+}
+
+@derive(Copy, Eq)
+enum NodeMenu {
+    None
+    Card(u64)
+    /// Background, at a place of the graph.
+    Background(core.Vec2)
+    Wire(core.Pin)
+    /// Blend mode of input i of node k.
+    Blend(u64, u64)
+}
+
+pub struct Nodes {
+    pub view: NodeView = NodeView {}
+    /// The view that the canvas moves to.
+    pub view_to: Option<NodeView> = .None
+    /// Canvas rect of the last draw.
+    pub canvas: core.Rect = core.Rect {}
+    /// Panel rect of the last draw.
+    pub area: core.Rect = core.Rect {}
+    pub fit_next: bool = true
+    /// The view of the last fit, its photo and its canvas size.
+    priv fitted: NodeView = NodeView {}
+    priv fit_photo: catalog.PhotoId = catalog.NO_PHOTO
+    priv fit_size: core.Vec2 = core.Vec2 {}
+    priv last_frame: u64 = 0
+    priv seen: bool = false
+    /// The graph with the places of the cards on the screen.
+    pub shown: core.Graph = core.Graph {}
+    /// 0..1, how far a new card has come in.
+    pub grow: [f32; 12] = [0.0; 12]
+    /// The buttons on the canvas in the last draw: a press there is not for the canvas.
+    pub buttons: Vec<core.Rect> = []
+    pub drag: NodeDrag = NodeDrag {}
+    pub selected_wire: Option<core.Pin> = .None
+    pub renaming: Option<u64> = .None
+    pub rename_focus: bool = false
+    pub rename_text: str = ""
+    pub menu: NodeMenu = NodeMenu.None
+    pub hover_card: Option<u64> = .None
+    pub hover_pin: Option<PinHit> = .None
+    pub hover_wire: Option<core.Pin> = .None
+    /// Mask group of the hovered card, for the overlay on the photo.
+    pub hover_mask: Option<u64> = .None
+    pub clip_grade: Option<core.Grade> = .None
+    pub pictures: NodePictures = NodePictures {}
+}
+
+/// The cards in the view of this frame want a picture.
+fn App.nodes_wanted(mut a: App, canvas: core.Rect) {
+    a.nodes.pictures.wanted = [false; 12]
+    let g = a.nodes.shown
+    for k in g.list() {
+        if g.nodes[k].kind != .Grade { continue }
+        if a.nodes.view.rect(canvas, node_rect(g.nodes[k])).intersect(canvas).w > 0.0 { a.nodes.pictures.wanted[k] = true }
+    }
+}
+
+/// Takes the graph of the edit to the canvas. The cards glide to their places by one step of
+/// time, or are there at once with jump. A new card comes out of the card that it reads.
+fn App.nodes_place(mut a: App, jump: bool, step: bool) {
+    let old = a.nodes.shown
+    let g = a.edit.params.graph
+    let drag = a.nodes.drag
+    for k in 0..core.MAX_NODES {
+        if !g.has(k) {
+            a.nodes.grow[k] = 0.0
+            continue
+        }
+        let to = g.nodes[k].at
+        if jump {
+            a.nodes.grow[k] = 1.0
+            continue
+        }
+        if drag.kind == .Card && drag.moved && drag.slot == k {
+            a.nodes.grow[k] = 1.0
+            g.nodes[k].at = drag.at
+            continue
+        }
+        let at = old.nodes[k].at
+        if a.nodes.grow[k] == 0.0 {
+            at = if g.nodes[k].inputs[0] is .Node(s) && a.nodes.grow[s] > 0.0 { to.lerp(old.nodes[s].at, 0.5) } else { to }
+            a.nodes.grow[k] = 0.02
+        }
+        if step {
+            a.ui.approach(mut at.x, to.x, CARD_SPEED)
+            a.ui.approach(mut at.y, to.y, CARD_SPEED)
+            let t = a.nodes.grow[k]
+            a.ui.approach(mut t, 1.0, CARD_SPEED)
+            a.nodes.grow[k] = t
+        }
+        g.nodes[k].at = at
+    }
+    a.nodes.shown = g
+}
+
+/// One step of the view to its new place.
+fn App.nodes_view_step(mut a: App) {
+    let .Some(to) = a.nodes.view_to else { return }
+    let v = a.nodes.view.lerp(to, 1.0 - (-VIEW_SPEED * a.ui.dt).exp())
+    if v.offset.distance(to.offset) < 0.3 && (v.scale - to.scale).abs() < 0.001 {
+        a.nodes.view = to
+        a.nodes.view_to = .None
+    } else {
+        a.nodes.view = v
+        a.ui.animating = true
+    }
+}
+
+/// The view after its movement.
+fn Nodes.view_end(n: Nodes) -> NodeView { n.view_to ?? n.view }
+
+pub fn App.nodes_panel(mut a: App, r: core.Rect) needs { AppSys } {
+    // A reopened panel and a new photo show the whole graph.
+    let jump = !a.nodes.seen || a.nodes.last_frame + 1 < a.frame || a.nodes.fit_photo != a.edit.photo
+    if jump { a.nodes.fit_next = true }
+    a.nodes.seen = true
+    a.nodes.last_frame = a.frame
+    a.nodes.area = r
+    a.nodes.pictures.asked = .Some(a.frame)
+    a.ui.push_id("nodes")
+    defer a.ui.pop_id()
+
+    let canvas = r
+    let top = ui.cut_top(mut canvas, NODE_TOPBAR_H)
+    a.nodes.canvas = canvas
+    let size = core.v2(canvas.w, canvas.h)
+    if a.nodes.fit_size != size {
+        if a.nodes.view_end() == a.nodes.fitted {
+            a.nodes.fit_next = true
+            jump = true
+        } else {
+            a.nodes.view = NodeView { offset: a.nodes.view.offset.add(size.sub(a.nodes.fit_size).scale(0.5)), ..a.nodes.view }
+            a.nodes.view_to = .None
+        }
+        a.nodes.fit_size = size
+    }
+    if a.nodes.fit_next && canvas.w > 1.0 && canvas.h > 1.0 {
+        let v = fit_view(a.edit.params.graph, canvas)
+        if jump { a.nodes.view = v }
+        a.nodes.view_to = if jump { .None } else { .Some(v) }
+        a.nodes.fitted = v
+        a.nodes.fit_photo = a.edit.photo
+        a.nodes.fit_next = false
+    }
+    a.nodes_place(jump, true)
+    a.nodes_view_step()
+
+    a.nodes_view_input()
+    a.nodes_hover()
+    a.nodes_mouse()
+    // The mouse can change the graph.
+    a.nodes_place(false, false)
+    a.nodes_wanted(canvas)
+
+    a.nodes_top(top)
+    a.nodes.buttons.clear()
+    let order = a.nodes.shown.order()
+    a.ui.push_clip(canvas)
+    a.ui.draw_rect(canvas, a.ui.theme.inset)
+    draw_canvas_dots(mut a, canvas)
+    draw_canvas_wires(mut a, canvas, order)
+    draw_canvas_anchors(mut a, canvas)
+    draw_canvas_cards(mut a, canvas, order)
+    draw_wire_button(mut a, canvas)
+    a.ui.pop_clip()
+    a.nodes_menus()
+}
+
+/// The row at the top: new nodes, the Amount of the selected node, Tidy Up and Fit.
+fn App.nodes_top(mut a: App, top: core.Rect) needs { AppSys } {
+    let th = a.ui.theme
+    a.ui.draw_hline(top.x, top.right(), top.bottom() - a.ui.px(), th.separator)
+    let p = a.edit.params
+    let k = p.node
+    if !p.graph.has(k) { return }
+    a.ui.push_id("top")
+    defer a.ui.pop_id()
+    let rest = ui.inset(top, 6.0, 5.0)
+    let full = p.graph.len() == core.MAX_NODES
+    let branch = !full && p.graph.nodes[k].kind == .Grade
+    let labels = top.w >= 520.0
+    if a.node_tool(mut rest, "Node", "Alt+S", .Serial, !full, labels) { a.node_add_serial(k) }
+    if a.node_tool(mut rest, "Parallel", "Alt+P", .Parallel, branch, labels) { a.node_add_branch(k, .Parallel) }
+    if a.node_tool(mut rest, "Layer", "Alt+L", .Layer, branch, labels) { a.node_add_branch(k, .Layer) }
+
+    let fit = ui.cut_right(mut rest, 24.0)
+    let tidy = ui.cut_right(mut rest, 26.0)
+    if a.node_tool(mut fit, "Fit", "", .Fit, true, false) {
+        a.nodes.fit_next = true
+        a.redraw()
+    }
+    if a.node_tool(mut tidy, "Tidy Up", "", .Tidy, true, false) { a.node_tidy() }
+
+    let w = 200.0_f32.min(rest.w - 16.0)
+    if w < 90.0 { return }
+    let cell = core.rect(rest.right() - w - 10.0, top.y + 1.0, w, top.h - 3.0)
+    let old = a.ui.theme
+    a.ui.layout_push(cell, pad: core.v2(0.0, 0.0))
+    a.ui.theme.row_h = cell.h
+    a.ui.theme.slider_label_w = 52.0
+    a.ui.theme.slider_value_w = 32.0
+    let amount = p.graph.nodes[k].amount
+    let changed = a.ui.slider("Amount", mut amount, 0.0, 100.0, default: 100.0)
+    let _ = a.ui.layout_pop()
+    a.ui.theme = old
+    if changed { a.node_set_amount(k, amount) }
+}
+
+/// A button at the left end of row, with its glyph and its name when labels is set. True on a click.
+fn App.node_tool(mut a: App, mut row: core.Rect, name: str, keys: str, tool: NodeTool, enabled: bool, labels: bool) -> bool needs { AppSys } {
+    let th = a.ui.theme
+    let w = if labels { a.ui.measure(name, font: .Medium).x + 38.0 } else { 26.0 }
+    let r = ui.cut_left(mut row, w)
+    let id = a.ui.id(name)
+    let ia = a.ui.interact(id, r)
+    let h = a.ui.hover_fade(id, (ia.hovered || ia.active) && enabled)
+    if h > 0.0 { a.ui.draw_rect(r, th.raised_hover.fade(h), radius: th.radius) }
+    let c = if enabled { th.text_dim.lerp(th.text_strong, h) } else { th.text_disabled }
+    let glyph = core.rect(if labels { r.x + 9.0 } else { r.center().x - 7.0 }, r.center().y - 7.0, 14.0, 14.0)
+    draw_node_tool(mut a.ui, tool, glyph, c)
+    if labels { a.ui.draw_text_rect(name, core.rect(r.x + 28.0, r.y, w - 32.0, r.h), c, font: .Medium) }
+    if !labels || !keys.is_empty() { a.ui.tooltip(if keys.is_empty() { name } else if labels { keys } else { "$name  $keys" }) }
+    ia.clicked && enabled
+}
+
+// Keys
+
+/// The nodes that a click on a card would step through: the output tree in order.
+fn App.node_order(a: App) -> Vec<u64> {
+    let order = a.edit.params.graph.order()
+    if !order.is_empty() { return order }
+    a.edit.params.graph.list()
+}
+
+fn App.node_step(mut a: App, dir: i64) needs { AppSys } {
+    let order = a.node_order()
+    if order.is_empty() { return }
+    let p = a.edit.params
+    let n = order.len().to_i64()
+    let at = order.find_index({ x => x == p.node })
+    let next = match at {
+        .Some(i) => (i.to_i64() + dir + n) % n
+        .None => if dir > 0 { 0 } else { n - 1 }
+    }
+    a.nodes_select(order[next.to_u64()])
+}
+
+/// Alt keys of the Nodes panel: add nodes, extract, bypass all and the steps between nodes.
+fn App.nodes_alt_keys(mut a: App, k: core.KeySet, shift: bool) -> bool needs { AppSys } {
+    if k.contains(.Left) && shift { a.node_step(-1); return true }
+    if k.contains(.Right) && shift { a.node_step(1); return true }
+    if shift { return false }
+    let p = a.edit.params
+    if k.contains(.S) { a.node_add_serial(p.node) }
+    else if k.contains(.K) { a.node_append() }
+    else if k.contains(.P) { a.node_add_branch(p.node, .Parallel) }
+    else if k.contains(.L) { a.node_add_branch(p.node, .Layer) }
+    else if k.contains(.O) { a.node_add_outside(p.node) }
+    else if k.contains(.D) { a.node_toggle_all() }
+    else if k.contains(.E) { a.node_extract(p.node) }
+    else { return false }
+    true
+}
+
+/// Delete with the mouse over the Nodes panel: the selected wire or node.
+fn App.nodes_keys(mut a: App, k: core.KeySet) -> bool needs { AppSys } {
+    if a.edit.photo.is_none() || !a.dock_visible(.Nodes) || !a.nodes.area.contains(a.ui.input.mouse_pos) { return false }
+    if k.contains(.Delete) || k.contains(.Backspace) {
+        if a.nodes.selected_wire is .Some(pin) {
+            a.nodes.selected_wire = .None
+            a.node_disconnect_wire(pin)
+        } else {
+            let _ = a.node_delete(a.edit.params.node)
+        }
+        return true
+    }
+    false
+}
+
+/// The slot of the card with number n (as its label shows).
+fn node_by_number(a: App, n: u64) -> Option<u64> {
+    for k in a.edit.params.graph.list() {
+        if a.edit.params.graph.number(k) == n { return .Some(k) }
+    }
+    .None
+}

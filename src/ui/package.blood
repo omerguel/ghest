@@ -1,0 +1,6 @@
+/// The immediate mode UI. It turns the input of a frame into a core.DrawList: widgets, popups,
+/// scroll views, the band stack, the curve editor. Pure code; text and clipboard are services.
+Package {
+    name: "ui"
+    deps: [Dep { name: "core" }]
+}

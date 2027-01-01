@@ -1,0 +1,398 @@
+/// RGB -> reflectance spectrum (f64). The same method as coef_fit in film.metal, used by
+/// the calibration (scanner matrix) and the test reference.
+///
+/// A chromaticity gets a natural reflectance first: the Otsu et al. (2018) basis of
+/// measured reflectances (film/reflectance_prior.json; a tree on xy picks one of 8
+/// clusters with a mean and 3 principal components, solved so the spectrum has the target
+/// colour). The tree is made soft (each split a logistic of width PRIOR_TAU in xy), so
+/// neighbouring chromaticities blend the clusters and the table has no seams. The prior is
+/// clamped to (0, 1) and its logit z0 is the base of a Jakob-Hanika sigmoid:
+/// r = S(z0 + c0 x^2 + c1 x + c2). The quadratic is fitted (Levenberg-Marquardt,
+/// continuation from the prior's own colour) so the chromaticity is exact also where the
+/// clamp acted (colours outside the natural gamut). Near white the prior's own spectral
+/// shape (the white cluster dips below 420 nm and above 640 nm) is divided out, so grays
+/// stay flat, as the gray card calibration assumes. With z0 = 0 this is the plain
+/// Jakob-Hanika sigmoid of earlier versions, whose ends (380-420 and 650-700 nm) were too
+/// bright for blues, purples and magentas.
+///
+/// Skin: the Otsu set has no human skin; its metamer of a skin colour is smooth where real
+/// skin has the haemoglobin dip (540-580 nm) and a steep rise above 590 nm, so a film's red
+/// layer (630-660 nm) got about 0.1 log less than on real skin (100 NIST subjects: -0.10
+/// log on Provia's red layer, slides rendered skin 15 deg yellower than on measured skin).
+/// A ninth cluster from the NIST skin reflectance set takes over near the skin
+/// chromaticities: full weight up to a Mahalanobis distance `inner` of the NIST xy cloud, a
+/// smoothstep to 0 at `outer`; and only as saturated as skin is (`chroma`: distance from
+/// white where the weight starts and where it is full, the least saturated NIST skin), so
+/// grays, beige and warm walls keep the Otsu prior (the skin cloud is long toward white).
+namespace film
+
+/// xy width of the soft tree splits.
+const PRIOR_TAU: f64 = 0.04
+/// Distance from white (barycentric) up to which the prior is flat (the table cells around white).
+const PRIOR_FLAT: f64 = 0.02
+/// Distance from white where the neutral flattening ends.
+const PRIOR_NEUTRAL: f64 = 0.1
+
+/// Clusters and split nodes of reflectance_prior.json, at most.
+pub const PRIOR_CLUSTERS: u64 = 8
+pub const PRIOR_NODES: u64 = 8
+
+/// The natural reflectances in the units of the engine: white-normalized Rec.2020 under D65.
+pub struct Prior {
+    /// Split nodes of the tree, see PriorFile.
+    pub selector: Vec<[f64; 4]> = []
+    pub mean: Vec<Spectrum> = []
+    pub basis: Vec<[Spectrum; 3]> = []
+    /// rgb of the mean.
+    pub mrgb: Vec<[f64; 3]> = []
+    /// rgb of the basis, inverted.
+    pub minv: Vec<Mat3d> = []
+    /// White-normalized rgb -> XYZ.
+    pub xyz_rgb: Mat3d = Mat3d {}
+    /// Shape of the prior at white relative to flat (divided out near white).
+    pub dev: Spectrum = Spectrum {}
+    /// The skin cluster (NIST) is there: mean, basis and their rgb as above.
+    pub skin: bool = false
+    pub skin_mean: Spectrum = Spectrum {}
+    pub skin_basis: [Spectrum; 3] = [Spectrum {}; 3]
+    pub skin_mrgb: [f64; 3] = [0.0; 3]
+    pub skin_minv: Mat3d = Mat3d {}
+    /// xy mean of skin, and the inverse covariance (a, b, c of [[a, b], [b, c]]).
+    pub skin_mu: [f64; 2] = [0.0; 2]
+    pub skin_icov: [f64; 3] = [0.0; 3]
+    /// Mahalanobis range of the weight: full .. 0.
+    pub skin_range: [f64; 2] = [0.0; 2]
+    /// Barycentric distance from white: weight 0 .. full.
+    pub skin_gate: [f64; 2] = [0.0; 2]
+}
+
+/// The colour of a reflectance under D65, and the prior that a colour starts from.
+pub struct Upsampling {
+    /// XYZ -> white-normalized Rec.2020.
+    pub from_xyz: Mat3d = Mat3d {}
+    /// White-normalized Rec.2020 of a reflectance of 1 in one band under D65.
+    pub band_rgb: [[f64; 3]; 81] = [[0.0; 3]; 81]
+    pub prior: Prior = Prior {}
+}
+
+/// Correction c on the prior z0 (a logit per band): the reflectance of a chromaticity.
+@derive(Copy)
+pub struct ReflectanceFit {
+    pub c: [f64; 3] = [0.0; 3]
+    pub z0: Spectrum = Spectrum {}
+    /// Scales the reflectance to rgb sum 1.
+    pub alpha: f64 = 0.0
+    /// Chromaticity error of the fit.
+    pub err: f64 = 0.0
+}
+
+pub fn Upsampling.new(t: SpectralTables, f: PriorFile) -> Upsampling {
+    let m = t.rgb_from_xyz_white()
+    let d65 = t.normalize_light(t.d65)
+    let u = Upsampling { from_xyz: m }
+    for i in 0..81 { u.band_rgb[i] = m.apply([t.cmf[0].v[i] * d65.v[i], t.cmf[1].v[i] * d65.v[i], t.cmf[2].v[i] * d65.v[i]]) }
+
+    let p = Prior { selector: f.selector.clone(), mean: f.means.clone(), basis: f.basis.clone(), xyz_rgb: m.inverse() }
+    for k in 0..f.means.len() {
+        p.mrgb.push(refl_lin_rgb(t, d65, m, f.means[k]))
+        p.minv.push(basis_inverse(t, d65, m, f.basis[k]))
+    }
+    let c = f.skin.xy_cov
+    let det = c[0][0] * c[1][1] - c[0][1] * c[1][0]
+    if f.skin.outer > f.skin.inner && f.skin.chroma[1] > f.skin.chroma[0] && f.skin.mean.v[40] > 0.0 && det > 0.0 {
+        p.skin = true
+        p.skin_mean = f.skin.mean
+        p.skin_basis = f.skin.basis
+        p.skin_mrgb = refl_lin_rgb(t, d65, m, f.skin.mean)
+        p.skin_minv = basis_inverse(t, d65, m, f.skin.basis)
+        p.skin_mu = f.skin.xy_mean
+        p.skin_icov = [c[1][1] / det, -c[0][1] / det, c[0][0] / det]
+        p.skin_range = [f.skin.inner, f.skin.outer]
+        p.skin_gate = f.skin.chroma
+    }
+    // The prior of white, relative to its mean (rgb sum weights).
+    let rw = p.reflectance(WHITE3)
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for i in 0..81 {
+        let ws = sum3(u.band_rgb[i])
+        num += ws * rw.v[i]
+        den += ws
+    }
+    for i in 0..81 { p.dev.v[i] = rw.v[i] / (num / den) - 1.0 }
+    u.prior = move p
+    u
+}
+
+/// The white of a chromaticity with sum 1.
+const WHITE3: [f64; 3] = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+
+/// White-normalized Rec.2020 of a reflectance under D65 (normalized).
+priv fn refl_lin_rgb(t: SpectralTables, d65: Spectrum, m: Mat3d, r: Spectrum) -> [f64; 3] {
+    let xyz: [f64; 3] = [0.0; 3]
+    for i in 0..81 {
+        let w = d65.v[i] * r.v[i]
+        for j in 0..3 { xyz[j] += t.cmf[j].v[i] * w }
+    }
+    m.apply(xyz)
+}
+
+/// rgb of three reflectances as columns, inverted.
+priv fn basis_inverse(t: SpectralTables, d65: Spectrum, m: Mat3d, basis: [Spectrum; 3]) -> Mat3d {
+    let bm = Mat3d {}
+    for j in 0..3 {
+        let c = refl_lin_rgb(t, d65, m, basis[j])
+        for r in 0..3 { bm.m[r][j] = c[r] }
+    }
+    bm.inverse()
+}
+
+/// Brightness (rgb sum) of the reflectance of a chromaticity: 0.8 at white, 0.25 on the
+/// edge of the triangle. Keeps the fitted spectra smooth.
+pub fn fit_brightness(b: [f64; 3]) -> f64 {
+    let e = ((1.0 / 3.0 - b[0].min(b[1]).min(b[2])) * 3.0).clamp(0.0, 1.0)
+    0.8 - 0.55 * e
+}
+
+/// Cluster weights of the soft tree at chromaticity xy.
+pub fn Prior.weights(p: Prior, xy: [f64; 2]) -> [f64; 8] {
+    let w: [f64; 8] = [0.0; 8]
+    let node: [f64; 8] = [0.0; 8]
+    node[0] = 1.0
+    // Children have larger node indices than their parents: one pass top-down.
+    for i in 0..p.selector.len() {
+        if node[i] == 0.0 { continue }
+        let r = p.selector[i]
+        let s = 1.0 / (1.0 + (-(xy[r[1].to_u64()] - r[0]) / PRIOR_TAU).exp())
+        for side in 0..2 {
+            let c = r[2 + side]
+            let q = node[i] * (if side == 0 { 1.0 - s } else { s })
+            if c < 0.0 { node[(-c).to_u64()] += q } else { w[c.to_u64()] += q }
+        }
+    }
+    w
+}
+
+/// Smoothstep from 1 at a to 0 at b.
+priv fn fall(x: f64, a: f64, b: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0)
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Neutral flattening factor of chromaticity b: 1 within PRIOR_FLAT of white, 0 from
+/// PRIOR_NEUTRAL on.
+pub fn neutral_factor(b: [f64; 3]) -> f64 { fall(length3(sub3(b, WHITE3)), PRIOR_FLAT, PRIOR_NEUTRAL) }
+
+/// Weight of the skin cluster at chromaticity b (xy: its xy).
+pub fn Prior.skin_weight(p: Prior, xy: [f64; 2], b: [f64; 3]) -> f64 {
+    if !p.skin { return 0.0 }
+    let dx = xy[0] - p.skin_mu[0]
+    let dy = xy[1] - p.skin_mu[1]
+    let m = (p.skin_icov[0] * dx * dx + 2.0 * p.skin_icov[1] * dx * dy + p.skin_icov[2] * dy * dy).max(0.0).sqrt()
+    fall(m, p.skin_range[0], p.skin_range[1]) * (1.0 - fall(length3(sub3(b, WHITE3)), p.skin_gate[0], p.skin_gate[1]))
+}
+
+/// Prior reflectance of chromaticity b (no neutral flattening, no clamp).
+pub fn Prior.reflectance(p: Prior, b: [f64; 3]) -> Spectrum {
+    let r = Spectrum {}
+    let rgb = scale3(b, fit_brightness(b))
+    let xyz = p.xyz_rgb.apply(rgb)
+    let sum = sum3(xyz).max(1.0e-12)
+    let xy: [f64; 2] = [xyz[0] / sum, xyz[1] / sum]
+    let w = p.weights(xy)
+    let sw = p.skin_weight(xy, b)
+    for k in 0..p.mean.len() {
+        if w[k] < 1.0e-6 { continue }
+        let a = p.minv[k].apply(sub3(rgb, p.mrgb[k]))
+        let g = (1.0 - sw) * w[k]
+        for i in 0..81 { r.v[i] += g * (p.mean[k].v[i] + a[0] * p.basis[k][0].v[i] + a[1] * p.basis[k][1].v[i] + a[2] * p.basis[k][2].v[i]) }
+    }
+    if sw > 0.0 {
+        let a = p.skin_minv.apply(sub3(rgb, p.skin_mrgb))
+        for i in 0..81 { r.v[i] += sw * (p.skin_mean.v[i] + a[0] * p.skin_basis[0].v[i] + a[1] * p.skin_basis[1].v[i] + a[2] * p.skin_basis[2].v[i]) }
+    }
+    r
+}
+
+/// Logit of the natural reflectance of chromaticity b (white-normalized Rec.2020, sum 1)
+/// at the brightness fit_brightness(b).
+pub fn Prior.logit(p: Prior, b: [f64; 3]) -> Spectrum {
+    let z0 = Spectrum {}
+    let r = p.reflectance(b)
+    let f = neutral_factor(b)
+    for i in 0..81 {
+        let v = (r.v[i] / (1.0 + f * p.dev.v[i])).clamp(1.0e-3, 1.0 - 1.0e-3)
+        let u = 2.0 * v - 1.0
+        z0.v[i] = u / (1.0 - u * u).sqrt()
+    }
+    z0
+}
+
+/// Reflectance of correction c on prior z0, one band.
+@inline
+pub fn refl_band(c: [f64; 3], z0: Spectrum, i: u64) -> f64 {
+    let x = i.to_f64() / 80.0
+    let z = z0.v[i] + (c[0] * x + c[1]) * x + c[2]
+    0.5 + 0.5 * z / (1.0 + z * z).sqrt()
+}
+
+/// Reflectance rgb (white-normalized Rec.2020 under D65) of correction c on prior z0, and
+/// its Jacobian in c.
+pub fn Upsampling.refl_rgb(u: Upsampling, c: [f64; 3], z0: Spectrum) -> ([f64; 3], Mat3d) {
+    let rgb: [f64; 3] = [0.0; 3]
+    let jac = Mat3d {}
+    for i in 0..81 {
+        let x = i.to_f64() / 80.0
+        let z = z0.v[i] + (c[0] * x + c[1]) * x + c[2]
+        let r = 1.0 / (1.0 + z * z).sqrt()
+        let s = 0.5 + 0.5 * z * r
+        let ds = 0.5 * r * r * r
+        let w = u.band_rgb[i]
+        let g0 = x * x * ds
+        let g1 = x * ds
+        for j in 0..3 {
+            rgb[j] += s * w[j]
+            jac.m[j][0] += g0 * w[j]
+            jac.m[j][1] += g1 * w[j]
+            jac.m[j][2] += ds * w[j]
+        }
+    }
+    (rgb, jac)
+}
+
+/// Same fit as coef_fit (LM with continuation from the prior), in f64.
+pub fn Upsampling.fit(u: Upsampling, b: [f64; 3]) -> ReflectanceFit {
+    let z0 = u.prior.logit(b)
+    let (c, err) = u.fit_bright(b, z0, fit_brightness(b), 0.05)
+    let (rgb, _) = u.refl_rgb(c, z0)
+    ReflectanceFit { c, z0, alpha: 1.0 / sum3(rgb), err }
+}
+
+/// Error of correction c: the chromaticity against target and the log brightness against
+/// ln(st) with weight wb, and its Jacobian.
+priv fn Upsampling.residual(u: Upsampling, c: [f64; 3], target: [f64; 3], z0: Spectrum, st: f64, wb: f64) -> ([f64; 3], Mat3d) {
+    let (rgb, jac) = u.refl_rgb(c, z0)
+    let s = sum3(rgb).max(1.0e-9)
+    let r: [f64; 3] = [rgb[0] / s - target[0], rgb[1] / s - target[1], wb * (s.ln() - st.ln())]
+    let jr = Mat3d {}
+    for k in 0..3 {
+        let ds = jac.m[0][k] + jac.m[1][k] + jac.m[2][k]
+        jr.m[0][k] = (jac.m[0][k] * s - rgb[0] * ds) / (s * s)
+        jr.m[1][k] = (jac.m[1][k] * s - rgb[1] * ds) / (s * s)
+        jr.m[2][k] = wb * ds / s
+    }
+    (r, jr)
+}
+
+const FIT_STEPS: u64 = 16
+
+/// Fit with a brightness target st (weight wb of its log), like coef_fit. Gives the
+/// correction and its chromaticity error.
+pub fn Upsampling.fit_bright(u: Upsampling, b: [f64; 3], z0: Spectrum, st: f64, wb: f64) -> ([f64; 3], f64) {
+    // Continuation from the prior's own colour and brightness.
+    let (rgb0, _) = u.refl_rgb([0.0; 3], z0)
+    let s0 = sum3(rgb0).max(1.0e-9)
+    let w = div3(rgb0, s0)
+    let c: [f64; 3] = [0.0; 3]
+    for k in 1..=FIT_STEPS {
+        let f = k.to_f64() / FIT_STEPS.to_f64()
+        let target = add3(w, scale3(sub3(b, w), f))
+        let stk = (s0.ln() + (st.ln() - s0.ln()) * f).exp()
+        let mu: f64 = 1.0e-3
+        let (r, jac) = u.residual(c, target, z0, stk, wb)
+        let cost = r[0] * r[0] + r[1] * r[1] + r[2] * r[2]
+        for _ in 0..14 {
+            let jt = jac.transpose()
+            let a = jt.mul(jac)
+            let g = jt.apply(r)
+            let ad = a
+            for q in 0..3 { ad.m[q][q] += mu * (a.m[q][q] + 1.0e-9) }
+            let .Some(dc) = solve3(ad, [-g[0], -g[1], -g[2]]) else { break }
+            let cn = add3(c, dc)
+            let (rn, jn) = u.residual(cn, target, z0, stk, wb)
+            let c2 = rn[0] * rn[0] + rn[1] * rn[1] + rn[2] * rn[2]
+            if c2 < cost {
+                c = cn
+                r = rn
+                jac = jn
+                cost = c2
+                mu = (mu * 0.3).max(1.0e-7)
+            } else {
+                mu = (mu * 4.0).min(1.0e7)
+            }
+        }
+    }
+    let (rgb, _) = u.refl_rgb(c, z0)
+    let s = sum3(rgb)
+    let dx = rgb[0] / s - b[0]
+    let dy = rgb[1] / s - b[1]
+    (c, (dx * dx + dy * dy).sqrt())
+}
+
+/// Relative layer exposure of a fitted reflectance under light, times k.
+pub fn ReflectanceFit.exposure(f: ReflectanceFit, light: Spectrum, sens: [Spectrum; 3], k: [f64; 3]) -> [f64; 3] {
+    let h: [f64; 3] = [0.0; 3]
+    for i in 0..81 {
+        let s = refl_band(f.c, f.z0, i) * light.v[i]
+        for j in 0..3 { h[j] += s * sens[j].v[i] }
+    }
+    for j in 0..3 { h[j] *= f.alpha * k[j] }
+    h
+}
+
+/// A colour of the calibration with its fitted reflectance.
+@derive(Copy)
+pub struct CalibrationColour {
+    /// Barycentric Rec.2020 chromaticity.
+    pub b: [f64; 3] = [0.0; 3]
+    pub fit: ReflectanceFit = ReflectanceFit {}
+    /// Linear Rec.2020 r + g + b of the colour (its level). Skin colours only.
+    pub level: f64 = 0.0
+}
+
+const HUE_SATURATIONS: [f64; 5] = [0.2, 0.4, 0.6, 0.75, 0.9]
+
+/// Fitted reflectances of a fixed set of chromaticities: white, then 12 hues x 5
+/// saturations up to 90 % of the gamut edge.
+pub fn Upsampling.calibration_colours(u: Upsampling) -> Vec<CalibrationColour> {
+    let out: Vec<CalibrationColour> = Vec.with_capacity(61)
+    let w = WHITE3
+    let u1 = div3([2.0, -1.0, -1.0], 3.0)
+    let u2 = div3([0.0, 1.0, -1.0], (3.0f64).sqrt())
+    out.push(CalibrationColour { b: w, fit: u.fit(w) })
+    for h in 0..12 {
+        let th = h.to_f64() * std.f64.TAU / 12.0
+        let d = add3(scale3(u1, th.cos()), scale3(u2, th.sin()))
+        // Largest step that keeps every component >= 0: the edge of the triangle.
+        let edge: f64 = 1.0e9
+        for k in 0..3 { if d[k] < 0.0 { edge = edge.min(w[k] / -d[k]) } }
+        for e in HUE_SATURATIONS {
+            let b = add3(w, scale3(d, edge * e))
+            out.push(CalibrationColour { b, fit: u.fit(b) })
+        }
+    }
+    out
+}
+
+/// Skin colours of the scanner profile fit (sRGB: light, medium, dark skin).
+const SCAN_SKIN: [[f64; 3]; 3] = [[194.0, 150.0, 130.0], [160.0, 112.0, 88.0], [115.0, 82.0, 68.0]]
+
+/// BT.709 -> BT.2020 primaries (linear).
+const REC709_TO_REC2020: Mat3d = Mat3d { m: [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.0880, 0.8956]] }
+
+/// Fitted reflectances of SCAN_SKIN.
+pub fn Upsampling.skin_colours(u: Upsampling) -> [CalibrationColour; 3] {
+    let out: [CalibrationColour; 3] = [CalibrationColour {}; 3]
+    for n in 0..3 {
+        let lin: [f64; 3] = [0.0; 3]
+        for k in 0..3 {
+            let v = SCAN_SKIN[n][k] / 255.0
+            lin[k] = if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }
+        }
+        let r = REC709_TO_REC2020.apply(lin)
+        let level = sum3(r)
+        let b = div3(r, level)
+        out[n] = CalibrationColour { b, fit: u.fit(b), level }
+    }
+    out
+}

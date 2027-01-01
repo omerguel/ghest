@@ -1,0 +1,128 @@
+/// Brush of the masking tool (K, or Brush in the Create New Mask list). The first stroke after the brush is chosen makes a
+/// brush component in the mask it was chosen for; later strokes paint into the selected brush component. Each frame of the
+/// drag adds a stroke segment to the photo's store (core.BrushStore) and moves the edit's brush_rev, so the drag is one
+/// history step, like a slider. Alt erases. [ and ] change the size, Shift+[ and Shift+] the feather. Slots A and B hold two
+/// sets of settings; they are for the next stroke and not in the history.
+namespace app
+
+pub const BRUSH_SIZE_MAX: f32 = 100.0
+/// Radius at BRUSH_SIZE_MAX, fraction of the photo's long edge.
+priv const BRUSH_RADIUS_MAX: f32 = 0.125
+/// Size, feather, flow and density of slot A and B.
+priv const BRUSH_DEFAULTS: [[f32; 4]; 2] = [[20.0, 50.0, 100.0, 100.0], [60.0, 50.0, 100.0, 100.0]]
+
+/// The stroke that the mouse paints now.
+@derive(Copy)
+struct BrushDrag {
+    /// uid of the brush component.
+    priv comp: u32 = 0
+    priv erase: bool = false
+    /// Last point, stored normalized.
+    priv last: Option<[f32; 2]> = .None
+    /// Auto mask: the color of the photo that the stroke keeps to (Oklab).
+    priv reference: [f32; 3] = [0.0; 3]
+}
+
+pub fn App.masks_brush_defaults(mut a: App) needs { AppSys } { a.masks.brush_sets = BRUSH_DEFAULTS }
+
+/// K: the brush on or off. On, the next stroke makes a brush component in the selected mask, unless the selected component
+/// is a brush already.
+pub fn App.masks_brush_toggle(mut a: App) needs { AppSys } {
+    if !a.masks_ready() { return }
+    if a.masks.brush {
+        a.masks.stop()
+        a.redraw()
+        return
+    }
+    a.masks_pending(.Brush, .Add, .Some(a.masks.group))
+    a.masks.pending = a.masks_selected_kind() != .Some(.Brush)
+}
+
+/// [ and ]: size, or the feather with Shift.
+pub fn App.masks_brush_nudge(mut a: App, feather: bool, dir: f32) needs { AppSys } {
+    if !a.masks.brush { return }
+    let v = a.masks.brush_sets[a.masks.brush_slot]
+    if feather { v[1] = (v[1] + 5.0 * dir).clamp(0.0, 100.0) } else { v[0] = (v[0] + (v[0] * 0.1).max(1.0) * dir).clamp(1.0, BRUSH_SIZE_MAX) }
+    a.masks.brush_sets[a.masks.brush_slot] = v
+    a.redraw()
+}
+
+/// The radius of a brush size, fraction of the photo's long edge.
+priv fn brush_radius(size: f32) -> f32 { size / BRUSH_SIZE_MAX * BRUSH_RADIUS_MAX }
+
+/// The brush on the photo: cursor, stroke start and stroke points. True while a stroke is painted (the caller then skips
+/// navigation).
+fn App.masks_brush_view(mut a: App, area: core.Rect, s: MaskSpace) -> bool needs { AppSys } {
+    let mouse = a.ui.input.mouse_pos
+    let at = s.to_stored(mouse)
+    if a.masks.stroking {
+        a.masks.stroking = a.ui.input.mouse_down.contains(.Left)
+        if a.masks.stroking { a.masks_stroke_to(at.to_array()) }
+        return a.masks.stroking
+    }
+    if area.contains(mouse) { a.brush_cursor(at, s) }
+    if !a.photo_pressed(area) { return false }
+    a.masks_stroke_begin(at)
+    true
+}
+
+/// The size ring, and the feather ring outside it. at: the mouse, stored normalized.
+priv fn App.brush_cursor(mut a: App, at: core.Vec2, s: MaskSpace) {
+    let set = a.masks.brush_sets[a.masks.brush_slot]
+    let .Some(src) = a.dev.source(a.viewer.src) else { return }
+    let radius = src.brush_radius_norm(brush_radius(set[0]))
+    let r = s.to_view(at.add(core.v2(radius.x, 0.0))).distance(s.to_view(at))
+    let mouse = a.ui.input.mouse_pos
+    a.ui.draw_circle(mouse, r, core.CLEAR, border: 1.0, border_color: core.WHITE.fade(0.9))
+    a.ui.draw_circle(mouse, r * (1.0 + set[1] / 100.0), core.CLEAR, border: 1.0, border_color: core.WHITE.fade(0.5))
+}
+
+/// Starts a stroke at a stored normalized point. A pending brush makes its component first; so does a selected component
+/// that is not a brush.
+priv fn App.masks_stroke_begin(mut a: App, at: core.Vec2) needs { AppSys } {
+    let src = a.viewer.src
+    if a.masks.brush_auto && a.sources_brush_waits(a.edit.photo, src) { return }
+    if a.masks.pending {
+        let _ = a.masks_insert(a.masks.add.group, a.masks_component(.Brush, a.masks.add.op))
+        a.masks.pending = false
+    } else if a.masks_selected_kind() != .Some(.Brush) {
+        let _ = a.masks_insert(.Some(a.masks.group), a.masks_component(.Brush, .Add))
+    }
+    let .Some((group, comp)) = a.masks_selected() else { return }
+    let rev = a.edit.params.brush_rev
+    let store = a.cat.brush_ensure(a.edit.photo)
+    let strokes = a.cat.brushes.values_view_mut()
+    strokes[store].truncate(rev)
+    a.masks.stroke = BrushDrag { comp: a.edit.params.mask_groups[group].masks[comp].uid, erase: a.ui.input.modifiers.contains(.Alt) }
+    // Auto mask: the photo under the stroke start is the color the stroke keeps to.
+    if a.masks.brush_auto && a.dev.source(src) is .Some(photo) { a.masks.stroke.reference = photo.brush_photo_at(at) }
+    a.masks.stroking = true
+    a.masks_stroke_to(at.to_array())
+}
+
+/// Adds the stroke segment from the last point to a stored normalized point and moves the edit to it.
+priv fn App.masks_stroke_to(mut a: App, at: [f32; 2]) needs { AppSys } {
+    let d = a.masks.stroke
+    if d.last == .Some(at) { return }
+    let set = a.masks.brush_sets[a.masks.brush_slot]
+    let stroke = core.BrushStroke {
+        comp: d.comp, size: brush_radius(set[0]), feather: set[1] / 100.0, flow: set[2] / 100.0, density: set[3] / 100.0,
+        erase: d.erase, auto: a.masks.brush_auto, reference: d.reference,
+    }
+    let store = a.cat.brush_ensure(a.edit.photo)
+    let strokes = a.cat.brushes.values_view_mut()
+    a.edit.params.brush_rev = if d.last is .Some(from) { strokes[store].add(stroke, [from, at]) } else { strokes[store].add(stroke, [at]) }
+    a.masks.stroke.last = .Some(at)
+    a.redraw()
+}
+
+/// Brush settings in the masks panel, while the brush is on: slots A and B, then the sliders of the slot.
+fn App.masks_brush_panel(mut a: App) needs { AppSys } {
+    let _ = a.ui.tabs("brush slot", ["A", "B"], mut a.masks.brush_slot)
+    let slot = a.masks.brush_slot
+    let _ = a.ui.slider("Size", mut a.masks.brush_sets[slot][0], 1.0, BRUSH_SIZE_MAX, default: BRUSH_DEFAULTS[slot][0])
+    let _ = a.ui.slider("Feather", mut a.masks.brush_sets[slot][1], 0.0, 100.0, default: BRUSH_DEFAULTS[slot][1])
+    let _ = a.ui.slider("Flow", mut a.masks.brush_sets[slot][2], 0.0, 100.0, default: BRUSH_DEFAULTS[slot][2])
+    let _ = a.ui.slider("Density", mut a.masks.brush_sets[slot][3], 0.0, 100.0, default: BRUSH_DEFAULTS[slot][3])
+    let _ = a.ui.toggle("Auto Mask", mut a.masks.brush_auto, in_column: true)
+}

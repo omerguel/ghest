@@ -1,0 +1,677 @@
+/// Thumbnail textures: cached JPEG files first, else a decode by visibility priority and a
+/// develop render with the edit of the photo, so a thumbnail looks like the Develop view, only
+/// smaller. The textures stay within a budget, least recently used go first.
+namespace app
+
+@derive(Copy, Eq)
+pub enum ThumbState { None, Reading, Decoding, Rendering, Ready, Failed }
+
+@derive(Copy)
+pub struct Thumb {
+    pub state: ThumbState = ThumbState.None
+    pub tex: core.TextureId = core.NO_TEXTURE
+    pub size: [u64; 2] = [0; 2]
+    pub rev: u64 = 0
+    /// Frame the texture was last drawn.
+    priv used: u64 = 0
+    /// Frame of the last request.
+    priv wanted: u64 = 0
+    /// Frame of the last request that was not a prefetch.
+    priv shown: u64 = 0
+    priv job: decode.JobId = NO_DECODE
+    /// Number of the last request. Results of older ones are dropped.
+    priv gen: u64 = 0
+    /// Catalog thumb key that the texture shows.
+    priv key: u64 = 0
+    /// When it was first seen failed, 0 = not. It tries again after THUMB_RETRY_S.
+    priv failed: i64 = 0
+    /// Failed because the file is gone; tries again as soon as it is back.
+    priv was_missing: bool = false
+    /// The running decode has the analysis that film reads.
+    priv film: bool = false
+    /// Priority of the running decode.
+    priv prio: i64 = 0
+}
+
+/// A decoded photo that waits for its render.
+struct PendingThumb {
+    id: catalog.PhotoId
+    gen: u64
+    photo: decode.Decoded
+    /// Decoded with the analysis that film reads.
+    film: bool
+}
+
+pub struct Thumbs {
+    priv m: Map<catalog.PhotoId, Thumb> = Map.new()
+    priv jobs: Map<decode.JobId, catalog.PhotoId> = Map.new()
+    priv next_gen: u64 = 0
+    priv next_rev: u64 = 0
+    /// Changes when a texture changes the grid aspect of a photo.
+    pub aspect_gen: u64 = 0
+    /// Those photos, until the grid takes them.
+    pub aspect_ids: Vec<catalog.PhotoId> = []
+    /// Too many or unknown: the grid takes all aspects again.
+    pub aspect_all: bool = false
+    priv textures: u64 = 0
+    priv uploads: Vec<ThumbResult> = []
+    priv renders: Vec<PendingThumb> = []
+    priv meta_queued: Set<catalog.PhotoId> = Set.new()
+    priv meta_cursor: u64 = 0
+    /// Photos of the catalog when the cursor started.
+    priv meta_count: u64 = 0
+    /// Metadata came since the last query.
+    pub meta_changed: bool = false
+    priv meta_inflight: u64 = 0
+    /// MakeThumb jobs on the io workers.
+    priv make_inflight: u64 = 0
+    /// A photo in view decodes, or will in this frame: the photos next to the view and the
+    /// background files leave the workers and the disk to it.
+    priv screen_decodes: bool = false
+    /// Thumbnails in view that still load, for the log.
+    priv screen_waits: u64 = 0
+}
+
+priv const UPLOADS_PER_FRAME: u64 = 24
+priv const UPLOAD_BUDGET_MS: f64 = 6.0
+priv const RENDERS_PER_FRAME: u64 = 8
+priv const RENDER_BUDGET_MS: f64 = 3.0
+/// Renders that the io workers filter down at a time (tens of MB each).
+priv const MAKE_INFLIGHT: u64 = 4
+
+pub const PRIO_VISIBLE: i64 = 30
+pub const PRIO_FILMSTRIP: i64 = 25
+pub const PRIO_PREFETCH: i64 = 10
+
+/// A failed thumbnail (no folder access yet, file being written) tries again after this many
+/// seconds when it is in view.
+pub const THUMB_RETRY_S: f64 = 20.0
+
+priv fn Thumb.has_tex(t: Thumb) -> bool { !t.tex.is_none() }
+
+/// The state without a load that gave a result: the old texture stays.
+priv fn Thumb.back(t: Thumb, otherwise: ThumbState) -> ThumbState { if t.has_tex() { .Ready } else { otherwise } }
+
+/// The thumbnail of a photo as it is now, without a request.
+pub fn App.thumb_peek(a: App, id: catalog.PhotoId) -> Option<Thumb> { a.thumbs.m.lookup(id) }
+
+pub fn App.thumbs_destroy(mut a: App) needs { AppSys } {
+    a.thumbs_reset()
+    a.thumbs = Thumbs {}
+}
+
+/// Forgets all thumbnails in memory.
+pub fn App.thumbs_reset(mut a: App) needs { AppSys } {
+    for t in a.thumbs.m.values_view() { if t.has_tex() { a.gpu.destroy_texture(t.tex) } }
+    for job in a.thumbs.jobs.keys() { decode.Pool.cancel(job) }
+    for r in a.thumbs.uploads { r.free() }
+    a.thumbs.m.clear()
+    a.thumbs.jobs.clear()
+    a.thumbs.uploads.clear()
+    a.thumbs.renders.clear()
+    a.thumbs.textures = 0
+    a.thumbs.aspect_gen += 1
+    a.thumbs.aspect_all = true
+}
+
+/// The result goes to nobody.
+priv fn ThumbResult.free(r: ThumbResult) needs { mtl.Gpu } { if !r.tex.is_none() { r.tex.release() } }
+
+/// Thumbnail of a photo for drawing this frame. Starts loading when needed.
+pub fn App.thumb_get(mut a: App, id: catalog.PhotoId, priority: i64, draw: bool = true) -> Thumb needs { AppSys } {
+    let t = a.thumbs.m.lookup(id) ?? Thumb {}
+    t.wanted = a.frame
+    if priority != PRIO_PREFETCH { t.shown = a.frame }
+    if draw && t.has_tex() { t.used = a.frame }
+    if !a.cold_holding() { a.thumb_load(id, mut t, priority) }
+    a.thumbs.m.insert(id, t)
+    t
+}
+
+/// Starts what the thumbnail needs next.
+priv fn App.thumb_load(mut a: App, id: catalog.PhotoId, mut t: Thumb, priority: i64) needs { AppSys } {
+    match t.state {
+        .None => a.thumb_start(id, mut t, priority)
+        .Ready => { if a.cat.photo(id) is .Some(p) && t.key != catalog.thumb_key(p) { a.thumb_decode(id, mut t, priority) } }
+        .Failed => {
+            if a.cat.photo(id) is .Some(p) && p.missing {
+                t.was_missing = true
+            } else if t.was_missing {
+                t.was_missing = false
+                t.failed = 0
+                a.thumb_start(id, mut t, priority)
+            } else if t.failed == 0 {
+                t.failed = core.now()
+                a.wake_in(THUMB_RETRY_S)
+            } else {
+                let left = THUMB_RETRY_S - ms_since(t.failed) / 1000.0
+                if left < 0.0 {
+                    t.failed = 0
+                    a.thumb_start(id, mut t, priority)
+                } else {
+                    a.wake_in(left)
+                }
+            }
+        }
+        .Decoding => {
+            // The photo came into view while its decode waits or runs.
+            if priority > t.prio && !is_no_decode(t.job) {
+                decode.Pool.set_priority(t.job, priority)
+                t.prio = priority
+            }
+        }
+        .Reading | .Rendering => {}
+    }
+}
+
+/// Call before the requests of a frame. first..last: the photos in view.
+pub fn App.thumbs_screen_range(mut a: App, first: u64, last: u64) {
+    for i in first..last {
+        let id = a.ids[i]
+        let state = if a.thumbs.m.lookup(id) is .Some(t) { t.state } else { ThumbState.None }
+        let new = state == .None && a.cat.photo(id) is .Some(p) && !p.missing && p.thumb_key == 0
+        if new || state == .Decoding {
+            a.thumbs.screen_decodes = true
+            return
+        }
+    }
+}
+
+/// A photo in view decodes for its thumbnail.
+pub fn App.thumbs_screen_decodes(a: App) -> bool { a.thumbs.screen_decodes }
+
+pub fn App.thumbs_decoding(a: App) -> bool { !a.thumbs.jobs.is_empty() }
+
+priv fn App.thumbs_note_screen(mut a: App) needs { AppSys } {
+    let waits: u64 = 0
+    let decodes = false
+    for t in a.thumbs.m.values_view() {
+        if t.shown + 2 < a.frame { continue }
+        if t.state == .Decoding { decodes = true }
+        if t.state != .Ready && t.state != .Failed { waits += 1 }
+    }
+    a.thumbs.screen_decodes = decodes
+    if waits != a.thumbs.screen_waits && ThumbLog.on() { ThumbLog.line("screen $waits") }
+    a.thumbs.screen_waits = waits
+}
+
+/// Requests between these start together, newest first (decode.Pool.batch_begin).
+pub fn App.thumbs_batch_begin(a: App) needs { AppSys } {
+    decode.Pool.batch_begin()
+    Io.batch_begin()
+}
+
+pub fn App.thumbs_batch_end(a: App) needs { AppSys } {
+    Io.batch_end()
+    decode.Pool.batch_end()
+}
+
+/// A thumbnail on screen has not come yet.
+pub fn App.thumbs_waiting(a: App) -> bool { a.thumbs.m.values_view().any({ t => t.shown + 2 >= a.frame && t.state != .Ready && t.state != .Failed }) }
+
+/// The photos whose thumbnails are on screen.
+pub fn App.thumbs_on_screen(a: App) -> Vec<catalog.PhotoId> {
+    let ids = a.thumbs.m.keys_view()
+    let values = a.thumbs.m.values_view()
+    [ids[i] for i in 0..ids.len() if values[i].shown + 2 >= a.frame]
+}
+
+/// Forgets the texture (photo removed).
+pub fn App.thumb_forget(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    let .Some(t) = a.thumbs.m.remove(id) else { return }
+    if !is_no_decode(t.job) {
+        decode.Pool.cancel(t.job)
+        let _ = a.thumbs.jobs.remove(t.job)
+    }
+    if t.has_tex() {
+        a.gpu.destroy_texture(t.tex)
+        a.thumbs.textures -= 1
+    }
+    a.thumbs.aspect_gen += 1
+    a.thumbs.aspect_all = true
+}
+
+/// The look of the photo changed outside its sidecar (a LUT came or went): the cached file is
+/// stale. A shown texture stays until the new render is done.
+pub fn App.thumb_stale(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    a.cat.thumb_drop(id)
+    let t = a.thumbs.m.lookup(id) ?? Thumb {}
+    if t.state == .Ready && t.has_tex() {
+        // Never a thumb_key: the next thumb_get renders.
+        t.key = 0
+        a.thumbs.m.insert(id, t)
+        a.redraw()
+        return
+    }
+    a.thumb_forget(id)
+}
+
+priv fn App.next_thumb_gen(mut a: App) -> u64 {
+    a.thumbs.next_gen += 1
+    a.thumbs.next_gen
+}
+
+priv fn App.thumb_start(mut a: App, id: catalog.PhotoId, mut t: Thumb, priority: i64) needs { AppSys } {
+    let key = if a.cat.photo(id) is .Some(p) && !p.missing { p.thumb_key } else {
+        t.state = .Failed
+        return
+    }
+    if key == 0 {
+        a.thumb_decode(id, mut t, priority)
+        return
+    }
+    // Cached file, current or stale. A stale one shows until the refresh is done.
+    t.gen = a.next_thumb_gen()
+    t.state = .Reading
+    t.key = key
+    Io.submit(.ReadThumb { id, gen: t.gen, path: a.cat.thumb_cache_path(id), frame: a.frame })
+}
+
+/// Gives a thumbnail decode that runs the priority of a Preview, so that the same file is not
+/// decoded twice. True: the thumbnails cover this decode.
+pub fn App.thumb_promote_decode(mut a: App, id: catalog.PhotoId, prio: i64, need_analysis: bool) -> bool needs { AppSys } {
+    let .Some(t) = a.thumbs.m.lookup(id) else { return false }
+    if t.state != .Decoding || is_no_decode(t.job) || (need_analysis && !t.film) { return false }
+    decode.Pool.set_priority(t.job, prio)
+    t.prio = prio
+    t.wanted = a.frame
+    a.thumbs.m.insert(id, t)
+    true
+}
+
+pub fn App.thumb_preview_inflight(a: App, id: catalog.PhotoId) -> bool { a.thumbs.m.lookup(id) is .Some(t) && t.state == .Decoding && !is_no_decode(t.job) }
+
+priv fn App.thumb_decode(mut a: App, id: catalog.PhotoId, mut t: Thumb, priority: i64) needs { AppSys } {
+    let there = a.cat.photo(id) is .Some(p) && !p.missing
+    if !there {
+        t.state = .Failed
+        return
+    }
+    if priority == PRIO_PREFETCH && a.thumbs.screen_decodes { return }
+    // Leave the cores to the photo on screen until its first source is ready.
+    if priority <= PRIO_FILMSTRIP && a.sources_viewer_pending() { return }
+    let need_film = a.thumb_has_film(id)
+    let src = a.sources_ready_src(id, need_film)
+    if !src.is_none() {
+        if a.thumbs.make_inflight >= MAKE_INFLIGHT {
+            a.redraw()
+            return
+        }
+        let t0 = core.now()
+        t.film = need_film
+        let params = a.photo_params(id)
+        if !a.thumb_render_from(id, mut t, src, params) { t.state = t.back(.Failed) }
+        if ThumbLog.on() { ThumbLog.line("render ${hex_id(id)} reuse main=${one_digit(ms_since(t0))}") }
+        return
+    }
+    // The viewer decodes or uploads this photo already: wait for its source instead of a second
+    // decode of the raw file.
+    if a.sources_preview_inflight(id, need_film) {
+        t.film = need_film
+        return
+    }
+    let .Some(p) = a.cat.photo(id) else { return }
+    // The source of a Develop preview (the same size, so the same render); a preview file decodes
+    // much faster than a large original. Only film reads the person matte of the original, so
+    // without film the decode skips it.
+    t.job = decode.Pool.request(p.path, .Thumbnail, a.preview_edge(p), priority, .{ cache: a.cat.preview_path(p), full: a.full_file(p), file_analysis: need_film })
+    t.gen = a.next_thumb_gen()
+    t.film = need_film
+    t.state = .Decoding
+    t.prio = priority
+    a.thumbs.jobs.insert(t.job, id)
+    // The next frame stops the decodes next to the view.
+    if priority != PRIO_PREFETCH { a.redraw() }
+    if ThumbLog.on() { ThumbLog.line("request ${hex_id(id)} prio=$priority") }
+}
+
+/// Renders the thumbnail from a source that is on the GPU; a worker makes the file and the
+/// texture. False: the source is gone.
+priv fn App.thumb_render_from(mut a: App, id: catalog.PhotoId, mut t: Thumb, src: develop.SourceId, params: core.EditParams) -> bool needs { AppSys } {
+    let out = a.thumb_export(id, src, params)
+    if out.is_none() { return false }
+    if !is_no_decode(t.job) {
+        let _ = a.thumbs.jobs.remove(t.job)
+        t.job = NO_DECODE
+    }
+    t.gen = a.next_thumb_gen()
+    t.state = .Rendering
+    a.thumbs.make_inflight += 1
+    Io.submit(.MakeThumb(MakeThumb { id, gen: t.gen, key: a.thumb_key(id), path: a.cat.thumb_cache_path(id), pixels: out }))
+    true
+}
+
+/// Key of the thumbnail that the photo needs now, 0 when the photo is gone.
+priv fn App.thumb_key(a: App, id: catalog.PhotoId) -> u64 { if a.cat.photo(id) is .Some(p) { catalog.thumb_key(p) } else { 0 } }
+
+/// New thumbnail of the photo in Develop from its loaded source.
+pub fn App.thumb_refresh(mut a: App, id: catalog.PhotoId, src: develop.SourceId, params: core.EditParams) needs { AppSys } {
+    let t = a.thumbs.m.lookup(id) ?? Thumb {}
+    if a.thumb_render_from(id, mut t, src, params) { a.thumbs.m.insert(id, t) }
+}
+
+priv fn App.thumb_export(mut a: App, id: catalog.PhotoId, src: develop.SourceId, params: core.EditParams) -> develop.PendingExport needs { AppSys } {
+    let box = a.thumb_render_box()
+    let _ = a.cat.brush_ensure(id)
+    a.dev.export_async(src, params, a.cat.brush(id), .{ width: box[0], height: box[1], space: catalog.THUMB_PRIMARIES, queue: .Some(a.aux_queue), tables: .Thumbs })
+}
+
+/// Takes the photo when a thumbnail asked for it.
+pub fn App.thumb_on_decode(mut a: App, move r: decode.Decoded) -> Option<decode.Decoded> needs { AppSys } {
+    let .Some(id) = a.thumbs.jobs.remove(r.id) else { return .Some(move r) }
+    let .Some(t) = a.thumbs.m.lookup(id) else { return .None }
+    if t.job != r.id || a.cat.at(id).is_none() { return .None }
+    t.job = NO_DECODE
+    if r.error.is_some() {
+        let _ = a.cat.mark_missing_if_gone(id)
+        if a.cat.photo(id) is .Some(p) {
+            if p.missing { t.was_missing = true }
+            // Do not try again.
+            if t.has_tex() { t.key = catalog.thumb_key(p) }
+        }
+        t.state = t.back(.Failed)
+        a.thumbs.m.insert(id, t)
+        return .None
+    }
+    if ThumbLog.on() {
+        ThumbLog.line("decoded ${hex_id(id)} wait=${decimal(r.wait_ms, 0)} decode=${decimal(r.decode_ms, 0)} ${r.image.width}x${r.image.height} cache=${cache_name(r.cache)}")
+    }
+    // Preview files carry no EXIF.
+    let known = a.cat.photo(id) is .Some(p) && p.has_meta
+    if !known && r.has_exif() { a.photo_set_metadata(id, r.metadata.clone(), .Unread) }
+    let r = if r.image.width > 0 {
+        // The viewer waits for a preview of this photo: the sources take the pixels, and the next
+        // frame renders the thumbnail from that source without a second decode or upload.
+        let .Some(back) = a.sources_adopt_preview(id, move r, t.film) else {
+            t.state = t.back(.None)
+            if t.has_tex() { t.key = 0 }
+            a.thumbs.m.insert(id, t)
+            return .None
+        }
+        back
+    } else { r }
+    t.state = .Rendering
+    a.thumbs.m.insert(id, t)
+    a.thumbs.renders.push(PendingThumb { id, gen: t.gen, photo: move r, film: t.film })
+    .None
+}
+
+priv fn cache_name(c: decode.CacheStatus) -> str { if c == .Full { "Full" } else if c == .Hit { "Hit" } else if c == .Miss { "Miss" } else { "None" } }
+
+pub fn App.thumb_on_io(mut a: App, move r: ThumbResult) needs { AppSys } {
+    let id = r.id
+    if r.made { a.thumbs.make_inflight -= 1 }
+    let current = a.thumbs.m.lookup(id) is .Some(t) && t.gen == r.gen
+    if !current {
+        // The file can have an older picture now.
+        if r.wrote { a.cat.thumb_drop(id) }
+        r.free()
+        return
+    }
+    let t = a.thumbs.m.lookup(id) ?? Thumb {}
+    if r.made {
+        if r.ok && ThumbLog.on() { ThumbLog.line("made ${hex_id(id)}") }
+        // An edit that was saved after the render started gives another key: thumb_load renders again.
+        if r.wrote { let _ = a.cat.set_thumb_written(id, r.key) }
+        if r.ok { t.key = r.key }
+        if !r.ok { t.state = t.back(.Failed) }
+    } else if r.dropped {
+        t.state = t.back(.None)
+    } else if !r.ok {
+        // The cache file is gone or broken: the next thumb_get decodes, in view first.
+        a.cat.thumb_drop(id)
+        t.key = 0
+        t.state = t.back(.None)
+        a.redraw()
+    }
+    a.thumbs.m.insert(id, t)
+    if r.ok { a.thumbs.uploads.push(move r) } else { r.free() }
+}
+
+/// Takes finished thumbnails within a time budget, renders photos that were decoded, cancels jobs
+/// of photos that left the view, frees old textures.
+pub fn App.thumbs_update(mut a: App) needs { AppSys } {
+    let start = core.now()
+    let n: u64 = 0
+    while !a.thumbs.uploads.is_empty() && n < UPLOADS_PER_FRAME && (n == 0 || ms_since(start) <= UPLOAD_BUDGET_MS) {
+        if a.thumbs.uploads.try_remove(0) is .Some(r) { a.thumb_upload(move r) }
+        n += 1
+    }
+    if !a.thumbs.uploads.is_empty() { a.redraw() }
+
+    // Renders of photos in view, newest request first, within a time budget.
+    let start = core.now()
+    let n: u64 = 0
+    while n < RENDERS_PER_FRAME && a.thumbs.make_inflight < MAKE_INFLIGHT && (n == 0 || ms_since(start) <= RENDER_BUDGET_MS) {
+        let .Some(pt) = a.thumbs.renders.try_pop() else { break }
+        let .Some(t) = a.thumbs.m.lookup(pt.id) else { continue }
+        if t.gen != pt.gen { continue }
+        if t.wanted + 2 < a.frame {
+            // Scrolled away: decode again when it comes back.
+            t.state = t.back(.None)
+            a.thumbs.m.insert(pt.id, t)
+            continue
+        }
+        a.thumb_render(move pt)
+        n += 1
+    }
+    if !a.thumbs.renders.is_empty() { a.redraw() }
+
+    a.thumbs_note_screen()
+    a.thumbs_cancel_unseen()
+    if a.thumbs.textures > THUMB_CACHE_MAX[a.thumb_cache] { a.thumbs_evict() }
+    a.thumbs_update_meta()
+}
+
+/// Cancels decodes that nobody asked for in the last frames, and those next to the view while a
+/// photo in view decodes. What they read is in the file cache of the system then.
+priv fn App.thumbs_cancel_unseen(mut a: App) needs { AppSys } {
+    for (job, id) in a.thumbs.jobs.entries() {
+        let .Some(t) = a.thumbs.m.lookup(id) else { continue }
+        let keep = if a.thumbs.screen_decodes { t.shown + 2 >= a.frame } else { t.wanted + 2 >= a.frame }
+        if keep || a.sources_wants_preview(id, t.film) { continue }
+        decode.Pool.cancel(job)
+        let _ = a.thumbs.jobs.remove(job)
+        t.job = NO_DECODE
+        t.state = t.back(.None)
+        // Keep the old texture; try again when it is visible.
+        if t.has_tex() { t.key = if a.cat.photo(id) is .Some(p) { p.thumb_key } else { 0 } }
+        a.thumbs.m.insert(id, t)
+    }
+}
+
+/// Takes the texture that the io worker made, else uploads the pixels.
+priv fn App.thumb_upload(mut a: App, move r: ThumbResult) needs { AppSys } {
+    let id = r.id
+    let .Some(t) = a.thumbs.m.lookup(id) else {
+        r.free()
+        return
+    }
+    let tex = if !r.tex.is_none() { a.gpu.add_texture(r.tex, .RGBA8SrgbP3) } else {
+        a.gpu.create_texture(r.size[0], r.size[1], .RGBA8SrgbP3, r.pixels, r.size[0] * 4)
+    }
+    if tex.is_none() { return }
+    let aspect = a.photo_aspect(id)
+    if t.has_tex() { a.gpu.destroy_texture(t.tex) } else { a.thumbs.textures += 1 }
+    a.thumbs.next_rev += 1
+    t.tex = tex
+    t.size = r.size
+    t.rev = a.thumbs.next_rev
+    t.state = .Ready
+    t.used = a.frame
+    a.thumbs.m.insert(id, t)
+    if ThumbLog.on() { ThumbLog.line("ready ${hex_id(id)} n=${a.thumbs.next_rev}") }
+    if a.photo_aspect(id) != aspect { a.aspect_changed(id) }
+}
+
+priv fn App.aspect_changed(mut a: App, id: catalog.PhotoId) {
+    a.thumbs.aspect_gen += 1
+    if a.thumbs.aspect_ids.len() >= 4096 {
+        a.thumbs.aspect_all = true
+        a.thumbs.aspect_ids.clear()
+    }
+    if !a.thumbs.aspect_all { a.thumbs.aspect_ids.push(id) }
+}
+
+/// Renders a thumbnail from a decoded photo through develop with the edit of the photo, like the
+/// Develop view. A worker waits for the GPU, encodes the thumbnail and frees the photo.
+priv fn App.thumb_render(mut a: App, move pt: PendingThumb) needs { AppSys } {
+    let t0 = core.now()
+    let PendingThumb { id, photo, film, .. } = move pt
+    let t = a.thumbs.m.lookup(id) ?? Thumb {}
+    if a.cat.at(id).is_none() {
+        t.state = .Failed
+        a.thumbs.m.insert(id, t)
+        return
+    }
+    let params = a.photo_params(id)
+    if params.film.enabled && !film {
+        // Film came on after the decode started: decode with the analysis.
+        a.thumb_decode(id, mut t, PRIO_VISIBLE)
+        a.thumbs.m.insert(id, t)
+        return
+    }
+    let meta = if a.cat.photo(id) is .Some(p) { source_metadata(p, photo) } else { photo.metadata.clone() }
+    let upload = a.aux_queue.commands()
+    defer upload.release()
+    let src = a.dev.set_source(upload, photo.image, meta, .{ queue: .Some(a.aux_queue), brush_colors: false })
+    a.dcp_attach(src, photo.path)
+    upload.commit()
+    let _ = a.apply_look(src, id)
+    let _ = a.ai_cached_depth(src, id)
+    let _ = a.ai_attach_masks(src, id, params)
+    let out = a.thumb_export(id, src, params)
+    a.dev.release_source(src)
+    if out.is_none() {
+        upload.wait()
+        t.state = t.back(.Failed)
+        a.thumbs.m.insert(id, t)
+        return
+    }
+    let preview = if photo.cache == .Miss || photo.cache == .Full { a.claim_preview_write(id, photo) } else { "" }
+    let edge = if a.cat.photo(id) is .Some(p) { a.preview_edge(p) } else { 0 }
+    a.thumbs.make_inflight += 1
+    Io.submit(.MakeThumb(MakeThumb { id, gen: t.gen, key: a.thumb_key(id), path: a.cat.thumb_cache_path(id), pixels: out, photo: .Some(move photo), preview, edge }))
+    if ThumbLog.on() { ThumbLog.line("render ${hex_id(id)} main=${one_digit(ms_since(t0))}") }
+}
+
+/// The edit of the photo has film. Edits without film never read the analysis of the original
+/// file (decode.RequestOptions.file_analysis).
+pub fn App.thumb_has_film(mut a: App, id: catalog.PhotoId) -> bool needs { AppSys } {
+    if a.edit.photo == id && !id.is_none() {
+        let lut = a.edit.params.lut
+        a.lut_prefetch(lut)
+        return a.edit.params.film.enabled
+    }
+    let edited = a.cat.photo(id) is .Some(p) && p.has_edits
+    if !edited { return false }
+    let (params, _) = a.cat.load_edit(id)
+    // Loads while the photo decodes.
+    a.lut_prefetch(params.lut)
+    params.film.enabled
+}
+
+/// Metadata for Develop.set_source of a decoded photo. A preview file carries only size and
+/// orientation; the rest (white balance, camera, shutter) comes from the catalog, so the render
+/// equals the one from the original.
+pub fn source_metadata(p: view catalog.Photo, r: view decode.Decoded) -> core.PhotoMetadata {
+    let from_catalog = !r.has_exif() && p.has_meta
+    let m = if from_catalog { p.meta.clone() } else { r.metadata.clone() }
+    if from_catalog {
+        m.orientation = r.metadata.orientation
+        m.baseline_exposure = r.metadata.baseline_exposure
+        if r.metadata.full_width > 0 {
+            m.full_width = r.metadata.full_width
+            m.full_height = r.metadata.full_height
+        }
+    }
+    if m.full_width == 0 && p.has_meta {
+        m.full_width = p.meta.full_width
+        m.full_height = p.meta.full_height
+    }
+    m
+}
+
+/// The Develop view in device pixels. Thumbnails render at the fit of this box and are filtered
+/// down (io.blood thumb_pixels): develop resamples before its tone curve, so its output depends
+/// on the render size; rendered at the size of the view, a thumbnail matches it.
+pub fn App.thumb_render_box(a: App) -> [u64; 2] needs { AppSys } {
+    let s = if a.ui.input.dpi_scale > 0.0 { a.ui.input.dpi_scale } else { 2.0 }
+    let photo = a.dock_photo_rect(a.ui.input.window_size)
+    let pad = if a.fullscreen && a.module is .Develop { 0.0 } else { CANVAS_PAD }
+    [thumb_box_edge((photo.w - 2.0 * pad) * s), thumb_box_edge((photo.h - 2.0 * pad) * s)]
+}
+
+priv fn thumb_box_edge(v: f32) -> u64 { v.round().max(catalog.THUMB_SIZE.to_f32()).min(8192.0).to_u64() }
+
+priv fn App.thumbs_evict(mut a: App) needs { AppSys } {
+    let items: Vec<(u64, catalog.PhotoId)> = []
+    let keys = a.thumbs.m.keys_view()
+    let values = a.thumbs.m.values_view()
+    for i in 0..keys.len() { if values[i].has_tex() && values[i].used + 2 < a.frame && values[i].state == .Ready { items.push((values[i].used, keys[i])) } }
+    items.sort_by { x, y => x.0.cmp(y.0) }
+    let goal = THUMB_CACHE_MAX[a.thumb_cache] - 60
+    for (_, id) in items {
+        if a.thumbs.textures <= goal { break }
+        let .Some(t) = a.thumbs.m.lookup(id) else { continue }
+        let aspect = a.photo_aspect(id)
+        a.gpu.destroy_texture(t.tex)
+        t.tex = core.NO_TEXTURE
+        t.state = .None
+        a.thumbs.m.insert(id, t)
+        a.thumbs.textures -= 1
+        if a.photo_aspect(id) != aspect { a.aspect_changed(id) }
+    }
+}
+
+/// Reads missing metadata in the background (capture time sort, info panel).
+priv fn App.thumbs_update_meta(mut a: App) needs { AppSys } {
+    let count = a.cat.photos.len()
+    if a.thumbs.meta_count != count {
+        a.thumbs.meta_count = count
+        a.thumbs.meta_cursor = 0
+    }
+    if a.thumbs.meta_cursor < count && Io.low_pending() < 16 {
+        let queued: u64 = 0
+        while a.thumbs.meta_cursor < count && queued < 48 {
+            let i = a.thumbs.meta_cursor
+            a.thumbs.meta_cursor += 1
+            let p = a.cat.photos[i]
+            if p.has_meta || p.missing || !a.thumbs.meta_queued.insert(p.id) { continue }
+            Io.submit(.Metadata { id: p.id, path: p.path.clone(), viewer: false })
+            a.thumbs.meta_inflight += 1
+            queued += 1
+        }
+    }
+    // Capture times change the order. Sort once when all are read, so the grid does not jump while
+    // they load; until then photos keep their mtime place.
+    if a.thumbs.meta_changed && a.thumbs.meta_inflight == 0 && a.thumbs.meta_cursor >= count {
+        a.thumbs.meta_changed = false
+        if a.sort.key == .CaptureTime {
+            a.query_dirty = true
+            if !a.current.is_none() { a.scroll_to_current = true }
+        }
+    }
+}
+
+pub fn App.thumb_on_meta(mut a: App, move r: MetadataResult) needs { AppSys } {
+    a.thumbs.meta_inflight -= 1
+    let MetadataResult { id, meta, xmp, .. } = move r
+    if meta is .Some(m) && a.cat.at(id).is_some() {
+        a.photo_set_metadata(id, move m, move xmp)
+        a.thumbs.meta_changed = true
+    }
+}
+
+pub fn App.thumbs_busy(a: App) -> bool {
+    if !a.thumbs.uploads.is_empty() || !a.thumbs.renders.is_empty() { return true }
+    let keys = a.thumbs.m.keys_view()
+    let values = a.thumbs.m.values_view()
+    for i in 0..keys.len() {
+        let t = values[i]
+        if t.wanted + 2 < a.frame { continue }
+        if t.state is .Reading | .Decoding | .Rendering { return true }
+        if t.state == .None && a.sources_preview_inflight(keys[i], t.film) { return true }
+    }
+    false
+}

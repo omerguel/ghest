@@ -1,0 +1,340 @@
+/// Automatic film input of a raw (pipeline v6): a small residual white balance
+/// and a small exposure in front of the film, as a lab corrects a roll before
+/// it prints. Not a gray world and not a gray target.
+///
+/// Assumptions:
+/// - The raw decoder applied the camera's white balance, and the buffer is
+///   linear with a D65 white in Rec.2020 (to_rec2020). The camera is mostly
+///   right: only a residual of at most a few tenths of a stop is corrected.
+/// - Real neutrals (walls, clouds, roads, clothes) sit near R = G = B and are
+///   spread over the frame. The estimate is the median over 8 x 8 regions of
+///   the near-neutral, unclipped, not too dark pixels, outside a person matte
+///   (skin is close to the gate). One large coloured object moves one region,
+///   not the median.
+/// - Light that tints the whole scene (sunset, tungsten, shade) is intent: when
+///   the scene's own median cast points the way of the estimate, or most of
+///   the frame is strongly coloured, the confidence falls. Removing warmth is
+///   bounded tighter than removing a blue cast.
+/// - The matrix is a Bradford adaptation that keeps the luminance of white. It
+///   acts on scene-linear Rec.2020 after the edit's white balance, calibration
+///   and camera profile, before the film (no tone curve).
+/// - Exposure: the film meter (film_meter) already places the median; this
+///   only moves it a little by the frame's highlight range (a long range
+///   comes down to keep highlight separation, a short, flat range goes up so
+///   a bright scene is not printed gray). It fades out on low-key frames (the
+///   meter's own key), with clipped highlights, on slides (slide_protect) and
+///   when the user sets an exposure.
+/// - The analysis reads the whole decoded frame (not the crop or the view):
+///   the people preview of the original (film_people.blood) gives it when it
+///   is a raw, so thumbnails, previews and the full image agree.
+namespace develop
+
+/// Edits saved with this pipeline version or later (0 in memory: an edit made
+/// now) get the automatic film input.
+pub const FILM_INPUT_VERSION: u32 = 6
+
+/// Stops: most warmth taken out of a warm frame.
+pub const FILM_INPUT_COOL_MAX: f32 = 0.10
+/// Stops: most blue taken out of a cold frame.
+pub const FILM_INPUT_WARM_MAX: f32 = 0.18
+/// Stops, green / magenta.
+pub const FILM_INPUT_TINT_MAX: f32 = 0.10
+/// EV: most exposure taken down for a long highlight range.
+pub const FILM_INPUT_EV_DOWN: f32 = 0.5
+/// EV: most exposure added to a short, flat range.
+pub const FILM_INPUT_EV_UP: f32 = 0.25
+
+/// Regions per side.
+priv const CAST_REGIONS: u64 = 8
+priv const CAST_SAMPLES: f64 = 40000.0
+/// Near-neutral gate, stops warm / cool and green / magenta.
+priv const GATE_WARM: f32 = 0.32
+priv const GATE_GREEN: f32 = 0.22
+/// Scene cast histogram: -4..4 stops in 1/50 stop.
+priv const CAST_BINS: u64 = 400
+/// Stops from neutral: a strongly coloured pixel.
+priv const CAST_COLORED: f32 = 0.6
+
+/// A region of the frame: valid and near-neutral samples, weight and weighted cast sums.
+@derive(Copy)
+priv struct CastRegion { n: u64 = 0, k: u64 = 0, w: f32 = 0.0, warm: f32 = 0.0, green: f32 = 0.0 }
+
+/// Analyzes a decoded image for the film input. Safe on any thread. mask: a
+/// person matte (u8, mask_size, the same stored orientation as src; any size, empty = none)
+/// whose pixels are left out of the neutral evidence.
+pub fn film_input_analyze(src: core.PixelBuffer, mask: [u8], mask_size: [u64; 2]) -> core.FilmInputAnalysis {
+    let a = core.FilmInputAnalysis { done: true }
+    let w = src.width
+    let h = src.height
+    if !src.is_raw || src.transfer != .Linear || w < 16 || h < 16 || src.pixels.len() < w * h * 4 { return a }
+    let use_mask = !mask.is_empty() && mask.len() == mask_size[0] * mask_size[1]
+    let m: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    let to = to_rec2020(src.primaries)
+    for i in 0..3 { for j in 0..3 { m[i][j] = to.m[i][j].to_f32() } }
+    let step = std.num.max(1, ((w * h).to_f64() / CAST_SAMPLES).sqrt().ceil().to_u64())
+
+    // Use the encoded ceiling, not the brightest object in this frame. A
+    // low-contrast gray wall can be the maximum without being near clipping.
+    let near: f32 = 65535.0 * 0.9
+    let clip_at: f32 = 65535.0 * 0.97
+    // Deep shadows carry noise and flare, not the light's colour.
+    let y_lo: f32 = 1.0e-4
+    if src.scene_ok { y_lo = y_lo.max(2.0f32.pow(src.scene_pts[1] - 5.0)) }
+
+    let regions: [CastRegion; 64] = [CastRegion {}; 64]
+    let warm_hist: Vec<u32> = Vec.filled(CAST_BINS, 0)
+    let green_hist: Vec<u32> = Vec.filled(CAST_BINS, 0)
+    let total: u64 = 0
+    let valid: u64 = 0
+    let clipped: u64 = 0
+    let neutral: u64 = 0
+    let colored: u64 = 0
+    let y = step / 2
+    while y < h {
+        let row = src.pixels[y * w * 4..(y + 1) * w * 4]
+        let x = step / 2
+        while x < w {
+            let at = x
+            x += step
+            total += 1
+            let px = row[at * 4..at * 4 + 3]
+            let top = std.num.max(std.num.max(px[0], px[1]), px[2]).to_f32()
+            if top >= clip_at { clipped += 1 }
+            if top >= near { continue }
+            if use_mask && mask[y * mask_size[1] / h * mask_size[0] + at * mask_size[0] / w] >= 64 { continue }
+            let c = [px[0].to_f32() / 65535.0, px[1].to_f32() / 65535.0, px[2].to_f32() / 65535.0]
+            let r = m[0][0] * c[0] + m[0][1] * c[1] + m[0][2] * c[2]
+            let g = m[1][0] * c[0] + m[1][1] * c[1] + m[1][2] * c[2]
+            let b = m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2]
+            if !(r > 1.0e-7 && g > 1.0e-7 && b > 1.0e-7) { continue }
+            if 0.2627 * r + 0.6780 * g + 0.0593 * b < y_lo { continue }
+            let u = (r / g).log2()
+            let v = (b / g).log2()
+            // Warm (+) / cool, green (+) / magenta.
+            let ct = (u - v) / 2.0
+            let cg = -(u + v) / 2.0
+            if !(ct.abs() < 8.0 && cg.abs() < 8.0) { continue }
+            valid += 1
+            warm_hist[cast_bin(ct)] += 1
+            green_hist[cast_bin(cg)] += 1
+            if ct * ct + cg * cg > CAST_COLORED * CAST_COLORED { colored += 1 }
+            let i = y * CAST_REGIONS / h * CAST_REGIONS + at * CAST_REGIONS / w
+            regions[i].n += 1
+            let e = (ct / GATE_WARM) * (ct / GATE_WARM) + (cg / GATE_GREEN) * (cg / GATE_GREEN)
+            if e >= 1.0 { continue }
+            // Closer to neutral counts more.
+            let wt = 1.0 - e
+            neutral += 1
+            regions[i].k += 1
+            regions[i].w += wt
+            regions[i].warm += wt * ct
+            regions[i].green += wt * cg
+        }
+        y += step
+    }
+    if total == 0 { return a }
+    a.ok = true
+    a.clip = clipped.to_f32() / total.to_f32()
+    if valid < 500 { return a }
+
+    // Spatial support: regions with their own neutral evidence, over at least
+    // three rows and three columns of the frame.
+    let ts: Vec<f32> = []
+    let gs: Vec<f32> = []
+    let rows: u32 = 0
+    let cols: u32 = 0
+    for i in 0..regions.len() {
+        let rg = regions[i]
+        if rg.k < std.num.max(4, rg.n / 100) || rg.w <= 0.0 { continue }
+        ts.push(rg.warm / rg.w)
+        gs.push(rg.green / rg.w)
+        rows |= 1u32 << (i / CAST_REGIONS).to_u32()
+        cols |= 1u32 << (i % CAST_REGIONS).to_u32()
+    }
+    if ts.len() < 6 || rows.popcount() < 3 || cols.popcount() < 3 { return a }
+    let found = ts.len().to_f32()
+    let (mt, mad_t) = median_mad(move ts)
+    let (mg, mad_g) = median_mad(move gs)
+
+    // Scene cast: the median of every valid pixel.
+    let st = cast_median(warm_hist, valid)
+    let sg = cast_median(green_hist, valid)
+
+    let conf = std.f32.smoothstep(5.0, 18.0, found)
+    conf *= std.f32.smoothstep(0.02, 0.10, neutral.to_f32() / valid.to_f32())
+    // The regions agree.
+    conf *= 1.0 - std.f32.smoothstep(0.04, 0.12, (mad_t * mad_t + mad_g * mad_g).sqrt())
+    // An estimate at the edge of the gate is likely coloured surfaces.
+    let er = ((mt / GATE_WARM) * (mt / GATE_WARM) + (mg / GATE_GREEN) * (mg / GATE_GREEN)).sqrt()
+    conf *= 1.0 - std.f32.smoothstep(0.5, 0.85, er)
+    // Intentional light: the neutrals lean the way the whole scene leans.
+    let cl = (st * st + sg * sg).sqrt()
+    let el = (mt * mt + mg * mg).sqrt()
+    if cl > 1.0e-4 && el > 1.0e-4 {
+        let align = ((mt * st + mg * sg) / (cl * el)).max(0.0)
+        conf *= 1.0 - std.f32.smoothstep(0.3, 0.7, cl) * align
+    }
+    // A strongly coloured scene (foliage, sunset, neon) has no neutral reference.
+    conf *= 1.0 - std.f32.smoothstep(0.35, 0.7, colored.to_f32() / valid.to_f32())
+    a.wb = [mt, mg]
+    a.confidence = if conf > 0.0 { conf.min(1.0) } else { 0.0 }
+    a
+}
+
+@inline
+priv fn cast_bin(cast: f32) -> u64 { std.num.min(((cast + 4.0) * 50.0).to_u64(), CAST_BINS - 1) }
+
+/// Median and median absolute deviation.
+priv fn median_mad(move v: Vec<f32>) -> (f32, f32) {
+    v.sort_by { a, b => a.cmp(b) }
+    let med = middle(v)
+    let d: Vec<f32> = [(x - med).abs() for x in v]
+    d.sort_by { a, b => a.cmp(b) }
+    (med, middle(d))
+}
+
+/// The median of sorted values.
+priv fn middle(v: [f32]) -> f32 {
+    let k = v.len()
+    if k % 2 == 1 { v[k / 2] } else { (v[k / 2 - 1] + v[k / 2]) / 2.0 }
+}
+
+priv fn cast_median(hist: [u32], count: u64) -> f32 {
+    let acc: u64 = 0
+    for i in 0..hist.len() {
+        acc += hist[i].to_u64()
+        if 2 * acc >= count { return (i.to_f32() + 0.5) / 50.0 - 4.0 }
+    }
+    0.0
+}
+
+/// The automatic film input applies: a raw with its analysis, the film in Full
+/// mode with the As Shot balance in a v6 (or new) edit, and no white balance
+/// of the user.
+pub fn Source.film_input_on(s: Source, p: core.EditParams) -> bool {
+    if !s.is_raw || !s.film_input.ok { return false }
+    if !p.film.enabled || p.film.mode != .Full || p.film.balance != .AsShot { return false }
+    if p.film.pipeline_version != 0 && p.film.pipeline_version < FILM_INPUT_VERSION { return false }
+    p.temperature == 0.0 && p.tint == 0.0
+}
+
+/// Residual white balance of the film input as a linear Rec.2020 matrix
+/// (identity when off). Multiply it after the edit's white balance,
+/// calibration and camera profile: M * wb. Keeps the luminance of white.
+pub fn Source.film_input_matrix(s: Source, p: core.EditParams) -> Mat3 {
+    if !s.film_input_on(p) { return Mat3 {} }
+    let (t, g) = film_input_wb(s.film_input)
+    if t == 0.0 && g == 0.0 { return Mat3 {} }
+    // Log gains of R / G and B / G; a neutral reads the inverse before.
+    let cu = (t - g).to_f64()
+    let cv = (-t - g).to_f64()
+    let to_xyz = rgb_to_xyz(primaries_def(.Rec2020))
+    let sw = to_xyz.apply([2.0f64.pow(-cu), 1.0, 2.0f64.pow(-cv)])
+    if !(sw[1] > 0.0) { return Mat3 {} }
+    let from = [sw[0] / sw[1], sw[1] / sw[1], sw[2] / sw[1]]
+    to_xyz.inverse().mul(adapt(from, to_xyz.apply([1.0; 3]))).mul(to_xyz)
+}
+
+/// Bounded warm / cool and green / magenta correction in stops.
+priv fn film_input_wb(a: core.FilmInputAnalysis) -> (f32, f32) {
+    let conf = a.confidence.clamp(0.0, 1.0)
+    if !(conf > 0.0) { return (0.0, 0.0) }
+    let t = (-a.wb[0] * conf).clamp(-FILM_INPUT_COOL_MAX, FILM_INPUT_WARM_MAX)
+    let g = (-a.wb[1] * conf).clamp(-FILM_INPUT_TINT_MAX, FILM_INPUT_TINT_MAX)
+    (if t.abs() >= 0.01 { t } else { 0.0 }, if g.abs() >= 0.01 { g } else { 0.0 })
+}
+
+/// Exposure of the film input in EV, on top of the film meter and the user's
+/// exposure (0 when off). Add it to the scene input gain and to the meter's
+/// view of the scene alike.
+pub fn Source.film_input_exposure(s: Source, p: core.EditParams) -> f32 needs { film.Films } {
+    if !s.film_input_on(p) || !s.has_pts { return 0.0 }
+    if film.resolve(p.film) is .Some(pair) { s.film_input_ev(p, pair.path) } else { 0.0 }
+}
+
+/// film_input_exposure for a film on its path.
+pub fn Source.film_input_ev(s: Source, p: core.EditParams, path: film.Path) -> f32 {
+    // A slide is metered for its highlights (slide_protect).
+    if !s.film_input_on(p) || !s.has_pts || path == .Slide { return 0.0 }
+    // Stops from the median to the 99 % point.
+    let hi = s.scene_pts[2] - s.scene_pts[1]
+    if !(hi.abs() < 30.0) { return 0.0 }
+    let clip = s.film_input.clip
+    // Clipped highlights would print gray if taken down, and clip more if lifted.
+    let down = -0.25 * (hi - 3.0).clamp(0.0, 2.0) * (1.0 - std.f32.smoothstep(0.003, 0.02, clip))
+    let up = 0.25 * (1.5 - hi).clamp(0.0, 1.0) * (1.0 - std.f32.smoothstep(0.001, 0.01, clip))
+    let ev = (down + up) * (1.0 - s.film_meter().key)
+    // The user's exposure takes over.
+    ev *= 1.0 - std.f32.smoothstep(0.0, 0.5, p.exposure.abs().max(p.film.exposure.abs()))
+    ev.clamp(-FILM_INPUT_EV_DOWN, FILM_INPUT_EV_UP)
+}
+
+/// Film-off median L* of a fully low-key scene, and of one that is not low-key.
+priv const KEY_LO: f32 = 6.0
+priv const KEY_HI: f32 = 12.0
+
+/// The luminance that the film meter reads (0 = no meter), and how low-key the scene is (0..1).
+@derive(Copy, Eq)
+pub struct FilmMeter { pub y: f32 = 0.0, pub key: f32 = 0.0 }
+
+/// First-pick meter (film off copies the embedded preview's
+/// brightness, the film meters the raw, so the first stock pick jumped
+/// -25..+34 L*): the display luminance of the film-off render's median. Raw:
+/// the scene median at the default look's exposure through the raw display
+/// tone (shoulder, raw contrast +10), without the look's local tone. A
+/// rendered JPEG / HEIC: film off shows the file, so the file's own median
+/// (IMG_8113 / 8776 paper medians 3.8 / 2.9 L* off film off before, 0.9 / 1.8
+/// now). The frame analysis puts the film's median gray there (film.metal
+/// film_scan_stats); the user's Exposure acts on top.
+///
+/// Key: a low-key frame (a lit face on a black ground at night) has its
+/// median in the black, under the black of any print, where a median meter
+/// has no hold (the face moved from L* 31 to 90 for a target 1 L* higher).
+/// There the lab prints for the lit subject: from a film-off median of L* 12
+/// down to L* 6 the metered point moves to the frame's highlight point (key
+/// 0 -> 1), and the printer's dodge and burn fade out (film_dodge).
+pub fn Source.film_meter(s: Source) -> FilmMeter {
+    if !s.has_pts || (s.is_raw && !s.has_meter) || (!s.is_raw && s.peak > 1.0) { return FilmMeter {} }
+    let ym = s.film_off_y(s.scene_pts[1])
+    let lm = if ym < 0.008856 { 903.3 * ym } else { 116.0 * ym.to_f64().cbrt().to_f32() - 16.0 }
+    let t = ((KEY_HI - lm) / (KEY_HI - KEY_LO)).clamp(0.0, 1.0)
+    let key = t * t * (3.0 - 2.0 * t)
+    if key <= 0.0 { return FilmMeter { y: ym } }
+    let k = key.to_f64()
+    let yh = s.film_off_y(s.scene_pts[2])
+    FilmMeter { y: 2.0f64.pow(ym.to_f64().log2() * (1.0 - k) + yh.to_f64().log2() * k).to_f32(), key }
+}
+
+/// Film-off display luminance of a scene point (log2 luminance, film input).
+pub fn Source.film_off_y(s: Source, pt: f32) -> f32 {
+    if !s.is_raw {
+        // Undo the film input's toe and highlight reopening (develop_scene F_EXPAND).
+        let l = pt.to_f64() - 0.18f64.log2()
+        if l < 0.0 { return (0.18 * 2.0f64.pow(l / JPEG_TOE.to_f64())).to_f32() }
+        let y = 0.18 * 2.0f64.pow(l)
+        if y <= 0.5 { return y.to_f32() }
+        let lo: f64 = 0.5
+        let hi: f64 = 1.0
+        for _ in 0..30 {
+            let m = (lo + hi) / 2.0
+            let t = (m - 0.5) / 0.5
+            if m * (1.0 + JPEG_HIGHLIGHTS.to_f64() * t * t * t) < y { lo = m } else { hi = m }
+        }
+        return ((lo + hi) / 2.0).to_f32()
+    }
+    let ev = (s.baseline_ev + s.look.exposure).to_f64()
+    let x = 2.0f64.pow(pt.to_f64() + ev)
+    let tn = tone_params(s.peak.to_f64() * 2.0f64.pow(ev).max(1.0) * 1.15, 1.0, true)
+    if tn.mode != 0 && x > tn.k.to_f64() {
+        let u = (x - tn.k.to_f64()) / (tn.w - tn.k).to_f64()
+        let p = tn.p.to_f64()
+        let h = if u >= 1.0 { 1.0 } else if tn.mode == 1 { 1.0 - (1.0 - u).pow(p) } else { u * p + (1.0 - p) * u * u }
+        x = tn.k.to_f64() + (tn.t - tn.k).to_f64() * h
+    }
+    // Raw contrast +10 (passes.blood fill_develop, develop.metal tone).
+    let cg: f64 = 1.0 + 0.1 * 0.6
+    let v = x.clamp(0.0, 1.0).pow(1.0 / 2.2)
+    let pv = 0.18f64.pow(1.0 / 2.2)
+    if v < 1.0 { v = if v < pv { pv * (v / pv).pow(cg) } else { 1.0 - (1.0 - pv) * ((1.0 - v) / (1.0 - pv)).pow(cg) } }
+    v.pow(2.2).to_f32()
+}

@@ -1,0 +1,31 @@
+/// Files that go to another program: shown in Finder or Explorer, or opened in the external
+/// editor. A worker does it, because it waits for that program.
+namespace app
+
+pub enum OpenJob {
+    Reveal { paths: Vec<str> }
+    /// app: path of the editor.
+    Editor { app: str, paths: Vec<str> }
+}
+
+/// Files shown at once.
+priv const REVEAL_MAX: u64 = 64
+
+/// False: the editor did not start. Windows shows its own message then.
+pub fn OpenJob.run(move j: OpenJob) -> bool needs { JobSys } {
+    match move j {
+        .Reveal { paths } => {
+            platform.reveal_files(paths)
+            true
+        }
+        .Editor { app, paths } => platform.launch_editor(app, paths) || std.os.target() is .Windows
+    }
+}
+
+/// Selects the last REVEAL_MAX files in Finder or Explorer.
+pub fn App.reveal_in_finder(mut a: App, paths: [str]) needs { AppSys } {
+    let from = paths.len() - std.num.min(paths.len(), REVEAL_MAX)
+    let _ = Jobs.start(.Open(.Reveal { paths: [p.clone() for p in paths[from..]] }))
+}
+
+pub fn App.open_on_done(mut a: App, ok: bool) { if !ok { a.ui.toast("Editor not opened") } }

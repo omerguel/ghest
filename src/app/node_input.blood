@@ -1,0 +1,367 @@
+/// Mouse input of the node canvas: hit tests, hover, drags of cards, wires and the view, and the
+/// right-click menus.
+namespace app
+
+/// One pin under the mouse: an input pin of the graph, or an output pin of a card.
+@derive(Copy, Eq)
+enum PinHit {
+    Input(core.Pin)
+    /// The output of wire from, the key output when key is true.
+    Output(core.Wire, bool)
+}
+
+fn App.node_card_at(a: App, pos: core.Vec2) -> Option<u64> needs { AppSys } {
+    let g = a.nodes.shown
+    let found: Option<u64> = .None
+    for k in g.list() { if a.nodes.view.rect(a.nodes.canvas, node_rect(g.nodes[k])).contains(pos) { found = .Some(k) } }
+    // The active card is on top.
+    let active = a.edit.params.node
+    if g.has(active) && a.nodes.view.rect(a.nodes.canvas, node_rect(g.nodes[active])).contains(pos) { found = .Some(active) }
+    found
+}
+
+fn App.node_pin_at(a: App, pos: core.Vec2) -> Option<PinHit> needs { AppSys } {
+    let g = a.nodes.shown
+    let v = a.nodes.view
+    let area = a.nodes.canvas
+    let best: Option<PinHit> = .None
+    let bd: f32 = 10.0
+    // Outputs of cards and Source first: an input at the same distance wins.
+    let outs: Vec<(PinHit, Option<core.Vec2>)> = [(.Output(.Source, false), wire_start(g, .Source, .Output))]
+    for k in g.list() {
+        outs.push((.Output(.Node(k), false), wire_start(g, .Node(k), .Output)))
+        if g.nodes[k].kind == .Grade { outs.push((.Output(.Node(k), true), wire_start(g, .Node(k), .Key(0)))) }
+    }
+    for pin in g.pins() { outs.push((.Input(pin), pin_point(g, pin))) }
+    for (hit, at) in outs {
+        let .Some(w) = at else { continue }
+        let d = v.screen(area, w).distance(pos)
+        if d <= bd {
+            bd = d
+            best = .Some(hit)
+        }
+    }
+    best
+}
+
+fn App.node_wire_at(a: App, pos: core.Vec2) -> Option<core.Pin> needs { AppSys } {
+    let g = a.nodes.shown
+    let best: Option<core.Pin> = .None
+    let bd: f32 = 10.0
+    for item in graph_wires(g) {
+        let .Some(pts) = wire_path(g, a.nodes.view, a.nodes.canvas, item) else { continue }
+        // The + in its middle is a part of the wire.
+        let d = polyline_dist(pts, pos).min(polyline_middle(pts).distance(pos) - 5.0)
+        if d <= bd {
+            bd = d
+            best = .Some(item.pin)
+        }
+    }
+    best
+}
+
+/// The screen rect of the name row of a card.
+fn App.node_label_screen(a: App, k: u64) -> core.Rect needs { AppSys } {
+    let n = a.nodes.shown.nodes[k]
+    let r = node_rect(n)
+    a.nodes.view.rect(a.nodes.canvas, if n.kind == .Layer { core.rect(r.x, r.y, r.w, LAYER_HEAD) } else { core.rect(r.x, r.bottom() - CARD_FOOT, r.w, CARD_FOOT) })
+}
+
+/// True when the mouse can work on the canvas: inside it, in the panel clip and over no popup.
+fn App.nodes_canvas_hot(a: App, pos: core.Vec2) -> bool needs { AppSys } { a.nodes.canvas.contains(pos) && a.ui.hoverable(a.nodes.canvas) }
+
+/// The wire below the dragged card that it can go on.
+fn App.node_insert_target(a: App, k: u64) -> Option<core.Pin> needs { AppSys } {
+    let g = a.nodes.shown
+    let nearest: Option<core.Pin> = .None
+    let r = a.nodes.view.rect(a.nodes.canvas, node_rect(g.nodes[k]))
+    let c = core.v2(r.center().x, r.y + PIN_Y * a.nodes.view.scale)
+    let bd = 34.0 * a.nodes.view.scale
+    for item in graph_wires(g) {
+        if item.pin is .Key(_) || item.from == .Node(k) || item.pin is .Image(t, _) && t == k { continue }
+        let next = g
+        if !next.insert(k, item.pin) { continue }
+        let .Some(pts) = wire_path(g, a.nodes.view, a.nodes.canvas, item) else { continue }
+        let d = polyline_dist(pts, c)
+        if d < bd {
+            bd = d
+            nearest = .Some(item.pin)
+        }
+    }
+    nearest
+}
+
+/// The input that takes the dragged wire: the nearest pin, else one of the card below the mouse.
+/// A mixer gets one more input when all have a wire.
+fn App.node_wire_target(a: App, d: NodeDrag, m: core.Vec2) -> Option<core.Pin> needs { AppSys } {
+    let g = a.nodes.shown
+    let v = a.nodes.view
+    let area = a.nodes.canvas
+    let key = drag_is_key(d)
+    let best: Option<core.Pin> = .None
+    let bd: f32 = 18.0
+    for pin in g.pins() {
+        if pin is .Key(_) != key || !g.can_connect(d.from, pin) { continue }
+        let .Some(w) = pin_point(g, pin) else { continue }
+        let at = v.screen(area, w).distance(m)
+        if at < bd {
+            bd = at
+            best = .Some(pin)
+        }
+    }
+    if best.is_some() { return best }
+    if !key && v.rect(area, output_rect(graph_anchors(g))).contains(m) && g.can_connect(d.from, .Output) { return .Some(.Output) }
+    let .Some(k) = a.node_card_at(m) else { return .None }
+    let n = g.nodes[k]
+    let pin: core.Pin = if key { .Key(k) } else {
+        let free = if n.kind == .Grade { 0 } else { n.count }
+        for i in 0..n.count { if n.inputs[n.count - 1 - i] == .None { free = n.count - 1 - i } }
+        .Image(k, free)
+    }
+    if pin is .Image(_, i) && i >= core.MAX_NODE_INPUTS { return .None }
+    if g.can_connect(d.from, pin) { .Some(pin) } else { .None }
+}
+
+/// Scroll and pinch: two fingers move the view, a mouse wheel and Cmd zoom.
+fn App.nodes_view_input(mut a: App) needs { AppSys } {
+    let m = a.ui.input.mouse_pos
+    if !a.nodes_canvas_hot(m) { return }
+    let cmd = a.ui.input.modifiers.contains(.Cmd) || a.ui.input.modifiers.contains(.Ctrl)
+    let area = a.nodes.canvas
+    let scroll = a.ui.input.scroll
+    let ticks = a.ui.input.wheel_ticks
+    if ticks.y != 0.0 {
+        // Each step of the wheel goes on from the place that the view moves to.
+        a.nodes.view_to = .Some(a.nodes.view_end().zoom_at(area, m, (ticks.y * 0.16).exp()))
+        a.redraw()
+        return
+    }
+    let factor = if a.ui.input.pinch != 0.0 { (a.ui.input.pinch * 1.4).exp() } else if cmd && scroll.y != 0.0 { (scroll.y * 0.006).exp() } else { 1.0 }
+    if factor != 1.0 {
+        a.nodes.view = a.nodes.view.zoom_at(area, m, factor)
+    } else if scroll != (core.Vec2 {}) {
+        a.nodes.view.offset = a.nodes.view.offset.add(scroll)
+    } else {
+        return
+    }
+    a.nodes.view_to = .None
+    a.redraw()
+}
+
+/// Hover of cards, pins and wires. Also the mask overlay of a hovered card.
+fn App.nodes_hover(mut a: App) needs { AppSys } {
+    a.nodes.hover_card = .None
+    a.nodes.hover_pin = .None
+    a.nodes.hover_wire = .None
+    a.nodes.hover_mask = .None
+    let drag = a.nodes.drag
+    if drag.kind != NodeDragKind.None { return }
+    let m = a.ui.input.mouse_pos
+    if !a.nodes_canvas_hot(m) { return }
+    if a.node_pin_at(m) is .Some(h) {
+        a.nodes.hover_pin = .Some(h)
+        return
+    }
+    if a.node_card_at(m) is .Some(k) {
+        a.nodes.hover_card = .Some(k)
+        a.nodes.hover_mask = node_mask_group(a.edit.params, k)
+        return
+    }
+    a.nodes.hover_wire = a.node_wire_at(m)
+}
+
+fn App.node_open_menu(mut a: App, m: NodeMenu, at: core.Vec2) needs { AppSys } {
+    a.nodes.menu = m
+    a.ui.popup_open(NODE_MENU, at)
+    a.redraw()
+}
+
+/// Mouse presses and drags of the canvas. Call after the view.
+fn App.nodes_mouse(mut a: App) needs { AppSys } {
+    let m = a.ui.input.mouse_pos
+    let pressed = a.ui.input.mouse_pressed
+    let down = a.ui.input.mouse_down
+    let released = a.ui.input.mouse_released
+
+    // Active drags first.
+    let d = a.nodes.drag
+    if d.kind == NodeDragKind.Card {
+        a.node_drag_card(m)
+        return
+    }
+    if d.kind == NodeDragKind.Wire {
+        a.node_drag_wire(m)
+        return
+    }
+    if d.kind == NodeDragKind.Pan {
+        if d.button == .Left && !down.contains(.Left) || d.button == .Middle && !down.contains(.Middle) || released.contains(d.button) {
+            a.nodes.drag = NodeDrag {}
+            a.redraw()
+            return
+        }
+        a.nodes.view.offset = d.pan_offset.add(m.sub(d.pan_from))
+        a.nodes.view_to = .None
+        a.platform_cursor(.Hand)
+        a.redraw()
+        return
+    }
+
+    // A press while a text field has the keys is not ours.
+    if !a.ui.active.is_none() { return }
+
+    // Right click: menus.
+    if pressed.contains(.Right) && a.nodes_canvas_hot(m) {
+        if a.node_pin_at(m) is .Some(h) {
+            match h {
+                .Input(.Image(k, i)) => {
+                    if a.edit.params.graph.has(k) && a.edit.params.graph.nodes[k].kind == .Layer {
+                        a.nodes.menu = NodeMenu.Blend(k, i)
+                        a.ui.popup_open(NODE_BLEND_MENU, m)
+                        a.redraw()
+                        return
+                    }
+                    if a.edit.params.graph.wire(.Image(k, i)) != .None { a.node_open_menu(NodeMenu.Wire(.Image(k, i)), m) } else { a.node_open_menu(NodeMenu.Card(k), m) }
+                }
+                .Input(.Key(k)) => {
+                    if a.edit.params.graph.wire(.Key(k)) != .None { a.node_open_menu(NodeMenu.Wire(.Key(k)), m) } else { a.node_open_menu(NodeMenu.Card(k), m) }
+                }
+                .Input(.Output) => {
+                    if a.edit.params.graph.out != .None { a.node_open_menu(NodeMenu.Wire(.Output), m) }
+                }
+                .Output(w, key) => {
+                    let _ = key
+                    if w is .Node(k) { a.node_open_menu(NodeMenu.Card(k), m) }
+                }
+            }
+            return
+        }
+        if a.node_card_at(m) is .Some(k) { a.node_open_menu(NodeMenu.Card(k), m); return }
+        if a.node_wire_at(m) is .Some(pin) { a.node_open_menu(NodeMenu.Wire(pin), m); return }
+        let w = a.nodes.view.world(a.nodes.canvas, m)
+        a.node_open_menu(NodeMenu.Background(node_snap(node_at(w.sub(core.v2(CARD_W / 2.0, PIN_Y))))), m)
+        return
+    }
+
+    if !a.nodes_canvas_hot(m) { return }
+    if pressed.contains(.Middle) {
+        a.nodes.drag = NodeDrag { kind: NodeDragKind.Pan, button: .Middle, pan_from: m, pan_offset: a.nodes.view.offset }
+        return
+    }
+    if !pressed.contains(.Left) || a.nodes.buttons.any({ b => b.contains(m) }) { return }
+
+    // A click outside a name field leaves the renaming.
+    if a.nodes.renaming is .Some(k) {
+        if a.node_label_screen(k).contains(m) { return }
+        a.nodes.renaming = .None
+    }
+
+    if a.node_pin_at(m) is .Some(h) {
+        match h {
+            .Input(pin) => {
+                let from = a.edit.params.graph.wire(pin)
+                if from != .None {
+                    a.nodes.drag = NodeDrag { kind: NodeDragKind.Wire, orig_pin: .Some(pin), from, key_out: pin is .Key(_), press: m }
+                }
+            }
+            .Output(w, key) => {
+                a.nodes.drag = NodeDrag { kind: NodeDragKind.Wire, from: w, key_out: key, press: m }
+            }
+        }
+        return
+    }
+    if a.node_card_at(m) is .Some(k) {
+        a.nodes_select(k)
+        a.nodes.selected_wire = .None
+        if a.ui.input.double_click {
+            a.nodes.renaming = .Some(k)
+            a.nodes.rename_focus = true
+            a.nodes.rename_text = a.edit.params.graph.nodes[k].title()
+            a.redraw()
+            return
+        }
+        let at = a.nodes.shown.nodes[k].at
+        let grab = a.nodes.view.world(a.nodes.canvas, m).sub(node_point(at))
+        a.nodes.drag = NodeDrag { kind: NodeDragKind.Card, slot: k, at, grab, press: m }
+        return
+    }
+    if a.node_wire_at(m) is .Some(pin) {
+        a.nodes.selected_wire = .Some(pin)
+        a.redraw()
+        return
+    }
+    a.nodes.selected_wire = .None
+    if a.ui.input.double_click {
+        a.nodes.fit_next = true
+        a.redraw()
+        return
+    }
+    a.nodes.drag = NodeDrag { kind: NodeDragKind.Pan, button: .Left, pan_from: m, pan_offset: a.nodes.view.offset }
+}
+
+/// The card stays below the mouse and snaps to its place at the release, or goes on the wire
+/// below it.
+fn App.node_drag_card(mut a: App, m: core.Vec2) needs { AppSys } {
+    let d = a.nodes.drag
+    let k = d.slot
+    let up = !a.ui.input.mouse_down.contains(.Left) || a.ui.input.mouse_released.contains(.Left)
+    if !a.edit.params.graph.has(k) || up && !d.moved {
+        a.nodes.drag = NodeDrag {}
+        return
+    }
+    if !d.moved && m.distance(d.press) <= ui.DRAG_THRESHOLD { return }
+    a.redraw()
+    d.moved = true
+    d.at = node_at(a.nodes.view.world(a.nodes.canvas, m).sub(d.grab))
+    d.insert = a.node_insert_target(k)
+    a.nodes.drag = d
+    if !up { return }
+    let p = a.edit.params
+    if d.insert is .Some(on) { let _ = p.graph.insert_between(k, on) } else { p.graph.nodes[k].at = node_snap(d.at) }
+    a.nodes.shown.nodes[k].at = d.at
+    a.nodes.drag = NodeDrag {}
+    if p.graph != a.edit.params.graph { a.edit_set(p, "Move Node") }
+}
+
+fn App.node_drag_wire(mut a: App, m: core.Vec2) needs { AppSys } {
+    let d = a.nodes.drag
+    let up = !a.ui.input.mouse_down.contains(.Left) || a.ui.input.mouse_released.contains(.Left)
+    if !d.moved && m.distance(d.press) <= ui.DRAG_THRESHOLD {
+        if !up { return }
+        a.nodes.drag = NodeDrag {}
+        // A click on an output adds a node there.
+        if d.orig_pin.is_none() && !d.key_out {
+            match d.from {
+                .Node(k) => a.node_add_serial(k)
+                .Source => a.node_add_first()
+                .None => {}
+            }
+        }
+        return
+    }
+    a.redraw()
+    d.moved = true
+    let inside = a.nodes_canvas_hot(m)
+    d.insert = if inside { a.node_wire_target(d, m) } else { .None }
+    a.nodes.drag = d
+    if !up { return }
+    a.nodes.drag = NodeDrag {}
+    let p = a.edit.params
+    if d.insert is .Some(to) {
+        if d.orig_pin == .Some(to) { return }
+        if d.orig_pin is .Some(o) { let _ = p.graph.connect(.None, o) }
+        if p.graph.connect(d.from, to) { a.edit_set(p, "Connect Wire") }
+    } else if d.orig_pin is .Some(o) {
+        let _ = p.graph.connect(.None, o)
+        a.edit_set(p, "Delete Wire")
+    } else if inside && !d.key_out {
+        // On the free canvas: a node that reads the wire.
+        let at = node_snap(node_at(a.nodes.view.world(a.nodes.canvas, m).sub(core.v2(0.0, PIN_Y))))
+        let .Some(n) = p.graph.add(.Grade, at) else { return }
+        if !p.graph.connect(d.from, .Image(n, 0)) { return }
+        a.edit_set(p, "Add Node")
+        a.nodes_select(n)
+    }
+}
+
+/// Mask wires go to mask inputs, image wires to image inputs and Output.
+fn drag_is_key(d: NodeDrag) -> bool { d.key_out || d.orig_pin is .Some(r) && r is .Key(_) }

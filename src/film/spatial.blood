@@ -1,0 +1,508 @@
+/// Spatial passes of the film engine: stage 2 (optics), 4 (irradiation and halation), 7
+/// (adjacency), 8 (grain) and the border mask. Contract in docs/film/DESIGN.md; physics in
+/// docs/film/science.md 1.9-1.12 and 5.4-5.7. Every size is µm on the film, so a result
+/// does not depend on zoom, crop or tiles. Layer textures hold B, G, R in xyz.
+///
+/// This file has the geometry, the state (pipelines, scratch textures, slots of the coarse
+/// field) and the blur pyramid. `Stock {}` stands for "no stock": a generic film.
+namespace film
+
+/// Side of the thread groups of the tile kernels.
+pub const SPATIAL_TILE: u64 = 16
+/// Largest blur radius of the tile kernels.
+pub const SPATIAL_TILE_RADIUS: u64 = 8
+/// Gaussians wider than this (px) go through the pyramid.
+pub const SPATIAL_WIDE_PX: f32 = 8.0 / 3.0
+/// Long side of the coarse field in px.
+pub const COARSE_MIN: f32 = 768.0
+pub const COARSE_MAX: f32 = 2048.0
+pub const FINE_RADIUS_MAX: u64 = 48
+
+// The frame queue (the view, picker previews) and the queue of exports and thumbnails each
+// have their own slots: a slot is never rebuilt on one queue while a command buffer on the
+// other reads it.
+const SP_VIEW_SLOTS: u64 = 3
+const SP_SLOTS: u64 = 4
+
+const SP_SCRATCH_KEEP: u64 = 40
+
+// Scratch slots of the Windows copies for kernels that read the texture they write (cs_5_0
+// has no typed loads from RGBA16F/32F UAVs).
+const SP_COPY_EXPOSURE: u64 = 50
+const SP_COPY_ACUT: u64 = 51
+const SP_COPY_GRAIN: u64 = 52
+/// First scratch slot of the pyramids.
+const SP_PYRAMID: u64 = 100
+
+/// Long-range part of stage 2 and 4 for the whole frame. The textures belong to a slot of
+/// Spatial: before a later use, ask field_alive.
+@derive(Copy)
+pub struct CoarseField {
+    pub key: u64 = 0
+    /// Level 0 size (the exposure_coarse size).
+    pub size: [u64; 2] = [0; 2]
+    /// Film µm per level 0 pixel.
+    pub um_per_px: f32 = 0.0
+    /// xyz: light that the diffusion filter and veil add, level 0.
+    pub optics: mtl.Texture = mtl.Texture.none()
+    /// xyz: a_i (K * H_opt)_i, at a pyramid level (sample by uv).
+    pub halation: mtl.Texture = mtl.Texture.none()
+    /// Halation fraction a_i per layer, aura included.
+    pub amount: [f32; 3] = [0.0; 3]
+    /// Build number; the slot holds the field while its gen matches. 0 = no field.
+    pub gen: u64 = 0
+}
+
+/// Switches for tools and tests; the app keeps the defaults.
+@derive(Copy, Eq)
+pub struct SpatialOptions {
+    /// Boolean grain model where a pixel is smaller than the fast cloud.
+    pub grain_high_detail: bool = false
+    /// Force the two-pass separable kernels.
+    pub no_tiles: bool = false
+    /// Grain fields to skip (bit per field).
+    pub field_mask: u32 = 0
+    /// Stage 7 blurs wider than this (px) use the pyramid.
+    pub acut_pyramid_px: f32 = 1.5
+    /// Halation Ring profile without forward scatter (the hollow TIR ring).
+    pub hal_pure_ring: bool = false
+    /// No grain mean correction in the output (engine).
+    pub no_grain_bias: bool = false
+    /// Every film stage on every render (engine).
+    pub no_stage_cache: bool = false
+    /// No film MTF at all (core and tail), for detail budgets. Not in any cache key.
+    pub mtf_off: bool = false
+}
+
+@derive(Copy, Eq, std.Enum)
+priv enum SpKernel {
+    Blur
+    Down2
+    Down2o
+    BoxDown
+    AcutLow
+    CoarseMax
+    CoarsePrep
+    Optics
+    HalH
+    HalV
+    HalMix
+    ScatterH
+    Exposure
+    ExposureTile
+    Acut
+    AcutTile
+    Grain
+    GrainBool
+    Border
+}
+
+/// A pipeline and the group that dispatch uses with it.
+@derive(Copy)
+priv struct SpPipe {
+    pipe: mtl.Pipeline = mtl.Pipeline.none()
+    group: [u64; 3] = [1; 3]
+}
+
+/// A texture of a slot with the values it was made with.
+@derive(Copy)
+priv struct SpTexture {
+    tex: mtl.Texture = mtl.Texture.none()
+    size: [u64; 2] = [0; 2]
+    format: mtl.PixelFormat = mtl.PixelFormat.RGBA32Float
+    slices: u64 = 0
+}
+
+/// The textures of one coarse field.
+@derive(Copy)
+priv struct SpSlot {
+    field: CoarseField = CoarseField {}
+    hb: SpTexture = SpTexture {}
+    optics: SpTexture = SpTexture {}
+    halation: SpTexture = SpTexture {}
+    /// Pyramid of the halation input.
+    hopt: [SpTexture; 3] = [SpTexture {}; 3]
+    /// Pyramid of hb; level 0 is hb itself and stays empty here.
+    pyr: [SpTexture; 8] = [SpTexture {}; 8]
+    /// Blurred wide components.
+    comp: [SpTexture; 8] = [SpTexture {}; 8]
+    /// Blur scratch per level.
+    tmp: [SpTexture; 8] = [SpTexture {}; 8]
+    /// Rank slices.
+    hal_tmp: SpTexture = SpTexture {}
+    /// Halation before the aura and saturation mix.
+    hal_part: SpTexture = SpTexture {}
+    /// Aura on its coarser grid (mix input).
+    aura: SpTexture = SpTexture {}
+    /// Aura rank slices.
+    aura_tmp: SpTexture = SpTexture {}
+    max_buf: mtl.Buffer = mtl.Buffer.none()
+    used: u64 = 0
+}
+
+@derive(Copy)
+priv struct SpScratch {
+    tex: SpTexture
+    slot: u64
+    queue: mtl.Queue
+    /// The last command buffer that used it.
+    cmd: mtl.CommandBuffer
+    used: u64
+}
+
+/// The results of a slow function for its last inputs (exact matches).
+priv struct SpMemo<K, V> {
+    keys: Vec<K> = []
+    vals: Vec<V> = []
+    next: u64 = 0
+}
+
+/// Index of the result for k.
+priv fn sp_recall<K: Eq, V>(m: SpMemo<K, V>, k: K) -> Option<u64> {
+    for i in 0..m.keys.len() { if m.keys[i] == k { return .Some(i) } }
+    .None
+}
+
+/// Keeps a result, at most room of them: then the oldest goes. Gives its index.
+priv fn sp_remember<K, V>(mut m: SpMemo<K, V>, move k: K, move v: V, room: u64) -> u64 {
+    let i = m.next
+    if m.keys.len() < room {
+        m.keys.push(move k)
+        m.vals.push(move v)
+    } else {
+        m.keys[i] = move k
+        m.vals[i] = move v
+    }
+    m.next = (i + 1) % room
+    i
+}
+
+/// Pipelines, textures and caches of the spatial passes. The engine owns it; one thread
+/// encodes. `Spatial {}` has no GPU objects: use only its models, not its passes.
+pub struct Spatial {
+    pub options: SpatialOptions = SpatialOptions {}
+    // Models of the last stocks and settings.
+    priv fits: Map<core.StockRef, MtfFit> = Map.new()
+    priv grains: Map<core.StockRef, GrainModel> = Map.new()
+    priv bounces: SpMemo<HalBounce, f64> = SpMemo {}
+    priv kernels: SpMemo<HalInput, HalKernel> = SpMemo {}
+    priv kappas: SpMemo<f32, f32> = SpMemo {}
+    priv box_taps: SpMemo<f32, f32> = SpMemo {}
+    priv sigmas: SpMemo<SigmaInput, SigmaTable> = SpMemo {}
+    // GPU objects.
+    priv pipes: [SpPipe; 19] = [SpPipe {}; 19]
+    priv sampler: Option<mtl.Sampler> = .None
+    /// One black texel, for the inputs that a pass does not have.
+    priv dummy: mtl.Texture = mtl.Texture.none()
+    priv dummy_array: mtl.Texture = mtl.Texture.none()
+    priv slots: [SpSlot; 4] = [SpSlot {}; 4]
+    priv scratch: Vec<SpScratch> = []
+    priv tick: u64 = 0
+    /// The edge print of the last border.
+    priv glyph: mtl.Texture = mtl.Texture.none()
+    priv glyph_key: u64 = 0
+}
+
+/// Makes the pipelines. lib: `mtl.Gpu.new_library("spatial")`.
+pub fn Spatial.new(lib: mtl.Library) -> Spatial needs { mtl.Gpu } fails { mtl.GpuError } {
+    let s = Spatial {}
+    for k in SpKernel.values() {
+        match try sp_pipe(lib, k) {
+            .Ok(p) => s.pipes[k.index()] = p
+            .Err(e) => {
+                s.release()
+                fail e
+            }
+        }
+    }
+    s.sampler = .Some(mtl.Gpu.new_sampler(mtl.SamplerDesc {}))
+    s.dummy = mtl.Gpu.new_texture(mtl.TextureDesc { format: .RGBA32Float, width: 1, height: 1, storage: .Shared })
+    s.dummy.write_f32(mtl.Region { w: 1, h: 1 }, 0, [0.0f32; 4], 16)
+    s.dummy_array = sp_new_texture([1, 1], .RGBA16Float, 1)
+    s
+}
+
+priv fn sp_pipe(lib: mtl.Library, k: SpKernel) -> SpPipe needs { mtl.Gpu } fails { mtl.GpuError } {
+    let entry = "sp_${k.name()}"
+    let pipe = mtl.Gpu.new_pipeline(lib, entry)?
+    let max = pipe.max_group()
+    if k is .ExposureTile | .AcutTile | .Grain {
+        // These run in fixed groups.
+        if max < SPATIAL_TILE * SPATIAL_TILE {
+            pipe.release()
+            fail mtl.GpuError { what: "$entry allows $max threads per group" }
+        }
+        return SpPipe { pipe, group: [SPATIAL_TILE, SPATIAL_TILE, 1] }
+    }
+    let w = std.num.max(pipe.simd_width(), 1)
+    SpPipe { pipe, group: [w, std.num.clamp(max / w, 1, 8), 1] }
+}
+
+pub fn Spatial.release(mut s: Spatial) needs { mtl.Gpu } {
+    for i in 0..SP_SLOTS { sp_release_slot(mut s.slots[i]) }
+    for x in s.scratch { x.tex.tex.release() }
+    s.glyph.release()
+    s.dummy.release()
+    s.dummy_array.release()
+    if s.sampler is .Some(x) { x.release() }
+    for p in s.pipes { p.pipe.release() }
+    s = Spatial {}
+}
+
+/// Film format sizes in µm, long side first.
+pub fn format_size_um(f: core.FilmFormat) -> [f32; 2] {
+    match f {
+        .F135 => [36000.0, 24000.0]
+        .HalfFrame => [24000.0, 18000.0]
+        .F645 => [56000.0, 41500.0]
+        .F6x6 => [56000.0, 56000.0]
+        .F6x7 => [69500.0, 56000.0]
+        .F6x9 => [84000.0, 56000.0]
+        .F4x5 => [121000.0, 97000.0]
+        .F8x10 => [246000.0, 194000.0]
+        .Super8 => [5790.0, 4010.0]
+        .F16 => [10260.0, 7490.0]
+        .Super16 => [12520.0, 7410.0]
+        .Cine35 => [24890.0, 18660.0]
+    }
+}
+
+/// Film µm per source pixel: the long side of the frame maps to the long side of the format.
+pub fn um_per_source_px(f: core.FilmFormat, frame_px: [f32; 2]) -> f32 { format_size_um(f)[0] / frame_px[0].max(frame_px[1]).max(1.0) }
+
+/// Geometry of a region of a frame. origin_px and seed as in FilmGeometry.
+pub fn FilmGeometry.new(f: core.FilmFormat, frame_px: [f32; 2], origin_px: [f32; 2], scale: f32, seed: u32) -> FilmGeometry {
+    FilmGeometry { um_per_px: um_per_source_px(f, frame_px) / scale, origin_px, scale, frame_px, seed }
+}
+
+/// Size the engine should render exposure_coarse at: fine enough for the halation ring (at
+/// least 8 px per ring radius), 768..2048 px long side, never above the source.
+pub fn spatial_coarse_size(stock: Stock, p: core.FilmParams, frame_px: [f32; 2]) -> [u64; 2] {
+    let long = frame_px[0].max(frame_px[1])
+    if long <= 0.0 { return [1, 1] }
+    let rc = HalBase.new(stock, p).ring_radius()
+    let want = format_size_um(p.format)[0] / (rc / 8.0)
+    let k = want.clamp(COARSE_MIN, COARSE_MAX).min(long) / long
+    [std.num.max((frame_px[0] * k).round().to_u64(), 8), std.num.max((frame_px[1] * k).round().to_u64(), 8)]
+}
+
+/// Film µm per pixel of the coarse field that the engine renders at spatial_coarse_size. It
+/// is also the split between the fine and the wide components of the light spread.
+pub fn spatial_coarse_um(stock: Stock, p: core.FilmParams, frame_px: [f32; 2]) -> f32 {
+    let s = spatial_coarse_size(stock, p, frame_px)
+    format_size_um(p.format)[0] / std.num.max(s[0], s[1]).to_f32()
+}
+
+/// Margin in working pixels around a region for the fine passes of stage 4 and 7 together
+/// (the engine adds its own, e.g. DIR).
+pub fn Spatial.margin_px(mut s: Spatial, stock: Stock, p: core.FilmParams, g: FilmGeometry) -> u64 {
+    let m = s.mtf_model(stock, p)
+    let r4: u64 = 0
+    let r7: u64 = 0
+    for i in 0..3 {
+        r4 = std.num.max(r4, sp_support_px(m.core_sigma[i] / g.um_per_px))
+        r4 = std.num.max(r4, sp_support_px(m.tail_sigma_max[i] / g.um_per_px))
+        if m.acut_k[i] > 0.0 { r7 = std.num.max(r7, sp_support_px(m.acut_sigma[i] / g.um_per_px)) }
+    }
+    if p.bloom > 0.0 && p.bloom_filter != .None {
+        let c = FilterComponents.new(p, spatial_coarse_um(stock, p, g.frame_px))
+        for i in 0..c.fine_n { r4 = std.num.max(r4, sp_support_px(c.fine[i].sigma_um / g.um_per_px)) }
+    }
+    r4 + r7 + 1
+}
+
+/// Low-resolution Gaussian blur for wide kernels: a 2x2 box pyramid anchored to the frame
+/// grid (so tiles agree bit for bit), blurred at the level where sigma is 2-4 px. The box
+/// pyramid and the bilinear read add about 1/4 px² at that level, which comes off sigma.
+@derive(Copy)
+priv struct SpLowRes {
+    tex: mtl.Texture = mtl.Texture.none()
+    /// Offset of the level grid, level 0 px.
+    eps: [f32; 2] = [0.0; 2]
+    /// 2^level
+    scale: f32 = 1.0
+}
+
+/// The logarithm as Odin has it: both parts are rounded to f32.
+@inline
+priv fn sp_log2(x: f32) -> f32 { x.to_f64().ln().to_f32() / 0.6931471805599453 }
+
+priv fn sp_max3(v: [f32; 3]) -> f32 { v[0].max(v[1].max(v[2])) }
+
+priv fn sp_lowres_level(sigma_px: [f32; 3]) -> u64 { std.num.clamp(sp_log2((sp_max3(sigma_px) / 2.0).max(1.0)).floor().to_u64(), 1, 6) }
+
+/// size: of src. index: which of the pyramids of a command buffer (0..2).
+priv fn sp_lowres_blur(mut s: Spatial, cmd: mtl.CommandBuffer, enc: mtl.ComputeEncoder, src: mtl.Texture, size: [u64; 2], sigma_px: [f32; 3], origin: [f32; 2], index: u64) -> SpLowRes needs { mtl.Gpu } {
+    let level = sp_lowres_level(sigma_px)
+    let g0: [i64; 2] = [origin[0].floor().to_i64(), origin[1].floor().to_i64()]
+    let g = g0
+    let z = size
+    let cur = src
+    let slot = SP_PYRAMID + index * 3
+    for _ in 0..level {
+        let off: [u32; 2] = [0; 2]
+        for a in 0..2 {
+            // The remainder of a negative position is positive too.
+            let odd = g[a] & 1
+            off[a] = odd.to_u32()
+            g[a] = (g[a] - odd) / 2
+            z[a] = (z[a] + odd.to_u64() + 1) / 2
+        }
+        let dst = sp_scratch(mut s, cmd, z, .RGBA16Float, 0, slot)
+        enc.texture(cur, 0)
+        enc.texture(dst, 1)
+        enc.value(off, 0)
+        sp_dispatch(s, enc, .Down2o, z)
+        cur = dst
+    }
+    let n = 1i64 << level.to_i64()
+    let scale = n.to_f32()
+    let sl: [f32; 3] = [0.0; 3]
+    for c in 0..3 { sl[c] = ((sigma_px[c] / scale) * (sigma_px[c] / scale) - 0.25).max(0.09).sqrt() }
+    let tmp = sp_scratch(mut s, cmd, z, .RGBA16Float, 0, slot + 1)
+    let out = sp_scratch(mut s, cmd, z, .RGBA16Float, 0, slot + 2)
+    sp_encode_gauss(s, enc, cur, tmp, out, z, sl, false)
+    SpLowRes { tex: out, eps: [(g0[0] - g[0] * n).to_f32(), (g0[1] - g[1] * n).to_f32()], scale }
+}
+
+/// Support in px of a Gaussian of sigma_px as the fine passes apply it.
+priv fn sp_support_px(sigma_px: f32) -> u64 {
+    if sigma_px <= SPATIAL_WIDE_PX { return taps_radius(sigma_px) }
+    let scale = (1u64 << sp_lowres_level([sigma_px, 0.0, 0.0])).to_f32()
+    (3.0 * sigma_px + 2.0 * scale).ceil().to_u64()
+}
+
+/// SP_Blur_Uniforms of spatial.metal, 16 bytes.
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct SpBlurUniforms {
+    dir: [i32; 2] = [0; 2]
+    radius: i32 = 0
+    /// 1: outside is black (light), 0: clamp to edge.
+    zero_edge: u32 = 0
+}
+
+/// Taps 0..radius of a Gaussian per channel; w = the green one.
+priv fn sp_taps3(sigma_px: [f32; 3], radius: u64) -> Vec<[f32; 4]> {
+    let taps: Vec<[f32; 4]> = Vec.filled(radius + 1, [0.0; 4])
+    for c in 0..3 {
+        let one = gauss_taps(sigma_px[c], radius)
+        for i in 0..=radius { taps[i][c] = one[i] }
+    }
+    for i in 0..=radius { taps[i][3] = taps[i][1] }
+    taps
+}
+
+/// Gaussian blur of src into dst through tmp, all of the size z.
+priv fn sp_encode_gauss(s: Spatial, enc: mtl.ComputeEncoder, src: mtl.Texture, tmp: mtl.Texture, dst: mtl.Texture, z: [u64; 2], sigma_px: [f32; 3], zero_edge: bool) needs { mtl.Gpu } {
+    let r = sp_radius3(sigma_px)
+    let taps = mtl.raw_slice(sp_taps3(sigma_px, r))
+    for pass in 0..2u64 {
+        let u = SpBlurUniforms { dir: if pass == 0 { [1, 0] } else { [0, 1] }, radius: r.to_i32(), zero_edge: if zero_edge { 1 } else { 0 } }
+        enc.texture(if pass == 0 { src } else { tmp }, 0)
+        enc.texture(if pass == 0 { tmp } else { dst }, 1)
+        enc.value(u, 0)
+        enc.bytes(taps, 1)
+        sp_dispatch(s, enc, .Blur, z)
+    }
+}
+
+/// The largest tap radius of three Gaussians.
+priv fn sp_radius3(sigma_px: [f32; 3]) -> u64 { std.num.max(taps_radius(sigma_px[0]), std.num.max(taps_radius(sigma_px[1]), taps_radius(sigma_px[2]))) }
+
+priv fn sp_new_texture(size: [u64; 2], format: mtl.PixelFormat, slices: u64) -> mtl.Texture needs { mtl.Gpu } {
+    mtl.Gpu.new_texture(mtl.TextureDesc {
+        format
+        width: std.num.max(size[0], 1)
+        height: std.num.max(size[1], 1)
+        layers: std.num.max(slices, 1)
+        kind: if slices > 0 { .D2Array } else { .D2 }
+        write: true
+    })
+}
+
+priv fn sp_ensure(mut t: SpTexture, size: [u64; 2], format: mtl.PixelFormat, slices: u64) needs { mtl.Gpu } {
+    if !t.tex.is_none() {
+        if t.size == size && t.format == format && t.slices == slices { return }
+        t.tex.release()
+    }
+    t = SpTexture { tex: sp_new_texture(size, format, slices), size, format, slices }
+}
+
+priv fn sp_free(mut t: SpTexture) needs { mtl.Gpu } {
+    t.tex.release()
+    t = SpTexture {}
+}
+
+priv fn sp_release_slot(mut s: SpSlot) needs { mtl.Gpu } {
+    for t in [s.hb, s.optics, s.halation, s.hal_tmp, s.hal_part, s.aura, s.aura_tmp] { t.tex.release() }
+    for t in s.hopt { t.tex.release() }
+    for i in 0..8 {
+        s.pyr[i].tex.release()
+        s.comp[i].tex.release()
+        s.tmp[i].tex.release()
+    }
+    s.max_buf.release()
+    s = SpSlot {}
+}
+
+/// One thread per pixel; the tile kernels run in groups of 16 x 16.
+priv fn sp_dispatch(s: Spatial, enc: mtl.ComputeEncoder, k: SpKernel, size: [u64; 2]) needs { mtl.Gpu } {
+    let p = s.pipes[k.index()]
+    enc.pipeline(p.pipe)
+    if k is .ExposureTile | .AcutTile | .Grain {
+        enc.groups([(size[0] + SPATIAL_TILE - 1) / SPATIAL_TILE, (size[1] + SPATIAL_TILE - 1) / SPATIAL_TILE, 1], p.group)
+    } else {
+        enc.threads([size[0], size[1], 1], p.group)
+    }
+}
+
+priv fn sp_sampler(s: Spatial, enc: mtl.ComputeEncoder) needs { mtl.Gpu } { if s.sampler is .Some(x) { enc.sampler(x, 0) } }
+
+/// Threadgroup bytes of the tiled separable kernels.
+priv fn sp_tile_bytes(radius: u64, rank: u64) -> u64 {
+    let side = SPATIAL_TILE + 2 * radius
+    (side * side * 8 + rank * side * SPATIAL_TILE * 8 + 15) & ~15
+}
+
+priv fn sp_copy(cmd: mtl.CommandBuffer, src: mtl.Texture, dst: mtl.Texture) needs { mtl.Gpu } {
+    let b = cmd.blit()
+    b.copy_all(src, dst)
+    b.end()
+}
+
+@inline
+priv fn sp_size(t: mtl.TextureInfo) -> [u64; 2] { [t.width, t.height] }
+
+/// Scratch texture per (queue, size, format, slices, slot); queues keep their own so an
+/// export on another queue never races the interactive frame. Entries that the current
+/// command buffer used are never evicted.
+priv fn sp_scratch(mut s: Spatial, cmd: mtl.CommandBuffer, size: [u64; 2], format: mtl.PixelFormat, slices: u64, slot: u64) -> mtl.Texture needs { mtl.Gpu } {
+    s.tick += 1
+    let queue = cmd.queue()
+    for i in 0..s.scratch.len() {
+        let e = s.scratch[i]
+        if e.queue == queue && e.tex.size == size && e.tex.format == format && e.tex.slices == slices && e.slot == slot {
+            s.scratch[i].used = s.tick
+            s.scratch[i].cmd = cmd
+            return e.tex.tex
+        }
+    }
+    while s.scratch.len() >= SP_SCRATCH_KEEP {
+        let oldest: Option<u64> = .None
+        let least: u64 = 0
+        for i in 0..s.scratch.len() {
+            let e = s.scratch[i]
+            if e.cmd != cmd && (oldest is .None || e.used < least) {
+                oldest = .Some(i)
+                least = e.used
+            }
+        }
+        let .Some(i) = oldest else { break }
+        s.scratch[i].tex.tex.release()
+        let _ = try s.scratch.swap_remove(i)
+    }
+    let tex = SpTexture { tex: sp_new_texture(size, format, slices), size, format, slices }
+    s.scratch.push(SpScratch { tex, slot, queue, cmd, used: s.tick })
+    tex.tex
+}

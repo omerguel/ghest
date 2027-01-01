@@ -1,0 +1,242 @@
+/// The coarse field: the whole frame at analysis scale. Long-range inputs (DIR tail,
+/// scanner frame balance) and the coarse field of the spatial passes.
+namespace film
+
+pub struct Coarse {
+    /// Changes with the content.
+    pub key: u64 = 0
+    valid: bool = false
+    /// The coarse field without the frame analysis.
+    field_key: u64 = 0
+    /// h and the spatial coarse field (no DIR, curves or reciprocity).
+    exposure_key: u64 = 0
+    stats_key: u64 = 0
+    h: mtl.Texture = mtl.Texture.none()
+    /// Exposure of the analysis scene, when it differs from the scene.
+    ha: mtl.Texture = mtl.Texture.none()
+    q: mtl.Texture = mtl.Texture.none()
+    tmp: mtl.Texture = mtl.Texture.none()
+    pub tail: mtl.Texture = mtl.Texture.none()
+    /// film.metal film_scan_stats, float4 each: 0..3 scanner scene analysis, 4 scanner white and
+    /// black point stretch, 5 printer auto timing.
+    pub stats: mtl.Buffer = mtl.Buffer.none()
+    pub field: CoarseField = CoarseField {}
+}
+
+pub fn Coarse.release(mut c: Coarse) needs { mtl.Gpu } {
+    for t in [c.h, c.ha, c.q, c.tmp, c.tail] { t.release() }
+    c.stats.release()
+    c = Coarse {}
+}
+
+/// Input of the coarse field. A key identifies the content of its texture.
+@derive(Copy)
+pub struct CoarseInput {
+    /// Scene-linear Rec.2020 of the whole oriented frame.
+    pub scene: mtl.Texture
+    pub scene_key: u64
+    /// The input of the frame analysis (the lab's view of the negative): the scene before
+    /// the user's tone and exposure edits. none() = scene. The lab corrects the camera
+    /// exposure and light, not the user's edits.
+    pub analysis: mtl.Texture = mtl.Texture.none()
+    pub analysis_key: u64 = 0
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct FilmBlur { dir: [i32; 2], radius: i32, inv_two_sigma2: f32 }
+
+/// The parameters without the fields that act after the negative in the pipeline v2 stages
+/// (output pass, frame analysis bound) and the bookkeeping, for the stage cache keys.
+priv fn strip_output_v2(p: core.FilmParams) -> core.FilmParams {
+    let d = core.FilmParams {}
+    core.FilmParams {
+        mode: d.mode, print_system: d.print_system, print_style: d.print_style, print_tone_blend: 0.0, print_color_blend: 0.0
+        print_neutral_balance: 0.0, print_black_point: 0.0, telecine_rolloff: 0.0, telecine_printlike: 0.0, telecine_black_point: 0.0
+        lab_enabled: false, lab_contrast: 0.0, lab_richness: 0.0, lab_vibrance: 0.0, lab_hisat: 0.0, lab_de_fog: 0.0
+        split_intensity: 0.0, split_hue: 0.0, split_high: 0.0, split_shadow: 0.0, split_pivot: 0.0, split_dead_zone: 0.0
+        wb_mode: d.wb_mode, wb_weight: d.wb_weight, wb_density: [0.0; 3], region_range: 0.0, render_mode: d.render_mode
+        region_shadows: [0.0; 3], region_mids: [0.0; 3], region_highs: [0.0; 3], pipeline_version: 0, stock_data_hash: 0, amount: 0.0
+        balance_bound: 0.0, ..p
+    }
+}
+
+/// The parameters without the fields that act only on the print, the scan and the viewing
+/// (stages 9-11, the grain mean and the frame analysis).
+priv fn negative_params(p: core.FilmParams) -> core.FilmParams {
+    let d = core.FilmParams {}
+    strip_output_v2(core.FilmParams {
+        print: core.NO_STOCK, printer_lights: [0.0; 3], print_exposure: 0.0, print_contrast: 0.0, bw_grade: 0.0, preflash: 0.0
+        paper_white: d.paper_white, paper_black: 0.0, flare: 0.0, viewing_light: d.viewing_light, bleach_bypass: 0.0
+        bleach_target: d.bleach_target, scanner: d.scanner, auto_balance: 0.0, display: d.display, neutralize: false
+        neutralize_amount: 0.0, neutralize_mode: d.neutralize_mode, ..p
+    })
+}
+
+priv fn without_grain(p: core.FilmParams) -> core.FilmParams {
+    core.FilmParams {
+        grain: 0.0, grain_size: 0.0, grain_softness: 0.0, grain_roughness: 0.0, grain_color: 0.0, grain_rgb: [0.0; 3], grain_seed: 0
+        grain_bands: [0.0; 3], grain_gran_bright: 0.0, grain_gran_dark: 0.0, ..p
+    }
+}
+
+/// The parameters without the fields that act on the development only: those change neither
+/// the exposure of the layers nor the light in the emulsion.
+priv fn without_development(p: core.FilmParams) -> core.FilmParams { core.FilmParams { interlayer: 0.0, inhibitor_radius: 0.0, contrast: 0.0, reciprocity: false, ..p } }
+
+/// Brings the coarse field up to date. After prepare with the same l, p and f.
+pub fn Engine.encode_coarse(mut e: Engine, cmd: mtl.CommandBuffer, l: Luts, mut c: Coarse, input: CoarseInput, p: core.FilmParams, f: Frame) needs { mtl.Gpu, Films } {
+    if e.loaded { read { sys => e.encode_coarse_with(sys, cmd, l, mut c, input, p, f) } }
+}
+
+/// Engine.encode_coarse on a System of the caller.
+pub fn Engine.encode_coarse_with(mut e: Engine, sys: System, cmd: mtl.CommandBuffer, l: Luts, mut c: Coarse, input: CoarseInput, p: core.FilmParams, f: Frame) needs { mtl.Gpu } {
+    let t = l.tables
+    let base = core.HASH_SEED
+    core.hash_mix(mut base, t.key(.Exposure))
+    core.hash_mix(mut base, t.key(.Curves))
+    core.hash_mix(mut base, t.key(.Scan))
+    // Print-side and fine-scale controls do not change the coarse field.
+    let d = core.FilmParams {}
+    let q = core.FilmParams { border: d.border, edge_print: false, acutance: 0.0, acutance_radius: 0.0, sharpness: 0.0, ..without_grain(negative_params(p)) }
+    core.hash_mix(mut base, q)
+    core.hash_mix(mut base, f.coarse_um)
+    core.hash_mix(mut base, f.shutter_s)
+    core.hash_mix(mut base, f.camera_wb)
+    core.hash_mix(mut base, f.meter_y)
+    core.hash_mix(mut base, f.meter_key)
+    let shared = input.analysis.is_none() || input.analysis == input.scene || input.analysis_key == input.scene_key
+    let field_key = input.scene_key
+    core.hash_mix(mut field_key, base)
+    // The analysis also sets the scanner's white and black point, from the scanner preset's
+    // tone. It sees the retained silver of a bypass on the negative; the field does not.
+    let stats_key = if shared { input.scene_key } else { input.analysis_key }
+    core.hash_mix(mut stats_key, base)
+    core.hash_mix(mut stats_key, t.path())
+    core.hash_mix(mut stats_key, p.scanner)
+    core.hash_mix(mut stats_key, if p.bleach_target == .Negative && t.path() != .Slide { p.bleach_bypass } else { 0.0 })
+    // film_balance_bound clamps the balance to it.
+    core.hash_mix(mut stats_key, p.balance_bound)
+    // h and the spatial coarse field do not depend on the development.
+    let exposure_key = input.scene_key
+    core.hash_mix(mut exposure_key, t.key(.Exposure))
+    core.hash_mix(mut exposure_key, without_development(q))
+    core.hash_mix(mut exposure_key, f.coarse_um)
+    let key = field_key
+    core.hash_mix(mut key, stats_key)
+
+    let size = texture_size(input.scene)
+    let alive = e.spatial.field_alive(c.field)
+    if c.valid && c.key == key {
+        if alive { return }
+        // The spatial cache gave the field's slot to another render (the draft, a picker
+        // preview, another export): get it back, rebuilt from h if h is still valid.
+        if !c.h.is_none() && c.exposure_key == exposure_key {
+            c.field = e.spatial.prepare_coarse(cmd, c.h, t.neg.stock, p, exposure_key, f.exporting)
+            return
+        }
+    }
+    let new_field = !c.valid || c.field_key != field_key || !alive
+    let new_stats = t.path() != .Slide && (c.stats_key != stats_key || c.stats.is_none())
+    c.key = key
+    c.field_key = field_key
+    c.stats_key = stats_key
+    c.valid = true
+    // The field covers the whole frame: the same for every region.
+    let cf = f
+    cf.geometry.um_per_px = f.coarse_um
+    cf.anchored = false
+    let u = t.uniforms(sys, false, p, cf)
+    u.set(FLAG_BORDER, false)
+    if new_field {
+        e.coarse_builds += 1
+        if c.h.is_none() || texture_size(c.h) != size || c.exposure_key != exposure_key {
+            fit_texture(mut c.h, size, .RGBA16Float)
+            let enc = cmd.compute()
+            e.expose_coarse(enc, l, u, input.scene, c.h)
+            enc.end()
+            c.exposure_key = exposure_key
+        }
+        c.field = e.spatial.prepare_coarse(cmd, c.h, t.neg.stock, p, exposure_key, f.exporting)
+        e.encode_tail(cmd, l, mut c, u, p, f.coarse_um)
+    }
+    if shared { free_texture(mut c.ha) }
+    if new_stats {
+        if c.stats.is_none() { c.stats = mtl.Gpu.new_buffer(SCAN_STATS_SIZE, .Shared) }
+        let enc = cmd.compute()
+        let h = c.h
+        if !shared {
+            fit_texture(mut c.ha, texture_size(input.analysis), .RGBA16Float)
+            e.expose_coarse(enc, l, u, input.analysis, c.ha)
+            h = c.ha
+        }
+        enc.value(u, 0)
+        enc.texture(h, 0)
+        enc.texture(l.curves, 1)
+        enc.texture(l.scan_lut, 2)
+        enc.texture(l.scan_curves, 3)
+        enc.buffer(c.stats, 1)
+        e.bind_sampler(enc)
+        e.run_group(enc, .ScanStats, SCAN_STATS_THREADS)
+        enc.end()
+        if p.balance_bound > 0.0 {
+            let bound = cmd.compute()
+            bound.value(u, 0)
+            bound.buffer(c.stats, 1)
+            e.run_group(bound, .BalanceBound, 1)
+            bound.end()
+        }
+    }
+}
+
+/// Layer exposure of a coarse scene.
+priv fn Engine.expose_coarse(e: Engine, enc: mtl.ComputeEncoder, l: Luts, u: Uniforms, src: mtl.Texture, dst: mtl.Texture) needs { mtl.Gpu } {
+    enc.value(u, 0)
+    enc.texture(src, 0)
+    enc.texture(l.exposure, 1)
+    enc.texture(e.dummy_2d, 2)
+    enc.texture(dst, 3)
+    e.run(enc, .Expose, texture_size(src))
+}
+
+/// The long-range part of the DIR couplers, from c.h into c.tail.
+priv fn Engine.encode_tail(e: Engine, cmd: mtl.CommandBuffer, l: Luts, mut c: Coarse, u: Uniforms, p: core.FilmParams, coarse_um: f32) needs { mtl.Gpu } {
+    if !u.has_dir() {
+        free_texture(mut c.tail)
+        return
+    }
+    let dir = l.tables.neg.stock.dir
+    let tail_um = if dir.tail_um > 0.0 { dir.tail_um } else { DIR_TAIL_UM }
+    let sigma = tail_um * p.inhibitor_radius.max(0.05) / coarse_um.max(1.0e-3)
+    // The tail is smooth: from 4 px up its source and blur run at half resolution.
+    let size = texture_size(c.h)
+    let qs = if sigma >= 4.0 { half_size(size) } else { size }
+    fit_texture(mut c.q, qs, .RGBA16Float)
+    fit_texture(mut c.tmp, qs, .RGBA16Float)
+    fit_texture(mut c.tail, qs, .RGBA16Float)
+    let enc = cmd.compute()
+    enc.value(u, 0)
+    enc.texture(c.h, 0)
+    enc.texture(l.curves, 1)
+    enc.texture(c.q, 2)
+    e.run(enc, if qs == size { .CoarseQ } else { .Inhibitor }, qs)
+    sigma *= qs[0].to_f32() / size[0].to_f32()
+    e.blur(enc, c.q, c.tmp, [1, 0], sigma)
+    e.blur(enc, c.tmp, c.tail, [0, 1], sigma)
+    enc.end()
+}
+
+priv fn half_size(s: [u64; 2]) -> [u64; 2] { [(s[0] + 1) / 2, (s[1] + 1) / 2] }
+
+/// One direction of a Gaussian blur.
+pub fn Engine.blur(e: Engine, enc: mtl.ComputeEncoder, src: mtl.Texture, dst: mtl.Texture, dir: [i32; 2], sigma: f32) needs { mtl.Gpu } {
+    let s = sigma.max(0.3)
+    enc.texture(src, 0)
+    enc.texture(dst, 1)
+    enc.value(FilmBlur { dir, radius: (3.0 * s).ceil().to_i32(), inv_two_sigma2: 1.0 / (2.0 * s * s) }, 0)
+    e.run(enc, .Blur, texture_size(src))
+}
+
+/// False when the engine gave the slot of the coarse field to another render: the next
+/// encode_coarse builds it again.
+pub fn Engine.field_alive(e: Engine, c: Coarse) -> bool { e.spatial.field_alive(c.field) }

@@ -1,0 +1,31 @@
+/// Default look of raw photos: a neutral camera rendering. The exposure is the DNG
+/// BaselineExposure plus a scene meter on the raw data (develop source_meter: the scene median at
+/// METER_Y), then the standard raw tone. It does not copy the embedded preview, which is the
+/// camera's or another converter's edit.
+///
+/// The first develop source of a photo (thumbnail, preview or full resolution) stores its scene
+/// points and meter in the catalog; later sources take them over, so every source of the photo
+/// renders with the same exposure and film meter (each measures its own pixels a little
+/// differently).
+namespace app
+
+/// Local tone of the default raw look.
+pub const LOOK_SHADOWS: f32 = 30.0
+pub const LOOK_HIGHLIGHTS: f32 = -20.0
+
+/// Gives a new source the photo's scene points and, for raw sources, the default look. Call
+/// after every Develop.set_source of a photo. False: there is no raw look.
+pub fn App.apply_look(mut a: App, src: develop.SourceId, id: catalog.PhotoId) -> bool {
+    let .Some(i) = a.cat.at(id) else { return false }
+    if a.cat.photos[i].has_scene {
+        a.dev.set_scene(src, a.cat.photos[i].scene_pts)
+    } else if a.dev.source_scene(src) is .Some(pts) {
+        a.cat.set_scene(id, pts)
+    }
+    if !a.cat.photos[i].has_look {
+        let .Some(ev) = a.dev.source_meter(src) else { return false }
+        a.cat.set_look(id, (ev * 100.0).round() / 100.0)
+    }
+    a.dev.set_look(src, develop.SourceLook { exposure: a.cat.photos[i].look_ev, shadows: LOOK_SHADOWS, highlights: LOOK_HIGHLIGHTS })
+    true
+}

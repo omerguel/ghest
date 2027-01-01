@@ -1,0 +1,406 @@
+/// The masks on the photo: the handles of the selected component and their drags, the press that makes a new gradient or
+/// box, and the pins.
+namespace app
+
+/// Points around a handle that still hit it.
+priv const HANDLE_HIT: f32 = 9.0
+/// Radii of a new radial gradient, fractions of the photo width.
+const RADIAL_SIZE: [f32; 2] = [0.25, 0.18]
+/// Half the length of a new linear gradient or box, fraction of the photo.
+priv const NEW_MASK_REACH: f32 = 0.15
+/// Smallest radius, fraction of the photo width.
+priv const MIN_RADIUS: f32 = 0.002
+
+/// Maps stored normalized points of the photo to points of the window and back.
+@derive(Copy)
+struct MaskSpace {
+    placed: develop.Placed
+    /// Origin of the view, points.
+    origin: core.Vec2
+    /// Device px per point.
+    scale: f32
+}
+
+/// The space of the photo in the viewer.
+fn App.mask_space(a: App) -> Option<MaskSpace> needs { AppSys } {
+    .Some(MaskSpace { placed: a.dev.placed(a.viewer.src, a.edit.params, a.viewer.view)?, origin: a.viewer.view_rect.pos(), scale: a.ui.input.dpi_scale })
+}
+
+fn MaskSpace.to_view(s: MaskSpace, n: core.Vec2) -> core.Vec2 { s.origin.add(s.placed.mask_to_view(n).div(core.v2(s.scale, s.scale))) }
+
+fn MaskSpace.to_stored(s: MaskSpace, at: core.Vec2) -> core.Vec2 { s.placed.mask_from_view(at.sub(s.origin).scale(s.scale)) }
+
+/// What a drag moves.
+@derive(Copy, Eq)
+enum MaskHandle {
+    /// Linear: the outer line at the start or at the end (feather).
+    Start
+    End
+    /// The component: the center or the inside of a radial, between the lines of a linear, the inside of a box.
+    Move
+    /// Linear: the center line or its dot. Radial: just outside the edge.
+    Rotate
+    /// Radial: a radius, at both ends of its axis.
+    RadiusX
+    RadiusY
+    /// Objects: a corner of the box, 0 top left, then clockwise.
+    Corner(u64)
+    /// A new component: the mouse sets the end (linear), the size (radial) or the other corner (box).
+    Fit
+}
+
+/// A drag of a handle. It works from the component at its press.
+@derive(Copy)
+struct MaskDrag {
+    handle: MaskHandle = MaskHandle.Fit
+    base: core.Mask = core.Mask {}
+    /// Point of the press.
+    from: core.Vec2 = core.Vec2 {}
+    /// The same point, stored normalized.
+    at: core.Vec2 = core.Vec2 {}
+}
+
+/// Shows the handles of the selected component and takes their drags. True while a handle is dragged or a pin is clicked
+/// (the caller then skips navigation).
+pub fn App.masks_view(mut a: App, area: core.Rect) -> bool needs { AppSys } {
+    if a.edit.photo.is_none() { return false }
+    let .Some(s) = a.mask_space() else { return false }
+    let pin = a.masks_pins(area, s)
+    if a.masks.brush { return a.masks_brush_view(area, s) }
+    if pin is .Some((group, comp)) {
+        a.masks_select(group, comp)
+        return true
+    }
+    let mouse = a.ui.input.mouse_pos
+    let pressed = a.photo_pressed(area)
+    if a.masks.pending && pressed { a.masks_press_new(s) }
+    let .Some((group, comp)) = a.masks_selected() else { return false }
+    let m = a.edit.params.mask_groups[group].masks[comp]
+    let hit: Option<MaskHandle> = match m.kind {
+        .LinearGradient => a.linear_handles(area, m, s)
+        .RadialGradient => a.radial_handles(area, m, s)
+        .Objects => a.box_handles(area, m, s)
+        .ColorRange => {
+            if pressed { a.masks_pick(group, comp) }
+            .None
+        }
+        .Brush | .LuminanceRange | .Subject | .Background | .People | .Sky => .None
+    }
+    if !a.masks.dragging {
+        let .Some(handle) = hit else { return false }
+        if !pressed { return false }
+        if m.kind == .RadialGradient && handle == .Move && a.ui.input.double_click {
+            a.masks_fill(group, comp, s)
+            return true
+        }
+        a.masks_drag_begin(handle, m, s)
+    }
+    let held = a.ui.input.mouse_down.contains(.Left)
+    let shift = a.ui.input.modifiers.contains(.Shift)
+    if !held {
+        a.masks_drag_end(mut m)
+    } else {
+        match m.kind {
+            .LinearGradient => a.masks.drag.linear(mut m, mouse, shift, s)
+            .RadialGradient => a.masks.drag.radial(mut m, mouse, shift, s)
+            .Objects => a.masks.drag.box(mut m, s.to_stored(mouse))
+            _ => {}
+        }
+    }
+    a.edit.params.mask_groups[group].masks[comp] = m
+    a.redraw()
+    held
+}
+
+/// The left button went down on the photo, and no popup covers it there.
+fn App.photo_pressed(a: App, area: core.Rect) -> bool { a.ui.input.mouse_pressed.contains(.Left) && a.ui.hoverable(area) }
+
+/// Color range: a click samples the color under the mouse. Shift adds a sample (up to core.MAX_RANGE_COLORS); a plain click
+/// starts over.
+priv fn App.masks_pick(mut a: App, group: u64, comp: u64) needs { AppSys } {
+    let .Some(rgb) = a.viewer_sample_at(a.ui.input.mouse_pos, a.source_params(a.edit.params)) else { return }
+    let add = a.ui.input.modifiers.contains(.Shift)
+    let m = a.edit.params.mask_groups[group].masks[comp]
+    if !add { m.ncolors = 0 }
+    if m.ncolors.to_u64() < core.MAX_RANGE_COLORS {
+        m.colors[m.ncolors.to_u64()] = develop.color_range_bytes(rgb)
+        m.ncolors += 1
+    }
+    a.edit.params.mask_groups[group].masks[comp] = m
+    a.masks_commit(if add { "Add Color" } else { "Pick Color" })
+}
+
+/// The press that starts a pending gradient or box: a new component with its start at the press. The drag that follows
+/// sets the rest.
+priv fn App.masks_press_new(mut a: App, s: MaskSpace) needs { AppSys } {
+    let add = a.masks.add
+    let m = a.masks_component(add.kind, if a.ui.input.modifiers.contains(.Alt) { .Subtract } else { add.op })
+    m.a = s.to_stored(a.ui.input.mouse_pos).to_array()
+    if add.kind != .RadialGradient { m.b = m.a }
+    a.masks.pending = false
+    if a.masks_insert(add.group, m) { a.masks_drag_begin(.Fit, m, s) }
+}
+
+priv fn App.masks_drag_begin(mut a: App, handle: MaskHandle, base: core.Mask, s: MaskSpace) {
+    let from = a.ui.input.mouse_pos
+    a.masks.drag = MaskDrag { handle, base, from, at: s.to_stored(from) }
+    a.masks.dragging = true
+}
+
+/// A release ends the drag (edit_track has recorded it as one history step). A click that only pressed a new component gives
+/// it its default size.
+priv fn App.masks_drag_end(mut a: App, mut m: core.Mask) {
+    let d = a.masks.drag
+    a.masks.dragging = false
+    let moved = a.ui.input.mouse_pos.sub(d.from)
+    if d.handle == .Fit && moved.x.abs() < 6.0 && moved.y.abs() < 6.0 {
+        if m.kind == .RadialGradient {
+            m.a = d.at.to_array()
+            m.b = RADIAL_SIZE
+            m.angle = 0.0
+        } else {
+            let half = core.v2(if m.kind == .Objects { NEW_MASK_REACH } else { 0.0 }, NEW_MASK_REACH)
+            m.a = d.at.sub(half).to_array()
+            m.b = d.at.add(half).to_array()
+        }
+    }
+    if m.kind == .Objects { a.ai_box_changed(m.uid) }
+}
+
+/// The ellipse of a radial gradient fills the frame.
+priv fn App.masks_fill(mut a: App, group: u64, comp: u64, s: MaskSpace) needs { AppSys } {
+    let m = a.edit.params.mask_groups[group].masks[comp]
+    m.a = [0.5, 0.5]
+    m.b = [0.5, 0.5 * s.placed.mask.w.y / s.placed.mask.w.x]
+    m.angle = 0.0
+    a.edit.params.mask_groups[group].masks[comp] = m
+    a.masks_commit("Fill Mask")
+}
+
+/// The lines of a mask stop at the image edge.
+fn App.masks_clip(a: App, area: core.Rect) -> core.Rect { if a.viewer.image_rect.w > 0.0 { a.viewer.image_rect } else { area } }
+
+/// True in a square around at.
+priv fn near_point(p: core.Vec2, at: core.Vec2, reach: f32) -> bool { (p.x - at.x).abs() <= reach && (p.y - at.y).abs() <= reach }
+
+/// A linear gradient in the window.
+@derive(Copy)
+struct LinearLine {
+    start: core.Vec2
+    end: core.Vec2
+    center: core.Vec2
+    /// Unit direction from the start to the end.
+    dir: core.Vec2
+    /// Half the length.
+    half: f32
+}
+
+fn MaskSpace.linear(s: MaskSpace, m: core.Mask) -> LinearLine {
+    let start = s.to_view(core.v2(m.a[0], m.a[1]))
+    let end = s.to_view(core.v2(m.b[0], m.b[1]))
+    let d = end.sub(start)
+    let len = d.length()
+    LinearLine { start, end, center: start.add(end).scale(0.5), dir: if len > 2.0e-3 { d.div(core.v2(len, len)) } else { core.v2(0.0, 1.0) }, half: len / 2.0 }
+}
+
+/// Lines at the start and the end of a linear gradient, and the center line with its dot. Returns the handle under the
+/// mouse.
+fn App.linear_handles(mut a: App, area: core.Rect, m: core.Mask, s: MaskSpace) -> Option<MaskHandle> {
+    let color = a.ui.theme.accent
+    let line = s.linear(m)
+    let side = core.v2(-line.dir.y, line.dir.x)
+    // Half the length of the lines.
+    let reach = area.w.max(area.h)
+    a.ui.push_clip(a.masks_clip(area))
+    for (at, width) in [(line.center, 1.0f32), (line.start, 1.5), (line.end, 1.5)] { a.ui.draw_line(at.sub(side.scale(reach)), at.add(side.scale(reach)), width, color) }
+    a.ui.draw_circle(line.center, 4.5, color, border: 1.5, border_color: color)
+    a.ui.pop_clip()
+
+    let mouse = a.ui.input.mouse_pos
+    if near_point(mouse, line.center, 8.0) { return .Some(.Rotate) }
+    let along = mouse.sub(line.center).dot(line.dir)
+    if mouse.sub(line.center).dot(side).abs() > reach { return .None }
+    if (along + line.half).abs() <= 6.0 { return .Some(.Start) }
+    if (along - line.half).abs() <= 6.0 { return .Some(.End) }
+    if along.abs() <= 6.0 { return .Some(.Rotate) }
+    if along.abs() < line.half - 6.0 { .Some(.Move) } else { .None }
+}
+
+/// Shift snaps to 0 and 90 degrees.
+fn MaskDrag.linear(d: MaskDrag, mut m: core.Mask, mouse: core.Vec2, shift: bool, s: MaskSpace) {
+    if d.handle == .Fit {
+        // The start stays at the press, the end follows the mouse.
+        let end = mouse
+        if shift { if (end.x - d.from.x).abs() > (end.y - d.from.y).abs() { end.y = d.from.y } else { end.x = d.from.x } }
+        m.b = s.to_stored(end).to_array()
+        return
+    }
+    let base = s.linear(d.base)
+    let start = base.start
+    let end = base.end
+    match d.handle {
+        .Start | .End => {
+            // The outer line follows the mouse; the other one mirrors it about the center.
+            let along = mouse.sub(base.center).dot(base.dir)
+            let half = base.dir.scale((if d.handle == .Start { -along } else { along }).max(2.0))
+            start = base.center.sub(half)
+            end = base.center.add(half)
+        }
+        .Rotate => {
+            let from = d.from.sub(base.center)
+            let to = mouse.sub(base.center)
+            let (c, sn) = develop.cos_sin(to.y.atan2(to.x) - from.y.atan2(from.x))
+            let dir = core.v2(base.dir.x * c - base.dir.y * sn, base.dir.x * sn + base.dir.y * c)
+            if shift { dir = if dir.x.abs() > dir.y.abs() { core.v2(dir.x.signum(), 0.0) } else { core.v2(0.0, dir.y.signum()) } }
+            start = base.center.sub(dir.scale(base.half))
+            end = base.center.add(dir.scale(base.half))
+        }
+        .Move => {
+            start = start.add(mouse.sub(d.from))
+            end = end.add(mouse.sub(d.from))
+        }
+        .Fit | .RadiusX | .RadiusY | .Corner(_) => {}
+    }
+    m.a = s.to_stored(start).to_array()
+    m.b = s.to_stored(end).to_array()
+}
+
+/// The outline of an ellipse in the window.
+fn ellipse_line(e: develop.RadialHandles, s: MaskSpace) -> Vec<core.Vec2> {
+    let edge: Vec<core.Vec2> = []
+    for i in 0..65u64 {
+        let (c, sn) = develop.cos_sin(i.to_f32() / 64.0 * 2.0 * std.f32.PI)
+        edge.push(s.to_view(e.center.add(e.x.sub(e.center).scale(c)).add(e.y.sub(e.center).scale(sn))))
+    }
+    edge
+}
+
+/// An ellipse with a handle on each end of its two axes, and the center. Returns the handle under the mouse; the ring just
+/// outside the edge rotates.
+fn App.radial_handles(mut a: App, area: core.Rect, m: core.Mask, s: MaskSpace) -> Option<MaskHandle> {
+    let ellipse = a.dev.source(a.viewer.src)?.radial_handles(m)
+    let color = a.ui.theme.accent
+    let panel = a.ui.theme.panel
+    let center = s.to_view(ellipse.center)
+    let x = s.to_view(ellipse.x).sub(center)
+    let y = s.to_view(ellipse.y).sub(center)
+    let edge = ellipse_line(ellipse, s)
+    let ends = [(center.add(x), MaskHandle.RadiusX), (center.sub(x), .RadiusX), (center.add(y), .RadiusY), (center.sub(y), .RadiusY)]
+    a.ui.push_clip(a.masks_clip(area))
+    a.ui.draw_polyline(edge, 1.5, color)
+    for (at, _) in ends { a.ui.draw_circle(at, 4.5, panel, border: 1.5, border_color: color) }
+    a.ui.draw_circle(center, 3.5, color)
+    a.ui.pop_clip()
+
+    let mouse = a.ui.input.mouse_pos
+    for (at, handle) in ends { if near_point(mouse, at, HANDLE_HIT) { return .Some(handle) } }
+    // Distance from the center in the axes of the ellipse: 1 at the edge.
+    let r = mouse.sub(center)
+    let det = x.x * y.y - y.x * x.y
+    let rho = if det.abs() > 1.0e-3 { core.v2((r.x * y.y - y.x * r.y) / det, (x.x * r.y - r.x * x.y) / det).length() } else { 1.0e9 }
+    if near_point(mouse, center, 8.0) || rho < 1.0 { return .Some(.Move) }
+    if (rho - 1.0) * x.length().min(y.length()).max(1.0) < 14.0 { .Some(.Rotate) } else { .None }
+}
+
+/// Shift keeps a new ellipse a circle.
+fn MaskDrag.radial(d: MaskDrag, mut m: core.Mask, mouse: core.Vec2, shift: bool, s: MaskSpace) {
+    // The radii and the angle are in stored px.
+    let size = s.placed.mask.w
+    let center = core.v2(d.base.a[0], d.base.a[1])
+    let at = s.to_stored(mouse)
+    let e = at.sub(center).mul(size)
+    let (c, sn) = develop.cos_sin(d.base.angle * develop.DEG)
+    match d.handle {
+        .RadiusX => { m.b[0] = (e.dot(core.v2(c, sn)).abs() / size.x).max(MIN_RADIUS) }
+        .RadiusY => { m.b[1] = (e.dot(core.v2(-sn, c)).abs() / size.x).max(MIN_RADIUS) }
+        .Rotate => {
+            let from = d.at.sub(center).mul(size)
+            m.angle = d.base.angle + (e.y.atan2(e.x) - from.y.atan2(from.x)) / develop.DEG
+        }
+        .Fit => {
+            // The center stays at the press.
+            m.b = [(e.x.abs() / size.x).max(MIN_RADIUS), (e.y.abs() / size.x).max(MIN_RADIUS)]
+            if shift { m.b[1] = m.b[0] }
+        }
+        .Move => { m.a = center.add(at.sub(d.at)).to_array() }
+        .Start | .End | .Corner(_) => {}
+    }
+}
+
+/// Objects: a box around the object. Its corners resize it and its inside moves it. The mask runs again when the box is let
+/// go. Returns the handle under the mouse.
+priv fn App.box_handles(mut a: App, area: core.Rect, m: core.Mask, s: MaskSpace) -> Option<MaskHandle> {
+    let color = a.ui.theme.accent
+    let panel = a.ui.theme.panel
+    let corners = [s.to_view(core.v2(p[0], p[1])) for p in [m.a, [m.b[0], m.a[1]], m.b, [m.a[0], m.b[1]]]]
+    a.ui.push_clip(a.masks_clip(area))
+    a.ui.draw_polyline([corners[0], corners[1], corners[2], corners[3], corners[0]], 1.5, color)
+    for c in corners { a.ui.draw_rect(core.rect(c.x - 4.0, c.y - 4.0, 8.0, 8.0), panel, radius: 1.0, border: 1.5, border_color: color) }
+    a.ui.pop_clip()
+
+    let mouse = a.ui.input.mouse_pos
+    for i in 0..4u64 { if near_point(mouse, corners[i], HANDLE_HIT) { return .Some(.Corner(i)) } }
+    let at = s.to_stored(mouse)
+    let inside = at.x >= m.a[0].min(m.b[0]) && at.x <= m.a[0].max(m.b[0]) && at.y >= m.a[1].min(m.b[1]) && at.y <= m.a[1].max(m.b[1])
+    if inside { .Some(.Move) } else { .None }
+}
+
+/// at: the mouse, stored normalized.
+priv fn MaskDrag.box(d: MaskDrag, mut m: core.Mask, at: core.Vec2) {
+    match d.handle {
+        .Fit => { m.b = at.to_array() }
+        .Corner(i) => {
+            // The corner follows the mouse; the other two edges keep their line.
+            if i == 0 || i == 3 { m.a[0] = at.x } else { m.b[0] = at.x }
+            if i < 2 { m.a[1] = at.y } else { m.b[1] = at.y }
+        }
+        .Move => {
+            let by = at.sub(d.at)
+            m.a = [d.base.a[0] + by.x, d.base.a[1] + by.y]
+            m.b = [d.base.b[0] + by.x, d.base.b[1] + by.y]
+        }
+        .Start | .End | .Rotate | .RadiusX | .RadiusY => {}
+    }
+}
+
+/// Pins: one per component (Lightroom). The selected mask's pins show, and all of them while the mouse is on the photo. The
+/// selected component is filled. Returns the mask and the component of another pin that was clicked.
+priv fn App.masks_pins(mut a: App, area: core.Rect, s: MaskSpace) -> Option<(u64, u64)> needs { AppSys } {
+    let accent = a.ui.theme.accent
+    let panel = a.ui.theme.panel
+    let mouse = a.ui.input.mouse_pos
+    let clicked: Option<(u64, u64)> = .None
+    for group in a.masks_node_groups(a.edit.params) {
+        let selected = group == a.masks.group
+        if !selected && !area.contains(mouse) { continue }
+        for comp in 0..a.edit.params.mask_groups[group].count {
+            let .Some(n) = a.masks_pin(a.edit.params.mask_groups[group].masks[comp]) else { continue }
+            let at = s.to_view(n)
+            let on = selected && comp == a.masks.comp
+            a.ui.draw_circle(at, 5.0, if on { accent } else { panel }, border: 1.5, border_color: accent)
+            if !near_point(mouse, at, 8.0) { continue }
+            a.masks_hover_set(group, .Some(comp))
+            // The selected component keeps its pin out of the way of its handles.
+            if !on && clicked.is_none() && a.photo_pressed(area) { clicked = .Some((group, comp)) }
+        }
+    }
+    clicked
+}
+
+/// Stored point of the pin of a component: the center of a gradient, the first stroke of a brush.
+priv fn App.masks_pin(a: App, m: core.Mask) -> Option<core.Vec2> {
+    match m.kind {
+        .LinearGradient => .Some(core.v2((m.a[0] + m.b[0]) / 2.0, (m.a[1] + m.b[1]) / 2.0))
+        .RadialGradient => .Some(core.v2(m.a[0], m.a[1]))
+        .Brush => {
+            let .Some(s) = a.cat.brush(a.edit.photo) else { return .None }
+            for st in s.strokes {
+                if st.comp != m.uid || st.count == 0 || st.erase { continue }
+                let p = s.points[st.first.to_u64()]
+                return .Some(core.v2(p[0], p[1]))
+            }
+            .None
+        }
+        .LuminanceRange | .ColorRange | .Subject | .Background | .People | .Sky | .Objects => .None
+    }
+}

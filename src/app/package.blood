@@ -1,0 +1,27 @@
+/// Ghest, the photo library and editor.
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "ai", allow_ffi: true },
+        Dep { name: "catalog", allow_ffi: true },
+        Dep { name: "colorinspect" },
+        Dep { name: "core" },
+        Dep { name: "cubelut" },
+        Dep { name: "decode", allow_ffi: true },
+        Dep { name: "develop", allow_ffi: true },
+        Dep { name: "film", allow_ffi: true },
+        Dep { name: "gpu", allow_ffi: true },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "lens" },
+        Dep { name: "merge", allow_ffi: true },
+        Dep { name: "mtl", allow_ffi: true },
+        Dep { name: "platform", allow_ffi: true },
+        Dep { name: "profile" },
+        Dep { name: "text", allow_ffi: true },
+        Dep { name: "ui" },
+    ]
+    test_caps: [.Fs, .Clock, .Env, .Stdio, .Process, .Random, .Scheduler]
+    // The layers of the app use services of C libraries. It has no bindings of its own.
+    ffi: Ffi { symbols: [] }
+}

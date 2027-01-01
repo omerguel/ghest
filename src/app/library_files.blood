@@ -1,0 +1,157 @@
+/// Virtual copies, missing files, file moves and the folder dialogs of the Library.
+namespace app
+
+pub const MODAL_FOLDER_NAME: str = "folder name"
+
+priv const PHOTO_FILE_TYPES: str = "jpg;jpeg;png;heic;heif;tif;tiff;webp;dng;arw;cr2;cr3;nef;raf;rw2;orf"
+
+/// What the next folder or file dialog is for.
+@derive(Copy, Eq)
+pub enum LibraryDialog {
+    None, RelinkFile, RelinkFolder, MoveFolder, AddFolder, ImportDestination, ImportBackup, EditorApp, CameraProfile, AutoWatch, AutoDest
+}
+
+/// A virtual copy of each target photo. The copies get the selection.
+pub fn App.virtual_copy_command(mut a: App) needs { AppSys } {
+    let ids = a.target_ids()
+    if ids.is_empty() { return }
+    let made = a.cat.create_virtual_copies(ids)
+    if made.is_empty() { return }
+    a.selected.clear()
+    for id in made { let _ = a.selected.insert(id) }
+    a.query_dirty = true
+    a.set_current(made[0])
+    a.anchor_id = made[0]
+    a.redraw()
+}
+
+/// Cmd+S in Library: writes the info, rating and label of the targets to their sidecars.
+pub fn App.save_metadata_command(mut a: App) needs { AppSys } {
+    let ids = a.target_ids()
+    if ids.is_empty() { return }
+    let n = a.cat.xmp_write_sidecars(ids)
+    a.ui.toast("$n saved")
+}
+
+// Dialogs of the system
+
+/// Picks the file of a missing photo in the selection, else of the current one.
+pub fn App.find_missing_command(mut a: App) needs { AppSys } {
+    let id = a.current
+    for sel in a.target_ids() {
+        if a.cat.photo(sel) is .Some(p) && p.missing {
+            id = sel
+            break
+        }
+    }
+    let .Some(p) = a.cat.photo(id) else { return }
+    let dir = core.parent_path(p.path)
+    a.set_library_dialog(.RelinkFile, id, "")
+    if !a.win.open_file_dialog(location: dir, filter_name: "Photos", filter_pattern: PHOTO_FILE_TYPES) { a.lib.dialog = .None }
+}
+
+/// Picks the new place of the photos of a folder that is gone.
+pub fn App.find_missing_folder(mut a: App, source: u64) needs { AppSys } { a.source_dialog(.RelinkFolder, source) }
+
+/// Picks the folder that the source folder moves into.
+pub fn App.move_folder_command(mut a: App, source: u64) needs { AppSys } { a.source_dialog(.MoveFolder, source) }
+
+priv fn App.source_dialog(mut a: App, kind: LibraryDialog, source: u64) needs { AppSys } {
+    if source >= a.cat.sources.len() { return }
+    let path = a.cat.sources[source].path.clone()
+    a.set_library_dialog(kind, catalog.NO_PHOTO, path)
+    if !a.win.open_folder_dialog(core.parent_path(path)) { a.lib.dialog = .None }
+}
+
+pub fn App.set_library_dialog(mut a: App, kind: LibraryDialog, id: catalog.PhotoId, path: str) {
+    a.lib.dialog = kind
+    a.lib.dialog_id = id
+    a.lib.dialog_path = path.clone()
+}
+
+/// Result of a dialog that one of the commands opened.
+pub fn App.library_dialog_result(mut a: App, res: platform.DialogResult) needs { AppSys } {
+    let kind = a.lib.dialog
+    a.lib.dialog = .None
+    if res.canceled || res.error || res.paths.is_empty() { return }
+    let path = res.paths[0].clone()
+    match kind {
+        .None => {}
+        .RelinkFile => a.relink_file(path)
+        .RelinkFolder => {
+            let n = a.cat.relink_folder(a.lib.dialog_path, path)
+            a.query_dirty = true
+            a.ui.toast("$n relinked")
+        }
+        .AddFolder => if is_dir(path) { a.import_open(path) } else { a.open_path(path) }
+        .ImportDestination | .ImportBackup => a.import_folder_result(kind, path)
+        .EditorApp => a.editor_app_result(path)
+        .CameraProfile => a.dcp_import(path)
+        .AutoWatch | .AutoDest => a.auto_import_folder_result(kind, path)
+        .MoveFolder => {
+            let name = core.file_name(a.lib.dialog_path)
+            a.move_source_folder(core.join_path(path, name), "Folder not moved")
+        }
+    }
+}
+
+priv fn App.relink_file(mut a: App, path: str) needs { AppSys } {
+    if a.module is .Develop { a.edit_flush() }
+    let .Some(id) = a.cat.relink_photo(a.lib.dialog_id, path) else {
+        a.ui.toast("Not relinked")
+        return
+    }
+    a.query_dirty = true
+    a.select_only(id)
+    a.set_current(id)
+    a.anchor_id = id
+}
+
+/// The scan found photos in another folder: what is open and selected goes with them.
+fn App.follow_moved_photos(mut a: App) needs { AppSys } {
+    if a.cat.moved.is_empty() { return }
+    for (old, new) in std.mem.take(mut a.cat.moved) {
+        // The edit in memory and its history go on under the new id.
+        if a.edit.photo == old { a.edit.photo = new }
+        if a.selected.remove(old) { let _ = a.selected.insert(new) }
+        if a.anchor_id == old { a.anchor_id = new }
+        if a.current == old { a.set_current(new) }
+    }
+    a.query_dirty = true
+}
+
+/// Moves the folder of the dialog on disk.
+priv fn App.move_source_folder(mut a: App, to: str, failed: str) needs { AppSys } {
+    if !a.cat.move_folder(a.lib.dialog_path, to) { a.ui.toast(failed) }
+    a.query_dirty = true
+}
+
+// Rename of a source folder on disk
+
+pub fn App.rename_folder_open(mut a: App, source: u64) {
+    if source >= a.cat.sources.len() { return }
+    let path = a.cat.sources[source].path.clone()
+    a.lib.folder_name = core.file_name(path)
+    a.set_library_dialog(.None, catalog.NO_PHOTO, path)
+    a.request_modal(MODAL_FOLDER_NAME)
+}
+
+pub fn App.folder_name_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_FOLDER_NAME, core.v2(300.0, 0.0)) { return }
+    if a.focus_field {
+        a.ui.set_focus("name##folder")
+        a.focus_field = false
+    }
+    let res = a.ui.text_field("name##folder", mut a.lib.folder_name, "Name")
+    let hit = a.dialog_buttons("Rename")
+    if hit == .Cancel || res.cancelled { a.ui.modal_close() }
+    let name = a.lib.folder_name.trim()
+    let done = hit == .Ok || (res.submitted && a.ui.key_pressed(.Enter))
+    let bad = name == "" || name.contains("/") || name.contains("\\") || name.contains(":")
+    if done && !bad {
+        let parent = core.parent_path(a.lib.dialog_path)
+        a.move_source_folder(core.join_path(parent, name), "Folder not renamed")
+        a.ui.modal_close()
+    }
+    a.ui.modal_end()
+}

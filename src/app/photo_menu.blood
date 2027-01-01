@@ -1,0 +1,113 @@
+/// The menu of a photo: a right-click in the grid, the filmstrip, the Loupe or Develop. The keys in
+/// it work without the menu too.
+namespace app
+
+priv const PHOTO_MENU: str = "photo menu"
+
+/// The photo gets the selection, unless it is a part of it.
+pub fn App.photo_menu_open(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    if a.cat.at(id).is_none() { return }
+    if !a.is_selected(id) {
+        a.select_only(id)
+        a.anchor_id = id
+    }
+    a.set_current(id)
+    a.lib.menu_photo = id
+}
+
+pub fn App.photo_menu(mut a: App) needs { AppSys } {
+    if !a.lib.menu_photo.is_none() {
+        let at = a.ui.input.mouse_pos
+        a.ui.popup_open(PHOTO_MENU, at)
+        a.lib.menu_photo = catalog.NO_PHOTO
+    }
+    if !a.ui.popup_begin(PHOTO_MENU) { return }
+    let develop = a.module is .Develop
+    a.photo_menu_marks()
+    a.ui.menu_separator()
+    if !develop && a.ui.menu_item("Develop", shortcut: "D") { a.set_module(.Develop) }
+    if a.ui.menu_item("Copy Edits", shortcut: "⌘C") { a.edits_copy() }
+    if a.edit.clip.valid && a.ui.menu_item("Paste Edits", shortcut: "⌘V") { a.edit_paste() }
+    if a.ui.menu_item("Reset Edits") { if develop { a.edit_reset() } else { a.edits_change(.Reset) } }
+    a.ui.menu_separator()
+    if a.ui.menu_item("Rotate Left", shortcut: "⌘[") { a.turn_photos(false) }
+    if a.ui.menu_item("Rotate Right", shortcut: "⌘]") { a.turn_photos(true) }
+    a.ui.menu_separator()
+    if a.ui.menu_item("Create Virtual Copy", shortcut: "⌘'") { a.virtual_copy_command() }
+    a.photo_menu_stack()
+    a.photo_menu_collections()
+    a.ui.menu_separator()
+    if a.ui.menu_item("Export…", shortcut: "⇧⌘E") { a.export_open() }
+    if a.ui.menu_item("Edit in External Editor", shortcut: "⌥⌘E") { a.edit_in_command() }
+    if a.ui.menu_item(if std.os.target() is .Windows { "Show in Explorer" } else { "Show in Finder" }) { a.show_files() }
+    if !develop {
+        a.ui.menu_separator()
+        if a.ui.menu_item("Remove…", shortcut: "⌫") { a.confirm_remove() }
+    }
+    a.ui.popup_end()
+}
+
+/// Rating, flags and color labels.
+priv fn App.photo_menu_marks(mut a: App) needs { AppSys } {
+    let .Some(m) = a.cell_marks(a.current) else { return }
+    let h = a.ui.theme.row_h
+    let left: f32 = 26.0
+    a.ui.row(h, [.Fixed(left), .Fixed(76.0), .Fill, .Fixed(h), .Fixed(h)])
+    let _ = a.ui.next_rect(h)
+    let stars = a.ui.next_rect(h)
+    let done = false
+    if star_row(mut a.ui, stars, m.rating, "rating") is .Some(v) {
+        a.set_rating_selected(if v == m.rating { 0 } else { v.to_i64() })
+        done = true
+    }
+    let _ = a.ui.next_rect(h)
+    if icon_button(mut a.ui, "pick", .Flag, m.flag == .Pick) {
+        a.set_flag_selected(if m.flag == .Pick { .None } else { .Pick })
+        done = true
+    }
+    if icon_button(mut a.ui, "reject", .Reject, m.flag == .Reject) {
+        a.set_flag_selected(if m.flag == .Reject { .None } else { .Reject })
+        done = true
+    }
+    let r = a.ui.next_rect(h)
+    if a.label_dots(core.rect(r.x + left - 4.0, r.y + (r.h - 18.0) / 2.0, r.w - left, 18.0), m.label) || done { a.ui.popup_close() }
+}
+
+/// Only what the selection can do.
+priv fn App.photo_menu_stack(mut a: App) needs { AppSys } {
+    let top = a.cat.stack_top(a.current)
+    if a.selected.len() > 1 && a.ui.menu_item("Group into Stack", shortcut: "⌘G") { a.stack_group_command() }
+    if top.is_none() { return }
+    if a.ui.menu_item("Ungroup", shortcut: "⇧⌘G") { a.stack_ungroup_command() }
+    if top != a.current && a.ui.menu_item("Set as Top of Stack") { a.stack_set_top_command() }
+}
+
+priv fn App.photo_menu_collections(mut a: App) needs { AppSys } {
+    for i in 0..a.cat.collections.len() {
+        a.ui.push_id(i)
+        if a.ui.menu_item("Add to ${a.cat.collections[i].name}##add") {
+            let ids = a.target_ids()
+            a.cat.collection_add(i, ids)
+        }
+        a.ui.pop_id()
+    }
+}
+
+/// Cmd+C: the groups that the user copied last.
+pub fn App.edits_copy(mut a: App) needs { AppSys } {
+    if a.current.is_none() { return }
+    let groups = a.copy_groups
+    a.edit_copy(groups)
+    a.ui.toast("Edits copied")
+}
+
+/// A quarter turn: the open photo of Develop, or the target photos of the Library.
+pub fn App.turn_photos(mut a: App, cw: bool) needs { AppSys } {
+    if a.module is .Develop { a.rotate_quarter(cw) } else { a.edits_change(if cw { .RotateRight } else { .RotateLeft }) }
+}
+
+priv fn App.show_files(mut a: App) needs { AppSys } {
+    let paths: Vec<str> = []
+    for id in a.target_ids() { if a.cat.photo(id) is .Some(p) { paths.push(p.path.clone()) } }
+    a.reveal_in_finder(paths)
+}

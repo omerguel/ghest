@@ -1,0 +1,241 @@
+/// Creative LUTs (EditParams.lut): the tables on the GPU and the uniforms of the develop kernels (develop.metal
+/// cube_apply). One raw buffer per table, packed RGB f32, 1D table first, then 3D, read with exact tetrahedral math at
+/// buffer 6. Named "cube" on this side, because the tone curve table is Develop.lut.
+namespace develop
+
+/// Bytes of tables kept, least recently used goes first.
+pub const CUBE_BUDGET: u64 = 512 << 20
+
+/// The files of the creative LUTs. The app provides it.
+pub shareable service CubeFiles default CubeFiles.Off {
+    /// True when the table is on disk, without a load.
+    fn exists(id: u64) -> bool
+    fn load(id: u64) -> Option<cubelut.Table>
+}
+
+/// No files: only the tables of cube_put.
+pub layer CubeFiles.Off: CubeFiles {
+    fn exists(_id: u64) -> bool { false }
+    fn load(_id: u64) -> Option<cubelut.Table> { .None }
+}
+
+@derive(Copy)
+pub struct CubeGpu {
+    /// n1 + n3^3 entries of packed RGB f32.
+    pub buf: mtl.Buffer = mtl.Buffer.none()
+    pub n1: u64 = 0
+    pub n3: u64 = 0
+    pub dom1: cubelut.Domain = cubelut.Domain {}
+    pub dom3: cubelut.Domain = cubelut.Domain {}
+    /// Residual matrix by cubelut.Curve.
+    pub res: [[[f32; 3]; 3]; 2] = [[[0.0; 3]; 3]; 2]
+    pub bytes: u64 = 0
+    /// Cubes.tick of the last use.
+    pub used: u64 = 0
+}
+
+/// The creative LUT tables on the GPU.
+pub struct Cubes {
+    pub tables: Map<u64, CubeGpu> = Map.new()
+    /// Ids whose load failed.
+    pub missing: std.Set<u64> = std.Set.new()
+    /// Ids a render asked CubeFiles.exists about (Amount 0).
+    pub seen: std.Set<u64> = std.Set.new()
+    pub tick: u64 = 0
+    /// Bumped when a table that a render used or missed comes or goes. A part of the keys of all renders.
+    pub gen: u64 = 0
+    pub bytes: u64 = 0
+}
+
+/// Registers a table under an id. False when the device refuses the buffer (D3D11 resource limit).
+pub fn Cubes.put(mut c: Cubes, id: u64, t: cubelut.Table) -> bool needs { mtl.Gpu } {
+    c.drop(id)
+    if t.data.len() == 0 { return false }
+    let bytes = t.data.len() * 4
+    // Windows: Shared buffers keep a CPU copy and a GPU copy, Private ones only the GPU copy.
+    let buf = mtl.Gpu.new_buffer(bytes, if std.os.target() is .Windows { .Private } else { .Shared })
+    if buf.is_none() { return false }
+    buf.write_f32(0, t.data)
+    c.tick += 1
+    c.bytes += bytes
+    c.tables.insert(id, CubeGpu { buf, n1: t.n1, n3: t.n3, dom1: t.dom1, dom3: t.dom3, res: [t.fit_residual(.SRGB), t.fit_residual(.Gamma24)], bytes, used: c.tick })
+    while c.bytes > CUBE_BUDGET {
+        let oldest: Option<(u64, u64)> = .None
+        for (k, e) in c.tables.entries() {
+            if k != id && (oldest is .None || oldest is .Some((_, used)) && e.used < used) { oldest = .Some((k, e.used)) }
+        }
+        let .Some((k, _)) = oldest else { break }
+        c.drop(k)
+    }
+    // A render already went without this table.
+    if c.missing.remove(id) { c.gen += 1 }
+    true
+}
+
+/// Frees the table of id, if there is one.
+priv fn Cubes.drop(mut c: Cubes, id: u64) needs { mtl.Gpu } {
+    if c.tables.remove(id) is .Some(e) {
+        c.bytes -= e.bytes
+        e.buf.release_large()
+    }
+}
+
+/// Loads once on a miss. A failed load is remembered in missing, so a missing LUT never hits the disk each frame.
+priv fn Cubes.find(mut c: Cubes, id: u64) -> Option<CubeGpu> needs { mtl.Gpu, CubeFiles } {
+    if id == 0 { return .None }
+    if !c.tables.contains(id) {
+        if c.missing.contains(id) { return .None }
+        let ok = match CubeFiles.load(id) {
+            .Some(t) => c.put(id, t)
+            .None => false
+        }
+        if !ok {
+            c.set_missing(id)
+            return .None
+        }
+    }
+    c.tick += 1
+    if c.tables.index_of_opt(id) is .Some(i) {
+        let vs = c.tables.values_view_mut()
+        vs[i].used = c.tick
+        return .Some(vs[i])
+    }
+    .None
+}
+
+/// True when a render with this LUT would find its table. Loads nothing.
+priv fn Cubes.is_present(mut c: Cubes, id: u64) -> bool needs { CubeFiles } {
+    if c.tables.contains(id) { return true }
+    if c.missing.contains(id) { return false }
+    // Develop.cube_changed must know that a render depends on this answer.
+    let _ = c.seen.insert(id)
+    CubeFiles.exists(id)
+}
+
+/// A load of id failed: remember it.
+priv fn Cubes.set_missing(mut c: Cubes, id: u64) {
+    if id == 0 || c.tables.contains(id) { return }
+    let _ = c.missing.insert(id)
+    // A render took "present" from CubeFiles.exists, and now the table is missing: render again.
+    if c.seen.remove(id) { c.gen += 1 }
+}
+
+pub fn Cubes.release(mut c: Cubes) needs { mtl.Gpu } {
+    for e in c.tables.values() { e.buf.release_large() }
+    c = Cubes {}
+}
+
+/// Registers a table under an id. False when the device refuses the buffer.
+pub fn Develop.cube_put(mut d: Develop, id: u64, t: cubelut.Table) -> bool needs { mtl.Gpu } { d.passes.cubes.put(id, t) }
+
+/// True when the id is in the GPU cache: a render needs no load.
+pub fn Develop.cube_loaded(d: Develop, id: u64) -> bool { d.passes.cubes.tables.contains(id) }
+
+/// True when a load of the id failed: a render goes without it and does not load again.
+pub fn Develop.cube_is_missing(d: Develop, id: u64) -> bool { d.passes.cubes.missing.contains(id) }
+
+/// A load on a worker failed: remember it, as a render does.
+pub fn Develop.cube_set_missing(mut d: Develop, id: u64) { d.passes.cubes.set_missing(id) }
+
+/// A table of this id came or went: drop it and the missing mark.
+/// No render has used an id that has neither, so then nothing changes.
+pub fn Develop.cube_changed(mut d: Develop, id: u64) needs { mtl.Gpu } {
+    if !d.passes.cubes.tables.contains(id) && !d.passes.cubes.missing.contains(id) && !d.passes.cubes.seen.contains(id) { return }
+    d.passes.cubes.drop(id)
+    let _ = d.passes.cubes.missing.remove(id)
+    let _ = d.passes.cubes.seen.remove(id)
+    d.passes.cubes.gen += 1
+}
+
+/// Bumps when a table that a render used or missed comes or goes. Keys that live outside develop mix it in.
+pub fn Develop.cube_generation(d: Develop) -> u64 { d.passes.cubes.gen }
+
+/// Buffer 6 of the develop kernels for the LUT of p; none() without a table: bind the proof buffer then.
+pub fn Cubes.buffer(c: Cubes, p: core.EditParams) -> mtl.Buffer { if c.tables.get_view(p.lut.id) is .Some(e) { e.buf } else { mtl.Buffer.none() } }
+
+@derive(Copy)
+priv struct CubeSpace {
+    input: PrimariesDef
+    /// cubelut.InputCurve
+    input_curve: u32
+    output: core.Primaries
+    output_curve: u32
+    /// A camera LUT.
+    scene: bool
+}
+
+/// The output of a display LUT uses its input space.
+priv fn display_space(p: core.Primaries, curve: u32) -> CubeSpace { CubeSpace { input: primaries_def(p), input_curve: curve, output: p, output_curve: curve, scene: false } }
+
+/// A camera LUT gives Rec.709 with the sRGB curve.
+priv fn camera_space(input: PrimariesDef, curve: u32) -> CubeSpace { CubeSpace { input, input_curve: curve, output: .SRGB, output_curve: 0, scene: true } }
+
+priv fn cube_space(s: core.LutSpace) -> CubeSpace {
+    match s {
+        .SRGB => display_space(.SRGB, 0)
+        .Rec709G24 => display_space(.SRGB, 1)
+        .DisplayP3 => display_space(.DisplayP3, 0)
+        .Rec2020 => display_space(.Rec2020, 1)
+        // ARRI Wide Gamut 3
+        .LogC3 => camera_space(PrimariesDef { r: [0.6840, 0.3130], g: [0.2210, 0.8480], b: [0.0861, -0.1020], white: D65 }, 2)
+        // S-Gamut3.Cine
+        .SLog3 => camera_space(PrimariesDef { r: [0.766, 0.275], g: [0.225, 0.800], b: [0.089, -0.087], white: D65 }, 3)
+        // V-Gamut
+        .VLog => camera_space(PrimariesDef { r: [0.730, 0.280], g: [0.165, 0.840], b: [0.100, -0.030], white: D65 }, 4)
+        // Cinema Gamut
+        .CLog3 => camera_space(PrimariesDef { r: [0.740, 0.270], g: [0.170, 1.140], b: [0.080, -0.100], white: D65 }, 5)
+        // F-Gamut = Rec.2020
+        .FLog => camera_space(primaries_def(.Rec2020), 6)
+        .Rec709Scene => camera_space(primaries_def(.SRGB), 7)
+    }
+}
+
+/// The LUT of p in the develop uniforms. Sets the flag Cube, CubeScene or CubeOrder; with CubeScene the caller clears
+/// CameraProfile (a camera LUT is the whole rendering). Loads the table at its first use. film_scene: Target.film is
+/// .Scene. Call it at the place of fill_cube in fill_develop: CubeScene also sets contrast_gamma and blacks.
+pub fn Cubes.fill(mut c: Cubes, mut u: DevelopUniforms, p: core.EditParams, film_scene: bool) needs { mtl.Gpu, CubeFiles } {
+    // The film's scene pass has no LUT.
+    if film_scene || p.lut.id == 0 { return }
+    let d = cube_space(p.lut.space)
+    // The film is the tone map; its Amount off render skips it too.
+    if d.scene && p.film.enabled { return }
+    // Amount 0: a scene LUT is no LUT. A creative LUT reads no table, but the camera profile keeps its place, so the
+    // Amount slider has no jump.
+    if p.lut.amount <= 0.0 {
+        if !d.scene && c.is_present(p.lut.id) { u.set(.CubeOrder, true) }
+        return
+    }
+    let .Some(e) = c.find(p.lut.id) else { return }
+    let amount = (p.lut.amount / 100.0).clamp(0.0, 1.0)
+
+    u.cube_in = rgb_to_xyz(d.input).inverse().mul(rgb_to_xyz(primaries_def(.Rec2020))).rows()
+    u.cube_out = to_rec2020(d.output).rows()
+    let first = if e.n1 > 0 { e.dom1 } else { e.dom3 }
+    u.cube_d1 = [e.dom1.lo[0], e.dom1.lo[1], e.dom1.lo[2], e.n1.to_f32()]
+    u.cube_k1 = steps(e.n1, e.dom1)
+    u.cube_d3 = [e.dom3.lo[0], e.dom3.lo[1], e.dom3.lo[2], e.n3.to_f32()]
+    u.cube_k3 = steps(e.n3, e.dom3)
+    u.cube_hi = [first.hi[0], first.hi[1], first.hi[2], (d.input_curve + 16 * d.output_curve).to_f32()]
+    if d.scene {
+        u.cube_lo = [first.lo[0], first.lo[1], first.lo[2], 1.0]
+        // Basic tone sliders act before the camera LUT as scene gains, as they do before film
+        // (fill_develop, Target.film = .Scene). The base tone keeps only its shoulder, for the Amount mix.
+        let look = profile_look_delta(p.profile_look, p.profile_amount)
+        u.cube_scene = [1.0 + (p.contrast + look.contrast).clamp(-100.0, 100.0) / 100.0 * 0.5, p.blacks / 100.0 * 1.5, p.whites / 100.0, amount]
+        u.contrast_gamma = 1.0
+        u.blacks = 0.0
+        u.set(.CubeScene, true)
+        return
+    }
+    u.cube_lo = [first.lo[0], first.lo[1], first.lo[2], amount]
+    let res = e.res[if d.input_curve == 0 { 0 } else { 1 }]
+    let unit: f32 = if res == cubelut.IDENTITY { 1.0 } else { 0.0 }
+    for i in 0..3 { u.cube_res[i] = [res[i][0], res[i][1], res[i][2], unit] }
+    u.set(.Cube, true)
+}
+
+/// Table steps per input unit.
+priv fn steps(n: u64, d: cubelut.Domain) -> [f32; 4] {
+    let k = std.num.max(n, 1).to_f32() - 1.0
+    [k / (d.hi[0] - d.lo[0]), k / (d.hi[1] - d.lo[1]), k / (d.hi[2] - d.lo[2]), 0.0]
+}

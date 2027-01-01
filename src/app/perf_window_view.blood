@@ -1,0 +1,444 @@
+/// Drawing and input of the Performance window: toolbar, strips with one column per frame, and the
+/// lower panel. One time axis and one label column run through the timeline
+/// (perf_timeline.blood) and the Loading rows.
+namespace app
+
+pub const PW_LABEL_W: f32 = 150.0
+pub const PW_PAD: f32 = 12.0
+priv const PW_TOOL_H: f32 = 42.0
+priv const PW_STRIP_H: f32 = 40.0
+priv const PW_STRIP_GAP: f32 = 8.0
+/// One frame in the strips: 3 pt bar, 2 pt gap.
+priv const PW_COL_W: f32 = 5.0
+/// Scroll bar of the timeline.
+priv const PW_BAR_H: f32 = 18.0
+/// The lower panel is at least this high, and takes what the timeline does not need.
+priv const PW_LOWER_H: f32 = 230.0
+priv const PW_LIST_ROW_H: f32 = 20.0
+/// Frames of the numbers in the toolbar.
+priv const PW_LAST: u64 = 120
+priv const PW_MAX_JOBS: u64 = 2000
+/// Seconds that the button says "Copied".
+priv const PW_COPIED_S: f64 = 1.5
+pub const PW_MISSED: core.Color = ui.rgb(0xdc3c3d)
+
+/// Chart colors for the dark surface, checked for color vision deficiency between neighbors. Wait
+/// is neutral.
+pub fn kind_color(k: core.SpanKind) -> core.Color {
+    ui.rgb(match k {
+        .Interface => 0x338ced
+        .Paint => 0xe76624
+        .Photo => 0x00a888
+        .Film => 0xd28e05
+        .Decode => 0xe24d8b
+        .Files => 0x0aac23
+        .Ai => 0x9887ef
+        .Wait => 0x4a4a4a
+    })
+}
+
+priv fn kind_label(k: core.SpanKind) -> str {
+    match k {
+        .Interface => "Interface"
+        .Paint => "Paint"
+        .Photo => "Photo"
+        .Film => "Film"
+        .Decode => "Decode"
+        .Files => "Files"
+        .Ai => "AI"
+        .Wait => "Wait"
+    }
+}
+
+pub fn group_label(g: core.SpanGroup) -> str {
+    match g {
+        .Main => "Main"
+        .Gpu => "GPU"
+        .Decode => "Decode"
+        .Files => "Files"
+        .Ai => "AI"
+        .Work => "Work"
+        .Mark => "Photo"
+    }
+}
+
+pub fn ms_of(ns: i64) -> f32 { (ns.to_f64() / 1.0e6).to_f32() }
+
+pub fn ms_text(ns: i64) -> str {
+    let ms = ms_of(ns)
+    if ms >= 10_000.0 { return "${decimal(ms / 1000.0, 1)} s" }
+    "${decimal(ms, if ms >= 100.0 { 0 } else if ms >= 10.0 { 1 } else { 2 })} ms"
+}
+
+/// Small text.
+pub fn pw_text(mut u: ui.Ui, s: str, r: core.Rect, c: core.Color, align: ui.Align = .Left) needs { ui.Font } {
+    let size = u.theme.font_size_small
+    u.draw_text_rect(s, r, c, align: align, size: size)
+}
+
+pub fn pw_text_width(u: ui.Ui, s: str) -> f32 needs { ui.Font } { u.measure(s, size: u.theme.font_size_small).x }
+
+/// A tooltip that shows at once; the bars are small and many.
+pub fn pw_tip(mut u: ui.Ui, move s: str) {
+    u.tooltip_text = s
+    u.tooltip_alpha = 1.0
+}
+
+pub fn PerfWindow.build(mut w: PerfWindow) needs { ui.Font, decode.Disks } {
+    w.ui.begin()
+    if w.ui.key_pressed(.Escape) {
+        w.sel = .None
+        w.live = true
+        w.fit = false
+    }
+    if w.ui.key_pressed(.Space) { w.asks.record = true }
+    if w.ui.key_pressed(.C) && w.ui.input.modifiers.contains(.Cmd) { w.asks.report = true }
+    if w.ui.key_pressed(.Left) { w.step_selection(-1) }
+    if w.ui.key_pressed(.Right) { w.step_selection(1) }
+
+    let rest = w.ui.window_rect()
+    let bg = w.ui.theme.inset
+    w.ui.draw_rect(rest, bg)
+    let tools = ui.cut_top(mut rest, PW_TOOL_H)
+    w.toolbar(tools)
+    let strips_h = 3.0 * (PW_STRIP_H + PW_STRIP_GAP)
+    let free = rest.h - strips_h - w.lanes_h() - PW_BAR_H
+    let lower = ui.cut_bottom(mut rest, free.max(PW_LOWER_H).min(rest.h * (if free > PW_LOWER_H { 0.7 } else { 0.45 })))
+    let strips = ui.cut_top(mut rest, strips_h)
+    w.strips(strips)
+    if w.live {
+        if w.fit { w.show_all() } else {
+            let span = w.t1 - w.t0
+            w.t1 = w.end + span / 50
+            w.t0 = w.t1 - span
+        }
+    }
+    let bar = ui.cut_bottom(mut rest, PW_BAR_H)
+    w.timeline(rest)
+    w.time_bar(core.rect(bar.x + PW_LABEL_W, bar.y, bar.w - PW_LABEL_W - PW_PAD, bar.h))
+    w.lower_panel(lower)
+    w.ui.end()
+}
+
+/// Left and Right: the frame before or after the selected one, else the newest.
+priv fn PerfWindow.step_selection(mut w: PerfWindow, d: i64) {
+    let n = w.frames.len()
+    if n == 0 { return }
+    let at: Option<u64> = if w.sel is .Some(id) { w.frame_at(id) } else { .None }
+    let i = if at is .Some(i) { std.num.clamp(i.to_i64() + d, 0, n.to_i64() - 1).to_u64() } else if w.sel.is_some() { return } else { n - 1 }
+    let id = w.frames[i].id
+    w.select(id)
+}
+
+// Toolbar: buttons, and numbers of the last frames
+
+priv fn PerfWindow.toolbar(mut w: PerfWindow, r: core.Rect) needs { ui.Font, decode.Disks } {
+    let th = w.ui.theme
+    w.ui.draw_rect(r, th.panel)
+    w.ui.draw_hline(r.x, r.x + r.w, r.y + r.h - 1.0, th.separator)
+    let x = r.x + PW_PAD
+    let y = r.y + (r.h - th.button_h) / 2.0
+    w.ui.set_next_rect(core.rect(x, y, 70.0, th.button_h))
+    if w.ui.button(if w.recording { "Pause##record" } else { "Record##record" }) { w.asks.record = true }
+    w.ui.set_next_rect(core.rect(x + 76.0, y, 60.0, th.button_h))
+    if w.ui.button("Clear") { w.clear() }
+    w.ui.set_next_rect(core.rect(x + 142.0, y, 82.0, th.button_h))
+    if w.ui.button("Cold load") { w.asks.cold = true }
+    w.ui.set_next_rect(core.rect(x + 230.0, y, 96.0, th.button_h))
+    let copied = w.ui.time - w.copied
+    if copied < PW_COPIED_S { w.ui.request_wake((PW_COPIED_S - copied).to_f32()) }
+    if w.ui.button(if copied < PW_COPIED_S { "Copied##report" } else { "Copy report##report" }) { w.asks.report = true }
+    let left = x + 332.0
+    if !w.live {
+        left += 66.0
+        w.ui.set_next_rect(core.rect(x + 332.0, y, 60.0, th.button_h))
+        if w.ui.button("Latest", primary: true) {
+            w.live = true
+            w.fit = false
+            w.sel = .None
+            w.strip_off = 0
+            w.t0 = w.t1 - std.num.max(w.t1 - w.t0, 200_000_000)
+        }
+    }
+
+    let shown: i64 = 0
+    let missed: u64 = 0
+    let time: i64 = 0
+    let cpu: i64 = 0
+    let gpu_time: i64 = 0
+    let n: i64 = 0
+    let all = w.frames.len()
+    for back in 1..all + 1 {
+        let f = w.frames[all - back]
+        if f.end == 0 { continue }
+        n += 1
+        cpu += work_time(f.cpu)
+        gpu_time += work_time(f.gpu)
+        if f.interval > 0 {
+            shown += 1
+            time += f.interval
+            missed += f.missed
+        }
+        if n.to_u64() == PW_LAST { break }
+    }
+    let right = r.x + r.w - PW_PAD
+    let r = core.rect(left, r.y, right - left, r.h)
+    toolbar_number(mut w.ui, mut right, r, "Missed", "$missed")
+    toolbar_number(mut w.ui, mut right, r, "GPU", if n > 0 { ms_text(gpu_time / n) } else { "–" })
+    toolbar_number(mut w.ui, mut right, r, "CPU", if n > 0 { ms_text(cpu / n) } else { "–" })
+    toolbar_number(mut w.ui, mut right, r, "Frames", if shown > 0 { "${decimal((shown.to_f64() * 1.0e9 / time.to_f64()).to_f32(), 0)} fps" } else { "–" })
+    let speed = decode.disk_speed()
+    if speed > 0.0 { toolbar_number(mut w.ui, mut right, r, "Disk", "${decimal((speed / 1.0e6).to_f32(), 0)} MB/s") }
+    if w.cold > 0 { toolbar_number(mut w.ui, mut right, r, "Cold load", ms_text(w.cold)) }
+    if w.period > 0 { toolbar_number(mut w.ui, mut right, r, "Display", "${decimal((1.0e9 / w.period.to_f64()).to_f32(), 0)} Hz") }
+}
+
+/// Label and value, from right to left. Nothing when there is no room left in r.
+priv fn toolbar_number(mut u: ui.Ui, mut right: f32, r: core.Rect, label: str, value: str) needs { ui.Font } {
+    let th = u.theme
+    let vw = u.measure(value, font: .Medium).x.max(46.0)
+    if right - vw - 6.0 - pw_text_width(u, label) < r.x {
+        right = r.x
+        return
+    }
+    u.draw_text_rect(value, core.rect(right - vw, r.y, vw + 1.0, r.h), th.text_strong, font: .Medium)
+    right -= vw + 6.0
+    let lw = pw_text_width(u, label)
+    pw_text(mut u, label, core.rect(right - lw, r.y, lw + 1.0, r.h), th.text_faint)
+    right -= lw + 18.0
+}
+
+// Strips: display interval, CPU and GPU time of each frame
+
+priv fn PerfWindow.strips(mut w: PerfWindow, r: core.Rect) needs { ui.Font } {
+    let th = w.ui.theme
+    let plot = core.rect(r.x + PW_LABEL_W, r.y, r.w - PW_LABEL_W - PW_PAD, r.h)
+    let right = plot.x + plot.w
+    let n = w.frames.len()
+    let cols = std.num.max((plot.w / PW_COL_W).to_u64(), 1)
+    let ia = w.ui.interact(w.ui.id("strips"), plot)
+    if ia.hovered {
+        let d = ((w.ui.input.scroll.x + w.ui.input.scroll.y) / PW_COL_W).round().to_i64()
+        w.strip_off = std.num.max(w.strip_off.to_i64() + d, 0).to_u64()
+    }
+    w.strip_off = std.num.min(w.strip_off, if n > cols { n - cols } else { 0 })
+    // The columns first..end; the last one is at the right edge.
+    let end = n - w.strip_off
+    let first = if end > cols { end - cols } else { 0 }
+    let hover: Option<u64> = .None
+    if ia.hovered || ia.active {
+        let i = end.to_i64() - 1 - ((right - w.ui.input.mouse_pos.x) / PW_COL_W).to_i64()
+        if i >= first.to_i64() && i < end.to_i64() { hover = .Some(i.to_u64()) }
+    }
+    if ia.active && hover is .Some(i) && w.sel != .Some(w.frames[i].id) {
+        let id = w.frames[i].id
+        w.select(id)
+    }
+
+    // The scale ends at 2.5 refreshes; a longer bar fills the strip.
+    let budget = std.num.max(w.period, 1)
+    let k = PW_STRIP_H.to_f64() / (budget.to_f64() * 2.5)
+    w.ui.push_clip(plot)
+    for i in first..end {
+        let f = w.frames[i]
+        let x = right - (end - i).to_f32() * PW_COL_W
+        let hot = hover == .Some(i)
+        if hot || w.sel == .Some(f.id) { w.ui.draw_rect(core.rect(x - 1.0, plot.y, PW_COL_W, plot.h), core.WHITE.fade(if hot { 0.03 } else { 0.06 })) }
+        let base = strip_base(plot, 0)
+        let h = (f.interval.to_f64() * k).to_f32().min(PW_STRIP_H)
+        if h > 0.0 { w.ui.draw_rect(core.rect(x, base - h, PW_COL_W - 2.0, h), if f.missed > 0 { PW_MISSED } else { th.track }, radius: 1.0) }
+        strip_column(mut w.ui, x, strip_base(plot, 1), f.cpu, k)
+        strip_column(mut w.ui, x, strip_base(plot, 2), f.gpu, k)
+    }
+    w.ui.pop_clip()
+
+    let names = ["Display", "CPU", "GPU"]
+    for i in 0..names.len() {
+        let base = strip_base(plot, i)
+        pw_text(mut w.ui, names[i], core.rect(r.x + PW_PAD, base - PW_STRIP_H, PW_LABEL_W, PW_STRIP_H), th.text_dim)
+        w.ui.draw_hline(plot.x, right, base, th.separator)
+        let line = base - PW_STRIP_H / 2.5
+        w.ui.draw_hline(plot.x, right, line, th.text_dim.fade(0.5))
+        pw_text(mut w.ui, ms_text(budget), core.rect(plot.x - 70.0, line - 8.0, 62.0, 16.0), th.text_faint, .Right)
+    }
+    if hover is .Some(i) { pw_tip(mut w.ui, frame_text(w.frames[i])) }
+}
+
+/// Bottom of strip i.
+priv fn strip_base(plot: core.Rect, i: u64) -> f32 { plot.y + (i + 1).to_f32() * (PW_STRIP_H + PW_STRIP_GAP) }
+
+/// The kinds of one frame on each other, k points per ns.
+priv fn strip_column(mut u: ui.Ui, x: f32, base: f32, parts: [i64; 8], k: f64) {
+    let y = base
+    for kind in core.SpanKind.values() {
+        let h = (parts[kind.index()].to_f64() * k).to_f32().min(y - (base - PW_STRIP_H))
+        if h < 0.25 { continue }
+        u.draw_rect(core.rect(x, y - h, PW_COL_W - 2.0, h), kind_color(kind))
+        y -= h
+    }
+}
+
+pub fn frame_text(f: PwFrame) -> str {
+    let b = "CPU ${ms_text(work_time(f.cpu))}   GPU ${ms_text(work_time(f.gpu))}"
+    let wait = f.cpu[core.SpanKind.Wait.index()]
+    if wait > 100_000 { b.push("   Wait ${ms_text(wait)}") }
+    if f.interval > 0 { b.push("   Display ${ms_text(f.interval)}") }
+    if f.missed > 0 { b.push("   Missed ${f.missed}") }
+    b
+}
+
+// Lower panel
+
+priv fn PerfWindow.lower_panel(mut w: PerfWindow, r: core.Rect) needs { ui.Font } {
+    let th = w.ui.theme
+    w.ui.draw_rect(r, th.panel)
+    w.ui.draw_hline(r.x, r.x + r.w, r.y, th.separator)
+    let rest = r
+    let head = ui.cut_top(mut rest, 38.0)
+    w.ui.set_next_rect(core.rect(head.x + PW_PAD, head.y + 6.0, 180.0, th.button_h))
+    let _ = w.ui.tabs("lower", ["Summary", "Loading"], mut w.tab)
+
+    // The legend, from right to left.
+    let x = head.x + head.w - PW_PAD
+    let kinds = core.SpanKind.values()
+    for back in 1..kinds.len() + 1 {
+        let kind = kinds[kinds.len() - back]
+        let name = kind_label(kind)
+        let tw = pw_text_width(w.ui, name)
+        x -= tw
+        pw_text(mut w.ui, name, core.rect(x, head.y, tw + 1.0, head.h), th.text_dim)
+        x -= 13.0
+        w.ui.draw_rect(core.rect(x, head.y + head.h / 2.0 - 4.0, 8.0, 8.0), kind_color(kind), radius: 2.0)
+        x -= 14.0
+    }
+    if w.tab == 0 { w.summary(rest) } else { w.loading(rest) }
+}
+
+/// Time without the parts inside, by name.
+pub struct PwTotal { pub name: str, pub group: core.SpanGroup, pub kind: core.SpanKind, pub ns: i64 = 0, pub most: i64 = 0, pub count: u64 = 0 }
+
+/// Of the spans from index first on that keep takes, the longest first.
+pub fn PerfWindow.totals(w: PerfWindow, first: u64, keep: (PwSpan) -> bool) -> Vec<PwTotal> {
+    let out: Vec<PwTotal> = []
+    for i in first..w.spans.len() {
+        let s = w.spans[i]
+        if !keep(s) { continue }
+        let at = out.find_index({ t => t.group == s.span.group && t.name == s.span.name }) ?? out.len()
+        if at == out.len() { out.push(PwTotal { name: s.span.name.clone(), group: s.span.group, kind: s.span.kind }) }
+        out[at].ns += s.own
+        out[at].most = std.num.max(out[at].most, s.own)
+        out[at].count += 1
+    }
+    out.sort_by { x, y => if x.ns != y.ns { y.ns.cmp(x.ns) } else { x.name.cmp(y.name) } }
+    out
+}
+
+/// The totals of the selected frame, else of the timeline view.
+priv fn PerfWindow.summary(mut w: PerfWindow, r: core.Rect) needs { ui.Font } {
+    let th = w.ui.theme
+    let sel = w.sel
+    let (t0, t1) = (w.t0, w.t1)
+    let from = if w.selected() is .Some(f) { f.start } else { t0 }
+    let totals = w.totals(w.first_span(from), { s =>
+        let g = s.span.group
+        if g == .Mark || (g == .Main && s.span.depth == 0) { false } else if sel is .Some(id) { s.span.frame == id && g is .Main | .Gpu } else { s.span.end >= t0 && s.span.start <= t1 }
+    })
+    w.ui.scroll_begin("summary", r)
+    defer w.ui.scroll_end()
+    if totals.is_empty() { return }
+    let most = std.num.max(totals[0].ns, 1).to_f64()
+    for t in totals {
+        if t.ns < 1000 { continue }
+        let row = w.ui.next_rect(PW_LIST_ROW_H - th.spacing)
+        pw_text(mut w.ui, t.name, core.rect(row.x + PW_PAD, row.y, PW_LABEL_W - PW_PAD - 46.0, row.h), th.text)
+        pw_text(mut w.ui, group_label(t.group), core.rect(row.x + PW_LABEL_W - 48.0, row.y, 44.0, row.h), th.text_faint)
+        let full = row.w - PW_LABEL_W - PW_PAD - 120.0
+        let bar = ((t.ns.to_f64() / most).to_f32() * full).max(2.0)
+        w.ui.draw_rect(core.rect(row.x + PW_LABEL_W, row.y + 3.0, bar, row.h - 6.0), kind_color(t.kind), radius: 3.0)
+        pw_text(mut w.ui, ms_text(t.ns), core.rect(row.x + PW_LABEL_W + bar + 8.0, row.y, 100.0, row.h), th.text_dim)
+        if row_hot(w.ui, row) { pw_tip(mut w.ui, "${t.name}   ${ms_text(t.ns)}   × ${t.count}") }
+    }
+}
+
+priv fn row_hot(u: ui.Ui, row: core.Rect) -> bool { row.contains(u.input.mouse_pos) && u.hoverable(row) }
+
+/// When the job was asked for.
+priv fn PwSpan.asked(s: PwSpan) -> i64 { if s.span.queued > 0 { std.num.min(s.span.queued, s.span.start) } else { s.span.start } }
+
+/// Waterfall of the jobs in view, on the time axis of the timeline: a pale bar while a job waits in
+/// its queue, then a solid one, in which reads of the file and waits have their colors. Jobs too
+/// short for the view do not show.
+priv fn PerfWindow.loading(mut w: PerfWindow, r: core.Rect) needs { ui.Font } {
+    let th = w.ui.theme
+    // Less than one point: it shows after a zoom.
+    let least = ((w.t1 - w.t0).to_f64() / (r.w - PW_LABEL_W - PW_PAD).max(1.0).to_f64()).to_i64()
+    let jobs: Vec<u64> = []
+    let parts: Vec<u64> = []
+    for i in w.first_span(w.t0)..w.spans.len() {
+        let s = w.spans[i]
+        if s.span.group is .Main | .Gpu | .Mark { continue }
+        if s.span.depth > 0 {
+            if s.span.kind is .Files | .Wait { parts.push(i) }
+        } else if s.span.end >= w.t0 && s.asked() <= w.t1 && s.span.end - s.asked() >= least {
+            jobs.push(i)
+        }
+    }
+    jobs.sort_by { x, y => w.spans[x].span.start.cmp(w.spans[y].span.start) }
+    // The inner ones on top.
+    parts.sort_by { x, y => w.spans[x].span.depth.cmp(w.spans[y].span.depth) }
+    if jobs.len() > PW_MAX_JOBS { jobs.drop_front(jobs.len() - PW_MAX_JOBS) }
+
+    let ax = PwAxis { x: r.x + PW_LABEL_W, w: r.w - PW_LABEL_W - PW_PAD, t0: w.t0, t1: w.t1 }
+    let left = ax.x - 4.0
+    let right = ax.x + ax.w
+    w.ui.scroll_begin("loading", r)
+    defer w.ui.scroll_end()
+    w.marks(ax, core.rect(ax.x, r.y, ax.w, r.h), .None)
+    for i in jobs {
+        let row = w.ui.next_rect(PW_LIST_ROW_H - th.spacing)
+        if !w.ui.visible(row) { continue }
+        let s = w.spans[i]
+        let named = s.span.detail != ""
+        let name = fit_end(w.ui, if named { s.span.detail } else { s.span.name }, PW_LABEL_W - PW_PAD - 8.0)
+        pw_text(mut w.ui, name, core.rect(row.x + PW_PAD, row.y, PW_LABEL_W - PW_PAD - 7.0, row.h), th.text)
+        w.ui.push_clip(core.rect(ax.x, row.y, ax.w, row.h))
+        let xq = ax.at(s.asked()).max(left).min(right)
+        let x0 = ax.at(s.span.start).max(left).min(right)
+        let x1 = ax.at(s.span.end).max(left).min(right)
+        let c = kind_color(s.span.kind)
+        if x0 - xq > 0.5 { w.ui.draw_rect(core.rect(xq, row.y + 6.0, x0 - xq, row.h - 12.0), c.fade(0.35)) }
+        w.ui.draw_rect(core.rect(x0, row.y + 3.0, (x1 - x0).max(2.0), row.h - 6.0), c, radius: 3.0)
+        for j in parts {
+            let p = w.spans[j]
+            if p.span.group != s.span.group || p.span.lane != s.span.lane || p.span.kind == s.span.kind { continue }
+            if p.span.start < s.span.start || p.span.end > s.span.end { continue }
+            let from = ax.at(p.span.start).max(x0)
+            let to = ax.at(p.span.end).min(x1)
+            if to - from >= 1.0 { w.ui.draw_rect(core.rect(from, row.y + 3.0, to - from, row.h - 6.0), kind_color(p.span.kind)) }
+        }
+        // The text goes left of a bar that ends at the edge.
+        let time = ms_text(s.span.end - s.span.start)
+        let text = if named { "${s.span.name}  $time" } else { time }
+        let tw = pw_text_width(w.ui, text)
+        let after = x1.max(x0 + 2.0) + 6.0
+        let tx = if after + tw > right { xq - 6.0 - tw } else { after }
+        if tx >= ax.x { pw_text(mut w.ui, text, core.rect(tx, row.y, tw + 1.0, row.h), th.text_dim) }
+        w.ui.pop_clip()
+        if row_hot(w.ui, row) { pw_tip(mut w.ui, s.text()) }
+    }
+}
+
+/// The end of a name that is too long: file names differ there.
+priv fn fit_end(u: ui.Ui, s: str, max_w: f32) -> str needs { ui.Font } {
+    if pw_text_width(u, s) <= max_w { return s.clone() }
+    for (i, _) in s.char_indices() {
+        let t = "${ui.ELLIPSIS}${s[i..]}"
+        if pw_text_width(u, t) <= max_w { return t }
+    }
+    ""
+}
+
+test "times as text" {
+    assert ms_text(1_234_000) == "1.23 ms" && ms_text(12_340_000) == "12.3 ms"
+    assert ms_text(123_400_000) == "123 ms" && ms_text(12_340_000_000) == "12.3 s"
+}

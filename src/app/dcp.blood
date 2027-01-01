@@ -1,0 +1,86 @@
+/// Camera profiles (DCP): the .dcp files in <support>/profiles and the profile embedded in a DNG. A raw with the profile
+/// Camera takes the tables of a profile of its camera (develop/camera.blood).
+namespace app
+
+/// The profile tags of a DNG are in its first IFD, near the start of the file.
+priv const DCP_HEAD_BYTES: u64 = 8 << 20
+
+pub struct DcpState { priv scanned: bool = false }
+
+/// One choice of the Profile row. id: the profile of the look Camera.
+pub struct ProfilePick { pub look: core.ProfileLook, pub id: u64 = 0, pub name: str }
+
+/// The names of the files in dir with one of the extensions (".icc", in any case).
+fn files_of_type(dir: str, types: [str]) -> Vec<str> needs { std.sys.Fs } {
+    [e.name.clone() for e in (try std.sys.Fs.list(dir)).ok() ?? [] if e.kind == .File && std.slice.any(types, { t => std.text.eq_ignore_ascii_case(extension_of(e.name), t) })]
+}
+
+/// ".dcp" of "a.dcp", "" without a dot.
+priv fn extension_of(name: str) -> str { if std.path.extension_view_in(std.path.host_flavor(), name) is .Some(x) { ".$x" } else { "" } }
+
+/// "a" of "a.dcp".
+fn file_stem(name: str) -> str { name[..name.len() - extension_of(name).len()].clone() }
+
+priv fn App.dcp_dir(a: App) -> str { core.join_path(a.cat.dirs.support, "profiles") }
+
+/// Browse...: picks a file for the profiles folder.
+pub fn App.dcp_browse(mut a: App) needs { AppSys } {
+    a.set_library_dialog(.CameraProfile, catalog.NO_PHOTO, "")
+    if !a.win.open_file_dialog(location: home_dir(), filter_name: "Camera profile", filter_pattern: "dcp") { a.lib.dialog = .None }
+}
+
+/// Copies a profile into the profiles folder and reads the folder again.
+pub fn App.dcp_import(mut a: App, path: str) needs { AppSys } {
+    if !std.text.eq_ignore_ascii_case(extension_of(path), ".dcp") { return }
+    let .Ok(data) = try std.sys.Fs.read(path) else {
+        a.ui.toast("Profile not read")
+        return
+    }
+    let dir = a.dcp_dir()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    if (try std.sys.Fs.write_atomic(core.join_path(dir, core.file_name(path)), data)).is_err() {
+        a.ui.toast("Profile not copied")
+        return
+    }
+    a.dcp.scanned = false
+    a.dcp_scan()
+    a.ui.toast("Profile added")
+}
+
+/// Reads the profiles folder, once, and gives the profiles to develop. A profile without a name gets the name of its file.
+pub fn App.dcp_scan(mut a: App) needs { AppSys } {
+    if a.dcp.scanned { return }
+    a.dcp.scanned = true
+    let dir = a.dcp_dir()
+    let list: Vec<develop.CameraEntry> = []
+    let files = files_of_type(dir, [".dcp"])
+    for file in files {
+        if list.len() == develop.CAMERA_PROFILES_MAX { break }
+        let .Ok(data) = try std.sys.Fs.read(core.join_path(dir, file)) else { continue }
+        let .Some(p) = profile.DcpProfile.parse(data) else { continue }
+        p.name = p.name.trim()
+        if p.name == "" { p.name = file_stem(file) }
+        list.push(develop.CameraEntry { profile: move p, id: profile.dcp_file_id(file) })
+    }
+    a.dev.set_camera_profiles(move list)
+}
+
+/// Gives a new source the profile embedded in its DNG. Each source of the file needs it: preview, full resolution, thumbnail
+/// and export.
+pub fn App.dcp_attach(mut a: App, src: develop.SourceId, path: str) needs { AppSys } {
+    if src.is_none() || !std.text.eq_ignore_ascii_case(extension_of(path), ".dng") { return }
+    let .Ok(f) = try std.sys.Fs.open(path, .Read) else { return }
+    let head = std.bytes.Bytes.with_capacity(DCP_HEAD_BYTES)
+    let _ = std.sys.Fs.read_at(f, 0, DCP_HEAD_BYTES, mut head) ?? 0
+    std.sys.Fs.close_quiet(move f)
+    if profile.DcpProfile.embedded(head.view_of()) is .Some(p) { a.dev.set_embedded_profile(src, move p) }
+}
+
+/// The profiles that fit the photo in the viewer: the embedded one, then those of its camera in the folder.
+pub fn App.dcp_picks(a: App) -> Vec<ProfilePick> {
+    let .Some(s) = a.dev.source(a.viewer.src) else { return [] }
+    let out: Vec<ProfilePick> = []
+    if s.embedded.is_some() { out.push(ProfilePick { look: .Camera, id: core.CAMERA_PROFILE_EMBEDDED, name: "Embedded" }) }
+    for c in a.dev.cams { if c.profile.camera_matches(s.camera) { out.push(ProfilePick { look: .Camera, id: c.id, name: c.profile.name.clone() }) } }
+    out
+}

@@ -1,0 +1,489 @@
+/// DEFLATE (RFC 1951) of one part of a longer stream, so that threads can compress the parts of
+/// a big PNG file at the same time. A part ends on a byte: the stream is the parts in order. It
+/// can point into the data before it, so the cuts cost almost nothing. The parse is the one of
+/// zlib at level 6: hash chains and lazy matches.
+namespace catalog
+
+/// A match can start this far back.
+priv const DEFLATE_WINDOW: u64 = 32768
+priv const HASH_SIZE: u64 = 32768
+priv const MATCH_MAX: u64 = 258
+/// Tokens of one block.
+priv const BLOCK_TOKENS: u64 = 16384
+
+// Level 6 of zlib.
+/// Steps in a hash chain; a quarter of it after a match of GOOD bytes.
+priv const CHAIN: u64 = 128
+priv const GOOD: u64 = 8
+/// A match of this length is taken without a look at the next byte.
+priv const LAZY: u64 = 16
+/// The search ends with a match of this length.
+priv const NICE: u64 = 128
+/// A match of 3 bytes that is farther back costs more than its bytes.
+priv const FAR: u64 = 4096
+
+/// Marks a match in a token: 1 | length - 3 (8 bits) | distance - 1 (16 bits). Else a byte.
+priv const TOKEN_MATCH: u32 = 0x8000_0000
+
+/// Buffers of one thread.
+priv struct Deflater {
+    /// Position + 1 of the last place with a hash, 0 = none.
+    head: Vec<u32> = []
+    /// The place before it with the same hash, by position % DEFLATE_WINDOW.
+    prev: Vec<u32> = []
+    tokens: Vec<u32> = []
+}
+
+/// Where the parse is.
+@derive(Copy)
+priv struct Parse {
+    at: u64
+    /// The match of the byte before at, 2 = none, and where it points to.
+    len: u64 = 2
+    pos: u64 = 0
+    /// The byte before at has no token yet.
+    open: bool = false
+}
+
+/// Appends data[from..to] to out. last: the stream ends with it.
+priv fn deflate_part(mut d: Deflater, data: [u8], from: u64, to: u64, last: bool, mut out: std.bytes.Bytes) {
+    if d.head.is_empty() {
+        d.head = Vec.filled(HASH_SIZE, 0)
+        d.prev = Vec.filled(DEFLATE_WINDOW, 0)
+        d.tokens = Vec.filled(BLOCK_TOKENS, 0)
+    }
+    std.slice.fill(mut d.head.items.slice_mut(0, HASH_SIZE), 0)
+    let start = if from > DEFLATE_WINDOW { from - DEFLATE_WINDOW } else { 0 }
+    note_places(data, start, from, to, mut d.head.items.slice_mut(0, HASH_SIZE), mut d.prev.items.slice_mut(0, DEFLATE_WINDOW))
+    let bits = BitSink {}
+    let p = Parse { at: from }
+    let block = from
+    loop {
+        let n = parse_block(data, to, mut d.head.items.slice_mut(0, HASH_SIZE), mut d.prev.items.slice_mut(0, DEFLATE_WINDOW), mut d.tokens.items.slice_mut(0, BLOCK_TOKENS), mut p)
+        let end = if p.open { p.at - 1 } else { p.at }
+        let done = p.at >= to
+        put_block(mut bits, mut out, d.tokens.view_of()[..n], data[block..end], last && done)
+        block = end
+        if done { break }
+    }
+    if !last {
+        // An empty stored block ends on a byte.
+        bits.put(mut out, 0, 3)
+        bits.align(mut out)
+        out.push_bytes(b"\x00\x00\xFF\xFF")
+    } else {
+        bits.align(mut out)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hash3(data: [u8], at: u64) -> u64 {
+    let x = data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16)
+    ((x * 0x9E37_79B1) >> 17).to_u64()
+}
+
+/// Adds the places from..until to the chains. to: the end of the data that a match can use.
+@overflow(wrap)
+priv fn note_places(data: [u8], from: u64, until: u64, to: u64, mut head: [u32], mut prev: [u32]) {
+    if head.len() < HASH_SIZE || prev.len() < DEFLATE_WINDOW || to > data.len() { return }
+    let end = std.num.min(until + 2, to)
+    let at = from
+    while at + 2 < end {
+        let h = hash3(data, at)
+        prev[at % DEFLATE_WINDOW] = head[h]
+        head[h] = (at + 1).to_u32()
+        at += 1
+    }
+}
+
+/// Bytes that are equal at a and b, at most max. b + max is inside the data and a < b.
+@inline
+@overflow(wrap)
+priv fn equal_bytes(data: [u8], a: u64, b: u64, max: u64) -> u64 {
+    let n: u64 = 0
+    while n + 8 <= max {
+        let x = std.bytes.load_u64_le(data, a + n) ^ std.bytes.load_u64_le(data, b + n)
+        if x != 0 { return n + x.trailing_zeros() / 8 }
+        n += 8
+    }
+    while n < max && data[a + n] == data[b + n] { n += 1 }
+    n
+}
+
+/// Fills tokens until they are full or the data ends. Returns their number.
+@overflow(wrap)
+priv fn parse_block(data: [u8], to: u64, mut head: [u32], mut prev: [u32], mut tokens: [u32], mut p: Parse) -> u64 {
+    if head.len() < HASH_SIZE || prev.len() < DEFLATE_WINDOW || to > data.len() { return 0 }
+    let n: u64 = 0
+    while p.at < to && n + 1 < tokens.len() {
+        let at = p.at
+        let best = p.len
+        let from: u64 = 0
+        if at + 2 < to {
+            let h = hash3(data, at)
+            let next = head[h].to_u64()
+            prev[at % DEFLATE_WINDOW] = next.to_u32()
+            head[h] = (at + 1).to_u32()
+            let max = std.num.min(MATCH_MAX, to - at)
+            if p.len < LAZY && best < max {
+                let stop = if at > DEFLATE_WINDOW - MATCH_MAX - 4 { at - (DEFLATE_WINDOW - MATCH_MAX - 4) } else { 0 }
+                let left = if best >= GOOD { CHAIN / 4 } else { CHAIN }
+                let want = std.bytes.load_u16_le(data, at + best - 1)
+                while next > stop && left > 0 {
+                    let c = next - 1
+                    if std.bytes.load_u16_le(data, c + best - 1) == want {
+                        let m = equal_bytes(data, c, at, max)
+                        if m > best {
+                            best = m
+                            from = c
+                            if m >= NICE || m >= max { break }
+                            want = std.bytes.load_u16_le(data, at + best - 1)
+                        }
+                    }
+                    next = prev[c % DEFLATE_WINDOW].to_u64()
+                    left -= 1
+                }
+                if best == 3 && at - from > FAR { best = 2 }
+            }
+        }
+        if p.len > 2 && best <= p.len {
+            // The match of the byte before is not worse than the one here.
+            tokens[n] = TOKEN_MATCH | ((p.len - 3) << 16).to_u32() | (at - 2 - p.pos).to_u32()
+            n += 1
+            let end = at - 1 + p.len
+            note_places(data, at + 1, end, to, mut head, mut prev)
+            p = Parse { at: end }
+        } else {
+            if p.open {
+                tokens[n] = data[at - 1].to_u32()
+                n += 1
+            }
+            p = Parse { at: at + 1, len: best, pos: from, open: true }
+        }
+    }
+    if p.at >= to && p.open {
+        tokens[n] = data[to - 1].to_u32()
+        n += 1
+        p.open = false
+    }
+    n
+}
+
+/// Bits that do not fill a byte yet.
+priv struct BitSink { acc: u64 = 0, n: u64 = 0 }
+
+@overflow(wrap)
+priv fn BitSink.put(mut b: BitSink, mut out: std.bytes.Bytes, value: u64, bits: u64) {
+    b.acc |= value << b.n
+    b.n += bits
+    while b.n >= 8 {
+        out.push_byte(b.acc.to_u8())
+        b.acc >>= 8
+        b.n -= 8
+    }
+}
+
+priv fn BitSink.align(mut b: BitSink, mut out: std.bytes.Bytes) {
+    if b.n > 0 { out.push_byte(b.acc.to_u8()) }
+    b = BitSink {}
+}
+
+/// Symbol (0 = 257), extra bits and their value of a length - 3.
+@inline
+@overflow(wrap)
+priv fn length_symbol(l: u64) -> (u64, u64, u64) {
+    if l < 8 { return (l, 0, 0) }
+    if l == 255 { return (28, 0, 0) }
+    let e = 61 - l.leading_zeros()
+    (4 * (e + 1) + ((l >> e) & 3), e, l & ((1 << e) - 1))
+}
+
+/// Symbol, extra bits and their value of a distance - 1.
+@inline
+@overflow(wrap)
+priv fn distance_symbol(d: u64) -> (u64, u64, u64) {
+    if d < 4 { return (d, 0, 0) }
+    let e = 62 - d.leading_zeros()
+    (2 * (e + 1) + ((d >> e) & 1), e, d & ((1 << e) - 1))
+}
+
+/// The code of a symbol: its bits (first bit lowest) and their number in the high half.
+@overflow(wrap)
+priv fn huffman_codes(lens: [u8], mut codes: [u32]) {
+    let count: [u32; 16] = [0; 16]
+    for l in lens { count[l.to_u64() & 15] += 1 }
+    count[0] = 0
+    let next: [u32; 16] = [0; 16]
+    for i in 1..16 { next[i] = (next[i - 1] + count[i - 1]) << 1 }
+    for i in 0..std.num.min(lens.len(), codes.len()) {
+        let l = lens[i].to_u64() & 15
+        if l > 0 {
+            codes[i] = std.compress.deflate.reverse_bits(next[l], l) | (l.to_u32() << 16)
+            next[l] += 1
+        }
+    }
+}
+
+/// Lengths of the best prefix code for freq with at most limit bits (in-place method of Moffat
+/// and Katajainen). Two symbols get a code at least, as zlib writes it.
+@overflow(wrap)
+priv fn huffman_lengths(freq: [u32], limit: u64, mut lens: [u8]) {
+    // Frequency and symbol, the rare ones first.
+    let order: [u32; 288] = [0; 288]
+    let n: u64 = 0
+    for i in 0..freq.len() {
+        if freq[i] > 0 {
+            order[n] = (freq[i] << 9) | i.to_u32()
+            n += 1
+        }
+    }
+    if n < 2 {
+        for i in 0..freq.len() {
+            if n < 2 && freq[i] == 0 {
+                order[n] = i.to_u32()
+                n += 1
+            }
+        }
+    }
+    std.slice.sort_u32(mut order[0..n])
+
+    let a: [u32; 288] = [0; 288]
+    for i in 0..n { a[i] = order[i] >> 9 }
+    a[0] += a[1]
+    let root: u64 = 0
+    let leaf: u64 = 2
+    for next in 1..n - 1 {
+        if leaf >= n || a[root] < a[leaf] {
+            a[next] = a[root]
+            a[root] = next.to_u32()
+            root += 1
+        } else {
+            a[next] = a[leaf]
+            leaf += 1
+        }
+        if leaf >= n || (root < next && a[root] < a[leaf]) {
+            a[next] += a[root]
+            a[root] = next.to_u32()
+            root += 1
+        } else {
+            a[next] += a[leaf]
+            leaf += 1
+        }
+    }
+    // Depth of the inner nodes, then the number of leaves of each depth.
+    a[n - 2] = 0
+    for k in 2..n { a[n - 1 - k] = a[a[n - 1 - k].to_u64()] + 1 }
+    let count: [u64; 64] = [0; 64]
+    let nodes: u64 = 1
+    let inner = n - 1
+    let depth: u64 = 0
+    while nodes > 0 {
+        let used: u64 = 0
+        while inner > 0 && a[inner - 1].to_u64() == depth {
+            used += 1
+            inner -= 1
+        }
+        count[std.num.min(depth, limit)] += nodes - used
+        nodes = 2 * used
+        depth += 1
+    }
+    // Codes that were cut to the limit take too much room: longer codes for others pay for it.
+    let total: u64 = 0
+    for i in 1..limit + 1 { total += count[i] << (limit - i) }
+    while total > 1 << limit {
+        count[limit] -= 1
+        let i = limit - 1
+        while count[i] == 0 { i -= 1 }
+        count[i] -= 1
+        count[i + 1] += 2
+        total -= 1
+    }
+    let at: u64 = 0
+    for k in 0..limit {
+        let l = limit - k
+        for _ in 0..count[l] {
+            lens[(order[at] & 511).to_u64()] = l.to_u8()
+            at += 1
+        }
+    }
+}
+
+/// Order of the lengths of the code length code in the header.
+priv const CODE_ORDER: [u8; 19] = std.compress.deflate.CL_ORDER
+
+/// Writes one block: with its own codes, the fixed codes or the bytes as they are, what is
+/// smallest. raw: the bytes of the tokens.
+@overflow(wrap)
+priv fn put_block(mut b: BitSink, mut out: std.bytes.Bytes, tokens: [u32], raw: [u8], last: bool) {
+    let lit: [u32; 288] = [0; 288]
+    let dist: [u32; 32] = [0; 32]
+    let extra: u64 = 0
+    for t in tokens {
+        if t & TOKEN_MATCH == 0 {
+            lit[(t & 255).to_u64()] += 1
+        } else {
+            let (ls, le, _) = length_symbol(((t >> 16) & 255).to_u64())
+            let (ds, de, _) = distance_symbol((t & 0x7FFF).to_u64())
+            lit[257 + ls] += 1
+            dist[ds] += 1
+            extra += le + de
+        }
+    }
+    lit[256] = 1
+    let lens: [u8; 320] = [0; 320]
+    let dist_lens: [u8; 32] = [0; 32]
+    huffman_lengths(lit[..286], 15, mut lens)
+    huffman_lengths(dist[..30], 15, mut dist_lens)
+
+    // The lengths of both codes as runs: symbol and extra value.
+    let n_lit: u64 = 286
+    while n_lit > 257 && lens[n_lit - 1] == 0 { n_lit -= 1 }
+    let n_dist: u64 = 30
+    while n_dist > 1 && dist_lens[n_dist - 1] == 0 { n_dist -= 1 }
+    let lit_lens = lens
+    for i in 0..n_dist { lens[n_lit + i] = dist_lens[i] }
+    let runs: [u32; 320] = [0; 320]
+    let n_runs: u64 = 0
+    let run_freq: [u32; 19] = [0; 19]
+    let i: u64 = 0
+    let n = n_lit + n_dist
+    while i < n {
+        let l = lens[i]
+        let same: u64 = 1
+        while i + same < n && lens[i + same] == l { same += 1 }
+        let (symbol, value, used): (u64, u64, u64) = if l == 0 && same >= 11 {
+            (18, std.num.min(same, 138) - 11, std.num.min(same, 138))
+        } else if l == 0 && same >= 3 {
+            (17, same - 3, same)
+        } else if l > 0 && i > 0 && lens[i - 1] == l && same >= 3 {
+            (16, std.num.min(same, 6) - 3, std.num.min(same, 6))
+        } else {
+            (l.to_u64(), 0, 1)
+        }
+        runs[n_runs] = (symbol | (value << 8)).to_u32()
+        n_runs += 1
+        run_freq[symbol] += 1
+        i += used
+    }
+    let run_lens: [u8; 19] = [0; 19]
+    huffman_lengths(run_freq, 7, mut run_lens)
+    let n_order: u64 = 19
+    while n_order > 4 && run_lens[CODE_ORDER[n_order - 1].to_u64()] == 0 { n_order -= 1 }
+
+    let own = 14 + 3 * n_order + extra + (run_freq[16] * 2 + run_freq[17] * 3 + run_freq[18] * 7).to_u64()
+    for k in 0..19 { own += run_freq[k].to_u64() * run_lens[k].to_u64() }
+    let fixed = extra
+    for k in 0..286 {
+        own += lit[k].to_u64() * lit_lens[k].to_u64()
+        fixed += lit[k].to_u64() * fixed_length(k)
+    }
+    for k in 0..30 {
+        own += dist[k].to_u64() * dist_lens[k].to_u64()
+        fixed += dist[k].to_u64() * 5
+    }
+    // Stored blocks have at most 65535 bytes, each with 4 bytes for its size.
+    let stored = (raw.len() + 5 * (raw.len() / 65535 + 1)) * 8
+    let end: u64 = if last { 1 } else { 0 }
+    if stored <= std.num.min(own, fixed) {
+        let at: u64 = 0
+        loop {
+            let size = std.num.min(raw.len() - at, 65535)
+            let more = at + size < raw.len()
+            b.put(mut out, if more { 0 } else { end }, 3)
+            b.align(mut out)
+            out.push_u16_le(size.to_u16())
+            out.push_u16_le(~size.to_u16())
+            out.push_bytes(raw[at..at + size])
+            at += size
+            if !more { break }
+        }
+        return
+    }
+    let codes: [u32; 288] = [0; 288]
+    let dist_codes: [u32; 32] = [0; 32]
+    if fixed <= own {
+        b.put(mut out, end | (1 << 1), 3)
+        let l: [u8; 288] = [0; 288]
+        for k in 0..288 { l[k] = fixed_length(k).to_u8() }
+        huffman_codes(l, mut codes)
+        let five: [u8; 32] = [5; 32]
+        huffman_codes(five, mut dist_codes)
+    } else {
+        b.put(mut out, end | (2 << 1), 3)
+        b.put(mut out, n_lit - 257, 5)
+        b.put(mut out, n_dist - 1, 5)
+        b.put(mut out, n_order - 4, 4)
+        for k in 0..n_order { b.put(mut out, run_lens[CODE_ORDER[k].to_u64()].to_u64(), 3) }
+        let run_codes: [u32; 19] = [0; 19]
+        huffman_codes(run_lens, mut run_codes)
+        for k in 0..n_runs {
+            let symbol = (runs[k] & 255).to_u64()
+            let c = run_codes[symbol]
+            b.put(mut out, (c & 0xFFFF).to_u64(), (c >> 16).to_u64())
+            let width: u64 = if symbol == 16 { 2 } else if symbol == 17 { 3 } else if symbol == 18 { 7 } else { 0 }
+            if width > 0 { b.put(mut out, (runs[k] >> 8).to_u64(), width) }
+        }
+        huffman_codes(lit_lens[..286], mut codes)
+        huffman_codes(dist_lens[..30], mut dist_codes)
+    }
+    let size = std.num.min(own, fixed)
+    let at = out.len()
+    out.resize(at + size / 8 + 24, 0)
+    let used = put_tokens(mut b, mut out.slice_mut(at, at + size / 8 + 24), tokens, codes, dist_codes)
+    out.truncate(at + used)
+}
+
+/// Bits of a literal or length symbol in the fixed code.
+priv fn fixed_length(symbol: u64) -> u64 { if symbol < 144 { 8 } else if symbol < 256 { 9 } else if symbol < 280 { 7 } else { 8 } }
+
+/// Writes the tokens and the end of the block. Returns the number of whole bytes in out.
+@overflow(wrap)
+priv fn put_tokens(mut b: BitSink, mut out: [u8], tokens: [u32], codes: [u32; 288], dist_codes: [u32; 32]) -> u64 {
+    let acc = b.acc
+    let n = b.n
+    let at: u64 = 0
+    for t in tokens {
+        if t & TOKEN_MATCH == 0 {
+            let c = codes[(t & 255).to_u64()]
+            acc |= (c & 0xFFFF).to_u64() << n
+            n += (c >> 16).to_u64()
+        } else {
+            // At most 48 bits, after at most 7.
+            let (ls, le, lv) = length_symbol(((t >> 16) & 255).to_u64())
+            let (ds, de, dv) = distance_symbol((t & 0x7FFF).to_u64())
+            let c = codes[257 + ls]
+            acc |= (c & 0xFFFF).to_u64() << n
+            n += (c >> 16).to_u64()
+            acc |= lv << n
+            n += le
+            let e = dist_codes[ds]
+            acc |= (e & 0xFFFF).to_u64() << n
+            n += (e >> 16).to_u64()
+            acc |= dv << n
+            n += de
+        }
+        std.bytes.store_u64_le_slice(mut out, at, acc)
+        at += n / 8
+        acc >>= n & ~7
+        n &= 7
+    }
+    let c = codes[256]
+    acc |= (c & 0xFFFF).to_u64() << n
+    n += (c >> 16).to_u64()
+    std.bytes.store_u64_le_slice(mut out, at, acc)
+    at += n / 8
+    b.acc = acc >> (n & ~7)
+    b.n = n & 7
+    at
+}
+
+/// The Adler-32 of two parts in order, from the values of both. size: bytes of the second part.
+priv fn adler_join(a: u32, b: u32, size: u64) -> u32 {
+    let m: u64 = 65521
+    let a1 = (a & 0xFFFF).to_u64()
+    let a2 = (b & 0xFFFF).to_u64()
+    let lo = (a1 + a2 + m - 1) % m
+    let hi = ((a >> 16).to_u64() + (b >> 16).to_u64() + size % m * ((a1 + m - 1) % m)) % m
+    ((hi << 16) | lo).to_u32()
+}

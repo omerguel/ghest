@@ -1,0 +1,548 @@
+/// The develop pipeline on the GPU: the sources (decoded photos as textures), the render of the view and its histogram.
+/// strokes in a render: the brush strokes of the photo (Catalog.brush).
+///
+/// All methods run on the main thread, only GpuDemosaic and PendingExport.take do not.
+namespace develop
+
+/// What the pipeline needs from the app.
+pub bundle Host = { core.Sys, mtl.Gpu, lens.Profiles, film.Films, CubeFiles, StageHook }
+
+/// Called after each stage of a view render, to time it. The app provides it.
+pub shareable service StageHook default StageHook.Off {
+    /// The command buffer for the next stage: cmd, or a new one when cmd was committed.
+    fn stage_end(cmd: mtl.CommandBuffer, stage: Stage) -> mtl.CommandBuffer
+}
+
+pub layer StageHook.Off: StageHook {
+    fn stage_end(cmd: mtl.CommandBuffer, _stage: Stage) -> mtl.CommandBuffer { cmd }
+}
+
+/// Makes the pipelines. Fails when the shaders or the device do not work. raw_gpu: also the kernels that demosaic raw
+/// frames (macOS; off with GHEST_GPU_RAW=0).
+pub fn Develop.new(raw_gpu: bool = true) -> Develop needs { mtl.Gpu } fails { mtl.GpuError } {
+    let library = mtl.Gpu.new_library("develop")?
+    let passes = Passes.new(library)?
+    let raw_pso = if raw_gpu { load_raw_kernels()? } else { [mtl.Pipeline.none(); 2] }
+    Develop { queue: mtl.Gpu.new_queue(), library, passes: move passes, raw_pso, hist: HistogramState.new(), curve_hist: HistogramState.new() }
+}
+
+/// Frees all sources, tables and pipelines.
+pub fn Develop.release(mut d: Develop) needs { mtl.Gpu } {
+    let list = d.sources.values_view_mut()
+    for i in 0..list.len() { list[i].release() }
+    d.sources.clear()
+    d.drop_spare()
+    d.luts.release()
+    d.scope_luts.release()
+    d.thumb_luts.release()
+    d.target.release()
+    d.hist.release()
+    d.curve_hist.release()
+    for i in 0..d.cams.len() { d.cams[i].buf.release() }
+    d.cams.clear()
+    for p in d.raw_pso { p.release() }
+    d.passes.release()
+    d.library.release()
+    d.queue.release()
+}
+
+// Sources.
+
+@derive(Copy)
+pub struct SourceOptions {
+    /// The queue of cmd: a large image then converts in bands, each in its own command buffer
+    /// that is committed at once, so frames on other queues run in between. None = all in cmd.
+    pub queue: Option<mtl.Queue> = Option.None
+    /// False skips the color grid of the auto brush (brush_photo_at, about 20 ms of CPU) for
+    /// sources that are only rendered (thumbnails, exports).
+    pub brush_colors: bool = true
+}
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct IngestUniforms {
+    to_2020: [[f32; 4]; 3]
+    src_size: [u32; 2]
+    dst_size: [u32; 2]
+    /// core.Transfer, 5 = a pure power curve.
+    transfer: u32
+    src_stride: u32
+    scale: f32
+    gamma: f32 = 1.0
+    row0: u32 = 0
+    /// Windows: first source row of the band buffer (develop.hlsl); 0 on macOS.
+    src_row0: u32 = 0
+    pad: [u32; 2] = [0; 2]
+}
+
+/// Pixels of a band of set_source.
+priv const INGEST_BAND_PIXELS: u64 = 8 << 20
+
+/// Uploads the decoded image and converts it on the GPU to linear Rec.2020 half float with a full mip chain. The GPU can
+/// read the pixels in place (mtl.buffer_over_u16): the caller keeps img.pixels alive and unchanged until cmd has
+/// completed. Images larger than MAX_TEXTURE_SIZE are area-downscaled. No source when the pixels are missing or the GPU
+/// has no memory.
+pub fn Develop.set_source(mut d: Develop, cmd: mtl.CommandBuffer, img: core.PixelBuffer, meta: core.PhotoMetadata, o: SourceOptions) -> SourceId needs { Host } {
+    d.collect_staging()
+    if img.width == 0 || img.height == 0 || img.pixels.len() < img.width * img.height * 4 { return SourceId {} }
+    let s = source_of(d.new_id(), img.width, img.height, meta)
+    if o.brush_colors { s.brush.photo = brush_photo_colors(img, meta) }
+    s.is_raw = img.is_raw
+    s.peak = transfer_peak(img.transfer)
+    if img.is_raw {
+        s.camera = meta.camera_model.clone()
+        s.baseline_ev = meta.baseline_exposure + img.scale_ev
+        s.camera_wb = true
+    }
+    let pts: Option<[f32; 3]> = if !img.scene_done { scene_points(img, img.is_raw, s.peak) } else if img.scene_ok { .Some(img.scene_pts) } else { .None }
+    if pts is .Some(v) { s.set_points(v) }
+    s.noise = if img.scene_done { img.noise } else { noise_profile(img) }
+    s.film_input = if img.film_input.done { img.film_input } else { film_input_analyze(img, img.skin_mask, img.skin_size) }
+
+    let scale = (std.num.max(img.width, img.height).to_f32() / MAX_TEXTURE_SIZE.to_f32()).max(1.0)
+    for tries in 0..7 {
+        if tries > 0 { scale *= 1.25 }
+        s.tex_w = std.num.min((img.width.to_f32() / scale).ceil().to_u64(), MAX_TEXTURE_SIZE)
+        s.tex_h = std.num.min((img.height.to_f32() / scale).ceil().to_u64(), MAX_TEXTURE_SIZE)
+        s.tex = new_texture(s.tex_w, s.tex_h, .RGBA16Float, mtl.full_levels(s.tex_w, s.tex_h))
+        // D3D11 limits one resource to a share of the video memory: a
+        // 100 MP photo then gets a smaller texture.
+        if !s.tex.is_none() { break }
+    }
+    if s.tex.is_none() { return SourceId {} }
+    let (skin_w, skin_h) = (img.skin_size[0], img.skin_size[1])
+    if img.skin_state == .Ready && skin_w > 0 && skin_h > 0 && img.skin_mask.len() == skin_w * skin_h {
+        s.skin_mask = mtl.Gpu.new_texture(mtl.TextureDesc { format: .R8Unorm, width: skin_w, height: skin_h, storage: .Shared })
+        s.skin_mask.write(mtl.Region { w: skin_w, h: skin_h }, 0, img.skin_mask, skin_w)
+    }
+    s.ingest(d.passes.kernels, cmd, img, scale, o.queue)
+    let id = s.id
+    d.sources.insert(id, move s)
+    id
+}
+
+/// Converts img into the texture of s and makes its mips.
+priv fn Source.ingest(mut s: Source, k: Kernels, cmd: mtl.CommandBuffer, img: core.PixelBuffer, scale: f32, queue: Option<mtl.Queue>) needs { mtl.Gpu } {
+    let windows = std.os.target() is .Windows
+    let row = img.width * 4
+    if !windows {
+        s.staging = mtl.buffer_over_u16(img.pixels[0..img.height * row])
+        if s.staging.is_none() { s.staging = copy_u16(img.pixels[0..img.height * row]) }
+        cmd.retain()
+        s.staging_cmd = cmd
+    }
+    let u = IngestUniforms {
+        to_2020: to_rec2020(img.primaries).rows()
+        src_size: [img.width.to_u32(), img.height.to_u32()]
+        dst_size: [s.tex_w.to_u32(), s.tex_h.to_u32()]
+        transfer: img.transfer.index().to_u32()
+        src_stride: img.width.to_u32()
+        scale
+    }
+    // Adobe RGB and ProPhoto use pure power curves, not the sRGB curve.
+    if img.transfer == .SRGB && img.primaries is .AdobeRGB | .ProPhoto {
+        u.transfer = 5
+        u.gamma = if img.primaries == .AdobeRGB { 563.0 / 256.0 } else { 1.8 }
+    }
+    let band = if queue.is_some() || windows { std.num.max(256, INGEST_BAND_PIXELS / s.tex_w) } else { s.tex_h }
+    let y: u64 = 0
+    while y < s.tex_h {
+        let rows = std.num.min(band, s.tex_h - y)
+        // The last band and the mips go into cmd.
+        let c = if queue is .Some(q) && y + rows < s.tex_h { q.commands() } else { cmd }
+        let part = mtl.Buffer.none()
+        if windows {
+            // The source rows of this band in their own buffer: Direct3D uploads whole buffers.
+            let from = std.num.min((y.to_f32() * scale).floor().to_u64(), img.height - 1)
+            let to = std.num.min(((y + rows).to_f32() * scale).ceil().to_u64() + 1, img.height)
+            u.src_row0 = from.to_u32()
+            part = copy_u16(img.pixels[from * row..to * row])
+        }
+        u.row0 = y.to_u32()
+        let enc = c.compute()
+        enc.buffer(if windows { part } else { s.staging }, 0)
+        enc.value(u, 1)
+        enc.texture(s.tex, 0)
+        k.dispatch(enc, .Ingest, s.tex_w, rows)
+        enc.end()
+        part.release()
+        if c != cmd {
+            c.commit()
+            c.release()
+        }
+        y += rows
+    }
+    let blit = cmd.blit()
+    blit.mipmaps(s.tex)
+    blit.end()
+}
+
+priv fn copy_u16(xs: [u16]) -> mtl.Buffer needs { mtl.Gpu } {
+    let b = mtl.Gpu.new_buffer(xs.len() * 2, .Shared)
+    b.write_u16(0, xs)
+    b
+}
+
+/// The id of a new source, for set_raw_source.
+pub fn Develop.new_id(mut d: Develop) -> SourceId {
+    let id = SourceId { n: d.next_id }
+    d.next_id += 1
+    id
+}
+
+/// A source of a decoded image of w x h px with all that comes from the metadata: full size, unit, orientation, white
+/// balance, camera matrices, shutter, lens, film seed. For set_source and set_raw_source: the caller sets the rest
+/// (is_raw, peak, camera, baseline_ev, scene points, texture, staging).
+pub fn source_of(id: SourceId, w: u64, h: u64, meta: core.PhotoMetadata) -> Source needs { lens.Profiles } {
+    let s = Source {
+        id
+        full_w: w
+        full_h: h
+        orientation: meta.orientation
+        as_shot_temp: meta.as_shot_temp
+        cam_mul: meta.cam_mul
+        cam_rgb: meta.cam_rgb
+        camera_wb: meta.camera_make != ""
+        shutter_s: meta.shutter_s
+    }
+    if meta.full_width > 0 && meta.full_height > 0 {
+        s.full_w = meta.full_width
+        s.full_h = meta.full_height
+        s.unit = (std.num.max(s.full_w, s.full_h).to_f32() / std.num.max(w, h).to_f32()).max(1.0)
+    }
+    let (lens_auto, lens_shot) = lens.read { db => db.match_shot(meta.camera_make, meta.camera_model, meta.lens, meta.focal_mm, meta.aperture, 0.0) }
+    s.lens_auto = lens_auto
+    s.lens_shot = move lens_shot
+    s.film_seed = s.metadata_seed(meta)
+    s
+}
+
+/// Sets the scene points, and the meter of a raw source: the exposure on top of the baseline that places the median at
+/// METER_Y.
+pub fn Source.set_points(mut s: Source, pts: [f32; 3]) {
+    s.scene_pts = pts
+    s.has_pts = true
+    if !s.is_raw { return }
+    s.meter_ev = (METER_Y.log2() - pts[1] - s.baseline_ev).clamp(-3.0, 3.0)
+    s.has_meter = true
+}
+
+/// Command buffers retain what they use, so nothing waits here.
+priv fn Source.release(mut s: Source) needs { mtl.Gpu } {
+    s.release_staging()
+    s.analysis.release()
+    s.film.release()
+    s.release_embedded()
+    release_texture(mut s.tex)
+    s.brush.release()
+    release_texture(mut s.depth)
+    release_texture(mut s.skin_mask)
+}
+
+priv fn Source.release_staging(mut s: Source) needs { mtl.Gpu } {
+    s.staging_cmd.release()
+    s.staging_cmd = mtl.CommandBuffer.none()
+    s.staging.release_large()
+    s.staging = mtl.Buffer.none()
+}
+
+/// Frees upload buffers whose command buffer has finished.
+pub fn Develop.collect_staging(mut d: Develop) needs { mtl.Gpu } {
+    let list = d.sources.values_view_mut()
+    for i in 0..list.len() { if !list[i].staging_cmd.is_none() && list[i].staging_cmd.is_done() { list[i].release_staging() } }
+}
+
+pub fn Develop.release_source(mut d: Develop, id: SourceId) needs { mtl.Gpu } {
+    if move d.sources.remove(id) is .Some(s) {
+        if s.is_raw && s.camera_wb && s.tex_w * s.tex_h >= SPARE_PIXELS && d.raw_gpu_available() {
+            d.drop_spare()
+            d.spare = s.tex
+            d.spare_since = core.now()
+            s.tex = mtl.Texture.none()
+        }
+        s.release()
+        d.target.invalidate(mut s, true)
+    }
+}
+
+/// Smaller textures are not kept.
+priv const SPARE_PIXELS: u64 = 12000000
+/// Frames that still read a released texture are done after this time (ns).
+priv const SPARE_REST: i64 = 100_000_000
+
+/// Frees the texture that waits for the next raw source.
+pub fn Develop.drop_spare(mut d: Develop) needs { mtl.Gpu } {
+    if !d.spare.is_none() { d.spare.release_large() }
+    d.spare = mtl.Texture.none()
+}
+
+/// A texture for a raw source with all its mip levels.
+pub fn Develop.raw_texture(mut d: Develop, w: u64, h: u64) -> mtl.Texture needs { mtl.Gpu } {
+    let levels = mip_levels(w, h, 32)
+    if !d.spare.is_none() {
+        let info = d.spare.info()
+        if info.width == w && info.height == h && core.now() - d.spare_since > SPARE_REST {
+            let t = d.spare
+            d.spare = mtl.Texture.none()
+            return t
+        }
+    }
+    new_texture(w, h, .RGBA16Float, levels)
+}
+
+/// Frees the analysis textures of a source that is not on screen; the next render rebuilds them.
+pub fn Develop.trim_source(mut d: Develop, id: SourceId) needs { mtl.Gpu } {
+    let .Some(i) = d.sources.index_of_opt(id) else { return }
+    let list = d.sources.values_view_mut()
+    list[i].analysis.release()
+    list[i].film.release()
+}
+
+/// Sets the default rendering of a raw source.
+pub fn Develop.set_look(mut d: Develop, id: SourceId, look: SourceLook) {
+    let .Some(i) = d.sources.index_of_opt(id) else { return }
+    let list = d.sources.values_view_mut()
+    // Unchanged: the viewer applies the look each frame; a bump would drop the
+    // zoomed view cache.
+    if !list[i].is_raw || list[i].look == look { return }
+    list[i].look = look
+    d.target.invalidate(mut list[i], false)
+}
+
+/// Scene points of a source (log2 luminance of the 1 %, 50 % and 99 % points).
+pub fn Develop.source_scene(d: Develop, id: SourceId) -> Option<[f32; 3]> { if d.source(id) is .Some(s) && s.has_pts { .Some(s.scene_pts) } else { .None } }
+
+/// Sets the scene points (and the raw meter) of a source: those of another source of the same photo, so a preview, a
+/// thumbnail and the full resolution expose the film and meter alike (each measures its own pixels a little differently).
+pub fn Develop.set_scene(mut d: Develop, id: SourceId, pts: [f32; 3]) {
+    let .Some(i) = d.sources.index_of_opt(id) else { return }
+    let list = d.sources.values_view_mut()
+    if list[i].has_pts && list[i].scene_pts == pts { return }
+    list[i].set_points(pts)
+    d.target.invalidate(mut list[i], false)
+}
+
+/// Scene meter of a raw source: the exposure on top of BaselineExposure that places the scene median at METER_Y. None for
+/// other sources.
+pub fn Develop.source_meter(d: Develop, id: SourceId) -> Option<f32> { if d.source(id) is .Some(s) && s.is_raw && s.has_meter { .Some(s.meter_ev) } else { .None } }
+
+// Render of the view.
+
+/// Renders the view. Returns a view-sized RGBA16Float texture in linear Display P3; pixels outside the image are
+/// transparent. Unchanged inputs return the cached texture without GPU work. cmd changes when StageHook gives a new
+/// command buffer. none(): no such source.
+pub fn Develop.render(mut d: Develop, mut cmd: mtl.CommandBuffer, id: SourceId, p: core.EditParams, strokes: Option<view core.BrushStore>, view: View) -> mtl.Texture needs { Host } { d.render_step(mut cmd, id, p, strokes, view, false).tex }
+
+@derive(Copy)
+pub struct StepResult {
+    pub tex: mtl.Texture = mtl.Texture.none()
+    /// False: the work is not finished and tex still holds the last finished render of the
+    /// view; call again next frame with the same inputs.
+    pub done: bool = true
+}
+
+/// Like render; split = true spreads a large film render over calls (each one part: canvas or new stock tables; coarse
+/// field; film stages 3-6; the rest). Without film, or when the parts are cached, done is true at once.
+pub fn Develop.render_step(mut d: Develop, mut cmd: mtl.CommandBuffer, id: SourceId, p_in: core.EditParams, strokes: Option<view core.BrushStore>, view: View, split: bool) -> StepResult needs { Host } {
+    let p = p_in
+    if !p.bypass.is_empty() {
+        let q = p
+        q.resolve_bypass()
+        return d.render_step(mut cmd, id, q, strokes, view, split)
+    }
+    let active = p.node
+    let p0 = p.whole()
+    if !p0.bypass.is_empty() {
+        let q = p0
+        q.resolve_bypass()
+        p0 = q
+    }
+    if !p0.has_graph() {
+        if d.target.pool.slots.len() > 0 || d.target.node_cache.entries.len() > 0 {
+            d.target.pool.release()
+            d.target.node_cache.release()
+        }
+    } else {
+        return d.render_step_graph(mut cmd, id, p0, strokes, view, split, active)
+    }
+    p = p0
+    let .Some(at) = d.sources.index_of_opt(id) else { return StepResult {} }
+    d.target.source = id
+    d.collect_staging()
+    let v = View { size: [std.num.max(view.size[0], 1), std.num.max(view.size[1], 1)], ..view }
+    if v.proof.mode != .Off { d.prepare_proof(v.proof) }
+    let list = d.sources.values_view_mut()
+
+    let g = list[at].geometry(p, v.show_full_for_crop)
+    let l = compute_layout(g, v)
+    let lo = l.visible[0]
+    let hi = l.visible[1]
+    let shown = [hi[0] - lo[0], hi[1] - lo[1]]
+    let use_film = d.passes.film_active(p, false)
+    let r = Region { scale: l.scale, size: l.size, anchored: true }
+    if shown != l.size {
+        let m = d.passes.anchored_margin(p, g, l.scale, use_film)
+        r = anchored_region(l.scale, [lo[0] - m, lo[1] - m], [hi[0] + m, hi[1] + m])
+    }
+
+    if !v.curve_histogram && !d.target.curve_ref.is_none() {
+        release_texture(mut d.target.curve_ref)
+        d.target.curve_key = 0
+        d.curve_hist.forget()
+    }
+    ensure_texture(mut d.target.output, v.size[0], v.size[1], .RGBA16Float)
+    let output = d.target.output
+    let o = RegionOptions { use_film, headroom: v.hdr_headroom, split, full: v.show_full_for_crop }
+    let out = d.passes.encode_region(d.cams, mut cmd, mut list[at], p, strokes, g, mut d.target.canvas, r, mut d.luts, o)
+    if out.pending { return StepResult { tex: output, done: false } }
+
+    let base = d.target.canvas.detail_key
+    core.hash_mix(mut base, id)
+    core.hash_mix(mut base, list[at].analysis.key)
+    mix_edit_without_curves(mut base, p)
+    core.hash_mix(mut base, l)
+    core.hash_mix(mut base, d.target.canvas.film_key)
+    core.hash_mix(mut base, d.passes.cubes.gen)
+    let key = base
+    mix_curves(mut key, p)
+    core.hash_mix(mut key, v)
+    core.hash_mix(mut key, d.passes.curves.index)
+    core.hash_mix(mut key, output)
+    if key == d.target.output_key { return StepResult { tex: output } }
+    d.target.output_key = key
+
+    let enc = cmd.compute()
+    let pass = DevelopPass {
+        image_origin: l.origin
+        image_size: l.size
+        win_size: [v.size[0].to_i64(), v.size[1].to_i64()]
+        headroom: v.hdr_headroom
+    }
+    let full = DevelopPass { clip: v.show_clipping, false_color: v.false_color, overlay: v.overlay, point_view: v.point_view, proof: v.proof, spot_view: v.spot_view, lens_depth: v.lens_depth, ..pass }
+    let white = d.passes.encode_develop_pass(d.cams, enc, list[at], p, g, mut d.target.canvas, r, d.luts, out.film, output, full)
+    let origin = [l.origin[0] + lo[0], l.origin[1] + lo[1]]
+    d.hist.encode(d.passes.kernels, enc, cmd, output, origin, shown, white, v)
+    if v.curve_histogram {
+        // The curve reference excludes the four curves from both its render
+        // and cache key. Editing a point never shifts the data beneath it.
+        core.hash_mix(mut base, v.hdr_headroom)
+        let missing = d.target.curve_ref.is_none()
+        if missing || (base != d.target.curve_key && !v.curve_histogram_hold) {
+            d.target.curve_key = base
+            ensure_texture(mut d.target.curve_ref, v.size[0], v.size[1], .RGBA16Float)
+            let dst = d.target.curve_ref
+            let w = d.passes.encode_develop_pass(d.cams, enc, list[at], p, g, mut d.target.canvas, r, d.luts, out.film, dst, DevelopPass { omit_curves: true, ..pass })
+            d.curve_hist.encode(d.passes.kernels, enc, cmd, dst, origin, shown, w, View {})
+        }
+    }
+    enc.end()
+    cmd = StageHook.stage_end(cmd, .Develop)
+    StepResult { tex: output }
+}
+
+@derive(Copy)
+pub struct RegionOptions {
+    /// Passes.film_active(p, false).
+    pub use_film: bool = false
+    /// View.hdr_headroom.
+    pub headroom: f32 = 1.0
+    /// A film render can stop after a part (render_step).
+    pub split: bool = false
+    /// View.show_full_for_crop.
+    pub full: bool = false
+}
+
+/// Brush tiles, curve table, analysis, canvas and film of one region of the view. cmd changes when StageHook gives a new
+/// command buffer. cams: d.cams, luts: d.luts.
+pub fn Passes.encode_region(mut x: Passes, cams: [CameraProfile], mut cmd: mtl.CommandBuffer, mut s: Source, p: core.EditParams, strokes: Option<view core.BrushStore>, g: Geometry, mut c: Canvas, r: Region, mut luts: film.Luts, o: RegionOptions) -> RegionResult needs { Host } {
+    s.brush_prepare(p, strokes)
+    x.curves.update(p)
+    s.ensure_analysis(x.kernels, cmd, p)
+    cmd = StageHook.stage_end(cmd, .Analysis)
+    let keys = [c.resample_key, c.detail_key, c.texture_key]
+    c.encode(x.kernels, cmd, s, p, g, r, o.full)
+    cmd = StageHook.stage_end(cmd, .Canvas)
+    if !o.use_film { return RegionResult {} }
+    let heavy = keys != [c.resample_key, c.detail_key, c.texture_key]
+    // The film reads the source while it changes the coarse field in it.
+    let coarse = std.mem.replace(mut s.film, FilmCoarse {})
+    let out = x.encode_film(cams, mut cmd, s, p, g, mut c, r, mut luts, mut coarse, FilmOptions { view: true, headroom: o.headroom, split: o.split, heavy })
+    s.film = move coarse
+    cmd = StageHook.stage_end(cmd, .Film)
+    out
+}
+
+// Histogram.
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct HistUniforms {
+    origin: [u32; 2]
+    size: [u32; 2]
+    white: f32
+    /// 0 none, 1 clipping, 2 false color.
+    tint: u32
+    pad: [u32; 2] = [0; 2]
+}
+
+fn HistogramState.new() -> HistogramState needs { mtl.Gpu } {
+    let h = HistogramState {}
+    for i in 0..2 { h.buffer[i] = mtl.Gpu.new_buffer(4 * 256 * 4, .Shared) }
+    h
+}
+
+/// Drops the renders in flight.
+pub fn HistogramState.forget(mut h: HistogramState) needs { mtl.Gpu } {
+    for c in h.cmd { c.release() }
+    h.cmd = [mtl.CommandBuffer.none(); 2]
+}
+
+fn HistogramState.release(mut h: HistogramState) needs { mtl.Gpu } {
+    h.forget()
+    for b in h.buffer { b.release() }
+    h = HistogramState {}
+}
+
+/// Histogram of dst texels [origin, origin + size) into the next slot, then the optional clipping overlay.
+pub fn HistogramState.encode(mut h: HistogramState, k: Kernels, enc: mtl.ComputeEncoder, cmd: mtl.CommandBuffer, dst: mtl.Texture, origin: [i64; 2], size: [i64; 2], white: f32, v: View) needs { mtl.Gpu } {
+    let slot = h.next
+    h.next = (slot + 1) % 2
+    h.cmd[slot].release()
+    cmd.retain()
+    h.cmd[slot] = cmd
+    h.count += 1
+    h.seq[slot] = h.count
+    enc.buffer(h.buffer[slot], 0)
+    enc.pipeline(k.pso[Kernel.HistClear.index()])
+    enc.threads([1024, 1, 1], [256, 1, 1])
+    enc.pipeline(k.pso[Kernel.Histogram.index()])
+    enc.texture(dst, 0)
+    enc.buffer(h.buffer[slot], 0)
+    enc.value(HistUniforms { origin: [origin[0].to_u32(), origin[1].to_u32()], size: [size[0].to_u32(), size[1].to_u32()], white, tint: if v.false_color { 2 } else if v.show_clipping { 1 } else { 0 } }, 1)
+    enc.groups([((size[0] + 63) / 64).to_u64(), ((size[1] + 63) / 64).to_u64(), 1], [16, 16, 1])
+}
+
+/// Takes the newest result that is ready.
+priv fn HistogramState.read(mut h: HistogramState) -> [[u32; 256]; 4] needs { mtl.Gpu } {
+    let best = h.data_seq
+    let slot: u64 = 0
+    for i in 0..2 {
+        if h.seq[i] <= best || h.cmd[i].is_none() || h.cmd[i].status() != .Done { continue }
+        best = h.seq[i]
+        slot = i
+    }
+    if best > h.data_seq {
+        let v = h.buffer[slot].to_u32(0, 1024)
+        for c in 0..4 { for i in 0..256 { h.data[c][i] = v[256 * c + i] } }
+        h.data_seq = best
+    }
+    h.data
+}
+
+/// Latest finished histogram (R, G, B, luma; 256 bins of sRGB encoded P3 values). Never waits for the GPU; returns the
+/// previous result while a new one is in flight.
+pub fn Develop.histogram(mut d: Develop) -> [[u32; 256]; 4] needs { mtl.Gpu } { d.hist.read() }
+
+/// The current photo with only its tone curves bypassed (View.curve_histogram). The output histogram stays live; this
+/// reference stays fixed across curve edits.
+pub fn Develop.curve_histogram(mut d: Develop) -> [[u32; 256]; 4] needs { mtl.Gpu } { d.curve_hist.read() }

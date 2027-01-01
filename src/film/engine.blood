@@ -1,0 +1,283 @@
+/// Colour engine: GPU tables (built at a change of the stocks, cached by input hashes) and
+/// the per pixel stages 3, 5, 6 and 9-11 (print, scan, slide and B&W paths). See
+/// docs/film/DESIGN.md for the contracts with the spatial passes.
+///
+/// This file: the pipelines, the reflectance coefficients and helpers of the passes.
+/// engine_luts.blood has the tables, engine_coarse.blood the coarse field and
+/// engine_encode.blood the stages.
+namespace film
+
+// Windows (film.hlsl): the prior logits are half-rounded floats (no 16-bit stores in
+// cs_5_0), and dir_warp keeps the dye curve C in a second half of xs (dir_invert cannot
+// read the RGBA16F curves it writes).
+priv fn prior_z_bytes() -> u64 { if std.os.target() is .Windows { 4 } else { 2 } }
+priv fn xs_rows() -> u64 { if std.os.target() is .Windows { 2 } else { 1 } }
+
+const SCAN_STATS_THREADS: u64 = 512
+/// film.metal film_scan_stats: 6 float4; 4 = scan stretch, 5 = print_timing.
+const SCAN_STATS_SIZE: u64 = 96
+/// Largest DIR blur radius of the fused develop kernel.
+const TILE_R: u64 = 8
+/// Output tile of the fused develop kernel (film.metal OUT_T).
+const DEVELOP_TILE: u64 = 16
+
+/// The kernels of the film library.
+@derive(Copy, Eq, std.Enum)
+pub enum Kernel {
+    CoefFit
+    ExposureTable
+    BuildCurves
+    DirWarp
+    DirMonotone
+    DirInvert
+    PrintLut
+    ViewLut
+    ScanLut
+    @std.Name(text: "film_expose") Expose
+    @std.Name(text: "film_expose_ref") ExposeRef
+    @std.Name(text: "film_develop") Develop
+    @std.Name(text: "film_develop_tiled") DevelopTiled
+    @std.Name(text: "film_inhibitor") Inhibitor
+    @std.Name(text: "film_inhibitor_tiled") InhibitorTiled
+    @std.Name(text: "film_blur") Blur
+    @std.Name(text: "film_develop_q") DevelopQ
+    @std.Name(text: "film_coarse_q") CoarseQ
+    @std.Name(text: "film_output") Output
+    @std.Name(text: "film_output_ref") OutputRef
+    @std.Name(text: "film_grain_bias") GrainBias
+    @std.Name(text: "film_scan_stats") ScanStats
+    @std.Name(text: "film_balance_bound") BalanceBound
+}
+
+/// A pipeline and its group limits.
+@derive(Copy)
+priv struct FilmPass { pipeline: mtl.Pipeline = mtl.Pipeline.none(), width: u64 = 1, most: u64 = 1 }
+
+/// Pipelines, tables and caches of the film on the GPU. `Engine {}` renders nothing.
+pub struct Engine {
+    pub spatial: Spatial = Spatial {}
+    /// Coarse fields built since the start: a change tells that encode_coarse built one.
+    pub coarse_builds: u64 = 0
+    /// Wall time of the coefficient fit in Engine.new.
+    pub coef_fit_ms: f64 = 0.0
+    loaded: bool = false
+    /// Has the MTF fits of the worker.
+    fitted: bool = false
+    passes: [FilmPass; 23] = [FilmPass {}; 23]
+    /// Windows: film.hlsl wm_clear.
+    clear: mtl.Pipeline = mtl.Pipeline.none()
+    sampler: Option<mtl.Sampler> = .None
+    /// COEF_N^2: coefficients of the fitted reflectances.
+    pub coef: mtl.Texture = mtl.Texture.none()
+    /// System.version of coef.
+    coef_version: u32 = 0
+    /// GpuPrior: natural reflectance prior of the upsampling.
+    prior: mtl.Buffer = mtl.Buffer.none()
+    /// COEF_N^2 x SPECTRAL_N half: the prior's logit per texel (coef_fit).
+    prior_z: mtl.Buffer = mtl.Buffer.none()
+    // Bound where a pass does not read the slot.
+    dummy_2d: mtl.Texture = mtl.Texture.none()
+    dummy_3d: mtl.Texture = mtl.Texture.none()
+    dummy_sub: mtl.Texture = mtl.Texture.none()
+    dummy_buf: mtl.Buffer = mtl.Buffer.none()
+    cache: Vec<CachedLuts> = []
+    cache_tick: u64 = 0
+    warned: Set<core.StockRef> = Set.new()
+}
+
+/// Makes the engine on this thread and waits for the GPU (load_worker, tests and tools).
+pub fn Engine.new() -> Engine needs { mtl.Gpu, Films } fails { mtl.GpuError } {
+    let e = Engine {}
+    e.load() catch {
+        x => {
+            e.release()
+            fail x
+        }
+    }
+    e
+}
+
+priv fn Engine.load(mut e: Engine) needs { mtl.Gpu, Films } fails { mtl.GpuError } {
+    if !read({ sys => sys.tables.is_ok() }) { fail mtl.GpuError { what: "no film data" } }
+    let lib = mtl.Gpu.new_library("film")?
+    defer lib.release()
+    // Two libraries: the sources share helper names.
+    let spatial_lib = mtl.Gpu.new_library("spatial")?
+    defer spatial_lib.release()
+    if std.os.target() is .Windows { e.clear = mtl.Gpu.new_pipeline(lib, "wm_clear")? }
+    e.spatial = Spatial.new(spatial_lib)?
+    for k in Kernel.values() {
+        let p = mtl.Gpu.new_pipeline(lib, k.name())?
+        let pass = FilmPass { pipeline: p, width: std.num.max(p.simd_width(), 1), most: p.max_group() }
+        e.passes[k.index()] = pass
+        // Tiled kernels and the frame analysis run in fixed group sizes.
+        let need: u64 = match k {
+            .ScanStats => SCAN_STATS_THREADS
+            .DevelopTiled | .InhibitorTiled => DEVELOP_TILE * DEVELOP_TILE
+            _ => 0
+        }
+        if pass.most < need { fail mtl.GpuError { what: "pipeline ${k.name()} allows ${pass.most} threads per group" } }
+    }
+    e.sampler = .Some(mtl.Gpu.new_sampler(mtl.SamplerDesc {}))
+    e.dummy_2d = work_texture([1, 1], .RGBA16Float)
+    e.dummy_3d = lut_texture(2, .RGBA32Float)
+    e.dummy_sub = work_texture([1, 1], .RGBA8Unorm)
+    e.dummy_buf = mtl.Gpu.new_buffer(SCAN_STATS_SIZE, .Shared)
+
+    let q = mtl.Gpu.new_queue()
+    defer q.release()
+    let t0 = std.perf.now_ns()
+    let cmd = q.commands()
+    defer cmd.release()
+    read { sys => e.ensure_coef(sys, cmd, .Some(q)) }
+    cmd.commit()
+    cmd.wait()
+    if cmd.status() != .Done { fail mtl.GpuError { what: "coefficient fit: ${cmd.error_text()}" } }
+    e.coef_fit_ms = (std.perf.now_ns() - t0).to_f64() * 1.0e-6
+    e.loaded = true
+}
+
+pub fn Engine.release(mut e: Engine) needs { mtl.Gpu } {
+    for c in mut e.cache { c.luts.release() }
+    for p in e.passes { p.pipeline.release() }
+    e.clear.release()
+    if e.sampler is .Some(s) { s.release() }
+    for t in [e.coef, e.dummy_2d, e.dummy_3d, e.dummy_sub] { t.release() }
+    for b in [e.prior, e.prior_z, e.dummy_buf] { b.release() }
+    e.spatial.release()
+    e = Engine {}
+}
+
+/// True when the engine can render. Takes the engine that the worker loaded; wait: until it
+/// is loaded.
+pub fn Engine.acquire(mut e: Engine, wait: bool) -> bool needs { Films } {
+    if !e.loaded && (if wait { Films.wait_ready() } else { Films.is_ready() }) {
+        if move Films.take() is .Some(x) { e = move x }
+    }
+    if e.loaded && !e.fitted && move Films.take_fits() is .Some(fits) {
+        e.spatial.add_fits(fits)
+        e.fitted = true
+    }
+    e.loaded
+}
+
+/// Reports a problem of a stock one time.
+pub fn Engine.warn_once(mut e: Engine, ref: core.StockRef, msg: str) needs { std.sys.Stdio } {
+    if e.warned.insert(ref) { std.sys.Stdio.eprintln("film: $msg") }
+}
+
+/// Rows of the coefficient table per command buffer.
+const COEF_BAND: u64 = 8
+
+/// The fit costs about 30 ms of GPU. With a queue it runs in bands of rows, each in its own
+/// command buffer, so app frames on other queues run in between; cmd gets the last band.
+pub fn Engine.ensure_coef(mut e: Engine, sys: System, cmd: mtl.CommandBuffer, queue: Option<mtl.Queue>) needs { mtl.Gpu } {
+    if !e.coef.is_none() && e.coef_version == sys.version { return }
+    e.coef_version = sys.version
+    if e.coef.is_none() { e.coef = work_texture([COEF_N, COEF_N], .RGBA32Float) }
+    e.prior.release()
+    e.prior = mtl.new_buffer_with(mtl.raw_bytes(sys.upsampling.prior.to_gpu()))
+    if e.prior_z.is_none() { e.prior_z = mtl.Gpu.new_buffer(COEF_N * COEF_N * SPECTRAL_N * prior_z_bytes(), .Private) }
+    let weights = mtl.raw_slice(sys.upsampling.band_weights())
+    let band = if queue is .Some(_) { COEF_BAND } else { COEF_N }
+    let y: u64 = 0
+    while y < COEF_N {
+        let last = y + band >= COEF_N
+        let c = if queue is .Some(q) && !last { q.commands() } else { cmd }
+        let enc = c.compute()
+        enc.bytes(weights, 0)
+        enc.buffer(e.prior, 1)
+        enc.buffer(e.prior_z, 2)
+        enc.value(y.to_u32(), 3)
+        enc.texture(e.coef, 0)
+        enc.pipeline(e.passes[Kernel.CoefFit.index()].pipeline)
+        // One SIMD group of 32 threads per texel.
+        enc.threads([32 * COEF_N, std.num.min(band, COEF_N - y), 1], [32, 4, 1])
+        enc.end()
+        if !last {
+            c.commit()
+            c.release()
+        }
+        y += band
+    }
+}
+
+/// A texture that shaders read and write.
+priv fn work_texture(size: [u64; 2], format: mtl.PixelFormat) -> mtl.Texture needs { mtl.Gpu } {
+    mtl.Gpu.new_texture(mtl.TextureDesc { format, width: size[0], height: size[1], write: true })
+}
+
+/// A 3D table of n^3.
+priv fn lut_texture(n: u64, format: mtl.PixelFormat) -> mtl.Texture needs { mtl.Gpu } {
+    mtl.Gpu.new_texture(mtl.TextureDesc { format, width: n, height: n, depth: n, kind: .D3, write: true })
+}
+
+priv fn texture_size(t: mtl.Texture) -> [u64; 2] needs { mtl.Gpu } {
+    let i = t.info()
+    [i.width, i.height]
+}
+
+/// True when t is a texture of this size and format.
+priv fn fits_texture(t: mtl.Texture, size: [u64; 2], format: mtl.PixelFormat) -> bool needs { mtl.Gpu } {
+    if t.is_none() { return false }
+    let i = t.info()
+    i.width == size[0] && i.height == size[1] && i.format == format
+}
+
+/// Makes t a texture of this size and format; keeps it when it is one.
+priv fn fit_texture(mut t: mtl.Texture, size: [u64; 2], format: mtl.PixelFormat) needs { mtl.Gpu } {
+    if fits_texture(t, size, format) { return }
+    t.release()
+    t = work_texture(size, format)
+}
+
+priv fn free_texture(mut t: mtl.Texture) needs { mtl.Gpu } {
+    t.release()
+    t = mtl.Texture.none()
+}
+
+/// Runs one thread per texel of size.
+pub fn Engine.run(e: Engine, enc: mtl.ComputeEncoder, k: Kernel, size: [u64; 2]) needs { mtl.Gpu } {
+    let p = e.passes[k.index()]
+    enc.pipeline(p.pipeline)
+    if size[1] == 1 {
+        enc.threads([size[0], 1, 1], [std.num.min(p.most, 256), 1, 1])
+    } else {
+        enc.threads([size[0], size[1], 1], [p.width, std.num.min(p.most / p.width, 8), 1])
+    }
+}
+
+/// Runs one thread per texel of a 3D table of n^3.
+pub fn Engine.run_3d(e: Engine, enc: mtl.ComputeEncoder, k: Kernel, n: u64) needs { mtl.Gpu } {
+    let p = e.passes[k.index()]
+    enc.pipeline(p.pipeline)
+    enc.threads([n, n, n], [p.width, std.num.min(p.most / p.width, 4), 2])
+}
+
+/// Runs fixed groups of DEVELOP_TILE^2 threads over size.
+pub fn Engine.run_tiles(e: Engine, enc: mtl.ComputeEncoder, k: Kernel, size: [u64; 2]) needs { mtl.Gpu } {
+    enc.pipeline(e.passes[k.index()].pipeline)
+    enc.groups([(size[0] + DEVELOP_TILE - 1) / DEVELOP_TILE, (size[1] + DEVELOP_TILE - 1) / DEVELOP_TILE, 1], [DEVELOP_TILE, DEVELOP_TILE, 1])
+}
+
+/// Runs one group of n threads.
+pub fn Engine.run_group(e: Engine, enc: mtl.ComputeEncoder, k: Kernel, n: u64) needs { mtl.Gpu } {
+    enc.pipeline(e.passes[k.index()].pipeline)
+    enc.groups([1, 1, 1], [n, 1, 1])
+}
+
+pub fn Engine.bind_sampler(e: Engine, enc: mtl.ComputeEncoder) needs { mtl.Gpu } { if e.sampler is .Some(s) { enc.sampler(s, 0) } }
+
+/// Clears a texture to 0. Windows has a kernel for it, the Mac a render pass without draws.
+pub fn Engine.clear_texture(e: Engine, cmd: mtl.CommandBuffer, t: mtl.Texture) needs { mtl.Gpu } {
+    if std.os.target() is .Windows {
+        let size = texture_size(t)
+        let enc = cmd.compute()
+        enc.texture(t, 0)
+        enc.pipeline(e.clear)
+        enc.threads([size[0], size[1], 1], [16, 16, 1])
+        enc.end()
+    } else {
+        cmd.render(t, .Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }).end()
+    }
+}

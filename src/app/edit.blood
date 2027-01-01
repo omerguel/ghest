@@ -1,0 +1,277 @@
+/// The edit of the photo in Develop: load, save, history, copy and paste.
+namespace app
+
+@derive(Copy, Eq, std.Enum)
+pub enum PanelSection { Basic, Color, Effects, Detail, Optics, Geometry, Film, Lut }
+
+/// Seconds from the last change to the save.
+priv const EDIT_SAVE_DELAY: f64 = 0.6
+
+pub struct Edit {
+    /// NO_PHOTO: no photo of the catalog is open. An open photo has a history in the catalog.
+    pub photo: catalog.PhotoId = catalog.NO_PHOTO
+    pub params: core.EditParams = core.EditParams {}
+    /// As in the sidecar.
+    pub saved: core.EditParams = core.EditParams {}
+    /// See App.edit_defaults.
+    priv defaults: core.EditParams = core.EditParams {}
+    pub is_raw: bool = false
+    pub in_change: bool = false
+    pub changed_at: f64 = 0.0
+    /// Film was on in the last frame.
+    priv film_was_on: bool = false
+    /// Band held on its eye: the view shows the photo without it.
+    pub peek: Option<u64> = .None
+    /// Preset previewed in the view.
+    pub hover_preset: Option<u64> = .None
+    /// Preset row that does not preview until the mouse leaves it (after a click or undo).
+    pub hover_hold: Option<u64> = .None
+    /// \ full before view.
+    pub before: bool = false
+    /// Alt+\ held: film off for a quick compare.
+    pub film_off: bool = false
+    pub compare: CompareMode = CompareMode.Off
+    pub clip: catalog.SettingsClipboard = catalog.SettingsClipboard {}
+    pub hsl_band: core.HslBand = core.HslBand.Red
+    pub wb_index: u64 = 0
+    pub eyedropper: bool = false
+    /// Point Color: the next click on the photo adds a sample (not saved).
+    pub point_pick: bool = false
+    /// Point Color: sample shown in the Color tab.
+    pub point_sel: u64 = 0
+    /// Point Color: sample whose range is visualized (not saved).
+    pub point_view: Option<u64> = .None
+}
+
+/// Copies the values of one band.
+pub fn panel_section_apply(mut dst: core.EditParams, src: core.EditParams, s: PanelSection) {
+    let groups: std.Flags<catalog.EditGroup> = match s {
+        .Basic => std.Flags.of(catalog.EditGroup.WhiteBalance).with(.Tone).with(.Presence)
+        .Color => std.Flags.of(catalog.EditGroup.Curve).with(.HSL).with(.Grading).with(.Calibration)
+        .Effects => std.Flags.of(catalog.EditGroup.Effects)
+        .Detail => std.Flags.of(catalog.EditGroup.Detail)
+        .Optics => std.Flags.of(catalog.EditGroup.Lens)
+        .Geometry => std.Flags.of(catalog.EditGroup.Transform)
+        .Film => std.Flags.of(catalog.EditGroup.Film)
+        .Lut => std.Flags.of(catalog.EditGroup.Lut)
+    }
+    catalog.apply_groups(mut dst, src, groups)
+}
+
+pub fn App.edit_open(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    if a.edit.photo == id { return }
+    a.edit_flush()
+    // The history of the photo we leave stays: undo works again when the user comes back.
+    a.cat.history_seal(a.edit.photo)
+    a.edit.photo = catalog.NO_PHOTO
+    a.compare.before = .None
+    let .Some(p) = a.cat.photo(id) else { return }
+    a.edit.photo = id
+    a.edit.is_raw = p.kind.is_raw()
+    if a.edit.is_raw { a.dcp_scan() }
+    let _ = a.cat.history(id)
+    a.cat.history_trim(id)
+    a.edit_take_step(.None)
+    a.edit.saved = a.edit.params.whole()
+    a.edit_defaults_update()
+    // Loads while the photo decodes.
+    let lut = a.edit.params.lut
+    a.lut_prefetch(lut)
+    a.edit.film_was_on = a.edit.params.film.enabled
+    a.edit.in_change = false
+    a.edit.eyedropper = false
+    a.edit.point_pick = false
+    a.edit.point_view = .None
+    a.edit.point_sel = 0
+    let as_shot = a.edit.params.temperature == 0.0 && a.edit.params.tint == 0.0
+    a.edit.wb_index = if as_shot { 0 } else { a.wb_names().len() - 1 }
+}
+
+/// The params are those of the current step of the history. The active node is prefer when it
+/// is in use, else the output node when it is a grade node, else the first node in use.
+fn App.edit_take_step(mut a: App, prefer: Option<u64>) {
+    let .Some(h) = a.cat.history_if_open(a.edit.photo) else { return }
+    let p = h.steps[h.cursor].params
+    p.select_node(core.Graph.active(p.graph, prefer))
+    a.edit.params = p
+}
+
+/// What the photo has without an edit.
+pub fn App.edit_defaults(a: App) -> core.EditParams { a.edit.defaults }
+
+/// The defaults change with the photo, its metadata and the setting for lens profiles.
+pub fn App.edit_defaults_update(mut a: App) needs { AppSys } { a.edit.defaults = a.cat.photo_defaults(a.edit.photo) }
+
+/// Records a finished change (button, preset, undo target) as one history step. The step holds
+/// the whole edit; the active node stays selected.
+pub fn App.edit_set(mut a: App, params: core.EditParams, name: str = "") needs { AppSys } {
+    let whole = params.whole()
+    if !a.cat.histories.modify(a.edit.photo, { mut h => h.push(name, whole) }) { return }
+    a.edit.params = params
+    a.edit.changed_at = a.ui.input.time
+    a.redraw()
+}
+
+/// Once per frame after the panels: interactive drags become one history step, and the edit is saved a moment after its last change.
+pub fn App.edit_track(mut a: App) needs { AppSys } {
+    a.edit_track_film()
+    // The crop and upright tools record one step when they close.
+    if a.crop.active || a.upright.active { return }
+    let .Some(i) = a.cat.histories.index_of_opt(a.edit.photo) else { return }
+    let histories = a.cat.histories.values_view_mut()
+    let dragging = a.ui.input.mouse_down.contains(.Left)
+    let step = histories[i].cursor
+    let whole = a.edit.params.whole()
+    if whole != histories[i].steps[step].params {
+        if dragging && !a.edit.in_change {
+            histories[i].begin_change()
+            a.edit.in_change = true
+        }
+        let name = if a.ui.reverted { "Reset ${catalog.change_name(histories[i].steps[step].params, whole)}" } else { "" }
+        histories[i].push(name, whole)
+        a.edit.changed_at = a.ui.input.time
+    }
+    if a.edit.in_change && !dragging {
+        histories[i].end_change()
+        a.edit.in_change = false
+    }
+    if whole == a.edit.saved && !histories[i].unsaved { return }
+    let left = a.edit.changed_at + EDIT_SAVE_DELAY - a.ui.input.time
+    if !dragging && left <= 0.0 { a.edit_flush() } else { a.wake_in(left.max(0.05)) }
+}
+
+/// Film needs noise, film input and the person matte from the decode: when it turns on, a source without them loads again.
+priv fn App.edit_track_film(mut a: App) needs { AppSys } {
+    let id = a.edit.photo
+    if id.is_none() || id != a.viewer.photo { return }
+    let on = a.edit.params.film.enabled
+    if on && !a.edit.film_was_on && !a.sources_has_analysis(id) { a.sources_refresh_viewer(id) }
+    a.edit.film_was_on = on
+}
+
+/// Saves now if there are unsaved changes and refreshes the thumbnail.
+pub fn App.edit_flush(mut a: App) needs { AppSys } {
+    let whole = a.edit.params.whole()
+    if a.edit.photo.is_none() { return }
+    a.cat.history_save(a.edit.photo)
+    if whole == a.edit.saved { return }
+    a.cat.save_edit(a.edit.photo, whole)
+    a.edit.saved = whole
+    a.edit_refresh_thumb()
+}
+
+/// Renders the thumbnail of the photo from the loaded source.
+priv fn App.edit_refresh_thumb(mut a: App) needs { AppSys } {
+    let id = a.edit.photo
+    let src = a.viewer.src
+    if src.is_none() || a.viewer.photo != id { return }
+    // The raw decode refreshes it later.
+    if a.edit.is_raw && !a.viewer.src_raw { return }
+    // The thumbnail renders on another queue, for which a photo in upload is empty. thumb_get asks again when it is there.
+    if !a.sources_settled(id, src) { return }
+    let params = a.edit.params
+    a.thumb_refresh(id, src, params)
+}
+
+pub fn App.edit_undo(mut a: App) needs { AppSys } {
+    let moved = false
+    let _ = a.cat.histories.modify(a.edit.photo, { mut h => moved = h.undo() })
+    if moved { a.edit_show_step() }
+}
+
+pub fn App.edit_redo(mut a: App) needs { AppSys } {
+    let moved = false
+    let _ = a.cat.histories.modify(a.edit.photo, { mut h => moved = h.redo() })
+    if moved { a.edit_show_step() }
+}
+
+pub fn App.edit_goto(mut a: App, step: u64) needs { AppSys } { if a.cat.histories.modify(a.edit.photo, { mut h => h.go_to(step.to_i64()) }) { a.edit_show_step() } }
+
+/// The history moved to another step. A preset row under the mouse shows the step, not the preview of the preset, until the mouse leaves the row.
+priv fn App.edit_show_step(mut a: App) {
+    let active = a.edit.params.node
+    a.edit_take_step(.Some(active))
+    a.edit.changed_at = a.ui.input.time
+    if a.edit.hover_preset.is_some() { a.edit.hover_hold = a.edit.hover_preset }
+    a.edit.hover_preset = .None
+    a.redraw()
+}
+
+pub fn App.edit_reset(mut a: App) needs { AppSys } {
+    let d = a.edit.defaults
+    a.edit_set(d, "Reset")
+}
+
+/// Params for the main view: with the preview of the preset, film or LUT under the mouse, without the band that is held off, as the source can show them.
+pub fn App.render_params(mut a: App) -> core.EditParams needs { AppSys } {
+    if a.edit.before { return a.before_params() }
+    let p = a.edit.params
+    if a.edit.hover_preset is .Some(i) && a.cat.presets.get_view(i) is .Some(preset) { catalog.preset_apply(preset, mut p) }
+    a.film_hover_apply(mut p)
+    a.lut_hover_apply(mut p)
+    if a.edit.peek is .Some(i) && PanelSection.at(i) is .Some(s) {
+        panel_section_apply(mut p, a.edit.defaults, s)
+        if s == .Film { p.film.enabled = false }
+    }
+    if a.edit.film_off { p.film.enabled = false }
+    a.source_params(p)
+}
+
+pub fn App.edit_copy(mut a: App, groups: std.Flags<catalog.EditGroup>) needs { AppSys } {
+    let id = a.current
+    let params = if a.module is .Develop && a.edit.photo == id { a.edit.params.whole() } else { a.cat.load_edit(id).0 }
+    let i = a.cat.brush_ensure(id)
+    a.edit.clip = catalog.copy_settings(params, groups, .Some(a.cat.brushes.values_view()[i]))
+}
+
+pub fn App.edit_paste(mut a: App) needs { AppSys } {
+    if !a.edit.clip.valid { return }
+    a.edit_flush()
+    let ids = a.target_ids()
+    let n = a.cat.paste_settings(a.edit.clip, ids)
+    a.edits_changed(ids, n)
+}
+
+/// Resets or turns the target photos.
+pub fn App.edits_change(mut a: App, change: catalog.EditChange) needs { AppSys } {
+    a.edit_flush()
+    let ids = a.target_ids()
+    let n = a.cat.change_edits(ids, change)
+    a.edits_changed(ids, n)
+}
+
+/// The catalog changed the edits of n of the photos.
+priv fn App.edits_changed(mut a: App, ids: Vec<catalog.PhotoId>, n: u64) needs { AppSys } {
+    if n == 0 { return }
+    if ids.contains(a.edit.photo) {
+        let active = a.edit.params.node
+        a.edit_take_step(.Some(active))
+        a.edit.saved = a.edit.params.whole()
+        a.edit_refresh_thumb()
+    }
+    a.redraw()
+    if n > 1 { a.app_toast_count(n) }
+}
+
+/// Copies the settings of the photo to the other selected photos.
+pub fn App.edit_sync(mut a: App) needs { AppSys } {
+    let id = a.edit.photo
+    if id.is_none() { return }
+    a.edit_flush()
+    let others = a.target_ids()
+    others.retain { x => x != id }
+    if others.is_empty() { return }
+    let n = a.cat.sync_settings(id, others, catalog.copy_groups_default())
+    if n > 0 { a.app_toast_count(n) }
+}
+
+/// Stores the metadata of a photo; the first ones can change its edit.
+pub fn App.photo_set_metadata(mut a: App, id: catalog.PhotoId, move meta: core.PhotoMetadata, move xmp: catalog.XmpPacket) needs { AppSys } {
+    let changed = a.cat.set_metadata(id, move meta, move xmp)
+    if a.edit.photo != id { return }
+    a.edit_defaults_update()
+    if !changed { return }
+    a.edit_take_step(.Some(a.edit.params.node))
+    a.edit.saved = a.edit.params.whole()
+    a.redraw()
+}

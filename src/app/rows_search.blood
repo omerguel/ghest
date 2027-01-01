@@ -1,0 +1,207 @@
+/// Search and Changed of the Inspector. Both show live rows in place, under their bands. The rows
+/// come from the collect pass, so a key press needs no extra pass.
+namespace app
+
+pub struct RowFilter {
+    /// Query not empty, or changed rows only.
+    pub on: bool = false
+    pub field_id: ui.Id = ui.NO_ID
+    /// Rows of each band that show.
+    hits: [u64; 8] = [0; 8]
+    priv query: str = ""
+    /// Changed is on.
+    priv changed: bool = false
+    /// Scroll offset of the stack at the start.
+    priv saved_offset: f32 = 0.0
+    /// Rows (ui.row_key) that stay in Changed until the pointer leaves.
+    priv keep: Set<u64> = Set.new()
+    /// The field takes the keyboard in the next frame.
+    priv want_focus: bool = false
+}
+
+/// Other words that find a row.
+priv const SEARCH_TAGS: [(str, str); 38] = [
+    ("Temp", "warm cool kelvin cast color temperature"),
+    ("Tint", "cast green magenta"),
+    ("Exposure", "bright dark light"),
+    ("Whites", "bright"),
+    ("Blacks", "fade matte lifted dark"),
+    ("Clarity", "punch pop crunch micro midtone"),
+    ("Texture", "punch fine micro"),
+    ("Dehaze", "haze fog"),
+    ("De-Fog", "haze fog black"),
+    ("Paper Black", "fade matte"),
+    ("Curve", "s-curve fade contrast"),
+    ("Denoise", "noise grain"),
+    ("Color Denoise", "noise grain"),
+    ("Grain", "noise"),
+    ("Film Grain", "noise"),
+    ("Bloom", "glow mist"),
+    ("Diffusion", "glow mist promist"),
+    ("Halation", "halo glow red"),
+    ("Glow", "aura glow"),
+    ("Remove CA", "ca fringe chromatic aberration"),
+    ("Purple Fringe", "fringe ca"),
+    ("Green Fringe", "fringe ca"),
+    ("Lens Profile", "model correction"),
+    ("Blur Focus", "depth bokeh tilt"),
+    ("Rotate", "straighten level"),
+    ("Vertical", "keystone perspective converging"),
+    ("Upright", "keystone perspective converging"),
+    ("Grade Shadows", "split tone teal wheel"),
+    ("Grade Mids", "split tone teal wheel"),
+    ("Grade Highs", "split tone teal wheel"),
+    ("Split", "split tone teal"),
+    ("Grade", "bw mono paper"),
+    ("Lens Filter", "bw mono"),
+    ("Toning", "bw selenium sepia"),
+    ("LUT", "lut cube look"),
+    ("LUT Amount", "lut cube look"),
+    ("Film Amount", "strength"),
+    ("Profile", "bw mono camera look"),
+]
+
+/// True when w starts a word of text, without case.
+priv fn word_starts(text: str, w: str) -> bool {
+    let hay = std.bytes.of_str(text)
+    let n = w.len()
+    let i: u64 = 0
+    while i + n <= hay.len() {
+        if (i == 0 || !std.text.is_ascii_alnum(hay[i - 1])) && std.bytes.eq_ignore_ascii_case(hay, i, i + n, w) { return true }
+        i += 1
+    }
+    false
+}
+
+/// The word finds the row by its name, its band, its part or a tag.
+fn row_has_word(r: ui.RowInfo, w: str) -> bool {
+    let s = PanelSection.at(r.band.to_u64()) ?? .Basic
+    if word_starts(r.label, w) || word_starts(band_title(s), w) { return true }
+    if r.part >= 0 {
+        let parts = part_names(s)
+        let part = r.part.to_u64()
+        if part < parts.len() && word_starts(parts[part], w) { return true }
+    }
+    for (label, tags) in SEARCH_TAGS { if label == r.label { return word_starts(tags, w) } }
+    if s != .Color { return false }
+    // Mixer and Point rows have long names by color and by sample.
+    if r.label.starts_with("Point ") { return word_starts("skin pick", w) }
+    let mixer = r.part < 0 && (r.label.ends_with(" Hue") || r.label.ends_with(" Sat") || r.label.ends_with(" Lum"))
+    mixer && word_starts("mixer hsl skin sky", w)
+}
+
+/// After any change of the query or of Changed.
+priv fn App.filter_sync(mut a: App) {
+    let on = a.rfilter.query != "" || a.rfilter.changed
+    if on && !a.rfilter.on {
+        a.rfilter.saved_offset = a.ui.stack.offset
+        a.ui.stack.offset = 0.0
+        a.ui.stack.reveal = .None
+    }
+    if !on && a.rfilter.on {
+        a.ui.stack.use_force = false
+        a.ui.stack.offset = a.rfilter.saved_offset
+    }
+    if !a.rfilter.changed { a.rfilter.keep.clear() }
+    a.rfilter.on = on
+    a.redraw()
+}
+
+/// Each frame, before the stack: the rows that show, and the bands that have them.
+fn App.filter_frame(mut a: App, r: core.Rect) {
+    if !a.rfilter.on { return }
+    if a.ui.active.is_none() && !r.contains(a.ui.input.mouse_pos) { a.rfilter.keep.clear() }
+    let words = std.text.split_whitespace(a.rfilter.query)
+    let pass: Set<u64> = Set.new()
+    a.rfilter.hits = [0; 8]
+    a.ui.stack.forced = 0
+    for row in a.rows.list {
+        let key = ui.row_key(row.label, row.band, row.part)
+        if a.rfilter.changed && !row.changed && !row.note && !a.rfilter.keep.contains(key) { continue }
+        if !words.all({ w => row_has_word(row, w) }) { continue }
+        if a.rfilter.changed && row.changed { let _ = a.rfilter.keep.insert(key) }
+        let _ = pass.insert(key)
+        a.rfilter.hits[row.band.to_u64()] += 1
+        a.ui.stack.forced |= 1u32 << row.band.to_u32()
+    }
+    a.ui.row_pass = .Some(move pass)
+    a.ui.stack.use_force = true
+}
+
+pub fn App.filter_clear(mut a: App) needs { AppSys } {
+    if !a.rfilter.on { return }
+    a.rfilter.query = ""
+    a.rfilter.changed = false
+    if a.ui.focus == a.rfilter.field_id { a.ui.focus = ui.NO_ID }
+    a.filter_sync()
+}
+
+pub fn App.filter_set_query(mut a: App, text: str) needs { AppSys } {
+    a.rfilter.query = text.clone()
+    a.filter_sync()
+}
+
+pub fn App.filter_toggle_changed(mut a: App) needs { AppSys } {
+    if !a.rfilter.changed && a.rows.total == 0 { return }
+    a.rfilter.changed = !a.rfilter.changed
+    a.filter_sync()
+}
+
+/// Click, / or Cmd+F.
+pub fn App.filter_focus(mut a: App) needs { AppSys } {
+    a.dock_open(.Inspector)
+    a.rfilter.want_focus = true
+    a.redraw()
+}
+
+/// Search field and Changed button at the right of the info row. Gives the width that is left for
+/// the camera facts.
+fn App.filter_controls(mut a: App, r: core.Rect, panel_w: f32) -> f32 needs { AppSys } {
+    let th = a.ui.theme
+    let id = a.ui.id("row search")
+    a.rfilter.field_id = id
+    if a.rfilter.want_focus {
+        a.rfilter.want_focus = false
+        a.ui.focus = id
+        a.ui.edit.id = ui.NO_ID
+        // The text of the key does not reach the field.
+        a.ui.input.text = ""
+    }
+    let gap: f32 = 6.0
+    let button = core.rect(r.x + r.w - 76.0, r.y + 1.0, 76.0, 20.0)
+    a.changed_button(button)
+
+    let small = panel_w < 340.0
+    if small && a.ui.focus != id && a.rfilter.query == "" {
+        let icon = core.rect(button.x - gap - 20.0, r.y + 1.0, 20.0, 20.0)
+        let ia = a.ui.interact(id, icon)
+        if ia.clicked { a.filter_focus() }
+        let h = a.ui.hover_fade(id, ia.hovered)
+        a.ui.draw_icon(.Zoom, ui.center_square(icon, 13.0), th.text_dim.lerp(th.text, h))
+        a.ui.tooltip("Search  /")
+        return (icon.x - gap - r.x).max(0.0)
+    }
+    let w = if small { r.w - button.w - gap } else if panel_w >= 420.0 { 160.0 } else { 90.0 }
+    let field = core.rect(button.x - gap - w, r.y + 1.0, w, 20.0)
+    let res = a.ui.text_edit(id, mut a.rfilter.query, field, placeholder: "Search", tab_stop: false, size: th.font_size_small)
+    if res.cancelled {
+        a.rfilter.query = ""
+        a.ui.focus = ui.NO_ID
+    }
+    if res.cancelled || res.changed { a.filter_sync() }
+    (field.x - gap - r.x).max(0.0)
+}
+
+priv fn App.changed_button(mut a: App, r: core.Rect) needs { AppSys } {
+    if a.rows.total == 0 && !a.rfilter.changed { return }
+    let th = a.ui.theme
+    let id = a.ui.id("row changed")
+    let ia = a.ui.interact(id, r)
+    if ia.clicked { a.filter_toggle_changed() }
+    let on = a.rfilter.changed
+    let h = a.ui.hover_fade(id, ia.hovered || ia.active)
+    a.ui.draw_rect(r, if on { th.accent } else { th.raised.lerp(th.raised_hover, h) }, radius: th.radius_sm)
+    let c = if on { th.text_on_accent } else { th.text_dim.lerp(th.text, h) }
+    a.ui.draw_text_rect("Changed ${a.rows.total}", r, c, align: .Center, font: .Medium, size: th.font_size_small)
+    a.ui.tooltip("Changed  C")
+}

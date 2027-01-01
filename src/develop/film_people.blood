@@ -1,0 +1,311 @@
+/// What a decode worker adds to a photo for film: the scene meter, the noise, the film
+/// input and a person matte. The matte comes from two bundled models (a face detector and a
+/// matting network); no embeddings or identities are made. The results of a file are kept in
+/// memory and on disk.
+namespace develop
+
+/// Bump these when the guide or either model changes.
+priv const PEOPLE_GUIDE_VERSION: u64 = 2
+priv const PEOPLE_MODEL_VERSION: str = "yunet-modnet-1"
+/// "GLPF"
+priv const PEOPLE_CACHE_MAGIC: u32 = 0x46504c47
+/// Bump when the matte or the film input changes.
+priv const PEOPLE_CACHE_VERSION: u32 = 1
+/// Bytes of a cache file before the matte, little endian: magic, version, width, height, then
+/// the film input: done and ok (a byte each), 2 free bytes, wb, confidence, clip.
+priv const PEOPLE_HEADER: u64 = 36
+/// Long edge of the image that the models see.
+priv const PEOPLE_EDGE: u64 = 640
+/// Photos in memory.
+priv const PEOPLE_PHOTOS: u64 = 16
+
+/// One state of a photo file.
+@derive(Eq)
+priv struct PeopleKey {
+    /// Absolute, without links.
+    path: str = ""
+    bytes: u64 = 0
+    /// ns
+    mtime: i64 = 0
+    inode: u64 = 0
+    inode_hi: u64 = 0
+    device: u64 = 0
+    orientation: core.Orientation = core.Orientation.Normal
+}
+
+priv struct PeopleEntry {
+    key: PeopleKey = PeopleKey {}
+    state: core.SkinState = core.SkinState.Unavailable
+    /// In stored rows; empty: no person.
+    mask: Vec<u8> = []
+    size: [u64; 2] = [0; 2]
+    /// From the raw preview of the original: the same film input for every decode size.
+    film_input: core.FilmInputAnalysis = core.FilmInputAnalysis {}
+}
+
+priv struct PeopleMemory {
+    entries: Vec<PeopleEntry> = []
+    /// The place of the next result.
+    next: u64 = 0
+}
+
+/// The analysis of the decode workers.
+pub shareable service People {
+    /// Fills the scene points, noise, film input and person matte of a decoded image. For
+    /// decode.Hooks.post_decode. path: the original file, "" = only the scene meter. dir: the
+    /// folder that keeps the results, "" = memory only. One photo at a time goes through the
+    /// models, and requests for the same photo share the result, so the caller must hold no lock.
+    fn fill_decode_analysis(mut img: core.PixelBuffer, meta: core.PhotoMetadata, path: str, dir: str)
+    /// Forgets the results of a photo, in memory and on disk.
+    fn forget(path: str, dir: str)
+}
+
+/// The app provides this one outside its own decode.Hooks layer, which calls it: the analysis
+/// decodes a file itself, without hooks.
+pub layer People.Live: People needs { ai.Models, decode.Load, decode.Hooks } {
+    let memory: std.sync.Mutex<PeopleMemory> = std.sync.Mutex.new(PeopleMemory {})
+    // Held while the models run. A photo with a known result does not wait for them.
+    let models: std.sync.Mutex<()> = std.sync.Mutex.new(())
+
+    fn fill_decode_analysis(mut img: core.PixelBuffer, meta: core.PhotoMetadata, path: str, dir: str) {
+        img.skin_state = .Unavailable
+        img.skin_mask = []
+        img.skin_size = [0; 2]
+        img.film_input = core.FilmInputAnalysis {}
+        // Without film the photo needs only its scene meter. Noise, film input
+        // and the person matte are not used until Film turns on.
+        if path == "" {
+            let pts = scene_points(img, img.is_raw, transfer_peak(img.transfer))
+            img.scene_ok = pts.is_some()
+            img.scene_pts = pts ?? [0.0; 3]
+            img.noise = [0.0; 2]
+            img.scene_done = true
+            img.film_input.done = true
+            return
+        }
+        fill_scene_points(mut img)
+        // The state of the file is read again after a wait, so a request that waited has no old key.
+        let known = memory.with { mut m => m.fill(mut img, meta, path, dir) }
+        if !known {
+            models.with { mut _one =>
+                let known = memory.with { mut m => m.fill(mut img, meta, path, dir) }
+                if known { return }
+                let .Some(key) = people_key(path, meta.orientation) else { return }
+                let e = PeopleEntry.new(key, img, meta)
+                // Do not publish a result if the source changed during decoding/inference.
+                if people_key(path, meta.orientation) != .Some(e.key.clone()) { return }
+                if e.state == .Ready { e.write(dir) }
+                e.put(mut img)
+                memory.with { mut m => m.add(move e) }
+            }
+        }
+        if !img.film_input.done { img.film_input = film_input_analyze(img, img.skin_mask, img.skin_size) }
+    }
+
+    fn forget(path: str, dir: str) { memory.with { mut m => m.forget(path, dir) } }
+}
+
+/// The state of the file at path now. .None when it cannot be read.
+priv fn people_key(path: str, orientation: core.Orientation) -> Option<PeopleKey> needs { std.sys.Fs } {
+    let real: Option<str> = try std.sys.Fs.resolve(path)
+    let p = real ?? path.clone()
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(p)
+    let .Some(st) = stat else { return .None }
+    // The Odin app has no file id on Windows.
+    let id: [u64; 3] = if std.os.target() is .Windows { [0; 3] } else { [st.inode, st.inode_hi, st.dev] }
+    .Some(PeopleKey { path: move p, bytes: st.len, mtime: st.modified.ns, inode: id[0], inode_hi: id[1], device: id[2], orientation })
+}
+
+/// Cache file of a result. The Odin app gives the same name, so its files stay valid.
+@overflow(wrap)
+priv fn PeopleKey.file(k: PeopleKey, dir: str) -> str {
+    let h = std.hash.fnv1a(k.path)
+    for v in [k.bytes, k.mtime.to_u64(), k.inode, k.inode_hi, k.device, k.orientation.index(), PEOPLE_GUIDE_VERSION, PEOPLE_CACHE_VERSION.to_u64()] { h = (h ^ v) * 0x100000001b3 }
+    h = std.hash.fnv1a_from(h, PEOPLE_MODEL_VERSION)
+    let name = std.enc.hex_str([(h >> (56 - 8 * i)).to_u8() for i in 0..8u64])
+    "$dir/film-$name.bin"
+}
+
+/// Gives img the result of its file from memory or from dir. False: there is none.
+priv fn PeopleMemory.fill(mut m: PeopleMemory, mut img: core.PixelBuffer, meta: core.PhotoMetadata, path: str, dir: str) -> bool needs { std.sys.Fs } {
+    // A file that cannot be read has no result.
+    let .Some(key) = people_key(path, meta.orientation) else { return true }
+    if m.entries.find({ e => e.key == key }) is .Some(e) {
+        e.put(mut img)
+        return true
+    }
+    let .Some(e) = PeopleEntry.read(key, dir) else { return false }
+    e.put(mut img)
+    m.add(move e)
+    true
+}
+
+/// Replaces the oldest result.
+priv fn PeopleMemory.add(mut m: PeopleMemory, move e: PeopleEntry) {
+    let at = m.next
+    if at < m.entries.len() { m.entries[at] = move e } else { m.entries.push(move e) }
+    m.next = (at + 1) % PEOPLE_PHOTOS
+}
+
+priv fn PeopleEntry.put(e: PeopleEntry, mut img: core.PixelBuffer) {
+    img.skin_state = e.state
+    img.skin_size = e.size
+    img.skin_mask = e.mask.clone()
+    if img.is_raw && e.film_input.ok { img.film_input = e.film_input }
+}
+
+priv fn PeopleMemory.forget(mut m: PeopleMemory, path: str, dir: str) needs { std.sys.Fs } {
+    let .Some(key) = people_key(path, .Normal) else { return }
+    for i in 0..m.entries.len() { if m.entries[i].key.path == key.path { m.entries[i] = PeopleEntry {} } }
+    if dir == "" { return }
+    for o in core.Orientation.values() {
+        key.orientation = o
+        let _ = try std.sys.Fs.remove(key.file(dir))
+    }
+}
+
+/// The result of an earlier run. .None for a miss and for an old or broken file.
+priv fn PeopleEntry.read(key: PeopleKey, dir: str) -> Option<PeopleEntry> needs { std.sys.Fs } {
+    if dir == "" { return .None }
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(key.file(dir))
+    let .Some(b) = data else { return .None }
+    if b.len() < PEOPLE_HEADER || std.bytes.load_u32_le(b, 0) != PEOPLE_CACHE_MAGIC || std.bytes.load_u32_le(b, 4) != PEOPLE_CACHE_VERSION { return .None }
+    let w = std.bytes.load_u32_le(b, 8).to_u64()
+    let h = std.bytes.load_u32_le(b, 12).to_u64()
+    if w > 8192 || h > 8192 || b.len() != PEOPLE_HEADER + w * h { return .None }
+    .Some(PeopleEntry {
+        key: key.clone()
+        state: .Ready
+        mask: b[PEOPLE_HEADER..].to_vec()
+        size: if w * h > 0 { [w, h] } else { [0; 2] }
+        film_input: core.FilmInputAnalysis { done: b[16] != 0, ok: b[17] != 0, wb: [people_f32(b, 20), people_f32(b, 24)], confidence: people_f32(b, 28), clip: people_f32(b, 32) }
+    })
+}
+
+priv fn people_f32(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+
+priv fn PeopleEntry.write(e: PeopleEntry, dir: str) needs { std.sys.Fs } {
+    if dir == "" { return }
+    let f = e.film_input
+    let head: [u32; 9] = [
+        PEOPLE_CACHE_MAGIC, PEOPLE_CACHE_VERSION, e.size[0].to_u32(), e.size[1].to_u32(),
+        (if f.done { 1u32 } else { 0 }) | (if f.ok { 256u32 } else { 0 }), f.wb[0].to_bits(), f.wb[1].to_bits(), f.confidence.to_bits(), f.clip.to_bits(),
+    ]
+    let b: Vec<u8> = Vec.with_capacity(PEOPLE_HEADER + e.mask.len())
+    for v in head { b.push_u32_le(v) }
+    b.append_copy(e.mask)
+    let _ = try std.sys.Fs.write_atomic(e.key.file(dir), b)
+}
+
+/// Analyzes a photo. The state stays .Unavailable when the image or a model cannot be used.
+priv fn PeopleEntry.new(key: PeopleKey, src: core.PixelBuffer, meta: core.PhotoMetadata) -> PeopleEntry needs { ai.Models, decode.Load, decode.Hooks } {
+    let e = PeopleEntry { key: key.clone() }
+    // Reuse the already-decoded pixels when they cover the size of the models
+    // (or the full photo), avoiding a second full decode of large RAW files.
+    let edge = std.num.max(src.width, src.height)
+    let full = std.num.max(meta.full_width, meta.full_height)
+    let covers = edge >= PEOPLE_EDGE || full > 0 && edge >= full
+    let b = if covers && src.width >= 32 && src.height >= 32 && src.pixels.len() >= src.width * src.height * 4 {
+        people_image(src)
+    } else {
+        let r = decode.load_sync(key.path, .Preview, PEOPLE_EDGE, false)
+        if r.error.is_some() { return e }
+        people_image(r.image)
+    }
+    let w = b.width
+    let h = b.height
+    if w < 32 || h < 32 || b.pixels.len() < w * h * 4 || b.transfer is .PQ | .HLG { return e }
+    if !b.scene_done { fill_scene_points(mut b) }
+    if b.is_raw && !b.scene_ok { return e }
+    // Retain one source-level estimate even if the detector is unavailable.
+    if b.is_raw { e.film_input = film_input_analyze(b, [], [0; 2]) }
+    if !ai.Models.present(.FaceDetect) { return e }
+    let up = people_rgb(b, key.orientation)
+    let faces: Option<Vec<ai.Face>> = try ai.detect_faces(up.rgb, up.w, up.h)
+    let .Some(found) = faces else { return e }
+    if found.is_empty() {
+        // Verified no faces: deliberately empty mask.
+        e.state = .Ready
+        return e
+    }
+    let matte: Option<Vec<u8>> = try ai.mask(.People, up.rgb, up.w, up.h)
+    let .Some(m) = matte else { return e }
+    // A face with an empty matte is a failed analysis, not verified absence.
+    if m.len() != w * h || m.all({ v => v == 0 }) { return e }
+    e.mask = stored_mask(m, w, h, key.orientation)
+    e.size = [w, h]
+    e.state = .Ready
+    if b.is_raw { e.film_input = film_input_analyze(b, e.mask, e.size) }
+    e
+}
+
+/// src at the size of the models: the mean of some samples of each box.
+priv fn people_image(src: core.PixelBuffer) -> core.PixelBuffer {
+    let sw = src.width
+    let sh = src.height
+    let edge = std.num.max(sw, sh)
+    if edge <= PEOPLE_EDGE { return src.clone() }
+    let scale = PEOPLE_EDGE.to_f64() / edge.to_f64()
+    let dw = std.num.max((sw.to_f64() * scale).round().to_u64(), 1)
+    let dh = std.num.max((sh.to_f64() * scale).round().to_u64(), 1)
+    let sx = sw.to_f64() / dw.to_f64()
+    let sy = sh.to_f64() / dh.to_f64()
+    let pixels: Vec<u16> = Vec.with_capacity(dw * dh * 4)
+    for y in 0..dh {
+        let y0 = (y.to_f64() * sy).to_u64()
+        let y1 = std.num.max(y0 + 1, std.num.min(((y + 1).to_f64() * sy).to_u64(), sh))
+        let step_y = std.num.max(1, (y1 - y0) / 3)
+        for x in 0..dw {
+            let x0 = (x.to_f64() * sx).to_u64()
+            let x1 = std.num.max(x0 + 1, std.num.min(((x + 1).to_f64() * sx).to_u64(), sw))
+            let step_x = std.num.max(1, (x1 - x0) / 3)
+            let sum: [u64; 3] = [0; 3]
+            let n: u64 = 0
+            let py = y0
+            while py < y1 {
+                let px = x0
+                while px < x1 {
+                    let i = (py * sw + px) * 4
+                    for k in 0..3 { sum[k] += src.pixels[i + k].to_u64() }
+                    n += 1
+                    px += step_x
+                }
+                py += step_y
+            }
+            for k in 0..3 { pixels.push(((sum[k] + n / 2) / n).to_u16()) }
+            pixels.push(65535)
+        }
+    }
+    core.PixelBuffer { width: dw, height: dh, pixels: move pixels, transfer: src.transfer, primaries: src.primaries, is_raw: src.is_raw, scale_ev: src.scale_ev }
+}
+
+/// The image as the models learned it: upright sRGB floats. Raw data gets the exposure of the
+/// scene meter.
+priv fn people_rgb(b: core.PixelBuffer, o: core.Orientation) -> UprightRgb {
+    let (uw, uh) = upright_size(b.width, b.height, o)
+    let m = from_rec2020(.SRGB).mul(to_rec2020(b.primaries))
+    let gain = if b.is_raw { METER_Y.to_f64() / 2.0f64.pow(b.scene_pts[1].to_f64()) } else { 1.0 }
+    let linear = linear_codes(b.transfer, b.primaries)
+    let rgb: Vec<f32> = Vec.with_capacity(uw * uh * 3)
+    for y in 0..uh {
+        for x in 0..uw {
+            let (sx, sy) = upright_to_stored(x, y, b.width, b.height, o)
+            let i = (sy * b.width + sx) * 4
+            for v in m.apply([linear[b.pixels[i].to_u64()], linear[b.pixels[i + 1].to_u64()], linear[b.pixels[i + 2].to_u64()]]) {
+                let z = (v * gain).max(0.0)
+                // Soft shoulder for scene-linear raw; leave SDR midtones unchanged.
+                if b.is_raw && z > 0.7 { z = 0.7 + 0.3 * (1.0 - (-(z - 0.7) / 0.3).exp()) }
+                rgb.push(srgb_encode(z.min(1.0)).to_f32())
+            }
+        }
+    }
+    UprightRgb { rgb: move rgb, w: uw, h: uh }
+}
+
+/// sRGB curve of a linear value.
+priv fn srgb_encode(z: f64) -> f64 {
+    if z <= 0.0031308 { return 12.92 * z }
+    // z^(1 / 2.4) = (z^(1 / 3))^(5 / 4); pow is slower.
+    let c = z.cbrt()
+    1.055 * (c * c.sqrt().sqrt()) - 0.055
+}

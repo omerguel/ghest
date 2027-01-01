@@ -1,0 +1,102 @@
+/// Plain values as bytes in C layout, for uniform blocks and GPU buffers.
+namespace mtl
+
+/// `@derive(mtl.Raw)` on a struct writes its fields in order with the padding of
+/// the C layout, so the bytes match the struct of the shader.
+@deriver(mtl.derive_raw, uses: [mtl.put_field, mtl.put_end])
+pub trait Raw { fn put(v: Self, mut out: std.bytes.Bytes) }
+
+impl Raw for u8 { fn put(v: u8, mut out: std.bytes.Bytes) { out.push_byte(v) } }
+impl Raw for bool { fn put(v: bool, mut out: std.bytes.Bytes) { out.push_byte(if v { 1 } else { 0 }) } }
+impl Raw for u16 { fn put(v: u16, mut out: std.bytes.Bytes) { out.push_u16_le(v) } }
+impl Raw for u32 { fn put(v: u32, mut out: std.bytes.Bytes) { out.push_u32_le(v) } }
+impl Raw for i32 { fn put(v: i32, mut out: std.bytes.Bytes) { out.push_u32_le(v.to_u32()) } }
+impl Raw for u64 { fn put(v: u64, mut out: std.bytes.Bytes) { out.push_u64_le(v) } }
+impl Raw for f32 { fn put(v: f32, mut out: std.bytes.Bytes) { out.push_u32_le(v.to_bits()) } }
+
+// Arrays that go to a shader on their own; arrays in a struct need no impl.
+impl Raw for [f32; 2] { fn put(v: [f32; 2], mut out: std.bytes.Bytes) { for x in v { x.put(mut out) } } }
+impl Raw for [f32; 3] { fn put(v: [f32; 3], mut out: std.bytes.Bytes) { for x in v { x.put(mut out) } } }
+impl Raw for [f32; 4] { fn put(v: [f32; 4], mut out: std.bytes.Bytes) { for x in v { x.put(mut out) } } }
+impl Raw for [u32; 2] { fn put(v: [u32; 2], mut out: std.bytes.Bytes) { for x in v { x.put(mut out) } } }
+impl Raw for [u32; 3] { fn put(v: [u32; 3], mut out: std.bytes.Bytes) { for x in v { x.put(mut out) } } }
+impl Raw for [u32; 4] { fn put(v: [u32; 4], mut out: std.bytes.Bytes) { for x in v { x.put(mut out) } } }
+impl Raw for [i32; 2] { fn put(v: [i32; 2], mut out: std.bytes.Bytes) { for x in v { x.put(mut out) } } }
+impl Raw for [i32; 3] { fn put(v: [i32; 3], mut out: std.bytes.Bytes) { for x in v { x.put(mut out) } } }
+impl Raw for [i32; 4] { fn put(v: [i32; 4], mut out: std.bytes.Bytes) { for x in v { x.put(mut out) } } }
+
+/// The bytes of v.
+pub fn raw_bytes<T: Raw>(v: T) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(std.mem.size_of<T>())
+    v.put(mut out)
+    out
+}
+
+/// The bytes of all items of xs.
+pub fn raw_slice<T: Raw>(xs: [T]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(std.mem.size_of<T>() * xs.len())
+    for x in xs { x.put(mut out) }
+    out
+}
+
+/// Writes one field at the next offset with its alignment. start: where its struct begins.
+@inline
+pub fn put_field<T: Raw>(v: T, mut out: std.bytes.Bytes, start: u64) {
+    while (out.len() - start) % std.mem.align_of<T>() != 0 { out.push_byte(0) }
+    v.put(mut out)
+}
+
+/// Pads a struct that began at start to its size.
+@inline
+pub fn put_end<T: Raw>(_: T, mut out: std.bytes.Bytes, start: u64) {
+    while (out.len() - start) % std.mem.align_of<T>() != 0 { out.push_byte(0) }
+}
+
+/// put_field of a value, or a loop of it for each level of an array.
+priv fn put_expr(mut b: std.meta.Builder, s: std.meta.Schema, put: std.meta.Def, ty: std.meta.Ty, value: std.meta.Expr, depth: u64) -> std.meta.Expr {
+    let start = std.meta.local(mut b, "start")
+    let args: Vec<std.meta.CallArg> = [std.meta.read_arg(value), std.meta.inout_arg(std.meta.param(mut b, 1)), std.meta.read_arg(start)]
+    if ty.id < s.types.len() {
+        if s.types[ty.id] is std.meta.TyNode.Array { elem, len } {
+            let name = "i_${depth}"
+            let i = std.meta.local(mut b, name)
+            let item = quote { $value[$i] }
+            let step = put_expr(mut b, s, put, elem, item, depth + 1)
+            let n = std.meta.u64_lit(mut b, len.to_u64())
+            let body = quote {
+                if $i < $n {
+                    $step
+                    continue($i + 1u64)
+                } else {
+                    break ()
+                }
+            }
+            let inits: Vec<std.meta.LoopInit> = [std.meta.LoopInit { name, ty: std.meta.u64_ty(mut b), value: std.meta.u64_lit(mut b, 0) }]
+            return std.meta.push_expr(mut b, std.meta.ExprNode.TailLoop { inits, body })
+        }
+    }
+    quote { $put(..$args) }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_raw(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let put = std.meta.declared_use(s, "mtl.put_field")?
+        let end = std.meta.declared_use(s, "mtl.put_end")?
+        let v = std.meta.param(mut b, 0)
+        let out = std.meta.param(mut b, 1)
+        let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: "start", ty: std.meta.u64_ty(mut b), value: quote { std.bytes.Bytes.len($out) } }]
+        for f in s.fields() {
+            let value = std.meta.field_expr(mut b, v, f.name)
+            steps.push(std.meta.Step.Do { expr: put_expr(mut b, s, put, f.ty, value, 0) })
+        }
+        let start = std.meta.local(mut b, "start")
+        let args: Vec<std.meta.CallArg> = [std.meta.read_arg(v), std.meta.inout_arg(out), std.meta.read_arg(start)]
+        let tail = quote { $end(..$args) }
+        let body = std.meta.seq(mut b, steps, tail)
+        std.meta.emit_one(b, "put", std.meta.OverflowMode.Default, body)
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    }
+}

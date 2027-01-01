@@ -1,0 +1,132 @@
+/// Edit Capture Time, and the location fields of the metadata panel.
+namespace app
+
+pub const MODAL_CAPTURE: str = "capture time"
+
+priv const GPS_LABELS: [str; 2] = ["Latitude", "Longitude"]
+priv const GPS_IDS: [str; 2] = ["Latitude##gps", "Longitude##gps"]
+
+pub struct CaptureEdit {
+    /// Hours and minutes to add.
+    priv shift: str = ""
+    /// The exact time.
+    priv exact: str = ""
+    /// Latitude, longitude.
+    priv gps: [str; 2] = ["", ""]
+    priv gps_mixed: bool = false
+    /// Edit Location: focus the latitude field.
+    priv gps_focus: bool = false
+}
+
+pub fn App.capture_edit_open(mut a: App) {
+    if a.target_ids().is_empty() { return }
+    a.lib.capture.shift = ""
+    a.lib.capture.exact = ""
+    a.request_modal(MODAL_CAPTURE)
+}
+
+/// Shows the right panel and focuses the latitude field.
+pub fn App.location_edit_open(mut a: App) {
+    if a.target_ids().is_empty() { return }
+    a.hide_sides = false
+    a.lib.capture.gps_focus = true
+    a.redraw()
+}
+
+/// A shift (hours:minutes, sign first) or an exact time (UTC). Reset gives back the file time.
+pub fn App.capture_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_CAPTURE, core.v2(300.0, 0.0)) { return }
+    if a.focus_field {
+        a.ui.set_focus("shift##capture")
+        a.focus_field = false
+    }
+    let _ = a.ui.text_field("shift##capture", mut a.lib.capture.shift, "Shift +h:mm")
+    a.ui.space(4.0)
+    let _ = a.ui.text_field("set##capture", mut a.lib.capture.exact, "Set YYYY-MM-DD HH:MM")
+    a.ui.space(6.0)
+    a.ui.row(a.ui.theme.button_h, [.Fixed(84.0), .Fill, .Fixed(84.0), .Fixed(84.0)])
+    if a.ui.button("Reset") {
+        let ids = a.target_ids()
+        a.cat.set_capture_time(ids, 0)
+        a.query_dirty = true
+        a.ui.modal_close()
+    }
+    let _ = a.ui.next_rect()
+    if a.ui.button("Cancel") || a.ui.key_pressed(.Escape) { a.ui.modal_close() }
+    if a.ui.button("Apply", primary: true) || a.ui.key_pressed(.Enter) {
+        let ids = a.target_ids()
+        let shift = parse_shift(a.lib.capture.shift) ?? 0
+        let exact = parse_capture(a.lib.capture.exact)
+        if shift != 0 { a.cat.shift_capture_time(ids, shift) } else if exact is .Some(t) { a.cat.set_capture_time(ids, t) }
+        if shift != 0 || exact.is_some() {
+            a.query_dirty = true
+            a.ui.modal_close()
+        }
+    }
+    a.ui.modal_end()
+}
+
+/// "+1:30", "-0:05", "2:00": hours and minutes, in seconds.
+pub fn parse_shift(s: str) -> Option<i64> {
+    let text = s.trim()
+    let minus = text.starts_with("-")
+    let v = numbers(if minus || text.starts_with("+") { text[1..].clone() } else { text }, ":")
+    if v.is_empty() || v.len() > 2 || v[0] < 0 || v[0] > 1_000_000 { return .None }
+    let m = if v.len() == 2 { v[1] } else { 0 }
+    if m < 0 || m > 59 { return .None }
+    let secs = v[0] * 3600 + m * 60
+    .Some(if minus { -secs } else { secs })
+}
+
+/// "2026-10-26 14:30" or "2026-10-26 14:30:05" (UTC), as unix seconds.
+pub fn parse_capture(s: str) -> Option<i64> {
+    let parts = std.text.split_whitespace(s)
+    if parts.len() != 2 { return .None }
+    let d = numbers(parts[0], "-")
+    let c = numbers(parts[1], ":")
+    if d.len() != 3 || c.len() < 2 || c.len() > 3 { return .None }
+    let sec = if c.len() == 3 { c[2] } else { 0 }
+    if c[0] < 0 || c[0] > 23 || c[1] < 0 || c[1] > 59 || sec < 0 || sec > 59 { return .None }
+    unix_time(d[0], d[1], d[2], c[0] * 3600 + c[1] * 60 + sec)
+}
+
+/// Location fields of the metadata panel. Both hold a valid pair, or both are empty.
+pub fn App.gps_section(mut a: App) needs { AppSys } {
+    let changed = false
+    for i in 0..2u64 {
+        if a.lib.capture.gps_focus && i == 0 { a.ui.set_focus(GPS_IDS[i]) }
+        let hint = if a.lib.capture.gps_mixed { "Mixed" } else { GPS_LABELS[i].clone() }
+        let res = a.ui.text_field(GPS_IDS[i], mut a.lib.capture.gps[i], hint)
+        changed = changed || res.changed
+        a.ui.space(4.0)
+    }
+    a.lib.capture.gps_focus = false
+    if !changed { return }
+    if parse_location(a.lib.capture.gps[0], a.lib.capture.gps[1]) is .Some(at) {
+        let ids = a.target_ids()
+        a.cat.set_location(ids, at)
+        a.lib.capture.gps_mixed = false
+    }
+}
+
+/// The two location fields: .Some(.None) when both are empty, .None when only one is filled or a
+/// value is out of range.
+priv fn parse_location(latitude: str, longitude: str) -> Option<Option<[f64; 2]>> {
+    if latitude.trim() == "" && longitude.trim() == "" { return .Some(.None) }
+    let lat = (try std.num.parse_f64(latitude.trim())).unwrap_or(1000.0)
+    let lon = (try std.num.parse_f64(longitude.trim())).unwrap_or(1000.0)
+    if lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0 { .Some(.Some([lat, lon])) } else { .None }
+}
+
+/// Fills the location fields with the first target photo.
+pub fn App.gps_sync(mut a: App, ids: [catalog.PhotoId]) {
+    let all: Vec<Option<[f64; 2]>> = []
+    for id in ids { if a.cat.photo(id) is .Some(p) { all.push(if p.has_gps { .Some(p.gps) } else { .None }) } }
+    let first: Option<[f64; 2]> = if all.is_empty() { .None } else { all[0] }
+    let mixed = all.any({ g => g != first })
+    a.lib.capture.gps_mixed = mixed
+    for i in 0..2u64 {
+        if a.ui.id(GPS_IDS[i]) == a.ui.focus { continue }
+        a.lib.capture.gps[i] = if first is .Some(g) && !mixed { std.text.fmt_f64_fixed_ties_even(g[i], 6) } else { "" }
+    }
+}

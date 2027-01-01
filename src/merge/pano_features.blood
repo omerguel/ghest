@@ -1,0 +1,214 @@
+/// Corner features for the panorama: Harris corners on a gray image and a BRIEF descriptor (256
+/// binary tests on a smoothed image). Matching uses the Hamming distance with a ratio test and a
+/// mutual check.
+namespace merge
+
+/// Strongest corners kept per photo.
+const FEATURE_MAX: u64 = 700
+/// No corners this close to the edge (descriptor reach).
+const FEATURE_BORDER: u64 = 16
+/// Non-maximum suppression radius.
+const FEATURE_NMS: u64 = 3
+/// Of 256 bits.
+const MATCH_MAX_DIST: u64 = 72
+/// Best / second best.
+const MATCH_RATIO: f32 = 0.8
+
+@derive(Copy)
+priv struct Feature { x: f32, y: f32, desc: [u64; 4] }
+
+/// The next number in [0, n) of an xorshift generator. The seeds are fixed, so a merge gives the
+/// same file each time.
+priv fn rng_int(mut state: u64, n: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state % n
+}
+
+@derive(Copy)
+priv struct Corner { x: u64, y: u64, r: f32 }
+
+/// Features of one gray image (encoded codes).
+priv fn pano_features(move gray: Vec<u8>, w: u64, h: u64) -> Vec<Feature> {
+    let smooth: Vec<f32> = Vec.with_capacity(w * h)
+    for v in gray { smooth.push(v.to_f32()) }
+    let corners = strongest_corners(corner_response(smooth, w, h), w, h)
+    // Descriptors on a smoothed copy.
+    box_sum(mut smooth, w, h)
+    let pattern = brief_pattern()
+    let out: Vec<Feature> = []
+    for c in corners {
+        let desc: [u64; 4] = [0; 4]
+        let at = (c.y * w + c.x).to_i64()
+        for t in 0u64..256 {
+            let p = pattern[t]
+            let a = smooth[(at + p[1] * w.to_i64() + p[0]).to_u64()]
+            let b = smooth[(at + p[3] * w.to_i64() + p[2]).to_u64()]
+            if a < b { desc[t / 64] |= 1u64 << t % 64 }
+        }
+        out.push(Feature { x: c.x.to_f32(), y: c.y.to_f32(), desc })
+    }
+    out
+}
+
+/// Harris response of each pixel.
+priv fn corner_response(f: [f32], w: u64, h: u64) -> Vec<f32> {
+    // Central differences and the products of the structure tensor.
+    let ixx: Vec<f32> = Vec.filled(w * h, 0.0)
+    let iyy: Vec<f32> = Vec.filled(w * h, 0.0)
+    let ixy: Vec<f32> = Vec.filled(w * h, 0.0)
+    if w > 2 && h > 2 {
+        for y in 1..h - 1 {
+            let rows = f[(y - 1) * w..(y + 2) * w]
+            tensor_row(rows, w, mut ixx.items.slice_mut(y * w, (y + 1) * w), mut iyy.items.slice_mut(y * w, (y + 1) * w), mut ixy.items.slice_mut(y * w, (y + 1) * w))
+        }
+    }
+    box_sum(mut ixx, w, h)
+    box_sum(mut iyy, w, h)
+    box_sum(mut ixy, w, h)
+    let n = w * h
+    let out = ixx.items.slice_mut(0, n)
+    let yy = iyy.view_of()[0..n]
+    let xy = ixy.view_of()[0..n]
+    for i in 0..n {
+        let tr = out[i] + yy[i]
+        out[i] = out[i] * yy[i] - xy[i] * xy[i] - 0.04 * tr * tr
+    }
+    ixx
+}
+
+/// The middle one of three rows of the image.
+@overflow(wrap)
+priv fn tensor_row(rows: [f32], w: u64, mut ixx: [f32], mut iyy: [f32], mut ixy: [f32]) {
+    let up = rows[0..w]
+    let mid = rows[w..2 * w]
+    let down = rows[2 * w..3 * w]
+    assert ixx.len() == w && iyy.len() == w && ixy.len() == w
+    for x in 1..w - 1 {
+        let gx = (mid[x + 1] - mid[x - 1]) * 0.5
+        let gy = (down[x] - up[x]) * 0.5
+        ixx[x] = gx * gx
+        iyy[x] = gy * gy
+        ixy[x] = gx * gy
+    }
+}
+
+/// Local maxima of the response, the strongest first.
+priv fn strongest_corners(response: [f32], w: u64, h: u64) -> Vec<Corner> {
+    let out: Vec<Corner> = []
+    if w <= 2 * FEATURE_BORDER || h <= 2 * FEATURE_BORDER { return out }
+    let most: f32 = 0.0
+    for r in response { if r > most { most = r } }
+    let thresh = most * 0.01
+    for y in FEATURE_BORDER..h - FEATURE_BORDER {
+        for x in FEATURE_BORDER..w - FEATURE_BORDER {
+            let r = response[y * w + x]
+            if r > thresh && r > 0.0 && is_peak(response, w, x, y) { out.push(Corner { x, y, r }) }
+        }
+    }
+    out.sort_by { a, b => b.r.cmp(a.r) }
+    out.truncate(FEATURE_MAX)
+    out
+}
+
+/// No neighbor is as strong.
+priv fn is_peak(response: [f32], w: u64, x: u64, y: u64) -> bool {
+    let r = response[y * w + x]
+    for ny in y - FEATURE_NMS..y + FEATURE_NMS + 1 {
+        for nx in x - FEATURE_NMS..x + FEATURE_NMS + 1 {
+            if (nx != x || ny != y) && response[ny * w + nx] >= r { return false }
+        }
+    }
+    true
+}
+
+/// 256 point pairs (x, y, x, y) inside a 25x25 window, fixed seed.
+priv fn brief_pattern() -> [[i64; 4]; 256] {
+    let rng: u64 = 0x9E3779B97F4A7C15
+    let out: [[i64; 4]; 256] = [[0; 4]; 256]
+    for t in 0u64..256 { for c in 0u64..4 { out[t][c] = rng_int(mut rng, 25).to_i64() - 12 } }
+    out
+}
+
+/// Sum over a 5 x 5 window, clamped at the edges, in place.
+priv fn box_sum(mut a: Vec<f32>, w: u64, h: u64) {
+    let rows: Vec<f32> = Vec.filled(w * h, 0.0)
+    for y in 0..h { sum_columns(a.view_of()[y * w..(y + 1) * w], mut rows.items.slice_mut(y * w, (y + 1) * w)) }
+    for y in 0..h {
+        let near: [u64; 5] = [std.num.max(y, 2) - 2, std.num.max(y, 1) - 1, y, std.num.min(y + 1, h - 1), std.num.min(y + 2, h - 1)]
+        sum_rows(rows, w, near, mut a.items.slice_mut(y * w, (y + 1) * w))
+    }
+}
+
+/// Sum of each value of a row with two neighbors on both sides.
+@overflow(wrap)
+priv fn sum_columns(row: [f32], mut out: [f32]) {
+    let w = row.len()
+    assert out.len() == w
+    for x in 0..w {
+        if x < 2 || x + 2 >= w {
+            let near = row[std.num.max(x, 2) - 2] + row[std.num.max(x, 1) - 1]
+            out[x] = near + row[x] + row[std.num.min(x + 1, w - 1)] + row[std.num.min(x + 2, w - 1)]
+        }
+    }
+    if w < 5 { return }
+    for x in 2..w - 2 { out[x] = row[x - 2] + row[x - 1] + row[x] + row[x + 1] + row[x + 2] }
+}
+
+/// Sum of five rows of the image.
+@overflow(wrap)
+priv fn sum_rows(a: [f32], w: u64, near: [u64; 5], mut out: [f32]) {
+    let r0 = a[near[0] * w..near[0] * w + w]
+    let r1 = a[near[1] * w..near[1] * w + w]
+    let r2 = a[near[2] * w..near[2] * w + w]
+    let r3 = a[near[3] * w..near[3] * w + w]
+    let r4 = a[near[4] * w..near[4] * w + w]
+    assert out.len() == w
+    for x in 0..w { out[x] = r0[x] + r1[x] + r2[x] + r3[x] + r4[x] }
+}
+
+/// Index pairs (i, j) of a and b that match: best Hamming distance, ratio test, and j's best match
+/// is i.
+priv fn pano_match(a: [Feature], b: [Feature]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if b.is_empty() { return out }
+    // For each feature of b the nearest one of a: distance and index.
+    let nearest: Vec<(u64, u64)> = Vec.filled(b.len(), (std.u64.MAX, 0))
+    let pick: Vec<Option<u64>> = []
+    for i in 0..a.len() {
+        let d1 = std.u64.MAX
+        let d2 = std.u64.MAX
+        let j1: u64 = 0
+        for j in 0..b.len() {
+            let d = desc_distance(a[i].desc, b[j].desc)
+            if d < d1 {
+                d2 = d1
+                d1 = d
+                j1 = j
+            } else if d < d2 {
+                d2 = d
+            }
+            if d < nearest[j].0 { nearest[j] = (d, i) }
+        }
+        pick.push(if d1 <= MATCH_MAX_DIST && d1.to_f32() < MATCH_RATIO * d2.to_f32() { .Some(j1) } else { .None })
+    }
+    for i in 0..a.len() { if pick[i] is .Some(j) && nearest[j].1 == i { out.push((i, j)) } }
+    out
+}
+
+@inline
+priv fn desc_distance(a: [u64; 4], b: [u64; 4]) -> u64 {
+    (a[0] ^ b[0]).popcount() + (a[1] ^ b[1]).popcount() + (a[2] ^ b[2]).popcount() + (a[3] ^ b[3]).popcount()
+}
+
+test "window sums at the edges" {
+    let a: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    let one = a.clone()
+    // One row: the five rows of the window are the same row.
+    box_sum(mut one, 7, 1)
+    assert one == [5.0 * 8.0, 5.0 * 11.0, 5.0 * 15.0, 5.0 * 20.0, 5.0 * 25.0, 5.0 * 29.0, 5.0 * 32.0]
+    let column = a.clone()
+    box_sum(mut column, 1, 7)
+    assert column == one
+}

@@ -1,0 +1,6 @@
+/// ghest-cli: a command line client for the control server of the running app.
+Package {
+    name: "cli"
+    entry: "cli.main"
+    test_caps: [.Clock, .Fs, .Net, .Scheduler]
+}

@@ -1,0 +1,253 @@
+/// Control requests about the catalog: the list of photos, ratings, LUTs and AI models, and which photo is on screen.
+namespace app
+
+// Photos
+
+/// The photo with an id (hex digits, 0x is allowed) or a path. "": the current one.
+fn App.resolve_photo(a: App, target: str) -> catalog.PhotoId needs { catalog.Native } fails { Refused } {
+    if target.is_empty() {
+        if a.current.is_none() { fail Refused { text: "no current photo" } }
+        return a.current
+    }
+    let hex = if target.starts_with("0x") || target.starts_with("0X") { target[2..] } else { target }
+    if catalog.parse_hex(hex) is .Some(raw) {
+        let id = catalog.PhotoId { raw }
+        if a.cat.photo(id).is_some() { return id }
+    }
+    if catalog.absolute_path(target) is .Some(abs) {
+        let id = catalog.photo_id_from_path(abs)
+        if a.cat.photo(id).is_some() { return id }
+    }
+    let id = catalog.photo_id_from_path(target)
+    if a.cat.photo(id).is_none() { fail Refused { text: "photo not found: $target" } }
+    id
+}
+
+/// Shows a photo in Develop. A filter that hides it is cleared.
+fn App.activate_photo(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    if !a.index_of.contains(id) {
+        a.filter = catalog.Filter {}
+        a.search = ""
+        a.source_filter = .None
+        a.refresh_query()
+    }
+    a.select_only(id)
+    a.set_current(id)
+    a.anchor_id = id
+    if a.module is .Library { a.set_module(.Develop) }
+    if a.edit.photo != id { a.edit_open(id) }
+    a.redraw()
+}
+
+/// "null" when the photo is not in the catalog.
+fn App.photo_info(a: App, id: catalog.PhotoId) -> str {
+    let .Some(p) = a.cat.photo(id) else { return "null" }
+    let b = "{\"id\": ${json_id(id.raw)}, \"path\": ${json_text(p.path)}, \"name\": ${json_text(p.name())}"
+    b.push(", \"current\": ${a.current == id}, \"is_raw\": ${p.kind.is_raw()}, \"has_edits\": ${p.has_edits}, \"missing\": ${p.missing}}")
+    b
+}
+
+/// photo_info with the rating, the flag, the label and the metadata of the file.
+priv fn App.photo_details(a: App, p: catalog.Photo) -> str {
+    let info = a.photo_info(p.id)
+    let b = "${info[..info.len() - 1]}, \"rating\": ${p.rating}, \"flag\": \"${flag_key(p.flag)}\", \"label\": \"${label_key(p.label)}\""
+    if p.has_meta {
+        let m = p.meta
+        let (w, h) = develop.upright_size(m.full_width, m.full_height, m.orientation)
+        if w > 0 && h > 0 { b.push(", \"width\": $w, \"height\": $h") }
+        let t = p.capture_time()
+        if t != 0 { b.push(", \"captured\": \"${capture_text(t)}\"") }
+        if !m.camera_model.is_empty() { b.push(", \"camera\": ${json_text(m.camera_model)}") }
+        if !m.lens.is_empty() { b.push(", \"lens\": ${json_text(m.lens)}") }
+        if m.iso > 0.0 { b.push(", \"iso\": ${decimal(m.iso, 0)}") }
+        if m.shutter_s > 0.0 { b.push(", \"shutter_s\": ${decimal(m.shutter_s, 6)}") }
+        if m.aperture > 0.0 { b.push(", \"aperture\": ${decimal(m.aperture, 1)}") }
+        if m.focal_mm > 0.0 { b.push(", \"focal_mm\": ${decimal(m.focal_mm, 0)}") }
+    }
+    b.push("}")
+    b
+}
+
+/// Unix seconds as "2026-10-21T09:05:00".
+priv fn capture_text(t: i64) -> str {
+    let d = std.time.civil_from_days(t.div_floor(86400))
+    let s = t.rem_floor(86400)
+    let day = "${digits(d.year.to_i64(), 4)}-${digits(d.month.to_i64(), 2)}-${digits(d.day.to_i64(), 2)}"
+    "${day}T${digits(s / 3600, 2)}:${digits(s / 60 % 60, 2)}:${digits(s % 60, 2)}"
+}
+
+/// n with zeros before it.
+priv fn digits(n: i64, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, "$n", width, std.text.Char('0'))
+    out
+}
+
+priv fn flag_key(f: catalog.Flag) -> str {
+    match f {
+        .None => "none"
+        .Pick => "pick"
+        .Reject => "reject"
+    }
+}
+
+priv fn label_key(l: catalog.ColorLabel) -> str {
+    match l {
+        .None => "none"
+        .Red => "red"
+        .Yellow => "yellow"
+        .Green => "green"
+        .Blue => "blue"
+        .Purple => "purple"
+    }
+}
+
+/// None: no such parameter.
+priv fn pick_in(p: std.json.Value) -> Option<catalog.Flag> fails { Refused } {
+    if p.get_view("flag").is_none() { return .None }
+    let name = param_name(p, "flag")
+    for f in catalog.Flag.values() { if flag_key(f) == name { return .Some(f) } }
+    fail Refused { text: "flag must be none, pick or reject" }
+}
+
+/// None: no such parameter.
+priv fn label_in(p: std.json.Value) -> Option<catalog.ColorLabel> fails { Refused } {
+    if p.get_view("label").is_none() { return .None }
+    let name = param_name(p, "label")
+    for l in catalog.ColorLabel.values() { if label_key(l) == name { return .Some(l) } }
+    fail Refused { text: "label must be none, red, yellow, green, blue or purple" }
+}
+
+// Requests
+
+fn App.control_status(a: App) -> str needs { std.sys.Process } {
+    let photo = if a.cat.photo(a.current) is .Some(p) { a.photo_details(p) } else { "null" }
+    let b = "{\"version\": $CONTROL_VERSION, \"pid\": ${std.sys.Process.pid()}, \"support\": ${json_text(a.cat.dirs.support)}"
+    b.push(", \"module\": \"${if a.module is .Develop { "develop" } else { "library" }}\", \"photo_count\": ${a.cat.photos.len()}, \"photo\": $photo}")
+    b
+}
+
+/// photos: offset, limit (all without it), filter (text in the path, any case), edited (only photos with or without
+/// edits), min_rating, flag, label, detail (also rating, flag, label and file metadata).
+fn App.control_photos(a: App, p: std.json.Value) -> str fails { Refused } {
+    let offset = int_in(p, "offset", 0, std.i64.MAX, "offset must be an integer >= 0")? ?? 0
+    let limit = int_in(p, "limit", 1, std.i64.MAX, "limit must be an integer >= 1")? ?? std.i64.MAX
+    let filter = plain_name(text_in(p, "filter", "filter must be a string")? ?? "")
+    let edited = flag_in(p, "edited", "edited must be a boolean")?
+    let detail = flag_in(p, "detail", "detail must be a boolean")? ?? false
+    let min_rating = int_in(p, "min_rating", 0, 5, "min_rating must be 0..5")? ?? 0
+    let flag = pick_in(p)?
+    let label = label_in(p)?
+
+    let list = ""
+    let total: i64 = 0
+    let count: i64 = 0
+    for ph in a.cat.photos {
+        if edited is .Some(e) && ph.has_edits != e { continue }
+        if ph.rating.to_i64() < min_rating { continue }
+        if flag is .Some(f) && ph.flag != f { continue }
+        if label is .Some(l) && ph.label != l { continue }
+        if !filter.is_empty() && !std.text.lower(ph.path).contains(filter) { continue }
+        total += 1
+        if total <= offset || count >= limit { continue }
+        if count > 0 { list.push(", ") }
+        count += 1
+        list.push(if detail { a.photo_details(ph) } else { a.photo_info(ph.id) })
+    }
+    "{\"total\": $total, \"offset\": $offset, \"count\": $count, \"photos\": [$list]}"
+}
+
+/// rate: photo (or photos: an array) with rating 0..5, flag and label, at least one of the three.
+fn App.control_rate(mut a: App, p: std.json.Value) -> str needs { catalog.Native } fails { Refused } {
+    let ids: Vec<catalog.PhotoId> = []
+    if p.get_view("photos") is .Some(v) {
+        let items = json_items(v) ?? []
+        if items.is_empty() || items.len() > 2000 { fail Refused { text: "photos must be an array of 1 to 2000 photo paths or ids" } }
+        for item in items {
+            let .Some(target) = item.as_str_view() else { fail Refused { text: "photos must contain strings" } }
+            ids.push(a.resolve_photo(target)?)
+        }
+        if p.get_view("photo").is_some() { fail Refused { text: "use photo or photos, not both" } }
+    } else {
+        ids.push(a.resolve_photo(param_name(p, "photo"))?)
+    }
+    let rating = int_in(p, "rating", 0, 5, "rating must be 0..5")?
+    let flag = pick_in(p)?
+    let label = label_in(p)?
+    if rating.is_none() && flag.is_none() && label.is_none() { fail Refused { text: "give rating, flag or label" } }
+
+    for id in ids {
+        if rating is .Some(r) { a.cat.set_rating(id, r) }
+        if flag is .Some(f) { a.cat.set_flag(id, f) }
+        if label is .Some(l) { a.cat.set_label(id, l) }
+    }
+    a.redraw()
+    let rows = [a.rate_row(id) for id in ids]
+    "{\"count\": ${ids.len()}, \"photos\": [${std.text.join(rows, ", ")}]}"
+}
+
+priv fn App.rate_row(a: App, id: catalog.PhotoId) -> str {
+    let .Some(p) = a.cat.photo(id) else { return "null" }
+    "{\"id\": ${json_id(id.raw)}, \"name\": ${json_text(p.name())}, \"rating\": ${p.rating}, \"flag\": \"${flag_key(p.flag)}\", \"label\": \"${label_key(p.label)}\"}"
+}
+
+/// models: the AI models and their state. download: the id of a model to download; one at a time. The client reads the
+/// list again to see how far it is.
+fn App.control_models(mut a: App, p: std.json.Value) -> str needs { AppSys } fails { Refused } {
+    if text_in(p, "download", "download must be a model id")? is .Some(want) { a.control_download(want)? }
+    let rows: Vec<str> = []
+    for k in ai.Kind.values() {
+        let row = "{\"id\": ${json_text(k.name())}, \"installed\": ${ai.Models.present(k)}, \"bundled\": ${k.bundled().is_some()}"
+        if ai.Models.info(k) is .Some(i) { row.push(", \"bytes\": ${i.bytes}, \"use\": ${json_text(i.use)}, \"license\": ${json_text(i.license)}") }
+        if a.ai.download == .Some(k) { row.push(", \"downloading\": ${decimal(ai.Downloads.progress(), 3)}") }
+        if ai.Models.loaded(k) { row.push(", \"loaded\": true") }
+        if a.ai.model_failed.contains(k) { row.push(", \"failed\": true") }
+        row.push("}")
+        rows.push(row)
+    }
+    let error = if a.ai.error.is_empty() { "" } else { ", \"error\": ${json_text(a.ai.error)}" }
+    "{\"runtime\": ${ai.Models.available()}, \"models\": [${std.text.join(rows, ", ")}]$error}"
+}
+
+priv fn App.control_download(mut a: App, want: str) needs { AppSys } fails { Refused } {
+    let kinds = [k for k in ai.Kind.values() if k.name() == want]
+    if kinds.is_empty() { fail Refused { text: "unknown model: $want" } }
+    let k = kinds[0]
+    if ai.Models.present(k) { return }
+    if a.ai.download is .Some(other) && other != k { fail Refused { text: "the download of ${other.name()} runs; try again when it is done" } }
+    if ai.Models.info(k).is_none() { fail Refused { text: "no download source for $want" } }
+    a.ai_download(k)
+    if a.ai.download.is_none() { fail Refused { text: "cannot start the download of $want" } }
+    a.redraw()
+}
+
+fn App.control_luts(a: App) -> str {
+    let rows = ["{\"id\": ${json_id(l.id)}, \"name\": ${json_text(l.name)}, \"space\": ${json_text(catalog.lut_space_key(l.space))}, \"missing\": ${l.missing}}" for l in a.cat.luts]
+    "{\"luts\": [${std.text.join(rows, ", ")}]}"
+}
+
+/// select: shows a photo of the catalog. The file of another photo is added to the catalog first and opens later.
+fn App.control_select(mut a: App, p: std.json.Value) -> str needs { AppSys } fails { Refused } {
+    let target = param_name(p, "photo")
+    if target.is_empty() { fail Refused { text: "missing photo" } }
+    match try a.resolve_photo(target) {
+        .Ok(id) => {
+            a.activate_photo(id)
+            "{\"photo\": ${a.photo_info(id)}}"
+        }
+        .Err(e) => {
+            let .Some(abs) = catalog.absolute_path(target) else { fail e }
+            if !catalog.is_supported(abs) || !file_exists(abs) { fail e }
+            a.open_path(abs)
+            "{\"pending\": true, \"path\": ${json_text(abs)}}"
+        }
+    }
+}
+
+/// open: adds a folder or a file, as the command line does.
+fn App.control_open(mut a: App, p: std.json.Value) -> str needs { AppSys } fails { Refused } {
+    let path = param_name(p, "path")
+    if path.is_empty() { fail Refused { text: "missing path" } }
+    a.open_path(path)
+    "{\"accepted\": true, \"path\": ${json_text(path)}}"
+}

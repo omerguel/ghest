@@ -1,0 +1,362 @@
+/// Brush masks (core brush: the strokes of a photo and their revision).
+///
+/// Each brush component owns a tile of BRUSH_TILE x BRUSH_TILE texels (R8, the
+/// photo's long edge across the tile). The tiles form one atlas texture,
+/// BRUSH_COLS per row. The strokes are rasterized on the CPU, dab by dab (dabs
+/// every quarter radius along the stroke). Strokes are append-only, so when only
+/// new strokes came since the last render, only those are stamped into the
+/// tiles. A new atlas texture is made whenever a tile changed (the render may
+/// still read the old one on the GPU). The develop kernels sample the atlas
+/// through the component records (mask.blood: the affine map from oriented px to
+/// the atlas uv, and the tile rect).
+namespace develop
+
+pub const BRUSH_TILE: u64 = 1024
+pub const BRUSH_COLS: u64 = 8
+
+pub struct BrushCache {
+    /// Tile i holds the brush component uids[i].
+    pub uids: Vec<u32> = []
+    /// Tile content, BRUSH_TILE rows of BRUSH_TILE texels.
+    pub tiles: Vec<Vec<u8>> = []
+    /// Last stroke applied (brush_rev of the render).
+    pub rev: u32 = 0
+    /// Strokes applied: strokes[..applied] of the store.
+    pub applied: u64 = 0
+    /// none() without brush components.
+    pub atlas: mtl.Texture = mtl.Texture.none()
+    /// Rows of tiles in the atlas.
+    pub rows: u64 = 0
+    /// Tile i takes its content from ai (AI mask kinds).
+    pub is_ai: Vec<bool> = []
+    /// Signed expansion and softening of each AI tile.
+    pub edges: Vec<[f32; 2]> = []
+    /// Number of tiles of the store the non-AI tiles were filled from.
+    pub store_tiles_seen: u64 = 0
+    /// AI mask content by component uid (set_ai_mask), content size texels.
+    pub ai: Map<u32, Vec<u8>> = Map.new()
+    /// Bumped by set_ai_mask.
+    pub ai_rev: u32 = 0
+    /// ai_rev the tiles hold.
+    pub ai_seen: u32 = 0
+    /// Oklab of the photo at the content size (brush_photo_colors): the auto masks compare with it.
+    pub photo: Vec<[f32; 3]> = []
+}
+
+/// Kinds with a tile: brushes and AI masks (the shader samples both the same way).
+pub fn is_tile_kind(k: core.MaskKind) -> bool { k == .Brush || k.is_ai() }
+
+/// Texels of the tile content for the photo: the long edge spans BRUSH_TILE. It is also
+/// the size of an AI mask.
+pub fn Source.brush_content_size(s: Source) -> (u64, u64) { brush_grid_size(s.full_w, s.full_h) }
+
+pub fn brush_grid_size(full_w: u64, full_h: u64) -> (u64, u64) {
+    let long = std.num.max(std.num.max(full_w, full_h), 1).to_f32()
+    let w = (BRUSH_TILE.to_f32() * full_w.to_f32() / long + 0.5).to_u64()
+    let h = (BRUSH_TILE.to_f32() * full_h.to_f32() / long + 0.5).to_u64()
+    (std.num.max(w, 1), std.num.max(h, 1))
+}
+
+/// Forgets the AI mask of component uid (its geometry changed); the next ai_sync computes it again.
+pub fn Develop.drop_ai_mask(mut d: Develop, id: SourceId, uid: u32) {
+    let .Some(i) = d.sources.index_of_opt(id) else { return }
+    let list = d.sources.values_view_mut()
+    if list[i].brush.ai.remove(uid).is_none() { return }
+    list[i].brush.ai_rev += 1
+    d.target.invalidate(mut list[i], false)
+}
+
+/// Sets the AI mask content of component uid (brush_content_size texels, R8). The next
+/// render uses them.
+pub fn Develop.set_ai_mask(mut d: Develop, id: SourceId, uid: u32, move data: Vec<u8>) {
+    let .Some(i) = d.sources.index_of_opt(id) else { return }
+    let list = d.sources.values_view_mut()
+    list[i].put_ai_mask(uid, move data)
+    d.target.invalidate(mut list[i], false)
+}
+
+priv fn Source.put_ai_mask(mut s: Source, uid: u32, move data: Vec<u8>) {
+    s.brush.ai.insert(uid, move data)
+    s.brush.ai_rev += 1
+}
+
+/// True when the AI mask of component uid is loaded for the source.
+pub fn Develop.has_ai_mask(d: Develop, id: SourceId, uid: u32) -> bool { if d.source(id) is .Some(s) { s.brush.ai.contains(uid) } else { false } }
+
+/// Brings the tiles and the atlas of s up to date with the strokes in use in p. store: the
+/// strokes of the photo (catalog).
+pub fn Source.brush_prepare(mut s: Source, p: core.EditParams, store: Option<view core.BrushStore>) needs { mtl.Gpu } {
+    let (cw, ch) = s.brush_content_size()
+    match s.brush.update(cw, ch, p, store) {
+        .Same => {}
+        .Empty => s.brush.release()
+        .Changed => s.brush.upload()
+    }
+}
+
+/// What BrushCache.update did to the tiles.
+@derive(Copy, Eq)
+pub enum BrushChange { Same, Empty, Changed }
+
+/// The CPU part of brush_prepare: the tiles of the components in p, cw x ch the content size.
+pub fn BrushCache.update(mut b: BrushCache, cw: u64, ch: u64, p: core.EditParams, store: Option<view core.BrushStore>) -> BrushChange {
+    let uids: Vec<u32> = []
+    let is_ai: Vec<bool> = []
+    let edges: Vec<[f32; 2]> = []
+    for g in 0..p.mask_count {
+        if !p.mask_groups[g].visible { continue }
+        for k in 0..p.mask_groups[g].count {
+            let m = p.mask_groups[g].masks[k]
+            if !m.visible || !is_tile_kind(m.kind) { continue }
+            uids.push(m.uid)
+            is_ai.push(m.kind != .Brush)
+            edges.push([m.ai_expand, m.ai_soften])
+        }
+    }
+    let .Some(st) = store else {
+        b.clear()
+        return .Empty
+    }
+    if uids.is_empty() {
+        b.clear()
+        return .Empty
+    }
+    let changed = false
+    if b.uids != uids {
+        b.clear()
+        for _ in uids { b.tiles.push(empty_tile()) }
+        b.uids = move uids
+        b.is_ai = move is_ai
+        b.edges = edges.clone()
+        changed = true
+    }
+    // Durable raster base tiles changed (or the tile list was rebuilt): fill
+    // non-AI tiles from their store tile and reapply strokes over the base.
+    if b.store_tiles_seen != st.tiles.len() {
+        b.store_tiles_seen = st.tiles.len()
+        b.fill_base(cw, ch, st)
+        changed = true
+    }
+    for i in 0..edges.len() {
+        if b.edges[i] != edges[i] {
+            b.edges[i] = edges[i]
+            b.ai_seen = 0
+        }
+    }
+    if b.ai_seen != b.ai_rev {
+        // New AI content: the AI tiles take it (or clear when a mask is not loaded).
+        for t in 0..b.uids.len() {
+            if !b.is_ai[t] { continue }
+            b.tiles[t] = empty_tile()
+            if b.ai.get_view(b.uids[t]) is .Some(data) { if data.len() == cw * ch { tile_fill(mut b.tiles[t], cw, ch, mask_edges(data[0..cw * ch], cw, ch, b.edges[t])) } }
+        }
+        b.ai_seen = b.ai_rev
+        changed = true
+    }
+    let target = st.in_use(p.brush_rev)
+    if target < b.applied || (b.applied > 0 && st.strokes[b.applied - 1].id != b.rev) {
+        // Undo or a new stroke after undo: the tiles hold other strokes.
+        b.fill_base(cw, ch, st)
+        changed = true
+    }
+    if b.applied < target { changed = true }
+    for i in b.applied..target {
+        let stroke = st.strokes[i]
+        let first = stroke.first.to_u64()
+        let tile: Option<u64> = .None
+        for t in 0..b.uids.len() { if b.uids[t] == stroke.comp { tile = .Some(t) } }
+        if tile is .Some(t) { brush_raster(mut b.tiles[t], cw, ch, stroke, st.points[first..first + stroke.count.to_u64()], b.photo) }
+    }
+    b.applied = target
+    b.rev = p.brush_rev
+    if !changed { return .Same }
+    b.rows = (b.uids.len() + BRUSH_COLS - 1) / BRUSH_COLS
+    .Changed
+}
+
+/// Sets the non-AI tiles to the base tiles of the store, without strokes.
+priv fn BrushCache.fill_base(mut b: BrushCache, cw: u64, ch: u64, st: core.BrushStore) {
+    for t in 0..b.uids.len() {
+        if b.is_ai[t] { continue }
+        b.tiles[t] = empty_tile()
+        if st.tile(b.uids[t], cw, ch) is .Some(data) { tile_fill(mut b.tiles[t], cw, ch, data) }
+    }
+    b.applied = 0
+}
+
+/// Forgets the tiles; the atlas stays for release().
+priv fn BrushCache.clear(mut b: BrushCache) {
+    b.tiles.clear()
+    b.uids.clear()
+    b.is_ai.clear()
+    b.edges.clear()
+    b.applied = 0
+    b.rev = 0
+    b.ai_seen = 0
+    b.store_tiles_seen = 0
+}
+
+/// A new atlas with the content of all tiles.
+priv fn BrushCache.upload(mut b: BrushCache) needs { mtl.Gpu } {
+    b.release()
+    b.atlas = mtl.Gpu.new_texture(mtl.TextureDesc { format: .R8Unorm, width: BRUSH_COLS * BRUSH_TILE, height: b.rows * BRUSH_TILE, storage: .Shared })
+    for i in 0..b.tiles.len() { b.atlas.write(mtl.Region { x: i % BRUSH_COLS * BRUSH_TILE, y: i / BRUSH_COLS * BRUSH_TILE, w: BRUSH_TILE, h: BRUSH_TILE }, 0, b.tiles[i], BRUSH_TILE) }
+}
+
+/// Gives the atlas back. The rest of the cache goes with its source.
+pub fn BrushCache.release(mut b: BrushCache) needs { mtl.Gpu } {
+    b.atlas.release_large()
+    b.atlas = mtl.Texture.none()
+}
+
+/// Index of the tile of a brush component.
+pub fn BrushCache.tile_of(b: BrushCache, uid: u32) -> Option<u64> {
+    for i in 0..b.uids.len() { if b.uids[i] == uid { return .Some(i) } }
+    .None
+}
+
+/// Stored normalized radius of a brush radius (fraction of the long edge), x and y.
+pub fn Source.brush_radius_norm(s: Source, frac: f32) -> core.Vec2 {
+    if s.full_w < 1 || s.full_h < 1 { return core.Vec2 {} }
+    let long = std.num.max(s.full_w, s.full_h).to_f32()
+    core.v2(frac * long / s.full_w.to_f32(), frac * long / s.full_h.to_f32())
+}
+
+priv fn empty_tile() -> Vec<u8> { Vec.zeroed_u8(BRUSH_TILE * BRUSH_TILE) }
+
+/// Copies cw x ch content into a tile (the tile is BRUSH_TILE wide, data is cw wide).
+priv fn tile_fill(mut tile: [u8], cw: u64, ch: u64, data: [u8]) { for y in 0..ch { std.slice.copy_bytes(mut tile[y * BRUSH_TILE..y * BRUSH_TILE + cw], data[y * cw..(y + 1) * cw]) } }
+
+/// Oklab of the photo at the content size of its source (nearest samples of the
+/// decoded pixels). The auto masks read it; it lives as long as the source. Takes
+/// tens of ms; safe on any thread.
+pub fn brush_photo_colors(img: core.PixelBuffer, meta: core.PhotoMetadata) -> Vec<[f32; 3]> {
+    let full = source_full_size(img, meta)
+    let (cw, ch) = brush_grid_size(full[0], full[1])
+    let out: Vec<[f32; 3]> = Vec.with_capacity(cw * ch)
+    // Linear light of the codes of an sRGB image; each one is computed on its first use.
+    let linear: Vec<f64> = if img.is_raw { [] } else { Vec.filled(65536, -1.0) }
+    for y in 0..ch {
+        let sy = std.num.min((2 * y + 1) * img.height / (2 * ch), img.height - 1)
+        for x in 0..cw {
+            let sx = std.num.min((2 * x + 1) * img.width / (2 * cw), img.width - 1)
+            let i = (sy * img.width + sx) * 4
+            let rgb: [f64; 3] = [0.0; 3]
+            for c in 0..3 {
+                let code = img.pixels[i + c].to_u64()
+                if code >= linear.len() {
+                    rgb[c] = code.to_f64() / 65535.0
+                    continue
+                }
+                if linear[code] < 0.0 { linear[code] = srgb_decode(code.to_f64() / 65535.0) }
+                rgb[c] = linear[code]
+            }
+            let lab = oklab_from_srgb_linear(rgb)
+            out.push([lab[0].to_f32(), lab[1].to_f32(), lab[2].to_f32()])
+        }
+    }
+    out
+}
+
+/// Gives a source the colors of brush_photo_colors when it was made without them.
+pub fn Develop.set_brush_photo(mut d: Develop, id: SourceId, move colors: Vec<[f32; 3]>) {
+    let .Some(i) = d.sources.index_of_opt(id) else { return }
+    let list = d.sources.values_view_mut()
+    let (cw, ch) = list[i].brush_content_size()
+    if list[i].brush.photo.is_empty() && colors.len() == cw * ch { list[i].brush.photo = move colors }
+}
+
+/// Oklab of the photo at stored normalized point n (the auto mask reference of a stroke).
+pub fn Source.brush_photo_at(s: Source, n: core.Vec2) -> [f32; 3] {
+    if s.brush.photo.is_empty() { return [0.0; 3] }
+    let (cw, ch) = s.brush_content_size()
+    let x = std.num.min((n.x * cw.to_f32()).to_u64(), cw - 1)
+    let y = std.num.min((n.y * ch.to_f32()).to_u64(), ch - 1)
+    s.brush.photo[y * cw + x]
+}
+
+/// Auto mask weight of a photo color against the stroke's reference: full within
+/// a small Oklab distance, gone beyond a larger one (the edges of the reference color).
+@inline
+pub fn brush_similar(c: [f32; 3], reference: [f32; 3]) -> f32 {
+    let x = c[0] - reference[0]
+    let y = c[1] - reference[1]
+    let z = c[2] - reference[2]
+    let t = (((x * x + y * y + z * z).sqrt() - 0.06) / (0.14 - 0.06)).clamp(0.0, 1.0)
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Stamps a stroke into a tile. pts are stored normalized points; cw, ch the
+/// content size of the tile. photo: the photo's Oklab at the content size (auto masks).
+pub fn brush_raster(mut tile: [u8], cw: u64, ch: u64, st: core.BrushStroke, pts: [[f32; 2]], photo: [[f32; 3]]) {
+    if pts.is_empty() { return }
+    let r = (st.size * BRUSH_TILE.to_f32()).max(0.5)
+    let spacing = (r * 0.25).max(0.5)
+    let sx = cw.to_f32()
+    let sy = ch.to_f32()
+    // Distance along the stroke of the next dab, and of the segment start.
+    let next: f32 = 0.0
+    let travelled: f32 = 0.0
+    for i in 0..pts.len() - 1 {
+        let ax = pts[i][0] * sx
+        let ay = pts[i][1] * sy
+        let dx = pts[i + 1][0] * sx - ax
+        let dy = pts[i + 1][1] * sy - ay
+        let l = (dx * dx + dy * dy).sqrt()
+        if l > 0.0 {
+            let ux = dx / l
+            let uy = dy / l
+            while next <= travelled + l {
+                dab(mut tile, cw, ch, ax + ux * (next - travelled), ay + uy * (next - travelled), r, st, photo)
+                next += spacing
+            }
+        }
+        travelled += l
+    }
+    let last = pts[pts.len() - 1]
+    dab(mut tile, cw, ch, last[0] * sx, last[1] * sy, r, st, photo)
+}
+
+/// First and end index of the texels that reach from lo to hi, of n texels.
+@inline
+priv fn span(lo: f32, hi: f32, n: u64) -> (u64, u64) {
+    let last = hi.to_i64() + 1
+    if last < 0 { return (0, 0) }
+    (lo.to_u64(), std.num.min(last.to_u64() + 1, n))
+}
+
+/// One dab: full inside the size ring r, a smooth falloff out to r (1 + feather).
+priv fn dab(mut tile: [u8], cw: u64, ch: u64, cx: f32, cy: f32, r: f32, st: core.BrushStroke, photo: [[f32; 3]]) {
+    let outer = r * (1.0 + st.feather.max(0.0))
+    let (x0, x1) = span(cx - outer, cx + outer, cw)
+    let (y0, y1) = span(cy - outer, cy + outer, ch)
+    if x0 >= x1 { return }
+    let paint = Paint { r, outer, target: if st.erase { 0.0 } else { st.density.clamp(0.0, 1.0) }, flow: st.flow.clamp(0.0, 1.0), reference: st.reference }
+    // Auto mask: only where the photo is like the stroke's reference color.
+    let auto = st.auto && photo.len() == cw * ch
+    for y in y0..y1 {
+        let at = y * BRUSH_TILE
+        let like = if auto { photo[y * cw + x0..y * cw + x1] } else { photo[0..0] }
+        dab_row(mut tile[at + x0..at + x1], x0, y.to_f32() + 0.5 - cy, paint, cx, like)
+    }
+}
+
+@derive(Copy)
+priv struct Paint { r: f32, outer: f32, target: f32, flow: f32, reference: [f32; 3] }
+
+/// The texels of a dab on one row, from texel x0 on; like: the photo there, for an auto mask.
+priv fn dab_row(mut row: [u8], x0: u64, dy: f32, p: Paint, cx: f32, like: [[f32; 3]]) {
+    for i in 0..row.len() {
+        let dx = (x0 + i).to_f32() + 0.5 - cx
+        let d = (dx * dx + dy * dy).sqrt()
+        let cov: f32 = 1.0
+        if d > p.r {
+            if d >= p.outer { continue }
+            let t = (d - p.r) / (p.outer - p.r)
+            cov = 1.0 - t * t * (3.0 - 2.0 * t)
+        }
+        if i < like.len() { cov *= brush_similar(like[i], p.reference) }
+        let cur = row[i].to_f32() / 255.0
+        row[i] = ((cur + (p.target - cur) * p.flow * cov) * 255.0 + 0.5).clamp(0.0, 255.0).to_u8()
+    }
+}

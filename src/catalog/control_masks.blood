@@ -1,0 +1,224 @@
+/// Masks in patches and in the schema: an array of groups. A group has one set of local
+/// adjustments and a curve, and up to 6 components that combine with add, subtract or
+/// intersect. The geometry is in stored coordinates (core.Mask), so a mask stays on the same
+/// photo content.
+namespace catalog
+
+/// Sets the local adjustments of obj ({"exposure": 0.5}), the same way for all commands that make
+/// or change masks. Returns which of them obj has, by Local.
+pub fn patch_local_adjust(mut adj: core.LocalAdjust, obj: std.json.Value, label: str = "adjust") -> [bool; 18] fails { PatchError } {
+    let has: [bool; 18] = [false; 18]
+    let .Object { keys, values } = obj else { return has }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let .Some(l) = core.Local.from_name(key) else { fail PatchError { text: "$label: unknown key ${quoted(key)}" } }
+        adj.set(l, value_in("$label.$key", values.get(i), (LOCALS[l.index()].2, LOCALS[l.index()].3))?)
+        has[l.index()] = true
+    }
+    has
+}
+
+/// The text under key of an object. Fails when it is something else.
+priv fn value_name(label: str, obj: std.json.Value, key: str) -> Option<str> fails { PatchError } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    let .Str { value } = v else { fail PatchError { text: "$label.$key: expected a name" } }
+    .Some(value.clone())
+}
+
+priv const MASK_KEYS: [str; 14] = [
+    "kind", "op", "invert", "visible", "uid", "amount", "feather", "a", "b", "angle", "ai_soften", "ai_expand", "range", "colors",
+]
+
+priv fn patch_mask(label: str, v: std.json.Value) -> core.Mask fails { PatchError } {
+    check_object(label, v, MASK_KEYS)?
+    let m = core.Mask {}
+    let .Some(kind) = value_name(label, v, "kind")? else { fail PatchError { text: "$label.kind: missing" } }
+    let .Some(k) = find_name(MASK_KIND_KEYS, kind) else { fail PatchError { text: "$label.kind: unknown value ${quoted(kind)}" } }
+    m.kind = core.MaskKind.at(k) ?? m.kind
+    if value_name(label, v, "op")? is .Some(name) {
+        let .Some(op) = find_case<core.MaskOp>(name) else { fail PatchError { text: "$label.op: unknown value ${quoted(name)}" } }
+        m.op = op
+    }
+    m.invert = patch_flag(label, v, "invert", false)?
+    m.visible = patch_flag(label, v, "visible", true)?
+    if v.get_view("uid") is .Some(x) { m.uid = value_u32("$label.uid", x)? }
+    m.amount = patch_num(label, v, "amount", 100.0, (0.0, 100.0))?
+    m.feather = patch_num(label, v, "feather", 100.0, (0.0, 100.0))?
+    if v.get_view("a") is .Some(x) { m.a = value_pair("$label.a", x)? }
+    if v.get_view("b") is .Some(x) { m.b = value_pair("$label.b", x)? }
+    m.angle = patch_num(label, v, "angle", 0.0, NO_LIMIT)?
+    if v.get_view("ai_soften") is .Some(x) {
+        if !m.kind.is_ai() { fail PatchError { text: "$label.ai_soften: only AI mask kinds have AI edge refinement" } }
+        m.ai_soften = value_in("$label.ai_soften", x, (0.0, 100.0))?
+    }
+    if v.get_view("ai_expand") is .Some(x) {
+        if !m.kind.is_ai() { fail PatchError { text: "$label.ai_expand: only AI mask kinds have AI edge refinement" } }
+        m.ai_expand = value_in("$label.ai_expand", x, (-64.0, 64.0))?
+    }
+    if v.get_view("range") is .Some(x) {
+        if !(m.kind is .LuminanceRange | .ColorRange) { fail PatchError { text: "$label.range: only luminance and color components have a range" } }
+        m.range = value_pair("$label.range", x)?
+        for i in 0..2u64 {
+            if m.range[i] < 0.0 || m.range[i] > 100.0 { fail PatchError { text: "$label.range[$i]: ${f32_text(m.range[i])} outside [0, 100]" } }
+        }
+    }
+    if v.get_view("colors") is .Some(x) {
+        if !(m.kind is .ColorRange) { fail PatchError { text: "$label.colors: only color components have colors" } }
+        let .Some(items) = as_list(x) else { fail PatchError { text: "$label.colors: expected an array" } }
+        if items.len() > core.MAX_RANGE_COLORS { fail PatchError { text: "$label.colors: at most ${core.MAX_RANGE_COLORS} samples" } }
+        for i in 0..items.len() { m.colors[i] = value_rgb("$label.colors[$i]", items[i])? }
+        m.ncolors = items.len().to_u8()
+    }
+
+    // The geometry that the kind needs.
+    let needed: [str] = match m.kind {
+        .LinearGradient | .RadialGradient | .Objects => ["a", "b"]
+        .LuminanceRange | .ColorRange => ["range"]
+        .Brush | .Subject | .Background | .People | .Sky => []
+    }
+    for key in needed { if v.get_view(key).is_none() { fail PatchError { text: "$label.$key: missing" } } }
+    if m.kind is .RadialGradient && (m.b[0] < 0.0 || m.b[1] < 0.0) { fail PatchError { text: "$label.b: radial radii must be >= 0" } }
+    m
+}
+
+priv fn value_rgb(key: str, v: std.json.Value) -> [u8; 3] fails { PatchError } {
+    let .Some(items) = as_list(v) else { fail PatchError { text: "$key: expected [r, g, b]" } }
+    if items.len() != 3 { fail PatchError { text: "$key: expected [r, g, b]" } }
+    let rgb: [u8; 3] = [0; 3]
+    for i in 0..3u64 {
+        let .Some(n) = value_int(items[i]) else { fail PatchError { text: "$key[$i]: expected an integer 0..255" } }
+        if n < 0 || n > 255 { fail PatchError { text: "$key[$i]: $n outside [0, 255]" } }
+        rgb[i] = n.to_u8()
+    }
+    rgb
+}
+
+priv fn patch_mask_group(label: str, default_name: str, v: std.json.Value) -> core.MaskGroup fails { PatchError } {
+    check_object(label, v, ["name", "node", "visible", "whole", "amount", "adjust", "curve", "components"])?
+    let g = core.MaskGroup {}
+    g.set_title(default_name)
+    if v.get_view("name") is .Some(x) {
+        let .Str { value: name } = x else { fail PatchError { text: "$label.name: expected a string" } }
+        if name.len() > core.MASK_NAME_LEN - 1 { fail PatchError { text: "$label.name: at most ${core.MASK_NAME_LEN - 1} bytes" } }
+        if !name.is_empty() { g.set_title(name) }
+    }
+    if v.get_view("node") is .Some(x) {
+        let n = value_int(x) ?? -1
+        if n < 0 || n >= core.MAX_NODES.to_i64() { fail PatchError { text: "$label.node: expected an integer 0..${core.MAX_NODES - 1}" } }
+        g.node = n.to_u64()
+    }
+    g.visible = patch_flag(label, v, "visible", true)?
+    g.whole = patch_flag(label, v, "whole", false)?
+    g.amount = patch_num(label, v, "amount", 100.0, (0.0, 100.0))?
+    if v.get_view("adjust") is .Some(x) {
+        if !(x is .Object { .. }) { fail PatchError { text: "$label.adjust: expected an object" } }
+        patch_local_adjust(mut g.adjust, x, "$label.adjust")?
+    }
+    if v.get_view("curve") is .Some(x) {
+        let key = "$label.curve"
+        let .Some(items) = as_list(x) else { fail PatchError { text: "$key: expected an array of [x, y] points" } }
+        if items.len() == 1 || items.len() > core.MAX_CURVE_POINTS {
+            fail PatchError { text: "$key: expected 2..${core.MAX_CURVE_POINTS} points or an empty array" }
+        }
+        g.curve = patch_curve(key, items)?
+    }
+    let .Some(x) = v.get_view("components") else { fail PatchError { text: "$label.components: missing (expected an array)" } }
+    let .Some(items) = as_list(x) else { fail PatchError { text: "$label.components: expected an array" } }
+    if items.len() > core.MAX_MASK_COMPONENTS { fail PatchError { text: "$label.components: at most ${core.MAX_MASK_COMPONENTS} components" } }
+    for i in 0..items.len() { g.masks[i] = patch_mask("$label.components[$i]", items[i])? }
+    g.count = items.len()
+    g
+}
+
+priv fn patch_masks(mut p: core.EditParams, v: std.json.Value) fails { PatchError } {
+    let .Some(items) = as_list(v) else { fail PatchError { text: "masks: expected an array" } }
+    if items.len() > core.MAX_MASK_GROUPS { fail PatchError { text: "masks: at most ${core.MAX_MASK_GROUPS} groups" } }
+    p.mask_groups = [core.MaskGroup {}; 16]
+    for i in 0..items.len() { p.mask_groups[i] = patch_mask_group("masks[$i]", "Mask ${i + 1}", items[i])? }
+    p.mask_count = items.len()
+}
+
+priv fn write_masks_schema(mut b: str) {
+    push_field(mut b, "masks", "array")
+    b.push(", \"max\": ${core.MAX_MASK_GROUPS}")
+    b.push(r#", "default": [], "description": "Local adjustment mask groups. Components combine with add, subtract or intersect; "#)
+    b.push(r#"each group has one set of local adjustments and an optional local curve.""#)
+    b.push(r#", "coordinates": {"space": "stored normalized", "origin": "top-left of the decoded, unrotated image""#)
+    b.push(r#", "units": "x is a fraction of decoded image width, y is a fraction of decoded image height""#)
+    b.push(r#", "note": "Mask geometry stays on the same photo content through orientation, quarter turns, straighten, crop, "#)
+    b.push(r#"transform, lens correction and zoom. Coordinates can lie outside 0..1, for example radial radii above 1 or handles "#)
+    b.push(r#"moved past the frame.""#)
+    b.push(r#", "geometry": {"linear": {"a": "start of gradient (full effect)", "b": "end of gradient (no effect)"}"#)
+    b.push(r#", "radial": {"a": "center", "b": "radii [rx, ry], fractions of decoded image width", "angle": "rotation in degrees"}"#)
+    b.push(r#", "objects": {"a": "box corner", "b": "opposite box corner"}"#)
+    b.push(r#", "brush": {"note": "brush stroke pixels live in the brush store; uid names the component"}}}"#)
+    b.push(r#", "item": {"type": "object", "required": ["components"], "fields": {"#)
+    push_field(mut b, "name", "string")
+    b.push(", \"max_length\": ${core.MASK_NAME_LEN - 1}, \"default\": \"Mask <index+1>\"}")
+    push_field(mut b, "node", "integer")
+    b.push(", \"min\": 0, \"max\": ${core.MAX_NODES - 1}, \"default\": 0, \"note\": \"the graph node of the group\"}")
+    push_field(mut b, "visible", "boolean")
+    b.push(", \"default\": true}")
+    push_field(mut b, "whole", "boolean")
+    b.push(r#", "default": false, "note": "with no component the group acts on the whole image"}"#)
+    push_field(mut b, "amount", "number")
+    b.push(r#", "min": 0, "max": 100, "default": 100}"#)
+    push_field(mut b, "adjust", "object")
+    b.push(r#", "default": {}, "description": "Local adjustments of the mask group. Missing or zero values are neutral.", "fields": {"#)
+    for (l, label, lo, hi) in LOCALS {
+        push_field(mut b, l.name(), "number")
+        b.push(", \"label\": \"$label\"")
+        push_range(mut b, (lo, hi))
+        b.push(", \"default\": 0}")
+    }
+    b.push("}}")
+    push_field(mut b, "curve", "array")
+    b.push(", \"min_points\": 2, \"max_points\": ${core.MAX_CURVE_POINTS}, \"allow_empty\": true, \"point_format\": \"[x, y]\"")
+    b.push(r#", "min": 0, "max": 1, "default": [], "note": "empty or fewer than 2 points = no curve; x must increase"}"#)
+    write_mask_schema(mut b)
+    b.push("}}}")
+}
+
+priv fn write_mask_schema(mut b: str) {
+    push_field(mut b, "components", "array")
+    b.push(", \"max\": ${core.MAX_MASK_COMPONENTS}")
+    b.push(r#", "default": [], "item": {"type": "object", "required": ["kind"], "fields": {"#)
+    push_field(mut b, "kind", "enum")
+    b.push(", \"values\": ")
+    write_names(mut b, MASK_KIND_KEYS)
+    b.push(", \"default\": \"linear\"}")
+    push_field(mut b, "op", "enum")
+    b.push(", \"values\": ")
+    write_names(mut b, [op.name() for op in core.MaskOp.values()])
+    b.push(", \"default\": \"add\"}")
+    push_field(mut b, "invert", "boolean")
+    b.push(", \"default\": false}")
+    push_field(mut b, "visible", "boolean")
+    b.push(", \"default\": true}")
+    push_field(mut b, "uid", "integer")
+    b.push(r#", "min": 0, "max": 4294967295, "default": 0"#)
+    b.push(r#", "note": "Preserve brush and AI component IDs and object prompts. Use mask or region_mask to create selections."}"#)
+    push_field(mut b, "amount", "number")
+    b.push(r#", "min": 0, "max": 100, "default": 100}"#)
+    push_field(mut b, "feather", "number")
+    b.push(r#", "min": 0, "max": 100, "default": 100, "note": "radial gradient and luminance range"}"#)
+    for key in ["a", "b"] {
+        push_field(mut b, key, "array")
+        b.push(r#", "length": 2, "item": {"type": "number"}, "coordinates": "stored normalized", "default": [0, 0]}"#)
+    }
+    push_field(mut b, "angle", "number")
+    b.push(r#", "unit": "degrees", "default": 0}"#)
+    push_field(mut b, "ai_soften", "number")
+    b.push(r#", "min": 0, "max": 100, "default": 0, "note": "AI mask kinds: edge soften"}"#)
+    push_field(mut b, "ai_expand", "number")
+    b.push(r#", "min": -64, "max": 64, "default": 0, "note": "AI mask kinds: edge expand in tile px (+ grows, - shrinks)"}"#)
+    push_field(mut b, "range", "array")
+    b.push(r#", "length": 2, "min": 0, "max": 100, "item": {"type": "number"}, "default": [0, 0]"#)
+    b.push(r#", "note": "luminance: [low, high]; color: [tolerance, 0]"}"#)
+    push_field(mut b, "colors", "array")
+    b.push(", \"max\": ${core.MAX_RANGE_COLORS}")
+    b.push(r#", "default": [], "item": {"type": "array", "length": 3, "min": 0, "max": 255, "integers": true}"#)
+    b.push(r#", "note": "color range samples, sRGB 0..255"}"#)
+    b.push(r#"}, "required_by_kind": {"linear": ["kind", "a", "b"], "radial": ["kind", "a", "b"], "objects": ["kind", "a", "b"]"#)
+    b.push(r#", "luminance": ["kind", "range"], "color": ["kind", "range"]}}}"#)
+}

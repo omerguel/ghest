@@ -1,0 +1,68 @@
+/// The generative remove without its model: the crop of a stroke, and the tone and the grain of a fill.
+namespace app
+
+priv const PATCH_SIDE: u64 = 256
+
+/// A photo with a slow change of the light, and noise of a size on it.
+priv fn grainy_photo(noise: f32) -> Vec<f32> {
+    let px: Vec<f32> = Vec.with_capacity(PATCH_SIDE * PATCH_SIDE * 3)
+    for y in 0..PATCH_SIDE {
+        for x in 0..PATCH_SIDE {
+            for c in 0..3u64 { px.push(0.4 + x.to_f32() / 2560.0 + noise * ((tile_hash(x, y, c) >> 40) % 1000).to_f32() / 1000.0) }
+        }
+    }
+    px
+}
+
+/// A hole in the middle: 1 in a disc of 40 texels, else 0.
+priv fn disc_hole() -> Vec<f32> {
+    let hole: Vec<f32> = Vec.with_capacity(PATCH_SIDE * PATCH_SIDE)
+    for y in 0..PATCH_SIDE { for x in 0..PATCH_SIDE { hole.push(if core.v2(x.to_f32() - 128.0, y.to_f32() - 128.0).length() < 40.0 { 1.0 } else { 0.0 }) } }
+    hole
+}
+
+/// Mean square of the values in the hole.
+priv fn hole_energy(xs: [f32], hole: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for i in 0..xs.len() {
+        sum += xs[i] * xs[i] * hole[i / 3]
+        n += hole[i / 3]
+    }
+    sum / n
+}
+
+test "the crop of a stroke stays on the photo" {
+    let tex: [u64; 2] = [6000, 4000]
+    assert remove_crop(core.RetouchSpot { center: [0.01, 0.99], radius: 0.01 }, tex) is .Some((at, side)) && at == [0, 3488] && side == 512
+    // The crop grows with the hole up to its limit; a hole that leaves no room for the photo has no crop.
+    assert remove_crop(core.RetouchSpot { center: [0.5, 0.5], radius: 0.04 }, tex) is .Some((at, side)) && at == [2488, 1488] && side == 1024
+    assert remove_crop(core.RetouchSpot { center: [0.5, 0.5], radius: 0.1 }, tex).is_none()
+}
+
+test "a dark fill gets the tone of the photo" {
+    let photo = grainy_photo(0.0)
+    let hole = disc_hole()
+    let fill: Vec<f32> = [photo[i] * (1.0 - 0.2 * hole[i / 3]) for i in 0..photo.len()]
+    remove_tone(photo, mut fill, hole, PATCH_SIDE)
+    for i in 0..fill.len() { assert (fill[i] - photo[i]).abs() < 0.005 }
+}
+
+test "a smooth fill gets the grain of the photo" {
+    let photo = grainy_photo(0.04)
+    let hole = disc_hole()
+    let fill = remove_blur(photo, PATCH_SIDE, 3, 8)
+    let grain = remove_grain(photo, mut fill, hole, remove_blur(hole, PATCH_SIDE, 1, 3), PATCH_SIDE, 7) ?? []
+    let low = remove_blur(photo, PATCH_SIDE, 3, 2)
+    let texture: Vec<f32> = [photo[i] - low[i] for i in 0..photo.len()]
+    assert grain.len() == photo.len()
+    let ratio = hole_energy(grain, hole) / hole_energy(texture, hole)
+    assert ratio > 0.8 && ratio < 1.2
+}
+
+test "a fill in a pattern of the scene stays as the model made it" {
+    let photo: Vec<f32> = [0.5 + 0.1 * (i / 3 % PATCH_SIDE).to_f32().sin() for i in 0..PATCH_SIDE * PATCH_SIDE * 3]
+    let hole = disc_hole()
+    let fill = photo.clone()
+    assert remove_grain(photo, mut fill, hole, remove_blur(hole, PATCH_SIDE, 1, 3), PATCH_SIDE, 7).is_none() && fill == photo
+}

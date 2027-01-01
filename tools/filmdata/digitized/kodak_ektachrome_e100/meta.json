@@ -1,0 +1,72 @@
+{
+  "stock_id": "kodak_ektachrome_e100",
+  "name": "Kodak Professional Ektachrome E100",
+  "maker": "Kodak",
+  "documents": [
+    {
+      "title": "E-4000",
+      "url": "https://imaging.kodakalaris.com/sites/default/files/files/products/e4000_ektachrome_100.pdf",
+      "revision": "2018-08 (Revised 8-18)",
+      "pages": [
+        1,
+        2,
+        3,
+        4
+      ]
+    }
+  ],
+  "method": "vector paths from the PDF (pymupdf get_drawings), axes fitted to tick marks; tools/filmdata/digitize_color.py",
+  "log_h_axis": "log lux-seconds",
+  "log_h_ref": null,
+  "facts": {
+    "iso": 100,
+    "iso_filtered": [
+      {
+        "light": "photolamp 3400 K",
+        "filter": "WRATTEN 80B",
+        "iso": 32
+      },
+      {
+        "light": "tungsten 3200 K",
+        "filter": "WRATTEN 80A",
+        "iso": 25
+      }
+    ],
+    "process": "E-6",
+    "densitometry": "Status A",
+    "base_thickness_um": null,
+    "base_type": null,
+    "antihalation": null,
+    "rms48_at_1": 8,
+    "rms_note": "diffuse rms granularity 8 ('extremely fine'), read at a gross diffuse visual density of 1.0 with a 48 um aperture",
+    "reciprocity": [
+      {
+        "t_s": 0.0001,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 10,
+        "stops": 0,
+        "filter": ""
+      },
+      {
+        "t_s": 120,
+        "stops": null,
+        "filter": "CC10R"
+      }
+    ],
+    "push": {
+      "push1_first_developer_min": 8,
+      "note": "push by longer first developer; push 1 (EI 200) = 8 min first developer; push 1/2 and push 1 offered by labs; no push curves published"
+    },
+    "multiple_flash": "no correction up to 4 flashes; 8 flashes: CC05M",
+    "pgi": null,
+    "other": "Reciprocity: no correction 1/10000 s to 10 s; at 120 s add CC10R (exposure change not stated). Sensitivity plot: density E.N.D. = 1.0 (equivalent neutral density), effective exposure 1/10 s. Dye plot: dyes normalized to form a visual neutral density of 1.0 for a 5000 K viewing illuminant."
+  },
+  "rms_x": null,
+  "pgi_note": null,
+  "mtf_note": "response in percent vs cycles/mm, as printed (log-log plot); daylight exposure",
+  "sensitivity_note": "log10 sensitivity, sensitivity = 1/(exposure in erg/cm^2) to reach the stated density",
+  "notes": "p1: EI, rms 8; p2: reciprocity; p3: rms note, MTF, characteristic curves (Status A, daylight 1/100 s, no Log H Ref printed); p4: spectral sensitivity, spectral dye density (isolated Y, M, C + neutral). Dye column 'midscale' = the printed visual-neutral (1.0) curve. The yellow dye path ends at 680 nm; a short separate segment continues it to 700 nm and is joined. No base thickness or antihalation information in the sheet."
+}

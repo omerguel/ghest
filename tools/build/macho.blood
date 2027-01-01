@@ -1,0 +1,80 @@
+namespace build
+
+/// The load commands of one Mach-O file that matter for a bundle.
+@derive(Eq)
+pub struct MachO {
+    pub path: str
+    /// Install name of a library, empty for a program.
+    pub id: str = ""
+    pub deps: Vec<str> = []
+    pub rpaths: Vec<str> = []
+}
+
+/// Reads the text of `otool -l file...`. A file starts with a `path:` line, its load commands
+/// are indented:
+/// ```text
+///           cmd LC_LOAD_DYLIB
+///       cmdsize 88
+///          name /opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib (offset 24)
+/// ```
+priv fn parse_load_commands(text: str) -> Vec<MachO> {
+    let out: Vec<MachO> = []
+    let cmd = ""
+    for line in text.lines() {
+        if line == "" { continue }
+        if !line.starts_with(" ") && !line.starts_with("\t") {
+            if line.ends_with(":") && !line.starts_with("Load command") {
+                out.push(MachO { path: line[..line.len() - 1].clone() })
+            }
+            continue
+        }
+        if out.is_empty() { continue }
+        let l = line.trim_view()
+        let last = out.len() - 1
+        if l.starts_with("cmd ") {
+            cmd = l[4..].trim()
+        } else if l.starts_with("name ") {
+            let name = without_offset(l[5..])
+            if cmd == "LC_ID_DYLIB" { out[last].id = name } else if is_dylib_load(cmd) { out[last].deps.push(name) }
+        } else if l.starts_with("path ") && cmd == "LC_RPATH" {
+            out[last].rpaths.push(without_offset(l[5..]))
+        }
+    }
+    out
+}
+
+priv fn is_dylib_load(cmd: str) -> bool {
+    cmd == "LC_LOAD_DYLIB" || cmd == "LC_LOAD_WEAK_DYLIB" || cmd == "LC_REEXPORT_DYLIB"
+        || cmd == "LC_LOAD_UPWARD_DYLIB" || cmd == "LC_LAZY_LOAD_DYLIB"
+}
+
+/// `/usr/lib/libz.1.dylib (offset 24)` without the last part.
+priv fn without_offset(s: str) -> str {
+    let at = s.rfind(" (offset ") catch { NotFound { .. } => return s.trim() }
+    s[..at].trim()
+}
+
+/// A library that every Mac has.
+priv fn is_system(dep: str) -> bool { dep.starts_with("/usr/lib/") || dep.starts_with("/System/") }
+
+/// The places where a library named dep can be, for a file that is not in a bundle yet.
+/// Homebrew is the last place for `@rpath`.
+priv fn places(file: MachO, dep: str) -> Vec<str> {
+    let dir = std.path.parent_view_in(.Posix, file.path) ?? "."
+    if dep.starts_with("@rpath/") {
+        let rest = dep[7..]
+        let out: Vec<str> = []
+        for r in file.rpaths { out.push("${beside(r, dir)}/$rest") }
+        out.push("$HOMEBREW/lib/$rest")
+        return out
+    }
+    [beside(dep, dir)]
+}
+
+/// Puts dir in the place of `@loader_path` and `@executable_path`.
+priv fn beside(path: str, dir: str) -> str {
+    for root in ["@loader_path", "@executable_path"] {
+        if path.starts_with(root) { return "$dir${path[root.len()..]}" }
+    }
+    path.clone()
+}

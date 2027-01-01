@@ -1,0 +1,158 @@
+/// Undo and redo of the photos. The files are in history_file.blood.
+namespace catalog
+
+/// Pushes with the same name within this time (nanoseconds) merge into one step, so a slider
+/// drag without begin_change and end_change still makes one step.
+pub const HISTORY_COALESCE: i64 = 600_000_000
+pub const HISTORY_MAX_STEPS: u64 = 500
+/// Histories stay in memory when the user goes to another photo. Over this many steps in all
+/// (about 21 KB each), the least recently opened go.
+pub const HISTORY_MAX_TOTAL_STEPS: u64 = 4000
+
+pub fn History.new(initial: core.EditParams, name: str = "Open") -> History {
+    History { steps: [EditState { name: name.clone(), params: initial }], sealed: true }
+}
+
+/// Opens the history of a photo: read on first use from its file, or made from its saved edit. Returns its index in
+/// histories. Queries use history_if_open: they must not make histories or change their order.
+pub fn Catalog.history(mut c: Catalog, id: PhotoId) -> u64 needs { std.sys.Fs, Writer, lens.Profiles } {
+    c.history_tick += 1
+    let tick = c.history_tick
+    if c.histories.index_of_opt(id) is .None {
+        let (params, _) = c.load_edit(id)
+        let h = c.history_load(id, params) ?? History.new(params)
+        c.histories.insert(id, move h)
+    }
+    c.histories.modify(id) { mut h => h.used = tick }
+    c.histories.index_of_opt(id) ?? 0
+}
+
+pub fn Catalog.history_if_open(c: Catalog, id: PhotoId) -> Option<view History> { c.histories.get_view(id) }
+
+/// Frees histories that hold nothing to undo (only the open step, no snapshots: the next open
+/// makes the same one from the sidecar), then the least recently opened ones while all
+/// histories hold too many steps. keep (the open photo) stays.
+pub fn Catalog.history_trim(mut c: Catalog, keep: PhotoId) {
+    c.histories.retain { id, h => id == keep || h.steps.len() > 1 || !h.snapshots.is_empty() || h.in_change }
+    let total: u64 = 0
+    for h in c.histories.values_view() { total += h.steps.len() }
+    while total > HISTORY_MAX_TOTAL_STEPS {
+        let oldest: Option<u64> = .None
+        for i in 0..c.histories.len() {
+            if c.histories.keys_view()[i] == keep { continue }
+            if oldest is .Some(o) && c.histories.values_view()[o].used <= c.histories.values_view()[i].used { continue }
+            oldest = .Some(i)
+        }
+        let i = oldest ?? break
+        total -= c.histories.values_view()[i].steps.len()
+        let id = c.histories.keys_view()[i]
+        c.histories.remove(id)
+    }
+}
+
+/// Ends an open change in the history of the photo, if it has one (the user leaves the photo), and saves the history.
+pub fn Catalog.history_seal(mut c: Catalog, id: PhotoId) needs { Writer } {
+    let _ = c.histories.modify(id) { mut h => h.end_change() }
+    c.history_save(id)
+}
+
+/// A change saved without the Develop view (import preset): a step in the history of the
+/// photo, if it has one, so the history matches the sidecar.
+pub fn Catalog.history_note(mut c: Catalog, id: PhotoId, name: str, params: core.EditParams) needs { Writer } {
+    let _ = c.histories.modify(id) { mut h => h.push_sealed(name, params) }
+    c.history_save(id)
+}
+
+pub fn History.current(h: History) -> core.EditParams { h.steps[h.cursor].params }
+
+/// Starts an interactive change (slider drag). Every push until end_change changes one step.
+pub fn History.begin_change(mut h: History) {
+    h.in_change = true
+    h.change_step = .None
+}
+
+pub fn History.end_change(mut h: History) {
+    h.in_change = false
+    h.change_step = .None
+    h.sealed = true
+}
+
+/// Records params as the new current state. An empty name comes from the difference to the
+/// current step ("Exposure", "Crop", ...).
+pub fn History.push(mut h: History, name: str, params: core.EditParams) {
+    let cur = h.cursor
+    if params == h.steps[cur].params { return }
+    let step = if name.is_empty() { change_name(h.steps[cur].params, params) } else { name.clone() }
+    let now = core.now()
+    let at_top = cur + 1 == h.steps.len()
+    let merge = if h.in_change {
+        at_top && h.change_step == .Some(cur)
+    } else {
+        at_top && !h.sealed && cur > 0 && h.steps[cur].name == step && now - h.last_push < HISTORY_COALESCE
+    }
+    h.last_push = now
+    h.unsaved = true
+    if merge {
+        h.steps[cur] = EditState { name: move step, params }
+        return
+    }
+    // A new step drops the redo branch.
+    h.steps.truncate(cur + 1)
+    // Step 0 (the state at open) stays, the oldest edit after it goes.
+    if h.steps.len() >= HISTORY_MAX_STEPS { let _ = h.steps.try_remove(1) }
+    h.steps.push(EditState { name: move step, params })
+    h.cursor = h.steps.len() - 1
+    h.sealed = false
+    if h.in_change { h.change_step = .Some(h.cursor) }
+}
+
+/// A step that merges with no other.
+fn History.push_sealed(mut h: History, name: str, params: core.EditParams) {
+    h.sealed = true
+    h.push(name, params)
+    h.sealed = true
+}
+
+pub fn History.can_undo(h: History) -> bool { h.cursor > 0 }
+
+pub fn History.can_redo(h: History) -> bool { h.cursor + 1 < h.steps.len() }
+
+/// False when there is nothing to undo.
+pub fn History.undo(mut h: History) -> bool {
+    if !h.can_undo() { return false }
+    h.cursor -= 1
+    h.sealed = true
+    h.unsaved = true
+    true
+}
+
+pub fn History.redo(mut h: History) -> bool {
+    if !h.can_redo() { return false }
+    h.cursor += 1
+    h.sealed = true
+    h.unsaved = true
+    true
+}
+
+/// Moves to a step (click in the history panel). Later steps stay for redo.
+pub fn History.go_to(mut h: History, step: i64) {
+    h.cursor = std.num.clamp(step, 0, h.steps.len().to_i64() - 1).to_u64()
+    h.sealed = true
+    h.unsaved = true
+}
+
+pub fn History.snapshot_add(mut h: History, name: str, params: core.EditParams) {
+    h.snapshots.push(EditState { name: name.clone(), params })
+    h.unsaved = true
+}
+
+pub fn History.snapshot_remove(mut h: History, index: u64) {
+    let _ = h.snapshots.try_remove(index)
+    h.unsaved = true
+}
+
+/// Restores a snapshot as a new history step.
+pub fn History.snapshot_apply(mut h: History, index: u64) {
+    let s = h.snapshots.get_cloned(index) ?? return
+    h.push_sealed(s.name, s.params)
+}

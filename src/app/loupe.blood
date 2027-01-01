@@ -1,0 +1,94 @@
+/// One photo in the center of the Library, and the zoom, pan and click handling that the Loupe
+/// and Develop share.
+namespace app
+
+/// The edit of the photo in the Loupe when Develop has not opened it.
+pub struct LoupeEdit {
+    priv photo: catalog.PhotoId = catalog.NO_PHOTO
+    /// Catalog.generation of params.
+    priv gen: u64 = 0
+    priv params: core.EditParams = core.EditParams {}
+}
+
+pub fn App.open_loupe(mut a: App) needs { AppSys } {
+    if a.current.is_none() { return }
+    a.loupe = true
+    let id = a.current
+    a.viewer_open(id)
+}
+
+priv fn App.loupe_params(mut a: App) -> core.EditParams needs { AppSys } {
+    let id = a.current
+    if a.edit.photo == id && a.cat.history_if_open(id).is_some() { return a.source_params(a.edit.params) }
+    if a.lib.loupe.photo != id || a.lib.loupe.gen != a.cat.generation {
+        a.lib.loupe.photo = id
+        a.lib.loupe.gen = a.cat.generation
+        a.lib.loupe.params = a.cat.load_edit(id).0
+    }
+    let p = a.lib.loupe.params
+    let raw = a.cat.photo(id) is .Some(photo) && photo.kind.is_raw()
+    if raw && !a.viewer.src_raw {
+        p.temperature = 0.0
+        p.tint = 0.0
+    }
+    p
+}
+
+pub fn App.loupe_view(mut a: App, r: core.Rect) needs { AppSys } {
+    let id = a.current
+    if a.viewer.photo != id { a.viewer_open(id) }
+    let area = ui.inset(r, 16.0, 16.0)
+    let params = a.loupe_params()
+    let _ = a.viewer_draw(area, params)
+    if !a.color_picker_view(area) { let _ = a.view_navigation(area, true) }
+}
+
+/// Zoom, pan and clicks on the photo in area. loupe: a click toggles the zoom and a double click
+/// closes the Loupe. True on a click that has no effect here.
+pub fn App.view_navigation(mut a: App, area: core.Rect, loupe: bool, animate_zoom: bool = true) -> bool needs { AppSys } {
+    let ia = a.ui.interact(a.ui.id("view"), area)
+    let over = a.ui.hoverable(area)
+    if over { a.view_wheel() }
+    if a.ui.right_clicked(area) {
+        let id = a.current
+        a.photo_menu_open(id)
+    }
+    if animate_zoom { a.viewer_zoom_animate() }
+    if ia.active && ia.dragged && a.viewer.zoom > 0.0 {
+        let d = a.ui.input.mouse_delta
+        a.viewer_pan_by(d)
+    }
+    if ia.pressed && ia.double_clicked && loupe {
+        a.loupe = false
+        a.scroll_to_current = true
+    } else if ia.clicked && loupe {
+        let at = a.ui.input.mouse_pos
+        a.viewer_toggle_zoom(at)
+    }
+    if a.viewer.zoom > 0.0 && over { a.platform_cursor(.Hand) }
+    ia.clicked && !loupe
+}
+
+/// Wheel, trackpad and pinch over the photo.
+priv fn App.view_wheel(mut a: App) needs { AppSys } {
+    let at = a.ui.input.mouse_pos
+    let pinch = a.ui.input.pinch
+    let ticks = a.ui.input.wheel_ticks.y
+    let scroll = a.ui.input.scroll
+    let zoom_key = a.ui.input.modifiers.contains(.Cmd) || a.ui.input.modifiers.contains(.Ctrl)
+    if pinch != 0.0 {
+        a.viewer_request_full()
+        a.viewer_zoom_by(pinch * PINCH_ZOOM_K, at)
+    } else if zoom_key && ticks != 0.0 {
+        a.viewer_request_full()
+        a.viewer_zoom_wheel(ticks, at)
+    } else if zoom_key && a.ui.input.scroll_precise {
+        // Momentum after the fingers lift would keep zooming.
+        if scroll.y != 0.0 && !a.ui.input.scroll_momentum {
+            a.viewer_request_full()
+            a.viewer_zoom_by(scroll.y * SCROLL_ZOOM_K, at)
+        }
+    } else if a.viewer.zoom > 0.0 && scroll != (core.Vec2 {}) {
+        a.viewer_pan_by(scroll)
+    }
+}

@@ -1,0 +1,558 @@
+/// A UI-like scene through the cached frame path over a sequence
+/// of changes, and probes of color, clip and anti-aliasing. Both painters run it.
+namespace gpu
+
+priv const DPI: f32 = 2.0
+/// The UI scene in points: 2400 x 1500 px.
+priv const UI_W: f32 = 1200.0
+priv const UI_H: f32 = 750.0
+priv const TEST_CLEAR: core.Color = core.Color { r: 0.1, g: 0.1, b: 0.11, a: 1.0 }
+
+/// 256 x 256 sRGB: hue gradient, checker, and a 1 px grid that shows mip quality.
+priv fn test_image() -> Vec<u8> {
+    let px: Vec<u8> = Vec.zeroed_u8(256 * 256 * 4)
+    for y in 0..256u64 {
+        for x in 0..256u64 {
+            let c: [u64; 3] = [x, y, 255 - x / 2]
+            if (x / 32 + y / 32) % 2 == 0 && y > 192 { c = [240, 240, 240] }
+            if x % 16 == 0 || y % 16 == 0 { c = [0, 0, 0] }
+            let i = (y * 256 + x) * 4
+            for k in 0..3 { px[i + k] = c[k].to_u8() }
+            px[i + 3] = 255
+        }
+    }
+    px
+}
+
+/// 512 x 192 coverage in 16 x 6 cells: rings and bars with soft edges, in place of a font.
+priv fn test_atlas() -> Vec<u8> {
+    let px: Vec<u8> = Vec.zeroed_u8(512 * 192)
+    for y in 0..192u64 {
+        for x in 0..512u64 {
+            let cell = (y / 32) * 16 + x / 32
+            let u = (x % 32).to_f32() - 15.5
+            let v = (y % 32).to_f32() - 15.5
+            let d = ((u * u + v * v).sqrt() - (5 + cell % 6).to_f32()).abs() - 1.5
+            if cell % 3 == 0 { d = d.min((u + (cell % 7).to_f32() - 3.0).abs() - 1.2) }
+            if cell % 4 == 1 { d = d.min((v * 0.9 + u * 0.3).abs() - 1.0) }
+            if u.abs().max(v.abs()) > 13.0 { d = 4.0 }
+            px[y * 512 + x] = to_u8(0.5 - d)
+        }
+    }
+    px
+}
+
+/// A renderer with the textures of the scenes.
+priv struct Bench { r: Renderer, image: core.TextureId, atlas: core.TextureId }
+
+priv fn new_bench(kind: PainterKind) -> Bench needs { mtl.Gpu, std.sys.Env } fails { mtl.GpuError } {
+    let r = Renderer.new(0, Options { painter: .Some(kind) })?
+    r.set_clear_color(TEST_CLEAR)
+    let image = r.create_texture(256, 256, .RGBA8Srgb, test_image(), 0)
+    let atlas = r.create_texture(512, 192, .R8Unorm, test_atlas(), 0)
+    Bench { r: move r, image, atlas }
+}
+
+priv fn draw_text(mut dl: core.DrawList, atlas: core.TextureId, text: str, x: f32, y: f32, color: core.Color) {
+    let quads: Vec<core.GlyphQuad> = []
+    let x = x
+    for ch in std.bytes.of_str(text) {
+        if ch < 32 || ch >= 128 { continue }
+        let c = ch.to_u64() - 32
+        if c > 0 {
+            quads.push(core.GlyphQuad {
+                rect: core.rect(x - 1.0, y - 11.0, 16.0, 16.0)
+                uv: core.rect((c % 16).to_f32() / 16.0, (c / 16).to_f32() / 6.0, 1.0 / 16.0, 1.0 / 6.0)
+            })
+        }
+        x += 6.5 + (c % 5).to_f32() * 0.25
+    }
+    dl.glyph_run(atlas, quads, color, 0)
+}
+
+priv fn fill(mut dl: core.DrawList, x: f32, y: f32, w: f32, h: f32, color: core.Color, radius: f32) {
+    dl.rect(core.DrawRect { rect: core.rect(x, y, w, h), color, radius })
+}
+
+/// Paints one frame and returns its numbers.
+priv fn frame(mut r: Renderer, dl: core.DrawList, w: f32, h: f32, dpi: f32) -> Stats needs { mtl.Gpu, core.Trace, std.sys.Clock, std.sys.Fs } {
+    let _ = r.begin_frame(core.v2(w, h), dpi)
+    r.render_draw_list(dl)
+    r.end_frame()
+    r.wait_idle()
+    r.stats()
+}
+
+/// The window texture has the texels of a full repaint, bit for bit.
+priv fn cache_is_right(mut r: Renderer, dl: core.DrawList, w: u64, h: u64, dpi: f32, clear: core.Color) -> bool needs { mtl.Gpu } {
+    let id = r.render_to_texture(dl, w, h, dpi, clear)
+    let same = read_level(r.queue, r.window.target, w, h) == r.read_texture_raw(id)
+    r.destroy_texture(id)
+    same
+}
+
+/// The draw list with every tile painted, in 8 bits.
+priv fn full_repaint(mut r: Renderer, dl: core.DrawList, w: u64, h: u64, dpi: f32, clear: core.Color) -> Vec<u8> needs { mtl.Gpu } {
+    let id = r.render_to_texture(dl, w, h, dpi, clear)
+    let px = r.read_texture_rgba8(id)
+    r.destroy_texture(id)
+    px
+}
+
+@derive(Copy)
+priv struct UiState {
+    /// The exposure slider, 0..1.
+    slider: f32 = 0.4
+    image_rev: u64 = 1
+    /// Opacity of the popover group.
+    fade: f32 = 1.0
+    /// Of the list, points.
+    scroll: f32 = 0.0
+}
+
+priv fn build_ui(mut dl: core.DrawList, image: core.TextureId, atlas: core.TextureId, st: UiState) {
+    dl.reset()
+    let panel = core.rgba(0.15, 0.15, 0.16, 1.0)
+    let line = core.rgba(0.24, 0.24, 0.26, 1.0)
+    let label = core.rgba(0.75, 0.75, 0.78, 1.0)
+
+    // Top bar.
+    dl.rect(core.DrawRect { rect: core.rect(0.0, 0.0, UI_W, 36.0), color: panel, border_width: 1.0, border_color: line })
+    draw_text(mut dl, atlas, "Library", 16.0, 24.0, label)
+    draw_text(mut dl, atlas, "Develop", 86.0, 24.0, core.WHITE)
+    for i in 0..3u64 {
+        dl.circle(core.DrawCircle { center: core.v2(UI_W - 70.0 + i.to_f32() * 20.0, 18.0), radius: 6.0, color: core.rgba(0.9, 0.35 + 0.25 * i.to_f32(), 0.3, 1.0) })
+    }
+
+    // Left panel: scrolling thumbnail list inside a clip.
+    let left = core.rect(8.0, 44.0, 240.0, UI_H - 52.0)
+    dl.rect(core.DrawRect { rect: left, color: panel, radius: 8.0, border_width: 1.0, border_color: line })
+    dl.clip_push(left.inset(4.0))
+    for i in 0..40u64 {
+        let y = left.y + 8.0 + i.to_f32() * 48.0 - st.scroll
+        if y > left.y + left.h || y + 44.0 < left.y { continue }
+        let x = left.x + 8.0
+        if i == 3 { fill(mut dl, x, y, left.w - 16.0, 44.0, core.rgba(0.25, 0.32, 0.45, 1.0), 5.0) }
+        dl.image(core.DrawImage { rect: core.rect(x + 4.0, y + 4.0, 36.0, 36.0), texture: image, uv: core.rect((i % 4).to_f32() * 0.25, 0.0, 0.25, 0.25), radius: 4.0 })
+        draw_text(mut dl, atlas, "IMG_${4200 + i}.HEIC", x + 50.0, y + 18.0, label)
+        draw_text(mut dl, atlas, "3024 x 4032", x + 50.0, y + 34.0, core.rgba(0.5, 0.5, 0.53, 1.0))
+    }
+    dl.clip_pop()
+
+    // Center: develop image (its revision changes when it renders again).
+    fill(mut dl, 256.0, 44.0, 646.0, UI_H - 52.0, core.rgba(0.08, 0.08, 0.085, 1.0), 0.0)
+    dl.image(core.DrawImage { rect: core.rect(286.0, 74.0, 586.0, 586.0), texture: image, revision: st.image_rev })
+
+    // Popover group over the image: overlapping opaque members fade as one.
+    dl.layer_begin(core.DrawLayer { id: 7, rect: core.rect(560.0, 380.0, 260.0, 160.0), opacity: st.fade })
+    fill(mut dl, 570.0, 390.0, 200.0, 110.0, core.rgba(0.95, 0.95, 0.94, 1.0), 10.0)
+    dl.rect(core.DrawRect { rect: core.rect(620.0, 430.0, 190.0, 100.0), color: core.rgba(0.2, 0.45, 0.85, 1.0), radius: 10.0, border_width: 2.0, border_color: core.WHITE })
+    dl.circle(core.DrawCircle { center: core.v2(610.0, 470.0), radius: 26.0, color: core.rgba(0.95, 0.6, 0.15, 1.0), border_width: 3.0, border_color: core.rgba(0.1, 0.1, 0.1, 1.0) })
+    draw_text(mut dl, atlas, "Exported 12 photos", 584.0, 412.0, core.rgba(0.1, 0.1, 0.12, 1.0))
+    dl.layer_end()
+
+    // Right panel: histogram and sliders.
+    let right = core.rect(910.0, 44.0, 282.0, UI_H - 52.0)
+    dl.rect(core.DrawRect { rect: right, color: panel, radius: 8.0, border_width: 1.0, border_color: line })
+    let hist = core.rect(right.x + 10.0, right.y + 10.0, right.w - 20.0, 110.0)
+    fill(mut dl, hist.x, hist.y, hist.w, hist.h, core.rgba(0.1, 0.1, 0.11, 1.0), 5.0)
+    let base_y = hist.y + hist.h - 4.0
+    let colors: [core.Color; 3] = [core.rgba(0.9, 0.3, 0.3, 0.45), core.rgba(0.3, 0.85, 0.35, 0.45), core.rgba(0.3, 0.45, 0.95, 0.45)]
+    for ch in 0..3u64 {
+        let pts: Vec<core.Vec2> = []
+        for i in 0..128u64 {
+            let x = i.to_f32() / 127.0
+            let d = (x - (0.3 + 0.2 * ch.to_f32())) / 0.14
+            let y = (-(d * d)).exp() * 0.8 + 0.1 * (x * 23.0 + ch.to_f32()).sin()
+            pts.push(core.v2(hist.x + 4.0 + x * (hist.w - 8.0), base_y - y.max(0.0) * (hist.h - 12.0)))
+        }
+        dl.area(pts, base_y, colors[ch])
+        dl.polyline(pts, 1.0, core.Color { a: 1.0, ..colors[ch] })
+    }
+
+    let names: [str; 13] = ["Temp", "Tint", "Exposure", "Contrast", "Highlights", "Shadows", "Whites", "Blacks", "Texture", "Clarity", "Dehaze", "Vibrance", "Saturation"]
+    let y = hist.y + hist.h + 16.0
+    dl.triangle(core.DrawTriangle { p: [core.v2(right.x + 12.0, y), core.v2(right.x + 22.0, y), core.v2(right.x + 17.0, y + 7.0)], color: label })
+    draw_text(mut dl, atlas, "Basic", right.x + 28.0, y + 8.0, core.WHITE)
+    y += 22.0
+    for i in 0..names.len() {
+        let v = if i == 2 { st.slider } else { 0.5 + 0.08 * (i.to_f32() * 1.7).sin() }
+        draw_text(mut dl, atlas, names[i], right.x + 12.0, y + 10.0, label)
+        draw_text(mut dl, atlas, "${((v - 0.5) * 400.0).round()}", right.x + right.w - 52.0, y + 10.0, label)
+        let track = core.rect(right.x + 12.0, y + 18.0, right.w - 24.0, 3.0)
+        fill(mut dl, track.x, track.y, track.w, track.h, core.rgba(0.3, 0.3, 0.32, 1.0), 1.5)
+        let mid = track.x + track.w * 0.5
+        let kx = track.x + track.w * v
+        fill(mut dl, mid.min(kx), track.y, (kx - mid).abs(), track.h, core.rgba(0.55, 0.6, 0.7, 1.0), 0.0)
+        dl.circle(core.DrawCircle { center: core.v2(kx, track.y + 1.5), radius: 6.0, color: core.rgba(0.88, 0.88, 0.9, 1.0), border_width: 1.0, border_color: core.rgba(0.2, 0.2, 0.2, 1.0) })
+        y += 36.0
+    }
+    dl.line(core.DrawLine { a: core.v2(right.x + 10.0, y), b: core.v2(right.x + right.w - 10.0, y), width: 1.0, color: line })
+}
+
+/// Color round trip, clip, subpixel anti-aliasing, lines and text; 640 x 400 points.
+priv fn build_probe(mut dl: core.DrawList, image: core.TextureId, atlas: core.TextureId) {
+    dl.reset()
+    fill(mut dl, 0.0, 0.0, 640.0, 400.0, core.rgba(0.12, 0.12, 0.13, 1.0), 0.0)
+    fill(mut dl, 20.0, 20.0, 40.0, 30.0, core.rgba(230.0 / 255.0, 60.0 / 255.0, 50.0 / 255.0, 1.0), 0.0)
+    dl.rect(core.DrawRect { rect: core.rect(80.0, 16.0, 120.0, 70.0), color: core.rgba(0.2, 0.2, 0.22, 1.0), radius: 10.0, border_width: 1.0, border_color: core.rgba(0.4, 0.4, 0.45, 1.0) })
+    dl.circle(core.DrawCircle { center: core.v2(245.0, 51.0), radius: 35.0, color: core.rgba(0.25, 0.5, 0.9, 1.0) })
+    dl.rect(core.DrawRect { rect: core.rect(290.0, 16.0, 90.0, 70.0), radius: 6.0, border_width: 2.5, border_color: core.rgba(0.9, 0.7, 0.2, 1.0) })
+
+    // The bar spans 380..560 but the clip ends at 500.
+    dl.clip_push(core.rect(390.0, 16.0, 110.0, 70.0))
+    fill(mut dl, 380.0, 20.0, 180.0, 30.0, core.rgba(0.3, 0.8, 0.4, 1.0), 4.0)
+    dl.line(core.DrawLine { a: core.v2(390.0, 80.0), b: core.v2(600.0, 30.0), width: 3.0, color: core.WHITE })
+    dl.clip_pop()
+
+    for i in 0..8u64 {
+        fill(mut dl, 20.25 + i.to_f32() * 20.25, 100.0, 10.0, 40.0, core.WHITE, 0.0)
+        fill(mut dl, 20.0 + i.to_f32() * 20.0, 150.0, 0.25 * (i + 1).to_f32(), 40.0, core.WHITE, 0.0)
+    }
+    for i in 0..6u64 {
+        let a = i.to_f32() * std.f32.PI / 12.0
+        dl.line(core.DrawLine { a: core.v2(260.0, 140.0), b: core.v2(260.0 + a.cos() * 60.0, 140.0 - a.sin() * 60.0), width: 0.5 * (i + 1).to_f32(), color: core.rgba(0.9, 0.9, 0.9, 1.0) })
+    }
+    for i in 0..64u64 {
+        let t = i.to_f32() / 63.0
+        fill(mut dl, 340.0 + i.to_f32() * 4.0, 100.0, 4.0, 20.0, core.rgba(t, t, t, 1.0), 0.0)
+        fill(mut dl, 340.0 + i.to_f32() * 4.0, 122.0, 4.0, 20.0, core.rgba(t, 0.3, 1.0 - t, 1.0), 0.0)
+    }
+    for i in 0..5u64 {
+        let k = i.to_f32()
+        let x = 340.0 + k * 50.0
+        dl.triangle(core.DrawTriangle { p: [core.v2(x, 190.0), core.v2(x + 40.0, 190.0 - k * 6.0), core.v2(x + 12.0, 150.0)], color: core.rgba(0.9, 0.5 + 0.1 * k, 0.3, 1.0) })
+    }
+
+    dl.image(core.DrawImage { rect: core.rect(20.0, 210.0, 128.0, 128.0), texture: image })
+    dl.image(core.DrawImage { rect: core.rect(156.0, 210.0, 48.0, 48.0), texture: image })
+    dl.image(core.DrawImage { rect: core.rect(156.0, 266.0, 72.0, 72.0), texture: image, radius: 12.0 })
+
+    let pts: Vec<core.Vec2> = []
+    for i in 0..129u64 {
+        let x = i.to_f32() / 128.0
+        let a = (x - 0.35) / 0.15
+        let b = (x - 0.75) / 0.08
+        pts.push(core.v2(240.0 + x * 200.0, 338.0 - ((-(a * a)).exp() * 0.8 + (-(b * b)).exp() * 0.5) * 70.0))
+    }
+    dl.area(pts, 338.0, core.rgba(0.5, 0.6, 0.9, 0.5))
+    dl.polyline(pts, 1.5, core.rgba(0.8, 0.85, 1.0, 1.0))
+
+    fill(mut dl, 460.0, 160.0, 160.0, 180.0, core.rgba(0.95, 0.95, 0.94, 1.0), 8.0)
+    draw_text(mut dl, atlas, "Dark on light", 470.0, 185.0, core.rgba(0.1, 0.1, 0.1, 1.0))
+    draw_text(mut dl, atlas, "Exposure +0.35", 470.0, 205.0, core.rgba(0.35, 0.35, 0.38, 1.0))
+    fill(mut dl, 470.0, 230.0, 140.0, 100.0, core.rgba(0.15, 0.15, 0.17, 1.0), 6.0)
+    draw_text(mut dl, atlas, "Light on dark", 480.0, 255.0, core.rgba(0.92, 0.92, 0.92, 1.0))
+    draw_text(mut dl, atlas, "Ghest 0123456789", 20.0, 375.0, core.rgba(0.85, 0.85, 0.85, 1.0))
+}
+
+/// The pixel x, y of an image w pixels wide.
+priv fn pixel(px: Vec<u8>, w: u64, x: u64, y: u64) -> [u8; 4] {
+    let i = (y * w + x) * 4
+    [px[i], px[i + 1], px[i + 2], px[i + 3]]
+}
+
+/// The largest difference of two images in levels of 8 bits.
+priv fn difference(a: Vec<u8>, b: Vec<u8>) -> u8 {
+    assert a.len() == b.len() && a.len() > 0
+    let most: u8 = 0
+    for i in 0..a.len() {
+        if a[i] != b[i] { most = std.num.max(most, if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }) }
+    }
+    most
+}
+
+@target(os: "macos")
+test "colors round trip, clips cut and edges blend in linear light" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, core.Trace.Live, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        for kind in [PainterKind.Tiles, PainterKind.Quads] {
+            let b = new_bench(kind)?
+            let dl = core.DrawList {}
+            build_probe(mut dl, b.image, b.atlas)
+            let px = full_repaint(mut b.r, dl, 1280, 800, DPI, core.CLEAR)
+            assert pixel(px, 1280, 60, 60) == [230, 60, 50, 255]
+            // Outside the clip is the background.
+            assert pixel(px, 1280, 1001, 60) == pixel(px, 1280, 2, 2)
+            assert pixel(px, 1280, 999, 60)[1] > 150
+            // The edge at 20.25 pt is at 40.5 px: that pixel is half white.
+            let half = pixel(px, 1280, 40, 240)[0]
+            assert half > 180 && half < 198
+            b.r.shutdown()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct UiStep {
+    state: UiState
+    /// Tiles that the step may paint; most 0 = the painter skips the frame.
+    least: u64
+    most: u64
+}
+
+@target(os: "macos")
+test "cached tiles equal a full repaint and small changes paint few tiles" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, core.Trace.Live, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let total: u64 = 14592
+        let steps: Vec<UiStep> = [
+            UiStep { state: UiState {}, least: 1, most: total },
+            UiStep { state: UiState {}, least: 0, most: 0 },
+            UiStep { state: UiState { slider: 0.42 }, least: 1, most: 40 },
+            UiStep { state: UiState { slider: 0.42 }, least: 0, most: 0 },
+            UiStep { state: UiState { slider: 0.42, image_rev: 2 }, least: 1, most: total - 1 },
+            UiStep { state: UiState { slider: 0.42, image_rev: 2, fade: 0.6 }, least: 1, most: 800 },
+            UiStep { state: UiState { slider: 0.42, image_rev: 2 }, least: 1, most: 800 },
+            UiStep { state: UiState { slider: 0.42, image_rev: 2, scroll: 12.0 }, least: 1, most: total - 1 },
+            UiStep { state: UiState { slider: 0.42, image_rev: 2, scroll: 12.0 }, least: 0, most: 0 },
+        ]
+        for kind in [PainterKind.Tiles, PainterKind.Quads] {
+            let b = new_bench(kind)?
+            let dl = core.DrawList {}
+            for step in steps {
+                build_ui(mut dl, b.image, b.atlas, step.state)
+                let s = frame(mut b.r, dl, UI_W * DPI, UI_H * DPI, DPI)
+                assert s.tiles_painted >= step.least && s.tiles_painted <= std.num.min(step.most, s.tiles_total)
+                assert s.skipped == (step.most == 0) && b.r.frame_changed() != s.skipped
+                assert cache_is_right(mut b.r, dl, 2400, 1500, DPI, TEST_CLEAR)
+            }
+            // Idle frames cost no GPU work.
+            for _ in 0..60 {
+                let s = frame(mut b.r, dl, UI_W * DPI, UI_H * DPI, DPI)
+                assert s.tiles_painted == 0 && s.gpu_ms == 0.0
+            }
+            b.r.set_debug(Debug { force_full_repaint: true })
+            let s = frame(mut b.r, dl, UI_W * DPI, UI_H * DPI, DPI)
+            assert s.tiles_painted == s.tiles_total
+            // The tint of repainted tiles fades: the window presents without a change.
+            b.r.set_debug(Debug { show_dirty_tiles: true })
+            assert !frame(mut b.r, dl, UI_W * DPI, UI_H * DPI, DPI).skipped || kind == .Quads
+            assert b.r.frame_changed()
+            b.r.set_debug(Debug {})
+            let _ = frame(mut b.r, dl, UI_W * DPI, UI_H * DPI, DPI)
+            assert b.r.frame_changed()
+            let _ = frame(mut b.r, dl, UI_W * DPI, UI_H * DPI, DPI)
+            assert !b.r.frame_changed()
+            b.r.shutdown()
+        }
+    }
+}
+
+@target(os: "macos")
+test "an opacity group fades as one" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, core.Trace.Live, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        for kind in [PainterKind.Tiles, PainterKind.Quads] {
+            let b = new_bench(kind)?
+            let dl = core.DrawList {}
+            dl.layer_begin(core.DrawLayer { id: 1, rect: core.rect(0.0, 0.0, 100.0, 60.0), opacity: 0.5 })
+            fill(mut dl, 10.0, 10.0, 50.0, 40.0, core.rgba(1.0, 0.0, 0.0, 1.0), 0.0)
+            fill(mut dl, 40.0, 10.0, 50.0, 40.0, core.rgba(0.0, 0.0, 1.0, 1.0), 0.0)
+            dl.layer_end()
+            let px = full_repaint(mut b.r, dl, 100, 60, 1.0, core.WHITE)
+            // The overlap looks like the top rect alone.
+            assert pixel(px, 100, 50, 30) == pixel(px, 100, 80, 30)
+            let red = pixel(px, 100, 20, 30)
+            assert red[0] == 255 && red[1] > 100 && red[1] < 220
+            b.r.shutdown()
+        }
+    }
+}
+
+@target(os: "macos")
+test "tiles with more commands than a tile list keep their order" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, core.Trace.Live, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        for kind in [PainterKind.Tiles, PainterKind.Quads] {
+            let b = new_bench(kind)?
+            let dl = core.DrawList {}
+            for i in 0..300u64 { fill(mut dl, (i % 7).to_f32(), (i % 5).to_f32(), 40.0, 30.0, core.rgba(1.0, 1.0, 1.0, 0.01), 0.0) }
+            fill(mut dl, 20.0, 20.0, 10.0, 10.0, core.rgba(0.2, 0.4, 0.9, 1.0), 0.0)
+            b.r.set_clear_color(core.BLACK)
+            let s = frame(mut b.r, dl, 64.0, 48.0, 1.0)
+            assert s.overflow_tiles > 0
+            let px = b.r.read_texture_rgba8(b.r.ui_texture())
+            assert px == full_repaint(mut b.r, dl, 64, 48, 1.0, core.BLACK)
+            // 300 layers of 1 % white.
+            let expect = to_u8(1.055 * (1.0 - 0.99f32.pow(300.0)).pow(1.0 / 2.4) - 0.055)
+            let got = pixel(px, 64, 10, 10)[0]
+            assert got.to_i32() - expect.to_i32() <= 1 && expect.to_i32() - got.to_i32() <= 1
+            let top = pixel(px, 64, 25, 25)
+            assert top[2] > 200 && top[0] < 150
+            b.r.shutdown()
+        }
+    }
+}
+
+@target(os: "macos")
+test "a resized window equals a full repaint" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, core.Trace.Live, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        // Sizes that keep the tile grid of Tiles and sizes that make a new one.
+        let sizes: [[u64; 2]; 8] = [[700, 500], [690, 490], [600, 400], [601, 401], [767, 511], [900, 640], [300, 200], [310, 220]]
+        for kind in [PainterKind.Tiles, PainterKind.Quads] {
+            let b = new_bench(kind)?
+            let dl = core.DrawList {}
+            let ui = core.NO_TEXTURE
+            for i in 0..sizes.len() {
+                let w = sizes[i][0].to_f32()
+                let h = sizes[i][1].to_f32()
+                dl.reset()
+                fill(mut dl, 0.0, 0.0, w, h, core.rgba(0.1, 0.1, 0.1, 1.0), 0.0)
+                dl.rect(core.DrawRect { rect: core.rect(20.0, 20.0, w - 200.0, h - 120.0), color: core.rgba(0.3, 0.2, 0.5, 1.0), radius: 8.0, border_width: 1.0, border_color: core.rgba(1.0, 1.0, 1.0, 0.4) })
+                fill(mut dl, w - 170.0, 20.0, 150.0, h - 40.0, core.rgba(0.2, 0.6, 0.4, 0.5), 6.0)
+                fill(mut dl, 60.0, 60.0, 40.0, 40.0, core.rgba(0.9, 0.5, 0.1, 1.0), 0.0)
+                let s = frame(mut b.r, dl, w, h, 1.0)
+                assert cache_is_right(mut b.r, dl, sizes[i][0], sizes[i][1], 1.0, TEST_CLEAR)
+                // The 8 bit read of the UI texture has the size of the window.
+                if i == 7 { assert b.r.read_texture_rgba8(b.r.ui_texture()).len() == 310 * 220 * 4 }
+                // The panels stay in a grid that still fits.
+                if i == 1 && kind == .Tiles { assert s.tiles_painted < s.tiles_total / 2 }
+                if i == 0 { ui = b.r.ui_texture() }
+                assert b.r.ui_texture() == ui
+            }
+            b.r.shutdown()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct UnderState { pan: [f32; 2] = [0.1; 2], rev: u64 = 1, nav: f32 = 0.0, fade: f32 = 0.7 }
+
+@derive(Copy)
+priv struct UnderStep {
+    state: UnderState
+    /// Only the photo moved.
+    pan: bool
+}
+
+priv fn build_under(mut dl: core.DrawList, photo: core.TextureId, image: core.TextureId, atlas: core.TextureId, st: UnderState) {
+    dl.reset()
+    fill(mut dl, 0.0, 0.0, 640.0, 400.0, core.rgba(0.12, 0.12, 0.13, 1.0), 0.0)
+    fill(mut dl, 30.0, 20.0, 440.0, 360.0, core.rgba(0.2, 0.2, 0.22, 1.0), 6.0)
+    dl.image(core.DrawImage { rect: core.rect(40.25, 30.0, 420.0, 340.0), texture: photo, uv: core.rect(st.pan[0], st.pan[1], 0.6, 0.6), revision: st.rev, under: true })
+    // Over the photo: a dim band as of a crop, a navigator, text and a fading group.
+    fill(mut dl, 40.0, 30.0, 420.0, 40.0, core.rgba(0.0, 0.0, 0.0, 0.5), 0.0)
+    dl.rect(core.DrawRect { rect: core.rect(320.0 + st.nav, 280.0, 120.0, 70.0), color: core.rgba(0.1, 0.1, 0.1, 0.85), radius: 6.0, border_width: 1.0, border_color: core.rgba(1.0, 1.0, 1.0, 0.3) })
+    dl.image(core.DrawImage { rect: core.rect(326.0 + st.nav, 286.0, 60.0, 40.0), texture: image, radius: 3.0 })
+    draw_text(mut dl, atlas, "100%", 60.0, 56.0, core.WHITE)
+    dl.layer_begin(core.DrawLayer { rect: core.rect(0.0, 0.0, 640.0, 400.0), opacity: st.fade })
+    fill(mut dl, 440.0, 150.0, 80.0, 60.0, core.rgba(0.9, 0.5, 0.2, 1.0), 8.0)
+    dl.layer_end()
+    fill(mut dl, 480.0, 20.0, 150.0, 360.0, core.rgba(0.15, 0.15, 0.16, 1.0), 6.0)
+}
+
+/// 128 x 128 with a transparent column band.
+priv fn test_photo() -> Vec<u8> {
+    let px: Vec<u8> = Vec.zeroed_u8(128 * 128 * 4)
+    for y in 0..128u64 {
+        for x in 0..128u64 {
+            let i = (y * 128 + x) * 4
+            px[i] = (x * 2).to_u8()
+            px[i + 1] = (y * 2).to_u8()
+            px[i + 2] = 160
+            px[i + 3] = if x >= 40 && x < 56 { (x * 4).to_u8() } else { 255 }
+        }
+    }
+    px
+}
+
+@target(os: "macos")
+test "the photo under the UI pans without a repaint" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, core.Trace.Live, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let steps: Vec<UnderStep> = [
+            UnderStep { state: UnderState {}, pan: false },
+            UnderStep { state: UnderState { pan: [0.12, 0.1] }, pan: true },
+            UnderStep { state: UnderState { pan: [0.125, 0.13] }, pan: true },
+            UnderStep { state: UnderState { pan: [0.125, 0.13], rev: 2 }, pan: true },
+            UnderStep { state: UnderState { pan: [0.125, 0.13], rev: 2, nav: -30.0 }, pan: false },
+            UnderStep { state: UnderState { pan: [0.125, 0.13], rev: 2, nav: -30.0, fade: 0.4 }, pan: false },
+            UnderStep { state: UnderState { pan: [0.3, 0.2], rev: 2, nav: -30.0, fade: 0.4 }, pan: true },
+        ]
+        let b = new_bench(.Tiles)?
+        let photo = b.r.create_texture(128, 128, .RGBA8Srgb, test_photo(), 0)
+        let dl = core.DrawList {}
+        for step in steps {
+            build_under(mut dl, photo, b.image, b.atlas, step.state)
+            let s = frame(mut b.r, dl, 1280.0, 800.0, DPI)
+            let id = b.r.render_to_texture(dl, 1280, 800, DPI, TEST_CLEAR)
+            // What the window presents, bit for bit.
+            let shown = b.r.read_frame_raw()
+            assert shown.len() == 1280 * 800 * 8 && shown == b.r.read_texture_raw(id)
+            b.r.destroy_texture(id)
+            // The tiles of the photo stay.
+            if step.pan { assert s.tiles_painted < s.tiles_total / 4 }
+        }
+        b.r.shutdown()
+    }
+}
+
+@target(os: "macos")
+test "the quads painter is within one level of the tile painter" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, core.Trace.Live, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let a = new_bench(.Tiles)?
+        let b = new_bench(.Quads)?
+        assert a.image == b.image && a.atlas == b.atlas
+        let photo = a.r.create_texture(128, 128, .RGBA8Srgb, test_photo(), 0)
+        assert b.r.create_texture(128, 128, .RGBA8Srgb, test_photo(), 0) == photo
+        let dl = core.DrawList {}
+        build_probe(mut dl, a.image, a.atlas)
+        assert difference(full_repaint(mut a.r, dl, 960, 600, 1.5, core.CLEAR), full_repaint(mut b.r, dl, 960, 600, 1.5, core.CLEAR)) <= 1
+        build_ui(mut dl, a.image, a.atlas, UiState { fade: 0.6 })
+        assert difference(full_repaint(mut a.r, dl, 1200, 750, 1.0, TEST_CLEAR), full_repaint(mut b.r, dl, 1200, 750, 1.0, TEST_CLEAR)) <= 1
+        build_under(mut dl, photo, a.image, a.atlas, UnderState {})
+        assert difference(full_repaint(mut a.r, dl, 640, 400, 1.0, TEST_CLEAR), full_repaint(mut b.r, dl, 640, 400, 1.0, TEST_CLEAR)) <= 1
+        // The composites agree too.
+        let _ = frame(mut a.r, dl, 640.0, 400.0, 1.0)
+        let _ = frame(mut b.r, dl, 640.0, 400.0, 1.0)
+        let x = a.r.register_texture(a.r.headless)
+        let y = b.r.register_texture(b.r.headless)
+        assert difference(a.r.read_texture_rgba8(x), b.r.read_texture_rgba8(y)) <= 1
+        a.r.shutdown()
+        b.r.shutdown()
+    }
+}
+
+@target(os: "macos")
+test "the composite into an sRGB window has the colors of the frame" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, core.Trace.Live, core.Assets.Dir("build/assets"), mtl.MetalSys, mtl.Gpu.Metal } {
+        let b = new_bench(.Quads)?
+        let dl = core.DrawList {}
+        build_probe(mut dl, b.image, b.atlas)
+        let _ = frame(mut b.r, dl, 640.0, 400.0, 1.0)
+        // As a drawable on Windows.
+        let window = mtl.Gpu.new_texture(mtl.TextureDesc { format: .BGRA8Srgb, width: 640, height: 400, target: true })
+        let c = b.r.queue.commands()
+        encode_composite(mut b.r.window, b.r.pipes, b.r.flat, Pass { c, slot: b.r.slot, target: window, clear: [0.0; 4], frame: 1 })
+        c.commit()
+        c.wait()
+        c.release()
+        let id = b.r.register_texture(window)
+        window.release()
+        assert difference(b.r.read_texture_rgba8(id), b.r.read_texture_rgba8(b.r.ui_texture())) <= 1
+        b.r.shutdown()
+    }
+}
+
+test "repaint rects cover the changed tiles" {
+    let tiles: [u64; 2] = [37, 23]
+    let n = tiles[0] * tiles[1]
+    let x: u32 = 1
+    // From some tiles to nearly all, of 256.
+    for density in [0u32, 2, 20, 128, 250] {
+        let marks: Vec<u8> = Vec.zeroed_u8(n)
+        for i in 0..n {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223)
+            if x >> 24 < density { marks[i] = 1 }
+        }
+        let rects = dirty_rects(marks, tiles)
+        assert rects.len() <= MAX_RECTS && (rects.len() == 0) == (density == 0)
+        let covered: Vec<u8> = Vec.zeroed_u8(n)
+        for r in rects {
+            assert r[0] < r[2] && r[1] < r[3] && r[2] <= 37 && r[3] <= 23
+            for y in r[1].to_u64()..r[3].to_u64() { for x in r[0].to_u64()..r[2].to_u64() { covered[y * tiles[0] + x] = 1 } }
+        }
+        for i in 0..n { assert covered[i] >= marks[i] }
+    }
+    // Two blocks stay two rects.
+    let marks: Vec<u8> = Vec.zeroed_u8(n)
+    for y in 4..11u64 { for x in 3..9u64 { marks[y * tiles[0] + x] = 1 } }
+    for y in 7..23u64 { for x in 20..37u64 { marks[y * tiles[0] + x] = 1 } }
+    assert dirty_rects(marks, tiles) == [[3, 4, 9, 11], [20, 7, 37, 23]]
+}

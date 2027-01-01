@@ -1,0 +1,223 @@
+/// Lens profiles from the lensfun database (assets lensfun/*.xml, CC BY-SA 3.0): cameras
+/// (crop factor, mount), lenses (mount, crop, calibration) and the match of a photo's EXIF
+/// to them. The coefficients follow lensfun's models (see model.blood).
+///
+/// `lens.read { db => ... }` runs a closure on the database. A lens is an index into
+/// `db.lenses`; its id is what sidecars store.
+namespace lens
+
+@derive(Copy, Eq, std.Enum)
+pub enum DistortionModel { None, Poly3, Poly5, Ptlens }
+
+@derive(Copy, Eq, std.Enum)
+pub enum TcaModel { None, Linear, Poly3 }
+
+@derive(Copy)
+pub struct CalibDistortion {
+    pub focal: f32 = 0.0
+    pub real_focal: f32 = 0.0
+    pub model: DistortionModel = DistortionModel.None
+    /// poly3 k1; poly5 k1, k2; ptlens a, b, c (Hugin model).
+    pub terms: [f32; 3] = [0.0; 3]
+}
+
+@derive(Copy)
+pub struct CalibTca {
+    pub focal: f32 = 0.0
+    pub model: TcaModel = TcaModel.None
+    /// linear kr, kb; poly3 vr, vb, cr, cb, br, bb (lensfun order).
+    pub terms: [f32; 6] = [0.0; 6]
+}
+
+@derive(Copy)
+pub struct CalibVignetting {
+    pub focal: f32 = 0.0
+    pub aperture: f32 = 0.0
+    pub distance: f32 = 0.0
+    /// pa k1, k2, k3 (gain 1 + k1 r^2 + k2 r^4 + k3 r^6).
+    pub terms: [f32; 3] = [0.0; 3]
+}
+
+/// One <calibration> block of a lens, with the crop and aspect it was made for.
+pub struct Calibration {
+    pub crop: f32 = 1.0
+    pub aspect: f32 = 1.5
+    pub distortion: Vec<CalibDistortion> = []
+    pub tca: Vec<CalibTca> = []
+    pub vignetting: Vec<CalibVignetting> = []
+}
+
+pub struct Lens {
+    /// FNV-1a of "maker model": stable for sidecars.
+    pub id: u64 = 0
+    pub maker: str = ""
+    pub model: str = ""
+    /// Words of maker and model, for the match.
+    pub words: Vec<Word> = []
+    pub mounts: Vec<str> = []
+    pub crop: f32 = 1.0
+    pub aspect: f32 = 1.5
+    /// 0 = unknown.
+    pub focal_min: f32 = 0.0
+    pub focal_max: f32 = 0.0
+    pub calibrations: Vec<Calibration> = []
+}
+
+pub struct Camera {
+    pub maker: str = ""
+    pub model: str = ""
+    pub words: Vec<Word> = []
+    pub mount: str = ""
+    pub crop: f32 = 1.0
+}
+
+@derive(Default)
+pub struct Database {
+    pub cameras: Vec<Camera> = []
+    /// Empty when the app has no database.
+    pub lenses: Vec<Lens> = []
+    /// Lens mounts a camera mount accepts (its own mount and the compat list).
+    pub accepts: Map<str, Vec<str>> = Map.new()
+}
+
+/// The database, loaded once on first use. The app calls share() on a worker at start,
+/// so photos rarely wait for it.
+pub shareable service Profiles {
+    /// A handle to the database, empty when it cannot be read. The caller releases it: use read().
+    fn share() -> std.sync.Shared<Database>
+}
+
+priv linear struct Loaded { db: Option<std.sync.Shared<Database>> }
+
+priv fn Loaded.get(mut l: Loaded) -> std.sync.Shared<Database> needs { core.Assets, std.sys.Stdio } {
+    if l.db is .Some(d) { return d.share() }
+    let d = std.sync.Shared.new(load())
+    let out = d.share()
+    drop_db(std.mem.replace(mut l.db, .Some(move d)))
+    out
+}
+
+priv fn drop_db(move db: Option<std.sync.Shared<Database>>) {
+    match move db {
+        .Some(d) => std.sync.Shared.release(move d)
+        .None => {}
+    }
+}
+
+priv fn drop_loaded(move m: std.sync.Mutex<Loaded>) {
+    let Loaded { db } = std.sync.Mutex.into_inner(move m)
+    drop_db(move db)
+}
+
+pub layer Profiles.Live: Profiles needs { core.Assets, std.sys.Stdio } {
+    let loaded: std.sync.Mutex<Loaded> = std.sync.Mutex.new(Loaded { db: .None })
+    defer drop_loaded(move loaded)
+    // Others that ask during the load wait for it here.
+    fn share() -> std.sync.Shared<Database> { loaded.with { mut l => l.get() } }
+}
+
+/// Runs f on the database. Many threads can read at the same time.
+pub fn read<R>(f: Database -> R from { f }) -> R needs { Profiles } {
+    let db = Profiles.share()
+    let out = std.sync.Shared.with(db, f)
+    std.sync.Shared.release(move db)
+    out
+}
+
+/// Loads the database now, so that the first photo does not wait for it.
+pub fn preload() needs { Profiles } { std.sync.Shared.release(Profiles.share()) }
+
+/// Reads every .xml file of the database. A file with an error is left out, with a message.
+pub fn load() -> Database needs { core.Assets, std.sys.Stdio } {
+    let db = Database {}
+    let lenses: Vec<Lens> = []
+    let names = core.Assets.list("lensfun") ?? []
+    for name in names {
+        if !name.ends_with(".xml") { continue }
+        try {
+            let file = parse_document(core.Assets.read("lensfun/$name")?)?
+            let ParsedFile { cameras, lenses: found, mounts } = move file
+            db.cameras.append_move(move cameras)
+            lenses.append_move(move found)
+            for m in move mounts {
+                let i = db.accepts.ensure_default(m[0].clone())
+                let lists = db.accepts.values_view_mut()
+                lists[i].append_move(move m)
+            }
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("lens: cannot read $name")
+            e => std.sys.Stdio.eprintln("lens: $name: $e")
+        }
+    }
+    db.lenses = merge_same_lenses(move lenses)
+    db
+}
+
+/// The database has one entry per crop factor of a lens (a full frame and an APS-C
+/// variant often share a name). Entries with the same id become one lens with all
+/// their calibration sets; each part then picks the set for the image's crop.
+priv fn merge_same_lenses(move lenses: Vec<Lens>) -> Vec<Lens> {
+    let out: Vec<Lens> = Vec.with_capacity(lenses.len())
+    let index: Map<u64, u64> = Map.new()
+    for l in move lenses {
+        let at = index.lookup(l.id)
+        let .Some(i) = at else {
+            index.insert(l.id, out.len())
+            out.push(move l)
+            continue
+        }
+        out[i].crop = out[i].crop.min(l.crop)
+        if l.focal_min > 0.0 {
+            out[i].focal_min = if out[i].focal_min > 0.0 { out[i].focal_min.min(l.focal_min) } else { l.focal_min }
+            out[i].focal_max = out[i].focal_max.max(l.focal_max)
+        }
+        let Lens { calibrations, mounts, .. } = move l
+        out[i].calibrations.append_move(move calibrations)
+        out[i].mounts.append_move(move mounts)
+    }
+    out
+}
+
+/// A lowercase word of a name, as its FNV-1a hash: a match compares about 100,000 of them.
+@derive(Copy, Eq)
+pub struct Word {
+    pub hash: u64
+    pub number: bool
+}
+
+/// Adds the lowercase words of letters and digits of text. A letter-digit boundary splits
+/// too: "EF24-70mm f/2.8L" -> ef 24 70 mm f 2 8 l.
+priv fn add_words(mut out: Vec<Word>, text: str) {
+    let hash = std.hash.FNV_BASIS
+    let kind: u64 = 0
+    for i in 0..=text.len() {
+        let c: u8 = if i < text.len() { std.text.ascii_lower(text.byte(i)) } else { 0 }
+        let k: u64 = if c >= 'a' && c <= 'z' { 1 } else if c >= '0' && c <= '9' { 2 } else { 0 }
+        if k != kind {
+            if kind != 0 { out.push(Word { hash, number: kind == 2 }) }
+            hash = std.hash.FNV_BASIS
+            kind = k
+        }
+        if k != 0 { hash = std.hash.fnv1a_from(hash, [c]) }
+    }
+}
+
+/// The words of a maker and a model.
+pub fn words_of(maker: str, model: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    add_words(mut out, maker)
+    add_words(mut out, model)
+    out
+}
+
+/// Stable id of a lens: the hash of its maker and model.
+pub fn lens_id(maker: str, model: str) -> u64 {
+    std.hash.fnv1a_from(std.hash.fnv1a(maker), model)
+}
+
+/// Index of the lens with an id, .None when the database has no such lens.
+pub fn Database.find_lens(db: Database, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..db.lenses.len() { if db.lenses[i].id == id { return .Some(i) } }
+    .None
+}

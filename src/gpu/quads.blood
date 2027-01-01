@@ -1,0 +1,471 @@
+/// The quads painter rasterizes the flattened commands as instanced quads with the
+/// analytic coverage of painter.metal, back to front. The CPU hashes the tiles
+/// (ordered command contents and texture revisions); only the scissor rects of
+/// changed tiles are cleared and repainted. Opacity groups draw into a layer texture
+/// that is composited once with the group opacity.
+namespace gpu
+
+/// Only for the overflow statistic: there is no list limit here.
+priv const QUADS_TILE_CAP: u32 = 256
+priv const MAX_RECTS: u64 = 32
+/// Horizontal bands that replace too many rects.
+priv const BANDS: u64 = 8
+
+// Kinds that only this painter has.
+/// A color without blending.
+priv const KIND_CLEAR: u32 = 9
+/// The layer texture times param.
+priv const KIND_LAYER: u32 = 10
+
+// Buffer and texture indexes in quads.metal and quads.hlsl.
+priv const Q_UNIFORMS: u64 = 0
+priv const Q_CMDS: u64 = 1
+priv const Q_BOUNDS: u64 = 2
+priv const Q_LIST: u64 = 3
+priv const Q_TILE_FRAME: u64 = 4
+priv const Q_IMAGE: u64 = 0
+priv const Q_LAYER: u64 = 1
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct QuadUniforms { size: [f32; 2], pad: [f32; 2] = [0.0; 2] }
+
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct CompositeUniforms {
+    frame: u32
+    show_dirty: u32
+    tile_size: u32
+    /// Tiles of one row.
+    tiles_x: u32
+    /// The target has sRGB primaries.
+    srgb: u32
+    pad: [u32; 3] = [0; 3]
+}
+
+@derive(Copy, Eq)
+priv enum DrawKind {
+    /// Premultiplied source over.
+    Over
+    /// No blending (clears).
+    Replace
+    /// Source over with the layer texture.
+    Layer
+}
+
+@derive(Copy)
+priv enum Step {
+    Scissor { x: u64, y: u64, w: u64, h: u64 }
+    /// Instances first..first + count of the list.
+    Draw { kind: DrawKind, texture: mtl.Texture, first: u64, count: u64 }
+    /// The next draws go to the layer texture.
+    IntoLayer
+    /// The next draws go to the target again.
+    IntoTarget
+}
+
+/// Buffers that the CPU writes, one set per frame in flight.
+@derive(Copy)
+priv struct QuadSlot {
+    cmds: mtl.Buffer = mtl.Buffer.none()
+    bounds: mtl.Buffer = mtl.Buffer.none()
+    list: mtl.Buffer = mtl.Buffer.none()
+    tile_frame: mtl.Buffer = mtl.Buffer.none()
+}
+
+priv struct QuadState {
+    /// Made on first use.
+    layer: mtl.Texture = mtl.Texture.none()
+    slots: [QuadSlot; 3] = [QuadSlot {}; 3]
+    hashes: Vec<u64> = []
+    scratch: Vec<u64> = []
+    /// Commands per tile.
+    counts: Vec<u32> = []
+    /// 1 = repaint the tile.
+    marks: Vec<u8> = []
+    /// Frame of the last paint, per tile.
+    tile_frame: Vec<u32> = []
+    // The paint in progress: clear and layer commands after those of the frame,
+    // their bounds, command indexes of the instances, and the steps.
+    extra: Vec<u32> = []
+    extra_bounds: Vec<u32> = []
+    list: Vec<u32> = []
+    steps: Vec<Step> = []
+}
+
+@derive(Copy)
+priv struct QuadPipes {
+    over: Option<mtl.RenderPipeline> = .None
+    replace: Option<mtl.RenderPipeline> = .None
+    /// Into a half float target, linear Display P3.
+    composite: Option<mtl.RenderPipeline> = .None
+    /// Into an sRGB target.
+    composite_srgb: Option<mtl.RenderPipeline> = .None
+}
+
+/// Targets and layers blend in float32, like the accumulator of painter.metal
+/// (RGBA16Float blending drifts over many translucent layers).
+priv const QUAD_FORMAT: mtl.PixelFormat = mtl.PixelFormat.RGBA32Float
+
+priv fn new_quad_pipes() -> QuadPipes needs { mtl.Gpu } fails { mtl.GpuError } {
+    let lib = mtl.Gpu.new_library("quads")?
+    defer lib.release()
+    QuadPipes {
+        over: .Some(mtl.Gpu.new_render_pipeline(lib, "quad_vertex", "quad_fragment", QUAD_FORMAT, .Over)?)
+        replace: .Some(mtl.Gpu.new_render_pipeline(lib, "quad_vertex", "quad_fragment", QUAD_FORMAT, .Off)?)
+        composite: .Some(mtl.Gpu.new_render_pipeline(lib, "composite_vertex", "composite_fragment", .RGBA16Float, .Off)?)
+        composite_srgb: .Some(mtl.Gpu.new_render_pipeline(lib, "composite_vertex", "composite_fragment", .BGRA8Srgb, .Off)?)
+    }
+}
+
+priv fn release_quad_pipes(p: QuadPipes) needs { mtl.Gpu } {
+    if p.over is .Some(x) { x.release() }
+    if p.replace is .Some(x) { x.release() }
+    if p.composite is .Some(x) { x.release() }
+    if p.composite_srgb is .Some(x) { x.release() }
+}
+
+priv fn release_quads(q: QuadState) needs { mtl.Gpu } {
+    q.layer.release()
+    for b in q.slots {
+        b.cmds.release()
+        b.bounds.release()
+        b.list.release()
+        b.tile_frame.release()
+    }
+}
+
+priv fn new_quad_target(size: [u64; 2]) -> mtl.Texture needs { mtl.Gpu } {
+    mtl.Gpu.new_texture(mtl.TextureDesc { format: QUAD_FORMAT, width: size[0], height: size[1], target: true })
+}
+
+/// A new size makes a new tile grid and (if persistent) a new target; all tiles are
+/// then invalid.
+priv fn resize_quads(mut p: Painter, size: [u64; 2], persistent: bool) needs { mtl.Gpu } {
+    if p.size == size && p.q.hashes.len() > 0 && (!persistent || !p.target.is_none()) { return }
+    p.size = size
+    p.tiles = [(size[0] + TILE_SIZE - 1) / TILE_SIZE, (size[1] + TILE_SIZE - 1) / TILE_SIZE]
+    let n = p.tiles[0] * p.tiles[1]
+    p.q.hashes = Vec.filled(n, 0)
+    p.q.scratch = Vec.filled(n, 0)
+    p.q.counts = Vec.filled(n, 0)
+    p.q.marks = Vec.filled(n, 0)
+    p.q.tile_frame = Vec.filled(n, 0)
+    p.q.layer.release()
+    p.q.layer = mtl.Texture.none()
+    if persistent {
+        p.target.release()
+        p.target = new_quad_target(size)
+    }
+    p.valid = false
+}
+
+/// Per-tile hashes of the ordered commands, into q.scratch. Returns the number of
+/// tiles with many commands.
+@overflow(wrap)
+priv fn hash_tiles(mut q: QuadState, tiles: [u64; 2], t: Textures, f: Flat, clear: [f32; 4]) -> u64 {
+    let seed = pair(clear[1].to_bits() ^ clear[2].to_bits(), clear[0].to_bits() ^ clear[3].to_bits())
+    let n = tiles[0] * tiles[1]
+    let hashes = q.scratch.items.slice_mut(0, n)
+    let counts = q.counts.items.slice_mut(0, n)
+    for k in 0..n {
+        hashes[k] = seed ^ k * 0x9e37_79b9_7f4a_7c15
+        counts[k] = 0
+    }
+    for i in 0..f.n {
+        let b = bounds_of(f, i)
+        if b[2] <= b[0] || b[3] <= b[1] { continue }
+        let w = f.words[i * CMD_WORDS..i * CMD_WORDS + CMD_WORDS]
+        let h = hash_command(w)
+        let kind = w[14] & 0xff
+        if kind == KIND_IMAGE || kind == KIND_GLYPH {
+            h = (h ^ texture_revision(t, f, (w[14] >> 16).to_u64())) * 0xff51_afd7_ed55_8ccd
+        }
+        // A command outside of the target can have bounds beyond it: no tiles.
+        let x0 = b[0].to_u64() / TILE_SIZE
+        let x1 = std.num.min((b[2].to_u64() - 1) / TILE_SIZE + 1, tiles[0])
+        let y1 = std.num.min((b[3].to_u64() - 1) / TILE_SIZE + 1, tiles[1])
+        for y in b[1].to_u64() / TILE_SIZE..y1 {
+            let row = y * tiles[0]
+            for k in row + x0..row + x1 {
+                hashes[k] = (hashes[k].rotate_left(5) ^ h) * 0x100_0000_01b3
+                counts[k] += 1
+            }
+        }
+    }
+    let overflow: u64 = 0
+    for k in 0..n {
+        hashes[k] = (hashes[k] ^ counts[k].to_u64()) * 0xc4ce_b9fe_1a85_ec53
+        if counts[k] > QUADS_TILE_CAP { overflow += 1 }
+    }
+    overflow
+}
+
+/// Hash of the CMD_WORDS words of one command.
+@inline
+@overflow(wrap)
+priv fn hash_command(w: [u32]) -> u64 {
+    let a = std.hash.wymix(pair(w[0], w[1]) ^ 0xa076_1d64_78bd_642f, pair(w[2], w[3]) ^ 0xe703_7ed1_a0b4_28db)
+    let b = std.hash.wymix(pair(w[4], w[5]) ^ 0x8ebc_6af0_9c88_c6e3, pair(w[6], w[7]) ^ 0x5899_65cc_7537_4cc3)
+    let c = std.hash.wymix(pair(w[8], w[9]) ^ 0x9e37_79b9_7f4a_7c15, pair(w[10], w[11]) ^ 0xa076_1d64_78bd_642f)
+    let d = std.hash.wymix(pair(w[12], w[13]) ^ 0xe703_7ed1_a0b4_28db, pair(w[14], w[15]) ^ 0x9e37_79b9_7f4a_7c15)
+    std.hash.wymix(a + b ^ 0x8ebc_6af0_9c88_c6e3, c + d ^ 0x5899_65cc_7537_4cc3)
+}
+
+/// Pixel bounds of command i: x0, y0, x1, y1 (exclusive).
+@inline
+priv fn bounds_of(f: Flat, i: u64) -> [u32; 4] {
+    let lo = f.bounds[i * 2]
+    let hi = f.bounds[i * 2 + 1]
+    [lo & 0xffff, lo >> 16, hi & 0xffff, hi >> 16]
+}
+
+/// Marked tiles as rects in tiles: x0, y0, x1, y1 (exclusive).
+priv fn dirty_rects(marks: Vec<u8>, tiles: [u64; 2]) -> Vec<[u32; 4]> {
+    let out: Vec<[u32; 4]> = []
+    // Rects that end at the row before.
+    let open: Vec<[u32; 4]> = []
+    let next: Vec<[u32; 4]> = []
+    for y in 0..tiles[1] {
+        let row = marks[y * tiles[0]..(y + 1) * tiles[0]]
+        let x: u64 = 0
+        while x < tiles[0] {
+            if row[x] == 0 { x += 1; continue }
+            let x0 = x
+            while x < tiles[0] && row[x] != 0 { x += 1 }
+            let r: [u32; 4] = [x0.to_u32(), y.to_u32(), x.to_u32(), y.to_u32() + 1]
+            for i in 0..open.len() {
+                if open[i][0] == r[0] && open[i][2] == r[2] {
+                    r[1] = open[i][1]
+                    let _ = try open.swap_remove(i)
+                    break
+                }
+            }
+            next.push(r)
+        }
+        out.append_copy(open)
+        open.clear()
+        std.mem.swap(mut open, mut next)
+    }
+    out.append_copy(open)
+    if out.len() <= MAX_RECTS { return out }
+    // Too many rects: bounding boxes of horizontal bands.
+    let bands: [[u32; 4]; 8] = [[0xffff_ffff, 0xffff_ffff, 0, 0]; 8]
+    for r in out {
+        let i = r[1].to_u64() * BANDS / tiles[1]
+        let b = bands[i]
+        bands[i] = [std.num.min(b[0], r[0]), std.num.min(b[1], r[1]), std.num.max(b[2], r[2]), std.num.max(b[3], r[3])]
+    }
+    out.clear()
+    for b in bands { if b[2] > b[0] { out.push(b) } }
+    out
+}
+
+/// Hashes the tiles, builds the repaint steps for the changed tiles and encodes them.
+priv fn encode_quads(mut p: Painter, pipes: Pipes, t: Textures, f: Flat, o: Pass) -> Stats needs { mtl.Gpu } {
+    let st = Stats { overflow_tiles: hash_tiles(mut p.q, p.tiles, t, f, o.clear) }
+    let n = p.tiles[0] * p.tiles[1]
+    for k in 0..n {
+        let changed = p.q.scratch[k] != p.q.hashes[k]
+        if changed { st.tiles_dirty += 1 }
+        p.q.marks[k] = if changed || o.force { 1 } else { 0 }
+    }
+    std.mem.swap(mut p.q.hashes, mut p.q.scratch)
+
+    let rects: Vec<[u32; 4]> = [[0, 0, p.tiles[0].to_u32(), p.tiles[1].to_u32()]]
+    if !o.force { rects = dirty_rects(p.q.marks, p.tiles) }
+    for k in 0..n { p.q.marks[k] = 0 }
+    for r in rects {
+        for y in r[1].to_u64()..r[3].to_u64() {
+            for k in y * p.tiles[0] + r[0].to_u64()..y * p.tiles[0] + r[2].to_u64() {
+                if p.q.marks[k] == 0 {
+                    p.q.marks[k] = 1
+                    st.tiles_painted += 1
+                    p.q.tile_frame[k] = o.frame
+                }
+            }
+        }
+    }
+    if rects.len() == 0 { return st }
+
+    if build_steps(mut p.q, p.size, t, f, rects, half4(o.clear)) && p.q.layer.is_none() {
+        p.q.layer = new_quad_target(p.size)
+        if p.q.layer.is_none() { return st }
+    }
+    upload_quads(mut p.q, f, o.slot)
+    draw_steps(p, pipes, o)
+    st
+}
+
+/// Fills q.steps, q.list and q.extra for the rects (in tiles). Returns whether the
+/// steps use the layer texture.
+priv fn build_steps(mut q: QuadState, size: [u64; 2], t: Textures, f: Flat, rects: Vec<[u32; 4]>, clear: [u32; 2]) -> bool {
+    q.extra.clear()
+    q.extra_bounds.clear()
+    q.list.clear()
+    q.steps.clear()
+    let uses_layer = false
+    let tile = TILE_SIZE.to_u32()
+    for r in rects {
+        let r: [u32; 4] = [r[0] * tile, r[1] * tile, std.num.min(r[2] * tile, size[0].to_u32()), std.num.min(r[3] * tile, size[1].to_u32())]
+        q.steps.push(.Scissor { x: r[0].to_u64(), y: r[1].to_u64(), w: (r[2] - r[0]).to_u64(), h: (r[3] - r[1]).to_u64() })
+        push_extra(mut q, f.n, KIND_CLEAR, r, clear, 0.0)
+        push_draw(mut q, .Replace, mtl.Texture.none(), q.list.len() - 1)
+
+        let first = q.list.len()
+        // The texture of the draws since first.
+        let texture = mtl.Texture.none()
+        let group: [u32; 4] = [0; 4]
+        let opacity: f32 = 0.0
+        let i: u64 = 0
+        while i < f.n {
+            let info = f.words[i * CMD_WORDS + 14]
+            let kind = info & 0xff
+            let b = bounds_of(f, i)
+            let hit = b[0] < r[2] && b[2] > r[0] && b[1] < r[3] && b[3] > r[1]
+            if kind == KIND_BEGIN {
+                if hit {
+                    push_draw(mut q, .Over, texture, first)
+                    q.steps.push(.IntoLayer)
+                    uses_layer = true
+                    group = [std.num.max(b[0], r[0]), std.num.max(b[1], r[1]), std.num.min(b[2], r[2]), std.num.min(b[3], r[3])]
+                    opacity = std.f32.from_bits(f.words[i * CMD_WORDS + 15])
+                    push_extra(mut q, f.n, KIND_CLEAR, group, [0, 0], 0.0)
+                    push_draw(mut q, .Replace, mtl.Texture.none(), q.list.len() - 1)
+                    first = q.list.len()
+                } else {
+                    // Skip the whole group: its members are inside its bounds.
+                    while i < f.n && f.words[i * CMD_WORDS + 14] & 0xff != KIND_END { i += 1 }
+                }
+            } else if kind == KIND_END {
+                push_draw(mut q, .Over, texture, first)
+                q.steps.push(.IntoTarget)
+                push_extra(mut q, f.n, KIND_LAYER, group, [0, 0], opacity)
+                push_draw(mut q, .Layer, mtl.Texture.none(), q.list.len() - 1)
+                first = q.list.len()
+            } else if hit {
+                if kind == KIND_IMAGE || kind == KIND_GLYPH {
+                    let tex = t.slots[(info >> 16).to_u64()].texture
+                    if tex != texture {
+                        push_draw(mut q, .Over, texture, first)
+                        first = q.list.len()
+                        texture = tex
+                    }
+                }
+                q.list.push(i.to_u32())
+            }
+            i += 1
+        }
+        push_draw(mut q, .Over, texture, first)
+    }
+    uses_layer
+}
+
+/// A command after those of the frame, as the next instance. b: pixel bounds.
+priv fn push_extra(mut q: QuadState, frame_cmds: u64, kind: u32, b: [u32; 4], color: [u32; 2], param: f32) {
+    q.list.push((frame_cmds + q.extra_bounds.len() / 2).to_u32())
+    for _ in 0..8 { q.extra.push(0) }
+    q.extra.push(color[0])
+    q.extra.push(color[1])
+    for _ in 0..4 { q.extra.push(0) }
+    q.extra.push(kind)
+    q.extra.push(param.to_bits())
+    q.extra_bounds.push(b[0] | b[1] << 16)
+    q.extra_bounds.push(b[2] | b[3] << 16)
+}
+
+/// Draws the instances from first to the end of the list, if there are some.
+priv fn push_draw(mut q: QuadState, kind: DrawKind, texture: mtl.Texture, first: u64) {
+    let count = q.list.len() - first
+    if count > 0 { q.steps.push(.Draw { kind, texture, first, count }) }
+}
+
+priv fn upload_quads(mut q: QuadState, f: Flat, slot: u64) needs { mtl.Gpu } {
+    ensure_buffer(mut q.slots[slot].cmds, f.n * CMD_WORDS * 4 + q.extra.len() * 4, .Shared)
+    ensure_buffer(mut q.slots[slot].bounds, f.n * 8 + q.extra_bounds.len() * 4, .Shared)
+    ensure_buffer(mut q.slots[slot].list, q.list.len() * 4, .Shared)
+    let b = q.slots[slot]
+    b.cmds.write_u32(0, f.words[0..f.n * CMD_WORDS])
+    b.cmds.write_u32(f.n * CMD_WORDS * 4, q.extra)
+    b.bounds.write_u32(0, f.bounds[0..f.n * 2])
+    b.bounds.write_u32(f.n * 8, q.extra_bounds)
+    b.list.write_u32(0, q.list)
+}
+
+/// Starts a render pass on a target and binds all that the quads need.
+priv fn begin_quads(p: Painter, pipes: Pipes, o: Pass, target: mtl.Texture, scissor: [u64; 4]) -> mtl.RenderEncoder needs { mtl.Gpu } {
+    let b = p.q.slots[o.slot]
+    let e = o.c.render(target, .Load)
+    if pipes.quads.over is .Some(x) { e.pipeline(x) }
+    e.vertex_value(QuadUniforms { size: [p.size[0].to_f32(), p.size[1].to_f32()] }, Q_UNIFORMS)
+    e.vertex_buffer(b.bounds, 0, Q_BOUNDS)
+    e.vertex_buffer(b.list, 0, Q_LIST)
+    e.fragment_buffer(b.cmds, 0, Q_CMDS)
+    e.fragment_texture(pipes.white, Q_IMAGE)
+    e.fragment_texture(pipes.white, Q_LAYER)
+    e.scissor(scissor[0], scissor[1], scissor[2], scissor[3])
+    e
+}
+
+priv fn draw_steps(p: Painter, pipes: Pipes, o: Pass) needs { mtl.Gpu } {
+    let .Some(over) = pipes.quads.over else { return }
+    let .Some(replace) = pipes.quads.replace else { return }
+    let scissor: [u64; 4] = [0, 0, p.size[0], p.size[1]]
+    let e = begin_quads(p, pipes, o, o.target, scissor)
+    let blend = true
+    for st in p.q.steps {
+        match st {
+            .Scissor { x, y, w, h } => {
+                scissor = [x, y, w, h]
+                e.scissor(x, y, w, h)
+            }
+            .IntoLayer => {
+                e.end()
+                e = begin_quads(p, pipes, o, p.q.layer, scissor)
+                blend = true
+            }
+            .IntoTarget => {
+                e.end()
+                e = begin_quads(p, pipes, o, o.target, scissor)
+                blend = true
+            }
+            .Draw { kind, texture, first, count } => {
+                let want = kind != .Replace
+                if want != blend {
+                    e.pipeline(if want { over } else { replace })
+                    blend = want
+                }
+                if kind == .Layer {
+                    e.fragment_texture(p.q.layer, Q_LAYER)
+                } else if !texture.is_none() {
+                    e.fragment_texture(texture, Q_IMAGE)
+                }
+                e.draw_instances(.TriangleStrip, 0, 4, count, first)
+            }
+        }
+    }
+    e.end()
+}
+
+/// Draws the persistent UI texture into the target.
+priv fn encode_quad_composite(mut p: Painter, pipes: Pipes, o: Pass) needs { mtl.Gpu } {
+    let srgb = o.target.info().format != .RGBA16Float
+    let .Some(pipe) = (if srgb { pipes.quads.composite_srgb } else { pipes.quads.composite }) else { return }
+    ensure_buffer(mut p.q.slots[o.slot].tile_frame, p.q.tile_frame.len() * 4, .Shared)
+    let frames = p.q.slots[o.slot].tile_frame
+    if o.show_dirty { frames.write_u32(0, p.q.tile_frame) }
+    let u = CompositeUniforms {
+        frame: o.frame
+        show_dirty: if o.show_dirty { 1 } else { 0 }
+        tile_size: TILE_SIZE.to_u32()
+        tiles_x: p.tiles[0].to_u32()
+        srgb: if srgb { 1 } else { 0 }
+    }
+    let e = o.c.render(o.target, .DontCare)
+    e.pipeline(pipe)
+    e.fragment_texture(p.target, Q_IMAGE)
+    e.fragment_value(u, Q_UNIFORMS)
+    e.fragment_buffer(frames, 0, Q_TILE_FRAME)
+    e.draw(.Triangle, 0, 3)
+    e.end()
+}

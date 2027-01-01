@@ -1,0 +1,166 @@
+/// The script command match LABEL [diag] of offscreen runs. It compares the photo at full resolution, as Develop shows it, with
+/// its thumbnail file, the preview source of this session and the preview file. It prints CIEDE2000 (mean, 99th percentile and
+/// largest) and the median L* of both images. With diag it also compares the render of a thumbnail before its file, and writes
+/// the images and their difference to the temporary folder.
+namespace app
+
+/// Pixels at the edge that do not count: the images come from different resamplers.
+priv const MATCH_BORDER: u64 = 2
+/// Before the work of the app.
+priv const MATCH_PRIORITY: i64 = decode.URGENT_PRIORITY + 20
+/// CIEDE2000 to gray level in the image of the difference.
+priv const MATCH_HEAT: f32 = 25.0
+
+/// What all images are compared with: the photo at full resolution.
+priv struct Match { label: str, full: LinearImage, diag: bool }
+
+pub fn App.match_run(mut a: App, label: str, diag: bool = false) needs { AppSys } {
+    let id = a.viewer.photo
+    let preview = develop.SourceId {}
+    let full = develop.SourceId {}
+    if a.srcs.entry(id) is .Some(e) {
+        preview = e.preview.src
+        full = e.full.src
+        // The preview of a small file holds every pixel; the viewer shows it as full.
+        if full.is_none() && a.preview_complete(e) { full = preview }
+    }
+    if full.is_none() { return say("match $label: no full resolution source") }
+    let m = Match { label: label.clone(), full: a.match_render(full), diag }
+    if a.cat.photo(id) is .Some(p) {
+        let sign = if p.look_ev < 0.0 { "" } else { "+" }
+        say("match $label: ${p.name()} develop ${m.full.w}x${m.full.h} median L* ${decimal(m.full.lightness(), 1)} look ${p.has_look} $sign${decimal(p.look_ev, 2)} EV")
+    }
+
+    if a.cat.read_thumb(id) is .Some(t) { m.compare("thumbnail", LinearImage.of_rgba8(t.px, t.width, t.height)) } else { say("match $label: no thumbnail file") }
+    if diag {
+        m.compare("thumb path full", a.match_thumb(full))
+        let photo = a.match_decode(.Thumbnail)
+        let src = a.match_upload(photo)
+        if !src.is_none() {
+            m.compare("thumb path ${photo.image.width}", a.match_thumb(src))
+            a.dev.release_source(src)
+        }
+    }
+    if !preview.is_none() && preview != full { m.compare("preview", a.match_render(preview)) }
+    // The preview file, as the next session reads it.
+    let photo = a.match_decode(.Preview)
+    if photo.error.is_some() || photo.cache != .Hit { return say("match $label: no preview file") }
+    let src = a.match_upload(photo)
+    if src.is_none() { return }
+    m.compare("preview file", a.match_render(src))
+    a.dev.release_source(src)
+}
+
+/// Renders like the viewer and reads the part with the photo.
+priv fn App.match_render(mut a: App, src: develop.SourceId) -> LinearImage needs { AppSys } {
+    let view = a.viewer.view
+    let params = a.viewer.params
+    let cmd = a.aux_queue.commands()
+    let tex = a.dev.render(mut cmd, src, params, a.cat.brush(a.viewer.photo), view)
+    let r = a.view_image_rect(src, params, view)
+    let x0 = r.x.round().clamp(0.0, view.size[0].to_f32()).to_u64()
+    let y0 = r.y.round().clamp(0.0, view.size[1].to_f32()).to_u64()
+    let w = r.right().round().clamp(0.0, view.size[0].to_f32()).to_u64() - x0
+    let h = r.bottom().round().clamp(0.0, view.size[1].to_f32()).to_u64() - y0
+    let px = read_linear_region(cmd, tex, x0, y0, w, h)
+    cmd.release()
+    LinearImage { px: move px, w, h }
+}
+
+/// Renders like a thumbnail, without its file.
+priv fn App.match_thumb(mut a: App, src: develop.SourceId) -> LinearImage needs { AppSys } {
+    let box = a.thumb_render_box()
+    let out = a.dev.export(src, a.viewer.params, a.cat.brush(a.viewer.photo), .{ width: box[0], height: box[1], space: catalog.THUMB_PRIMARIES })
+    let (px, w, h) = thumb_pixels(out, catalog.THUMB_SIZE, ColorTables.new())
+    LinearImage.of_rgba8(px, w, h)
+}
+
+/// Decodes the photo of the viewer, with its preview file when it has one. The results of other jobs go to their owners.
+priv fn App.match_decode(mut a: App, kind: decode.RequestKind) -> decode.Decoded needs { AppSys } {
+    let .Some(p) = a.cat.photo(a.viewer.photo) else { return decode.Decoded { error: .Some(.NotFound) } }
+    let job = decode.Pool.request(p.path, kind, a.preview_edge(p), MATCH_PRIORITY, .{ cache: a.cat.preview_path(p) })
+    let found: Option<decode.Decoded> = .None
+    while found.is_none() {
+        std.sys.Clock.sleep(std.time.millis(1))
+        for r in move decode.Pool.poll() {
+            if r.id == job { found = .Some(move r) } else if a.sources_on_decode(move r) is .Some(r) && a.export_on_decode(move r) is .Some(r) { let _ = a.thumb_on_decode(move r) }
+        }
+    }
+    move found ?? decode.Decoded {}
+}
+
+/// A source of a decoded photo with the look of the photo.
+priv fn App.match_upload(mut a: App, r: decode.Decoded) -> develop.SourceId needs { AppSys } {
+    let id = a.viewer.photo
+    let .Some(p) = a.cat.photo(id) else { return develop.SourceId {} }
+    let meta = source_metadata(p, r)
+    let cmd = a.aux_queue.commands()
+    let src = a.dev.set_source(cmd, r.image, meta, .{})
+    a.dcp_attach(src, r.path)
+    cmd.commit()
+    cmd.wait()
+    cmd.release()
+    let _ = a.apply_look(src, id)
+    src
+}
+
+/// Compares at the size of the smaller image.
+priv fn Match.compare(m: Match, what: str, image: LinearImage) needs { AppSys } {
+    if m.full.w == 0 || image.w == 0 { return }
+    if m.full.w * m.full.h >= image.w * image.h { m.report(what, m.full.shrink(image.w, image.h), image) } else { m.report(what, m.full, image.shrink(m.full.w, m.full.h)) }
+}
+
+/// p and q have one size.
+priv fn Match.report(m: Match, what: str, p: LinearImage, q: LinearImage) needs { AppSys } {
+    let all = p.difference(q)
+    let long = std.num.max(p.w, p.h)
+    if m.diag && p.w <= 2 * catalog.THUMB_SIZE {
+        write_heat("heat_${m.label}_$what", all, p.w)
+        p.write("${m.label}_${what}_0")
+        q.write("${m.label}_${what}_1")
+    }
+    let d: Vec<f32> = []
+    for i in 0..all.len() {
+        let x = i % p.w
+        let y = i / p.w
+        if std.num.min(x, y) >= MATCH_BORDER && x + MATCH_BORDER < p.w && y + MATCH_BORDER < p.h { d.push(all[i]) }
+    }
+    if d.is_empty() { return }
+    let sum: f64 = 0.0
+    for v in d { sum += v.to_f64() }
+    d.sort_by { a, b => a.cmp(b) }
+    let mean = (sum / d.len().to_f64()).to_f32()
+    let size = "${pad_start("${p.w}", 4)}x${pad_end("${p.h}", 4)}"
+    say("match ${m.label}: ${pad_end(what, 14)} $size  dE00 mean ${decimal(mean, 2)}  p99 ${decimal(d[d.len() * 99 / 100], 2)}  max ${decimal(d[d.len() - 1], 2)}  median L* ${decimal(p.lightness(), 1)} vs ${decimal(q.lightness(), 1)}")
+    // Color and tone without the sharpness of a larger image: both at the size of a thumbnail.
+    if long > 2 * catalog.THUMB_SIZE {
+        let k = catalog.THUMB_SIZE.to_f32() / long.to_f32()
+        let w = std.num.max((p.w.to_f32() * k + 0.5).to_u64(), 1)
+        let h = std.num.max((p.h.to_f32() * k + 0.5).to_u64(), 1)
+        m.report("$what@${catalog.THUMB_SIZE}", p.shrink(w, h), q.shrink(w, h))
+    }
+}
+
+priv fn match_file(name: str, move px: Vec<u8>, w: u64) needs { AppSys } {
+    let path = core.join_path(std.sys.temp_dir(), "ghest_match_$name.png")
+    let h = px.len() / 4 / w
+    if !write_png(path, move px, w, h) { say("cannot write $path") }
+}
+
+priv fn write_heat(name: str, d: [f32], w: u64) needs { AppSys } {
+    let px: Vec<u8> = Vec.with_capacity(d.len() * 4)
+    for v in d {
+        let c = (v * MATCH_HEAT).min(255.0).to_u8()
+        for b in [c, c, c, 255] { px.push(b) }
+    }
+    match_file(name, move px, w)
+}
+
+priv fn LinearImage.write(m: LinearImage, name: str) needs { AppSys } {
+    let px: Vec<u8> = Vec.with_capacity(m.px.len() * 4)
+    for c in m.px {
+        for v in c { px.push((std.f32.pow(v.max(0.0), 1.0 / 2.2).min(1.0) * 255.0 + 0.5).to_u8()) }
+        px.push(255)
+    }
+    match_file(name, move px, m.w)
+}

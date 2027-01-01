@@ -1,0 +1,152 @@
+/// Print system and print style (docs/film/engine.md), print path only; layout of
+/// Uniforms.style in shaders/style.h.
+namespace film
+
+@derive(Copy, Eq)
+pub struct StyleWeights {
+    /// 0 = the contact print; 1 = latitude of a lab scan.
+    pub soft: f32 = 0.0
+    /// Chroma scale, 1 = the print's.
+    pub color: f32 = 1.0
+    /// Added to Neutralize (prepare).
+    pub neutral: f32 = 0.0
+    /// 1 = paper lift kept.
+    pub black: f32 = 1.0
+}
+
+/// Standard style per print family, tuned on the PhotoTraces raws.
+///
+/// On colour paper (v3) chroma x0.85: with the tone halfway to a scan and the print's full
+/// colour, real photos printed at x1.48 the film-off chroma (dim skin x1.6), well over the
+/// stocks' ColorChecker print ratio (x1.17-1.30); x0.85 brings them to about
+/// x1.26 and keeps the stocks' rank (Ektar > Gold > Portra).
+priv fn style_standard(f: PrintFamily) -> StyleWeights {
+    match f {
+        .Cinema => StyleWeights { soft: 0.45 }
+        .Photo => StyleWeights { soft: 0.75, color: 0.85 }
+        .BW => StyleWeights { soft: 0.35 }
+    }
+}
+
+priv fn style_extended(f: PrintFamily) -> StyleWeights { StyleWeights { soft: 1.0, color: if f == .BW { 1.0 } else { 0.9 } } }
+
+/// True for an edit made now or saved with pipeline version v or later.
+priv fn since(p: core.FilmParams, v: u32) -> bool { p.pipeline_version == 0 || p.pipeline_version >= v }
+
+pub fn Tables.print_family(t: Tables) -> PrintFamily { family_of(.Some(t.neg.stock.kind), if t.path() == .Print { .Some(t.prt.stock.kind) } else { .None }) }
+
+/// Style in effect. CinemaLegacy and TelecineCurve ignore the print style.
+pub fn Tables.print_style_weights(t: Tables, p: core.FilmParams) -> StyleWeights { style_weights(p, t.print_family()) }
+
+priv fn style_weights(p: core.FilmParams, family: PrintFamily) -> StyleWeights {
+    if p.print_system != .Cinema { return StyleWeights {} }
+    let photo = family == .Photo
+    match p.print_style {
+        .Full => {
+            // A finished colour print retains a firm curve, but the unadapted negative/paper
+            // pair crushes face shadows and amplifies skin chroma. Legacy remains the
+            // unadapted contact print for old edits and probes.
+            if since(p, 6) && photo { return StyleWeights { soft: 0.55 } }
+            if p.pipeline_version == 5 && photo { return StyleWeights { soft: 0.45 } }
+            StyleWeights {}
+        }
+        .Standard => {
+            let w = style_standard(family)
+            // Skin now has its own correction. Keep the paper's colour elsewhere instead of
+            // reducing saturation across the whole photograph.
+            if since(p, 5) && photo { w.color = 1.0 }
+            // Open dense face shadows while retaining the paper's full colour.
+            if since(p, 6) && photo { w.soft = 0.85 }
+            // Before pipeline v3 Standard kept the print's chroma.
+            if p.pipeline_version != 0 && p.pipeline_version < 3 { w.color = 1.0 }
+            w
+        }
+        .Extended => {
+            let w = style_extended(family)
+            if since(p, 5) && photo { w.color = 1.0 }
+            w
+        }
+        .Custom => {
+            // tone 0..1 = soft, -1..0 = none; colour +1 = half chroma, -1 = 1.5x.
+            let c = p.print_color_blend.clamp(-1.0, 1.0)
+            StyleWeights { soft: p.print_tone_blend.max(0.0), color: 1.0 - 0.5 * c, neutral: p.print_neutral_balance, black: p.print_black_point }
+        }
+    }
+}
+
+/// Share of the tone remap in effect (0 = contact print). The printer's automatic dodge,
+/// burn and grade fade by it: the remap already holds the scene's shadows and highlights.
+pub fn System.style_soft(sys: System, p: core.FilmParams) -> f32 {
+    let w = style_weights(p, sys.print_family_of(p))
+    if p.print_system == .Cinema && p.print_style == .Custom { w.soft.min(1.0) } else { w.soft }
+}
+
+/// Target L* of a gray at s stops from the card: a long-scale lab print (the tone of a good
+/// lab scan), knots at -7..+7 stops, linear in between.
+const STYLE_TONE: [f64; 15] = [3.0, 5.0, 7.5, 11.0, 16.0, 23.0, 34.0, 49.0, 63.0, 75.0, 84.0, 90.0, 94.0, 96.5, 98.0]
+
+pub fn style_tone(s: f64) -> f64 {
+    let x = (s + 7.0).clamp(0.0, 14.0)
+    let i = std.num.min(x.to_u64(), 13)
+    STYLE_TONE[i] + (x - i.to_f64()) * (STYLE_TONE[i + 1] - STYLE_TONE[i])
+}
+
+pub fn lstar_to_y(l: f64) -> f64 {
+    let f = (l + 16.0) / 116.0
+    if l > 8.0 { f * f * f } else { l / 903.3 }
+}
+
+/// Camera log H where the print system's gray scale reaches display Y (paper white 1); the
+/// ends extrapolate with the end slopes.
+pub fn Tables.sys_log_h(t: Tables, y: f64) -> f64 {
+    let s = t.print_sys
+    let ty = y.max(1.0e-6).log10()
+    let n = PRINT_SYS_N
+    let k: u64 = 0
+    if ty >= s[n - 1] {
+        k = n - 2
+    } else if ty > s[0] {
+        while k < n - 2 && ty > s[k + 1] { k += 1 }
+    }
+    PRINT_SYS_LO + (k.to_f64() + (ty - s[k]) / (s[k + 1] - s[k]).max(1.0e-4)) * PRINT_SYS_STEP
+}
+
+priv fn style_uniforms(t: Tables, mut u: Uniforms, p: core.FilmParams) {
+    u.style[5] = [1.0, 1.0, 0.0, 0.0]
+    if t.path() != .Print { return }
+    let s = t.print_style_weights(p)
+    u.style[5] = [s.color, s.black, 0.0, 0.0]
+
+    let aim = t.cal.print_aim
+    if t.mg.is_ok() { aim = [0.0; 3] }
+    if s.soft > 0.0 {
+        u.style[4] = vec4(aim)
+        u.style[4][3] = 1.0
+        u.style[5][2] = s.soft.clamp(0.0, 1.0)
+        // Where the print shows each scene level: the target L* through the print system's
+        // gray scale back to the camera log H that prints it.
+        let lo = t.print_sys[0]
+        let hi = t.print_sys[PRINT_SYS_N - 1]
+        for k in 0..16 {
+            let h = -2.4 + 0.32 * k.to_f64()
+            let y = lstar_to_y(style_tone(h / STOP)).log10().clamp(lo + 0.02, hi - 0.004)
+            u.style_curve[k / 4][k % 4] = t.sys_log_h((10.0f64).pow(y)).to_f32()
+        }
+    }
+
+    if p.print_system != .TelecineCurve { return }
+    let m = (t.cal.mid_y.to_f32() * u.lift[1] + u.lift[0]).clamp(0.01, 0.99)
+    let off = t.print_offsets()
+    for j in 0..3 { u.style[3][j] = (aim[j] + u.print_off[j].to_f64() - off[j]).to_f32() }
+    // Telecine black: 0 = the print's lift, else a fraction of it.
+    let yb = (if p.telecine_black_point > 0.0 { p.telecine_black_point } else { 1.0 }).to_f64() * u.lift[0].to_f64()
+    // Low roll-off = hard clip (high exponent), high = long roll-off.
+    let pe = 8.0 - 7.0 * p.telecine_rolloff.clamp(0.0, 1.0).to_f64()
+    // The curve y = x / (1 + x^pe)^(1/pe) with x = k 2^stops: solve k so that the gray card
+    // lands on the print's gray.
+    let y0 = ((m.to_f64() - yb) / (1.0 - yb)).clamp(1.0e-3, 0.999)
+    let y0p = y0.pow(pe)
+    let k = (y0p / (1.0 - y0p)).pow(1.0 / pe)
+    u.style[1] = [m, 1.0, pe.to_f32(), k.to_f32()]
+    u.style[2] = [yb.to_f32(), 0.5 * p.telecine_printlike.clamp(0.0, 1.0), 0.0, 0.0]
+}

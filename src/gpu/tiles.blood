@@ -1,0 +1,286 @@
+/// The tile painter: compute kernels bin the commands into 16 px tiles, hash each
+/// tile and paint the changed ones. See painter.metal and ARCHITECTURE.md, "Painter".
+namespace gpu
+
+/// Fine tile, pixels (TILE in painter.metal).
+priv const TILE_SIZE: u64 = 16
+/// Coarse region, pixels.
+priv const REGION_SIZE: u64 = 128
+/// Commands per fine tile list; more falls back to the coarse list.
+priv const TILE_CAP: u64 = 128
+/// A smaller window keeps an allocation up to this much larger than it needs.
+priv const SPARE_REGIONS: u64 = 3
+
+/// Must match Uniforms in painter.metal, 80 bytes.
+@derive(Copy, mtl.Raw)
+@repr(C)
+priv struct TileUniforms {
+    size: [u32; 2]
+    tiles: [u32; 2]
+    regions: [u32; 2] = [0; 2]
+    cmd_count: u32 = 0
+    words: u32 = 0
+    clear: [f32; 4]
+    seed: [u32; 2] = [0; 2]
+    force: u32 = 0
+    frame: u32
+    show_dirty: u32
+    /// Command index of the underlay, NO_UNDER if none.
+    under: u32
+    pad: [u32; 2] = [0; 2]
+}
+
+// Buffer indexes, B_* in painter.metal.
+priv const B_UNIFORMS: u64 = 0
+priv const B_CMDS: u64 = 1
+priv const B_BOUNDS: u64 = 2
+priv const B_REVS: u64 = 3
+priv const B_REGION_BITS: u64 = 4
+priv const B_TILE_LISTS: u64 = 5
+priv const B_TILE_COUNTS: u64 = 6
+priv const B_TILE_HASHES: u64 = 7
+priv const B_TILE_FRAME: u64 = 8
+priv const B_DIRTY: u64 = 9
+priv const B_COUNTERS: u64 = 10
+priv const B_TEXTURES: u64 = 11
+priv const B_TILE_UNDER: u64 = 12
+
+/// Buffers that the CPU writes, one set per frame in flight.
+@derive(Copy)
+priv struct TileSlot {
+    cmds: mtl.Buffer = mtl.Buffer.none()
+    bounds: mtl.Buffer = mtl.Buffer.none()
+    revs: mtl.Buffer = mtl.Buffer.none()
+    textures: mtl.Buffer = mtl.Buffer.none()
+    counters: mtl.Buffer = mtl.Buffer.none()
+}
+
+priv struct TileState {
+    regions: [u64; 2] = [0; 2]
+    lists: mtl.Buffer = mtl.Buffer.none()
+    counts: mtl.Buffer = mtl.Buffer.none()
+    hashes: mtl.Buffer = mtl.Buffer.none()
+    frames: mtl.Buffer = mtl.Buffer.none()
+    /// Per tile: UNDER_* in painter.metal.
+    under: mtl.Buffer = mtl.Buffer.none()
+    dirty: mtl.Buffer = mtl.Buffer.none()
+    region_bits: mtl.Buffer = mtl.Buffer.none()
+    slots: [TileSlot; 3] = [TileSlot {}; 3]
+    /// Underlay of the last paint.
+    last_under: u32 = NO_UNDER
+    /// Textures of the last paint.
+    used: Vec<mtl.Texture> = []
+    ids: Vec<u32> = []
+    revs: Vec<u32> = []
+}
+
+@derive(Copy)
+priv struct TilePipes {
+    coarse: mtl.Pipeline = mtl.Pipeline.none()
+    fine: mtl.Pipeline = mtl.Pipeline.none()
+    hash: mtl.Pipeline = mtl.Pipeline.none()
+    paint: mtl.Pipeline = mtl.Pipeline.none()
+    composite: Option<mtl.RenderPipeline> = .None
+}
+
+priv fn new_tile_pipes() -> TilePipes needs { mtl.Gpu } fails { mtl.GpuError } {
+    let lib = mtl.Gpu.new_library("painter")?
+    defer lib.release()
+    TilePipes {
+        coarse: mtl.Gpu.new_pipeline(lib, "bin_coarse")?
+        fine: mtl.Gpu.new_pipeline(lib, "bin_fine")?
+        hash: mtl.Gpu.new_pipeline(lib, "tile_hash")?
+        paint: mtl.Gpu.new_pipeline(lib, "paint")?
+        composite: .Some(mtl.Gpu.new_render_pipeline(lib, "composite_vs", "composite_fs", .RGBA16Float, .Off)?)
+    }
+}
+
+priv fn release_tile_pipes(p: TilePipes) needs { mtl.Gpu } {
+    p.coarse.release()
+    p.fine.release()
+    p.hash.release()
+    p.paint.release()
+    if p.composite is .Some(c) { c.release() }
+}
+
+priv fn release_tiles(s: TileState) needs { mtl.Gpu } {
+    release_grid(s)
+    s.region_bits.release()
+    for b in s.slots {
+        b.cmds.release()
+        b.bounds.release()
+        b.revs.release()
+        b.textures.release()
+        b.counters.release()
+    }
+}
+
+/// The buffers whose size depends on the tile count.
+priv fn release_grid(s: TileState) needs { mtl.Gpu } {
+    s.lists.release()
+    s.counts.release()
+    s.hashes.release()
+    s.frames.release()
+    s.under.release()
+    s.dirty.release()
+}
+
+priv fn new_tile_target(size: [u64; 2]) -> mtl.Texture needs { mtl.Gpu } {
+    mtl.Gpu.new_texture(mtl.TextureDesc { format: .RGBA16Float, width: size[0], height: size[1], write: true })
+}
+
+/// The tile grid (and the texture of a persistent painter) covers whole regions and
+/// stays while the size fits, so a window resize keeps the tiles that show the same. A
+/// new allocation makes all tiles invalid.
+priv fn resize_tiles(mut p: Painter, size: [u64; 2], persistent: bool) needs { mtl.Gpu } {
+    if p.size == size && !p.t.lists.is_none() { return }
+    p.size = size
+    let regions: [u64; 2] = [(size[0] + REGION_SIZE - 1) / REGION_SIZE, (size[1] + REGION_SIZE - 1) / REGION_SIZE]
+    let old = p.t.regions
+    if persistent && !p.t.lists.is_none() && spare(old[0], regions[0]) && spare(old[1], regions[1]) { return }
+    p.t.regions = regions
+    p.tiles = [regions[0] * (REGION_SIZE / TILE_SIZE), regions[1] * (REGION_SIZE / TILE_SIZE)]
+    let n = p.tiles[0] * p.tiles[1]
+    release_grid(p.t)
+    p.t.lists = mtl.Gpu.new_buffer(n * TILE_CAP * 4, .Private)
+    p.t.counts = mtl.Gpu.new_buffer(n * 4, .Private)
+    p.t.hashes = mtl.Gpu.new_buffer(n * 8, .Private)
+    p.t.dirty = mtl.Gpu.new_buffer(n * 4, .Private)
+    p.t.under = mtl.Gpu.new_buffer(n * 4, .Private)
+    p.t.frames = mtl.Gpu.new_buffer(n * 4, .Shared)
+    let zero: Vec<u32> = Vec.filled(n, 0)
+    p.t.frames.write_u32(0, zero)
+    if persistent {
+        p.target.release()
+        p.target = new_tile_target([p.tiles[0] * TILE_SIZE, p.tiles[1] * TILE_SIZE])
+    }
+    p.valid = false
+}
+
+priv fn spare(have: u64, want: u64) -> bool { have >= want && have - want <= SPARE_REGIONS }
+
+priv fn encode_tiles(mut p: Painter, pipes: Pipes, t: Textures, f: Flat, o: Pass) needs { mtl.Gpu } {
+    let words_ = (f.n + 31) / 32
+    upload_tiles(mut p.t, pipes, t, f, o.slot)
+    ensure_buffer(mut p.t.region_bits, std.num.max(p.t.regions[0] * p.t.regions[1] * words_ * 4, 16), .Private)
+    p.t.last_under = if o.under { f.under } else { NO_UNDER }
+    let info = o.target.info()
+    let u = TileUniforms {
+        size: [info.width.to_u32(), info.height.to_u32()]
+        tiles: [p.tiles[0].to_u32(), p.tiles[1].to_u32()]
+        regions: [p.t.regions[0].to_u32(), p.t.regions[1].to_u32()]
+        cmd_count: f.n.to_u32()
+        words: words_.to_u32()
+        clear: o.clear
+        seed: [o.clear[0].to_bits() ^ o.clear[3].to_bits(), o.clear[1].to_bits() ^ o.clear[2].to_bits()]
+        force: if o.force { 1 } else { 0 }
+        frame: o.frame
+        show_dirty: if o.show_dirty { 1 } else { 0 }
+        under: p.t.last_under
+    }
+    let s = p.t.slots[o.slot]
+
+    let e = o.c.compute()
+    e.value(u, B_UNIFORMS)
+    e.buffer(s.cmds, B_CMDS)
+    e.buffer(s.bounds, B_BOUNDS)
+    e.buffer(s.revs, B_REVS)
+    e.buffer(p.t.region_bits, B_REGION_BITS)
+    e.buffer(p.t.lists, B_TILE_LISTS)
+    e.buffer(p.t.counts, B_TILE_COUNTS)
+    e.buffer(p.t.hashes, B_TILE_HASHES)
+    e.buffer(p.t.frames, B_TILE_FRAME)
+    e.buffer(p.t.under, B_TILE_UNDER)
+    e.buffer(p.t.dirty, B_DIRTY)
+    e.buffer(s.counters, B_COUNTERS)
+    e.buffer(s.textures, B_TEXTURES)
+    e.use_textures(p.t.used)
+
+    e.pipeline(pipes.tiles.coarse)
+    e.groups([std.num.max((words_ * 32 + 255) / 256, 1), 1, 1], [256, 1, 1])
+
+    e.pipeline(pipes.tiles.fine)
+    e.groups([p.t.regions[0], p.t.regions[1], 1], [REGION_SIZE / TILE_SIZE, REGION_SIZE / TILE_SIZE, 1])
+
+    e.pipeline(pipes.tiles.hash)
+    e.groups([(p.tiles[0] * p.tiles[1] + 255) / 256, 1, 1], [256, 1, 1])
+
+    e.pipeline(pipes.tiles.paint)
+    e.texture(o.target, 0)
+    e.groups_indirect(s.counters, 0, [TILE_SIZE, TILE_SIZE, 1])
+    e.end()
+}
+
+/// Copies the commands and the texture table into the buffers of a frame slot.
+priv fn upload_tiles(mut s: TileState, pipes: Pipes, t: Textures, f: Flat, slot: u64) needs { mtl.Gpu } {
+    ensure_buffer(mut s.slots[slot].cmds, f.n * CMD_WORDS * 4, .Shared)
+    ensure_buffer(mut s.slots[slot].bounds, f.n * 8, .Shared)
+    let count = std.num.max(t.slots.len(), 1)
+    ensure_buffer(mut s.slots[slot].revs, count * 8, .Shared)
+    ensure_buffer(mut s.slots[slot].textures, count * 8, .Shared)
+    ensure_buffer(mut s.slots[slot].counters, 32, .Shared)
+    let b = s.slots[slot]
+    b.cmds.write_u32(0, f.words[0..f.n * CMD_WORDS])
+    b.bounds.write_u32(0, f.bounds[0..f.n * 2])
+
+    // Every slot has a valid texture, also those that no command samples.
+    let white = words(pipes.white.resource_id())
+    s.ids.clear()
+    for _ in 0..count {
+        s.ids.push(white[0])
+        s.ids.push(white[1])
+    }
+    while s.revs.len() < count * 2 { s.revs.push(0) }
+    s.used.clear()
+    for i in f.used {
+        let slot = i.to_u64()
+        let tex = t.slots[slot].texture
+        let id = words(tex.resource_id())
+        let rev = words(texture_revision(t, f, slot))
+        s.ids[slot * 2] = id[0]
+        s.ids[slot * 2 + 1] = id[1]
+        s.revs[slot * 2] = rev[0]
+        s.revs[slot * 2 + 1] = rev[1]
+        s.used.push(tex)
+    }
+    b.textures.write_u32(0, s.ids)
+    b.revs.write_u32(0, s.revs[0..count * 2])
+}
+
+/// Draws the UI texture, and the underlay pixels that the paint left out.
+priv fn encode_tile_composite(p: Painter, pipes: Pipes, f: Flat, o: Pass) needs { mtl.Gpu } {
+    let .Some(pipe) = pipes.tiles.composite else { return }
+    let s = p.t.slots[o.slot]
+    let u = TileUniforms {
+        size: [p.size[0].to_u32(), p.size[1].to_u32()]
+        tiles: [p.tiles[0].to_u32(), p.tiles[1].to_u32()]
+        clear: o.clear
+        frame: o.frame
+        show_dirty: if o.show_dirty { 1 } else { 0 }
+        under: p.t.last_under
+    }
+    let e = o.c.render(o.target, .DontCare)
+    e.pipeline(pipe)
+    e.fragment_texture(p.target, 0)
+    e.fragment_value(u, B_UNIFORMS)
+    e.fragment_buffer(p.t.frames, 0, B_TILE_FRAME)
+    e.fragment_buffer(s.cmds, 0, B_CMDS)
+    e.fragment_buffer(s.bounds, 0, B_BOUNDS)
+    e.fragment_buffer(p.t.lists, 0, B_TILE_LISTS)
+    e.fragment_buffer(p.t.counts, 0, B_TILE_COUNTS)
+    e.fragment_buffer(p.t.under, 0, B_TILE_UNDER)
+    e.fragment_buffer(s.textures, 0, B_TEXTURES)
+    if u.under != NO_UNDER { e.use_textures(p.t.used) }
+    e.draw(.Triangle, 0, 3)
+    e.end()
+}
+
+/// Reads the tile numbers of a finished paint. Must match Counters in painter.metal:
+/// the indirect dispatch (its first word = tiles to paint), dirty, overflow.
+priv fn read_tile_counters(s: TileState, slot: u64, mut st: Stats) needs { mtl.Gpu } {
+    let v: [u32; 5] = [0; 5]
+    mtl.Gpu.buffer_read_u32(s.slots[slot].counters, 0, mut v)
+    st.tiles_painted = v[0].to_u64()
+    st.tiles_dirty = v[3].to_u64()
+    st.overflow_tiles = v[4].to_u64()
+}

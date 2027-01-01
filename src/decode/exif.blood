@@ -1,0 +1,237 @@
+namespace decode
+
+// Compact EXIF / TIFF reader. Fills only the fields Ghest uses.
+
+@derive(Copy)
+priv struct TiffReader { data: [u8], be: bool = false }
+
+/// A reader for data that starts at the "II*\0" / "MM\0*" header.
+priv fn tiff_reader(tiff: [u8]) -> Option<TiffReader> from { tiff } {
+    if tiff.len() < 8 { return .None }
+    if tiff[0] == 'I' && tiff[1] == 'I' { return .Some(TiffReader { data: tiff }) }
+    if tiff[0] == 'M' && tiff[1] == 'M' { return .Some(TiffReader { data: tiff, be: true }) }
+    .None
+}
+
+priv fn tr_u16(r: TiffReader, off: i64) -> Option<u16> {
+    if off < 0 || off + 2 > r.data.len().to_i64() { return .None }
+    .Some(if r.be { std.bytes.load_u16_be(r.data, off.to_u64()) } else { std.bytes.load_u16_le(r.data, off.to_u64()) })
+}
+
+priv fn tr_u32(r: TiffReader, off: i64) -> Option<u32> {
+    if off < 0 || off + 4 > r.data.len().to_i64() { return .None }
+    .Some(if r.be { std.bytes.load_u32_be(r.data, off.to_u64()) } else { std.bytes.load_u32_le(r.data, off.to_u64()) })
+}
+
+@derive(Copy)
+priv struct TiffEntry {
+    tag: u16
+    /// TIFF type 1..12.
+    kind: u16
+    count: u32
+    /// Offset of the value bytes (inline or pointed to).
+    value_off: i64
+}
+
+const TIFF_TYPE_SIZE: [i64; 13] = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8]
+
+/// Entry i of an IFD, when its value is inside the data.
+priv fn tr_entry(r: TiffReader, ifd: i64, i: i64) -> Option<TiffEntry> {
+    let base = ifd + 2 + i * 12
+    let tag = tr_u16(r, base)?
+    let kind = tr_u16(r, base + 2)?
+    let count = tr_u32(r, base + 4)?
+    if kind == 0 || kind > 12 { return .None }
+    let size = TIFF_TYPE_SIZE[kind.to_u64()] * count.to_i64()
+    let value_off = if size <= 4 { base + 8 } else { tr_u32(r, base + 8)?.to_i64() }
+    if value_off + size > r.data.len().to_i64() { return .None }
+    .Some(TiffEntry { tag, kind, count, value_off })
+}
+
+/// First value as a number (SHORT, LONG, RATIONAL, SRATIONAL, BYTE).
+priv fn tr_number(r: TiffReader, e: TiffEntry) -> f64 {
+    if e.kind == 1 || e.kind == 7 { return if e.value_off < r.data.len().to_i64() { r.data[e.value_off.to_u64()].to_f64() } else { 0.0 } }
+    if e.kind == 3 { return (tr_u16(r, e.value_off) ?? 0).to_f64() }
+    let n = tr_u32(r, e.value_off) ?? 0
+    if e.kind == 4 { return n.to_f64() }
+    if e.kind == 9 { return n.to_i32().to_f64() }
+    if e.kind != 5 && e.kind != 10 { return 0.0 }
+    let d = tr_u32(r, e.value_off + 4) ?? 0
+    if d == 0 { return 0.0 }
+    if e.kind == 10 { n.to_i32().to_f64() / d.to_i32().to_f64() } else { n.to_f64() / d.to_f64() }
+}
+
+/// Text up to the first zero, without the spaces around it.
+priv fn tr_string(r: TiffReader, e: TiffEntry) -> [u8] from { r } {
+    if e.kind != 2 && e.kind != 7 { return r.data[0..0] }
+    let at = e.value_off.to_u64()
+    trim_space(until_zero(r.data[at..at + e.count.to_u64()]))
+}
+
+priv fn until_zero(d: [u8]) -> [u8] from { d } {
+    let n: u64 = 0
+    while n < d.len() && d[n] != 0 { n += 1 }
+    d[0..n]
+}
+
+/// Bytes of the white space character at the start of d, 0 when there is none.
+priv fn space_at(d: [u8]) -> u64 {
+    if d.len() == 0 { return 0 }
+    let c = d[0]
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if d.len() >= 2 && c == 0xC2 && (d[1] == 0x85 || d[1] == 0xA0) { return 2 }
+    if d.len() < 3 { return 0 }
+    let wide = (c == 0xE1 && d[1] == 0x9A && d[2] == 0x80)
+        || (c == 0xE2 && d[1] == 0x80 && ((d[2] >= 0x80 && d[2] <= 0x8A) || d[2] == 0xA8 || d[2] == 0xA9 || d[2] == 0xAF))
+        || (c == 0xE2 && d[1] == 0x81 && d[2] == 0x9F)
+        || (c == 0xE3 && d[1] == 0x80 && d[2] == 0x80)
+    if wide { 3 } else { 0 }
+}
+
+/// Without the white space (Unicode) around it.
+priv fn trim_space(d: [u8]) -> [u8] from { d } {
+    let from: u64 = 0
+    let to = d.len()
+    loop {
+        let n = space_at(d[from..to])
+        if n == 0 { break }
+        from += n
+    }
+    loop {
+        let cut: u64 = 0
+        for n in 1..4 { if to - from >= n && space_at(d[to - n..to]) == n { cut = n } }
+        if cut == 0 { break }
+        to -= cut
+    }
+    d[from..to]
+}
+
+/// Text of a file is not always UTF-8.
+priv fn lossy(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+priv struct ExifInfo {
+    /// 1..8, 0 if missing.
+    orientation: i64 = 0
+    make: str = ""
+    model: str = ""
+    lens: str = ""
+    iso: f64 = 0.0
+    shutter: f64 = 0.0
+    aperture: f64 = 0.0
+    focal: f64 = 0.0
+    date: Vec<u8> = []
+    offset_time: Vec<u8> = []
+    /// IFD0 image size (TIFF files).
+    width: i64 = 0
+    height: i64 = 0
+    /// PixelX/YDimension.
+    pixel_w: i64 = 0
+    pixel_h: i64 = 0
+}
+
+/// tiff starts at the "II*\0" / "MM\0*" header.
+priv fn parse_exif_tiff(tiff: [u8], mut info: ExifInfo) -> bool {
+    let .Some(r) = tiff_reader(tiff) else { return false }
+    let .Some(ifd0) = tr_u32(r, 4) else { return false }
+    let exif_ifd = parse_ifd(r, ifd0.to_i64(), mut info, true)
+    if exif_ifd > 0 { let _ = parse_ifd(r, exif_ifd, mut info, false) }
+    true
+}
+
+/// Returns the Exif sub-IFD offset when ifd0 is true.
+priv fn parse_ifd(r: TiffReader, ifd: i64, mut info: ExifInfo, ifd0: bool) -> i64 {
+    let .Some(n) = tr_u16(r, ifd) else { return 0 }
+    let exif_ifd: i64 = 0
+    for i in 0..n.to_i64() {
+        let .Some(e) = tr_entry(r, ifd, i) else { continue }
+        match e.tag {
+            0x0100 => if ifd0 { info.width = tr_number(r, e).to_i64() }
+            0x0101 => if ifd0 { info.height = tr_number(r, e).to_i64() }
+            0x010F => { info.make = lossy(tr_string(r, e)) }
+            0x0110 => { info.model = lossy(tr_string(r, e)) }
+            0x0112 => { info.orientation = tr_number(r, e).to_i64() }
+            0x0132 => if info.date.is_empty() { info.date = tr_string(r, e).to_vec() }
+            0x8769 => { exif_ifd = tr_number(r, e).to_i64() }
+            0x829A => { info.shutter = tr_number(r, e) }
+            0x829D => { info.aperture = tr_number(r, e) }
+            0x8827 => { info.iso = tr_number(r, e) }
+            0x9003 => { info.date = tr_string(r, e).to_vec() }
+            0x9011 => { info.offset_time = tr_string(r, e).to_vec() }
+            0x920A => { info.focal = tr_number(r, e) }
+            0xA002 => { info.pixel_w = tr_number(r, e).to_i64() }
+            0xA003 => { info.pixel_h = tr_number(r, e).to_i64() }
+            0xA434 => { info.lens = lossy(tr_string(r, e)) }
+            _ => {}
+        }
+    }
+    exif_ifd
+}
+
+priv fn digits(s: [u8]) -> Option<i64> {
+    let v: i64 = 0
+    for c in s {
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    .Some(v)
+}
+
+/// "YYYY:MM:DD HH:MM:SS" (+ optional "+HH:MM" offset) to unix seconds, 0 if it is not a date.
+/// Without an offset the local wall time is stored as if it were UTC.
+priv fn exif_time_to_unix(date: [u8], offset: [u8]) -> i64 {
+    if date.len() < 19 { return 0 }
+    let .Some(y) = digits(date[0..4]) else { return 0 }
+    let .Some(mo) = digits(date[5..7]) else { return 0 }
+    let .Some(d) = digits(date[8..10]) else { return 0 }
+    let .Some(h) = digits(date[11..13]) else { return 0 }
+    let .Some(mi) = digits(date[14..16]) else { return 0 }
+    let .Some(s) = digits(date[17..19]) else { return 0 }
+    if y == 0 { return 0 }
+    // Days from civil (Howard Hinnant).
+    let yy = if mo <= 2 { y - 1 } else { y }
+    let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe = yy - era * 400
+    let mp = (mo + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let t = days * 86400 + h * 3600 + mi * 60 + s
+    if offset.len() >= 6 && (offset[0] == '+' || offset[0] == '-') {
+        if digits(offset[1..3]) is .Some(oh) {
+            if digits(offset[4..6]) is .Some(om) {
+                let sec = oh * 3600 + om * 60
+                t = if offset[0] == '+' { t - sec } else { t + sec }
+            }
+        }
+    }
+    t
+}
+
+priv fn orientation_from_exif(v: i64) -> core.Orientation {
+    if v >= 1 && v <= 8 { core.Orientation.values()[(v - 1).to_u64()] } else { .Normal }
+}
+
+priv fn size_of_file(v: i64) -> u64 { if v > 0 { v.to_u64() } else { 0 } }
+
+/// Copies the EXIF fields into meta.
+priv fn exif_to_metadata(info: ExifInfo, mut meta: core.PhotoMetadata) {
+    if info.orientation != 0 { meta.orientation = orientation_from_exif(info.orientation) }
+    if meta.camera_make == "" { meta.camera_make = info.make.clone() }
+    if meta.camera_model == "" { meta.camera_model = info.model.clone() }
+    if meta.lens == "" { meta.lens = info.lens.clone() }
+    if info.iso > 0.0 { meta.iso = info.iso.to_f32() }
+    if info.shutter > 0.0 { meta.shutter_s = info.shutter.to_f32() }
+    if info.aperture > 0.0 { meta.aperture = info.aperture.to_f32() }
+    if info.focal > 0.0 { meta.focal_mm = info.focal.to_f32() }
+    let t = exif_time_to_unix(info.date, info.offset_time)
+    if t != 0 { meta.capture_time = t }
+    if meta.full_width == 0 {
+        if info.width > 0 {
+            meta.full_width = size_of_file(info.width)
+            meta.full_height = size_of_file(info.height)
+        } else if info.pixel_w > 0 {
+            meta.full_width = size_of_file(info.pixel_w)
+            meta.full_height = size_of_file(info.pixel_h)
+        }
+    }
+}

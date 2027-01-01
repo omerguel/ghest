@@ -1,0 +1,311 @@
+namespace decode
+
+/// Output size that fits the long edge into max_size (0 = no limit). Never upscales.
+priv fn fit_size(w: u64, h: u64, max_size: u64) -> (u64, u64) {
+    if max_size == 0 || (w <= max_size && h <= max_size) { return (w, h) }
+    let long = std.num.max(w, h).to_f64()
+    let short = (std.num.min(w, h).to_f64() * max_size.to_f64() / long).round().to_u64()
+    if w >= h { (max_size, std.num.max(short, 1)) } else { (std.num.max(short, 1), max_size) }
+}
+
+/// A mip level of a w x h image that covers max_size without many pixels more, else the size that
+/// fits max_size. The develop resampler reads one level, so a preview of that size shows the same
+/// pixels as the full image.
+priv fn mip_fit(w: u64, h: u64, max_size: u64) -> (u64, u64) {
+    if max_size == 0 { return (w, h) }
+    let k: u64 = 0
+    while (std.num.max(w, h) >> (k + 1)) * 20 >= max_size * 19 { k += 1 }
+    let (mw, mh) = (w >> k, h >> k)
+    if mip_ok(std.num.max(mw, mh), max_size) { (mw, mh) } else { fit_size(w, h, max_size) }
+}
+
+/// A thumbnail job for the thumbnail only. The photo of a larger one is also the preview of the
+/// viewer: it has the size of a preview.
+priv fn small_thumb(t: Job) -> bool { t.kind == .Thumbnail && t.max_size < 1024 }
+
+/// Output size of a w x h photo for a job.
+priv fn output_size(t: Job, w: u64, h: u64) -> (u64, u64) {
+    if t.kind == .Full { (w, h) } else if small_thumb(t) { fit_size(w, h, t.max_size) } else { mip_fit(w, h, t.max_size) }
+}
+
+/// The size of the best preview of a w x h photo, see mip_fit.
+pub fn preview_size(size: [u64; 2], max_size: u64) -> [u64; 2] {
+    let (w, h) = mip_fit(size[0], size[1], max_size)
+    [w, h]
+}
+
+/// A mip level with this long edge is not too large for a preview of max_size.
+priv fn mip_ok(edge: u64, max_size: u64) -> bool { edge <= MIP_SMALL || edge * 100 <= max_size * MIP_SLACK }
+
+/// Percent of the size of a preview that a mip level can have.
+const MIP_SLACK: u64 = 135
+/// A mip level up to this long edge loads fast enough for each preview: half of 24 MP.
+const MIP_SMALL: u64 = 3072
+
+test "sizes of mip previews" {
+    assert mip_fit(6024, 4024, 2880) == (3012, 2012) && mip_fit(4024, 6024, 2940) == (2012, 3012)
+    // Half of 61 MP is much more than the view, a quarter is less.
+    assert mip_fit(9566, 6374, 2880) == (2880, 1919)
+    assert mip_fit(2000, 1000, 2880) == (2000, 1000) && mip_fit(12048, 8048, 2880) == (3012, 2012)
+    // Small views take a mip level too.
+    assert mip_fit(6024, 4024, 1818) == (3012, 2012) && mip_fit(9566, 6374, 1818) == (2391, 1593)
+}
+
+/// Source columns first..end of an output column, with the weights of the first and the last one.
+@derive(Copy)
+priv struct BoxColumn { first: u32, end: u32, w0: f32, w1: f32 }
+
+/// Area (box) filter with fractional pixel coverage. Source rows come in order, so callers can
+/// feed strips (HEIC tiles) without a full-size canvas. The output is RGBA u16.
+priv struct BoxFilter {
+    src_h: u64
+    dst_w: u64
+    dst_h: u64
+    columns: Vec<BoxColumn>
+    /// Source rows per output row.
+    scale_y: f64
+    inv_area: f32
+}
+
+/// The rows of a filter that are in work.
+priv struct BoxRows {
+    /// The next source row, see widen_u8 and widen_u16.
+    line: Vec<f32>
+    /// The source row in output columns.
+    row: Vec<f32>
+    /// The current output row, and what already belongs to the one below it.
+    acc: Vec<f32>
+    next: Vec<f32>
+    src_y: u64 = 0
+    /// Output row that is filled now.
+    dst_y: u64 = 0
+    /// First output row that is written.
+    emit_from: u64 = 0
+}
+
+/// gain: 1, or 257 to scale 8-bit values to 16 bits.
+priv fn box_filter(src_w: u64, src_h: u64, dst_w: u64, dst_h: u64, gain: f32) -> BoxFilter {
+    let sx = src_w.to_f64() / dst_w.to_f64()
+    let sy = src_h.to_f64() / dst_h.to_f64()
+    let columns: Vec<BoxColumn> = Vec.with_capacity(dst_w)
+    for ox in 0..dst_w {
+        let x0 = ox.to_f64() * sx
+        let x1 = (ox + 1).to_f64() * sx
+        let first = x0.to_u64()
+        let end = std.num.min(x1.ceil().to_u64(), src_w)
+        let one = end - first == 1
+        columns.push(BoxColumn {
+            first: first.to_u32(), end: end.to_u32()
+            w0: (if one { x1 - x0 } else { (first + 1).to_f64() - x0 }).to_f32()
+            w1: if one { 0.0 } else { (x1 - (end - 1).to_f64()).to_f32() }
+        })
+    }
+    let area = (1.0 / (sx * sy)).to_f32()
+    BoxFilter { src_h, dst_w, dst_h, columns: move columns, scale_y: sy, inv_area: area * gain }
+}
+
+/// first: the first output row to write.
+priv fn box_rows(b: BoxFilter, src_w: u64, first: u64) -> BoxRows {
+    let n = b.dst_w * 4
+    let r = BoxRows { line: Vec.filled(src_w * 4, 0.0), row: Vec.filled(n, 0.0), acc: Vec.filled(n, 0.0), next: Vec.filled(n, 0.0) }
+    if first > 0 {
+        // Start at the last source row of the output row above: it can spill into this one.
+        r.dst_y = first - 1
+        r.emit_from = first
+        r.src_y = (first.to_f64() * b.scale_y - 1.0e-6).ceil().to_u64() - 1
+    }
+    r
+}
+
+priv fn widen_u8(src: [u8], mut line: [f32]) {
+    let n = line.len()
+    assert src.len() >= n
+    for i in 0..n { line[i] = src[i].to_f32() }
+}
+
+priv fn widen_u16(src: [u16], mut line: [f32]) {
+    let n = line.len()
+    assert src.len() >= n
+    for i in 0..n { line[i] = src[i].to_f32() }
+}
+
+priv fn box_columns(columns: [BoxColumn], line: [f32], mut row: [f32]) {
+    let at: u64 = 0
+    for c in columns {
+        let first = c.first.to_u64()
+        let end = c.end.to_u64()
+        let s = std.simd.f32x4.mul(std.simd.f32x4.load_slice(line, first * 4), std.simd.f32x4.splat(c.w0))
+        if end - first > 1 {
+            for i in first + 1..end - 1 { s = std.simd.f32x4.add(s, std.simd.f32x4.load_slice(line, i * 4)) }
+            s = std.simd.f32x4.add(s, std.simd.f32x4.mul(std.simd.f32x4.load_slice(line, (end - 1) * 4), std.simd.f32x4.splat(c.w1)))
+        }
+        std.simd.f32x4.store_slice(s, mut row, at)
+        at += 4
+    }
+}
+
+priv fn add_scaled(mut acc: [f32], row: [f32], w: f32) {
+    let n = acc.len()
+    assert row.len() >= n
+    for i in 0..n { acc[i] += row[i] * w }
+}
+
+priv fn box_emit(mut out: [u16], acc: [f32], k: f32) {
+    let n = out.len()
+    assert acc.len() >= n
+    for i in 0..n { out[i] = (acc[i] * k + 0.5).clamp(0.0, 65535.0).to_u16() }
+}
+
+/// Adds the source row in r.line. out holds the output rows from row out_y on.
+priv fn box_push_row(b: BoxFilter, mut r: BoxRows, mut out: [u16], out_y: u64) {
+    if r.src_y >= b.src_h { return }
+    let n = b.dst_w * 4
+    box_columns(b.columns, r.line, mut r.row.items.slice_mut(0, n))
+
+    // This source row covers [y, y + 1) and splits at the edges of the output rows. The output
+    // row is tracked, not computed from y / scale_y: rounding there can name the previous row,
+    // which then left the next one short (dark lines).
+    let y = r.src_y.to_f64()
+    let edge = (r.dst_y + 1).to_f64() * b.scale_y
+    let w_cur = (edge - y).clamp(0.0, 1.0).to_f32()
+    let w_next = 1.0 - w_cur
+    add_scaled(mut r.acc.items.slice_mut(0, n), r.row, w_cur)
+    if w_next > 1.0e-6 { add_scaled(mut r.next.items.slice_mut(0, n), r.row, w_next) }
+    r.src_y += 1
+    if r.src_y.to_f64() >= edge - 1.0e-6 || r.src_y == b.src_h {
+        if r.dst_y >= r.emit_from && r.dst_y < b.dst_h {
+            let at = (r.dst_y - out_y) * n
+            box_emit(mut out[at..at + n], r.acc, b.inv_area)
+        }
+        r.dst_y += 1
+        std.mem.swap(mut r.acc, mut r.next)
+        for v in mut r.next { v = 0.0 }
+    }
+}
+
+/// The source of box_resize: RGBA values with 8 or 16 bits, the processed image of LibRaw, or a raw
+/// frame in half size, whose rows are made when the filter needs them.
+@derive(Copy)
+priv enum BoxSource { U8([u8]), U16([u16]), LibRaw(RawHandle), Half(HalfFrame) }
+
+/// Downscales a whole RGBA image. 8-bit values are scaled to 16 bits. Bands of output rows run on
+/// several threads and give the same values as one. False: the job is canceled.
+priv fn box_resize(src: BoxSource, src_w: u64, src_h: u64, mut dst: [u16], dst_w: u64, dst_h: u64, cancel: Option<Flags>, threads: u64) -> bool needs { std.tasks.Tasks, Plat, Raw } {
+    let b = box_filter(src_w, src_h, dst_w, dst_h, if src is .U8(_) { 257.0 } else { 1.0 })
+    let rows = if threads > 1 { std.num.max(32, dst_h / (threads * 4)) } else { dst_h }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    provide { Narrow(threads) } {
+        std.tasks.par_for_chunks_mut(mut dst, rows * dst_w * 4) { i, mut out =>
+            let first = i * rows
+            let end = first + out.len() / (dst_w * 4)
+            let r = box_rows(b, src_w, first)
+            let n = src_w * 4
+            let row: Vec<u16> = Vec.filled(if src is .LibRaw(_) | .Half(_) { n } else { 0 }, 0)
+            let cells: Vec<u16> = Vec.filled(if src is .Half(_) { n } else { 0 }, 0)
+            while r.src_y < src_h && r.dst_y < end && !stop.load(.Relaxed) {
+                if r.src_y & 63 == 0 && cancel is .Some(f) && Plat.canceled(f) != 0 {
+                    stop.store(true, .Relaxed)
+                    break
+                }
+                let at = r.src_y * n
+                match src {
+                    .U8(px) => widen_u8(px[at..at + n], mut r.line.items.slice_mut(0, n))
+                    .U16(px) => widen_u16(px[at..at + n], mut r.line.items.slice_mut(0, n))
+                    .LibRaw(lr) => {
+                        Raw.image(lr, r.src_y * src_w, mut row.items.slice_mut(0, n))
+                        widen_u16(row, mut r.line.items.slice_mut(0, n))
+                    }
+                    .Half(h) => {
+                        half_image_row(h, r.src_y, mut cells.items.slice_mut(0, n), mut row.items.slice_mut(0, n))
+                        widen_u16(row, mut r.line.items.slice_mut(0, n))
+                    }
+                }
+                box_push_row(b, mut r, mut out, first)
+            }
+        }
+    }
+    !stop.load(.Relaxed)
+}
+
+/// Two 8-bit values in each value of src -> 16 bits.
+@inline
+priv fn expand_pairs(src: [u16; 32], mut dst: [u16]) {
+    assert dst.len() == 64
+    for i in 0..32 {
+        dst[i * 2] = (src[i] & 255) * 257
+        dst[i * 2 + 1] = (src[i] >> 8) * 257
+    }
+}
+
+/// 8 to 16 bit expansion in place, for values from..to. The 8-bit values are in the upper half of
+/// buf (bytes n..2n of its n values): value k is written over bytes 2k and 2k + 1, which are
+/// never ahead of the next byte that is still to read, n + k.
+priv fn expand_u8_tail(mut buf: [u16], from: u64, to: u64) {
+    let n = buf.len()
+    assert to <= n && n % 2 == 0 && from % 2 == 0 && to % 2 == 0
+    let part: [u16; 32] = [0; 32]
+    let k = from
+    while k + 64 <= to {
+        let at = (n + k) / 2
+        let src = buf[at..at + 32]
+        for i in 0..32 { part[i] = src[i] }
+        expand_pairs(part, mut buf[k..k + 64])
+        k += 64
+    }
+    while k < to {
+        let v = buf[(n + k) / 2]
+        buf[k] = (v & 255) * 257
+        buf[k + 1] = (v >> 8) * 257
+        k += 2
+    }
+}
+
+test "fit" {
+    assert fit_size(6000, 4000, 0) == (6000, 4000)
+    assert fit_size(6000, 4000, 1200) == (1200, 800)
+    assert fit_size(4000, 6000, 1000) == (667, 1000)
+    assert fit_size(9000, 1, 100) == (100, 1)
+    assert fit_size(100, 50, 200) == (100, 50)
+}
+
+test "bands of a resize give the same values" {
+    provide { std.tasks.PoolTasks, Plat, Raw } {
+        let w: u64 = 211
+        let h: u64 = 307
+        let src: Vec<u16> = [((i * 7919) % 65536).to_u16() for i in 0..w * h * 4]
+        let one: Vec<u16> = Vec.filled(97 * 141 * 4, 0)
+        let four: Vec<u16> = Vec.filled(97 * 141 * 4, 0)
+        assert box_resize(.U16(src), w, h, mut one.items.slice_mut(0, 97 * 141 * 4), 97, 141, .None, 1)
+        assert box_resize(.U16(src), w, h, mut four.items.slice_mut(0, 97 * 141 * 4), 97, 141, .None, 4)
+        assert one == four
+    }
+}
+
+test "a flat image stays flat" {
+    provide { std.tasks.PoolTasks, Plat, Raw } {
+        let src: Vec<u8> = Vec.filled(300 * 200 * 4, 77)
+        let out: Vec<u16> = Vec.filled(131 * 87 * 4, 0)
+        assert box_resize(.U8(src), 300, 200, mut out.items.slice_mut(0, 131 * 87 * 4), 131, 87, .None, 2)
+        for v in out { assert v == 77 * 257 }
+    }
+}
+
+test "a canceled resize stops" {
+    provide { std.tasks.PoolTasks, Plat, Raw } {
+        let f = Plat.flags_new(0)
+        Plat.cancel(f)
+        let src: Vec<u8> = Vec.filled(300 * 200 * 4, 77)
+        let out: Vec<u16> = Vec.filled(30 * 20 * 4, 0)
+        assert !box_resize(.U8(src), 300, 200, mut out.items.slice_mut(0, 30 * 20 * 4), 30, 20, .Some(f), 2)
+        Plat.flags_free(f)
+    }
+}
+
+test "expand in place" {
+    let n: u64 = 1000
+    let buf: Vec<u16> = Vec.filled(n, 0)
+    for k in 0..n / 2 { buf[n / 2 + k] = ((k * 2 * 37) & 255).to_u16() | ((((k * 2 + 1) * 37) & 255) << 8).to_u16() }
+    expand_u8_tail(mut buf.items.slice_mut(0, n), 0, 400)
+    expand_u8_tail(mut buf.items.slice_mut(0, n), 400, n)
+    for k in 0..n { assert buf[k] == ((k * 37) & 255).to_u16() * 257 }
+}

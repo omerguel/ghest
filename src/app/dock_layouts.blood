@@ -1,0 +1,106 @@
+/// The layouts of the Develop workspace: the button in the title row, its menu and the dialog.
+namespace app
+
+pub const MODAL_LAYOUT: str = "layout name"
+priv const LAYOUT_MENU: str = "layout menu"
+
+pub fn App.dock_set_layout(mut a: App, i: u64) needs { AppSys } {
+    if i >= a.dock.layouts.len() || i == a.dock.current { return }
+    a.dock.current = i
+    a.dock.build(a.ui.input.window_size)
+    a.dock.dirty = true
+    a.hide_sides = false
+    a.hide_all = false
+    a.redraw()
+}
+
+pub fn App.dock_layout_index(a: App, name: str) -> Option<u64> needs { AppSys } {
+    a.dock.layouts.find_index({ l => std.text.eq_fold(l.name, name) })
+}
+
+/// The current built-in layout becomes as shipped.
+priv fn App.dock_reset_layout(mut a: App) {
+    let i = a.dock.current
+    a.dock.layouts[i].tree = DockTree {}
+    a.dock.build(a.ui.input.window_size)
+    a.develop_left = true
+    a.prefs_dirty = true
+    a.dock_changed()
+}
+
+/// Layout button of the title row, and its menu. right is its right end.
+pub fn App.dock_layout_button(mut a: App, right: f32, r: core.Rect) -> core.Rect needs { AppSys } {
+    let th = a.ui.theme
+    let name = a.dock.layouts[a.dock.current].name.clone()
+    let w = (a.ui.measure(name, font: .Medium).x + 34.0).min(180.0)
+    let h = (r.h - 6.0).min(26.0)
+    let b = core.rect(right - w, r.y + (r.h - h) / 2.0, w, h)
+    a.title_claim(b)
+    let id = a.ui.id("layout button")
+    let ia = a.ui.interact(id, b)
+    let open = a.ui.popup_is_open(LAYOUT_MENU)
+    let hv = a.ui.hover_fade(id, ia.hovered || open)
+    let px = a.ui.px()
+    a.ui.draw_rect(b, th.inset.lerp(th.raised_hover, hv), radius: th.radius, border: px, border_color: th.separator)
+    let c = th.text_dim.lerp(th.text, hv)
+    let label = a.ui.fit_text(name, b.w - 30.0, font: .Medium)
+    a.ui.draw_text_rect(label, core.rect(b.x + 10.0, b.y, b.w - 28.0, b.h), c, font: .Medium)
+    a.ui.draw_icon(.ChevronDown, core.rect(b.x + b.w - 19.0, b.y + (b.h - 10.0) / 2.0, 10.0, 10.0), c)
+    if !open { a.ui.tooltip("Layout") }
+    if ia.clicked {
+        if open { a.ui.popup_close_id(LAYOUT_MENU) } else { a.ui.popup_open(LAYOUT_MENU, core.v2(b.x, b.y + b.h + 2.0), min_w: 190.0, owner: b) }
+        a.redraw()
+    }
+    if a.ui.popup_begin(LAYOUT_MENU) {
+        a.dock_layout_menu()
+        a.ui.popup_end()
+    }
+    b
+}
+
+priv fn App.dock_layout_menu(mut a: App) needs { AppSys } {
+    for i in 0..a.dock.layouts.len() {
+        let label = "${a.dock.layouts[i].name}##layout$i"
+        if a.ui.menu_item(label, checked: i == a.dock.current, shortcut: if i < 9 { "Alt+${i + 1}" } else { "" }) { a.dock_set_layout(i) }
+    }
+    a.ui.menu_separator()
+    let cur = a.dock.current
+    if a.ui.menu_item("Save As...") {
+        a.dock.name_buf = ""
+        a.request_modal(MODAL_LAYOUT)
+    }
+    if a.dock.layouts[cur].builtin.is_some() {
+        if a.ui.menu_item("Reset Layout") { a.dock_reset_layout() }
+    } else if a.ui.menu_item("Delete Layout") {
+        let _ = try a.dock.layouts.remove(cur)
+        a.dock.current = 0
+        a.dock.build(a.ui.input.window_size)
+        a.dock.dirty = true
+        return
+    }
+    if a.ui.menu_item("Lock Layout", checked: a.dock.locked) { a.dock_lock_toggle() }
+    a.ui.menu_separator()
+    for p in Panel.values() {
+        if p == .Photo { continue }
+        let shown = a.dock_find(p).is_some()
+        if a.ui.menu_item(panel_name(p), checked: shown) { if shown { a.dock_close(p) } else { a.dock_open(p) } }
+    }
+}
+
+/// Saves the tree under a name: a new layout, or a layout of the user with this name.
+pub fn App.dock_layout_modal(mut a: App) needs { AppSys } {
+    let text = std.mem.replace(mut a.dock.name_buf, "")
+    let name = a.name_dialog(MODAL_LAYOUT, "name##layout", mut text)
+    a.dock.name_buf = move text
+    let .Some(name) = name else { return }
+    let tree = a.dock.tree().to_owned()
+    let at = a.dock_layout_index(name)
+    if at is .Some(i) && a.dock.layouts[i].builtin.is_none() {
+        a.dock.layouts[i].tree = move tree
+        a.dock.current = i
+    } else {
+        a.dock.current = a.dock.layouts.len()
+        a.dock.layouts.push(DockLayout { name, tree: move tree })
+    }
+    a.dock.dirty = true
+}

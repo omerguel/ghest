@@ -1,0 +1,37 @@
+/// A condition variable for a queue behind a Mutex, which std does not have.
+namespace core
+
+/// Waiters that found nothing to do sleep here. Under the lock a waiter calls enter, then sleep
+/// or park outside of it, then it looks at the state again. It can wake up without a reason, and
+/// a waiter that finds nothing to do can take the wake-up of another one: so all that share a
+/// gate without a timeout must wait for the same thing.
+///
+/// The wake-ups are messages of a channel, because a thread that waits for a std.sync.Semaphore
+/// runs every 50 ms. The layer holds the channel: a struct with a channel cannot be shared.
+pub struct Gate { priv sleeping: std.sync.Atomic<u64> }
+
+pub fn Gate.new() -> Gate { Gate { sleeping: std.sync.Atomic.new(0) } }
+
+/// The caller will sleep. Call it under the lock.
+pub fn Gate.enter(g: Gate) { let _ = g.sleeping.fetch_add(1, .AcqRel) }
+
+/// Sleeps until wake, at most ms milliseconds.
+pub fn Gate.park(g: Gate, bell: std.sync.Channel<u8>, ms: u64) {
+    if bell.recv_timeout(ms * 1_000_000) is .Ok(_) { return }
+    // Not counted any more, unless a wake just did: its message then wakes the next one.
+    let n = g.sleeping.load(.Acquire)
+    while n > 0 {
+        let (seen, won) = g.sleeping.compare_exchange(n, n - 1, .AcqRel, .Acquire)
+        if won { return }
+        n = seen
+    }
+}
+
+/// Sleeps until wake.
+pub fn Gate.sleep(g: Gate, bell: std.sync.Channel<u8>) { let _ = try bell.recv() }
+
+/// Wakes all that sleep. Call it under the lock.
+pub fn Gate.wake(g: Gate, bell: std.sync.Channel<u8>) { for _ in 0..g.sleeping.swap(0, .AcqRel) { let _ = bell.send(0) } }
+
+/// For the `defer` of the layer, which takes no generic call.
+pub fn drop_bell(move bell: std.sync.Channel<u8>) { std.sync.Channel.release(move bell) }

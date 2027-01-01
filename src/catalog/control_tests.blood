@@ -1,0 +1,247 @@
+/// The patches, the full state and the schema of the control API.
+namespace catalog
+
+/// "" when the patch is good, else its error.
+priv fn patch_error(mut p: core.EditParams, text: str) -> str {
+    let r = try edit_catalog().edit_apply_patch_json(mut p, text, false)
+    if r is .Err(e) { e.text.clone() } else { "" }
+}
+
+/// The error of a patch that must change nothing.
+priv fn refusal(text: str) -> str {
+    let p = core.EditParams.defaults(false)
+    p.exposure = 0.25
+    let before = p
+    let e = patch_error(mut p, text)
+    if p == before { e } else { "the edit changed" }
+}
+
+test "control: masks and spots" {
+    let patch = "{
+        \"masks\": [
+            {
+                \"name\": \"Gradient\", \"visible\": true, \"amount\": 80,
+                \"adjust\": {\"temperature\": -20, \"exposure\": 0.35, \"highlights\": -15, \"shadows\": 18, \"noise\": 10, \"color_hue\": 210, \"color_sat\": 40, \"grain\": -5},
+                \"curve\": [[0, 0], [0.5, 0.6], [1, 1]],
+                \"components\": [
+                    {\"kind\": \"linear\", \"op\": \"add\", \"invert\": true, \"visible\": true, \"uid\": 1, \"amount\": 90, \"feather\": 20, \"a\": [0.1, 0.2], \"b\": [0.8, 0.9], \"angle\": 0},
+                    {\"kind\": \"radial\", \"op\": \"subtract\", \"uid\": 2, \"amount\": 60, \"feather\": 50, \"a\": [0.5, 0.5], \"b\": [10, 10], \"angle\": 30},
+                    {\"kind\": \"luminance\", \"op\": \"intersect\", \"uid\": 3, \"feather\": 30, \"range\": [40, 80]},
+                    {\"kind\": \"color\", \"uid\": 4, \"range\": [50, 0], \"colors\": [[255, 0, 0], [10, 20, 30]]},
+                    {\"kind\": \"objects\", \"uid\": 5, \"a\": [0.2, 0.3], \"b\": [0.5, 0.6]},
+                    {\"kind\": \"brush\", \"uid\": 6, \"visible\": false}
+                ]
+            },
+            {\"name\": \"Sky\", \"components\": [{\"kind\": \"sky\", \"uid\": 7, \"ai_expand\": -3, \"ai_soften\": 12}]}
+        ],
+        \"spots\": [
+            {\"kind\": \"heal\", \"center\": [0.4, 0.5], \"radius\": 0.05, \"feather\": 50, \"opacity\": 100, \"source\": [0.1, -0.2], \"pupil\": 50, \"darken\": 50, \"path\": [[0.3, 0.4], [0.5, 0.6]]},
+            {\"kind\": \"red_eye\", \"center\": [0.2, 0.2], \"radius\": 0.01, \"feather\": 0, \"opacity\": 100, \"source\": [0, 0], \"pupil\": 40, \"darken\": 60}
+        ]
+    }"
+    let p = core.EditParams.defaults(false)
+    assert patch_error(mut p, patch) == ""
+    let (g, sky) = (p.mask_groups[0], p.mask_groups[1])
+    assert p.mask_count == 2 && g.count == 6 && sky.count == 1 && sky.title() == "Sky"
+    assert g.amount == 80.0 && g.adjust.get(.Exposure) == 0.35 && g.adjust.get(.ColorHue) == 210.0 && g.curve.count == 3
+    assert g.masks[1].kind == .RadialGradient && g.masks[1].b[0] == 10.0
+    assert g.masks[3].ncolors == 2 && g.masks[3].colors[0][0] == 255
+    assert sky.masks[0].ai_soften == 12.0 && sky.masks[0].ai_expand == -3.0
+    assert p.spot_count == 2 && p.spots[0].path_n == 2 && p.spots[0].source == [0.1, -0.2] && p.spots[1].kind == .RedEye
+
+    let q = core.EditParams.defaults(false)
+    assert patch_error(mut q, edit_catalog().edit_to_full_json(p)) == "" && q == p
+}
+
+priv fn with_mask(m: str) -> str { "{\"masks\": [{\"components\": [$m]}]}" }
+
+priv fn with_group(g: str) -> str { "{\"masks\": [{\"components\": [], $g}]}" }
+
+priv fn with_line(m: str) -> str { with_mask("{\"kind\": \"linear\", \"a\": [0, 0], \"b\": [1, 1], $m}") }
+
+priv fn with_colors(m: str) -> str { with_mask("{\"kind\": \"color\", \"range\": [50, 0], \"colors\": $m}") }
+
+test "control: bad masks" {
+    for (text, want) in [
+        ("{\"masks\": {}}", "masks: expected an array"),
+        ("{\"masks\": [1]}", "masks[0]: expected an object"),
+        ("{\"masks\": [{}]}", "masks[0].components: missing (expected an array)"),
+        (with_group("\"bogus\": 1"), "masks[0]: unknown key \"bogus\""),
+        (with_group("\"name\": 5"), "masks[0].name: expected a string"),
+        (with_group("\"name\": \"0123456789012345678901234\""), "masks[0].name: at most 23 bytes"),
+        (with_group("\"visible\": 1"), "masks[0].visible: expected true or false"),
+        (with_group("\"amount\": 101"), "masks[0].amount: 101 outside [0, 100]"),
+        (with_group("\"adjust\": {\"exposure\": 6}"), "masks[0].adjust.exposure: 6 outside [-5, 5]"),
+        (with_group("\"adjust\": {\"noise\": -1}"), "masks[0].adjust.noise: -1 outside [0, 100]"),
+        (with_group("\"adjust\": {\"color_hue\": 361}"), "masks[0].adjust.color_hue: 361 outside [0, 360]"),
+        (with_group("\"adjust\": {\"bogus\": 0}"), "masks[0].adjust: unknown key \"bogus\""),
+        (with_group("\"curve\": [[0, 0]]"), "masks[0].curve: expected 2..16 points or an empty array"),
+        (with_group("\"curve\": [[0, 0], [0.5, 2]]"), "masks[0].curve[1]: x and y must be in 0..1"),
+        (with_group("\"curve\": [[0, 0], [0.5, 0.4], [0.4, 0.5]]"), "masks[0].curve: x must increase"),
+        (with_mask("{\"kind\": \"bogus\"}"), "masks[0].components[0].kind: unknown value \"bogus\""),
+        (with_mask("{\"kind\": \"sky\", \"ai_expand\": -65}"), "masks[0].components[0].ai_expand: -65 outside [-64, 64]"),
+        (with_mask("{\"kind\": \"brush\", \"ai_soften\": 8}"), "masks[0].components[0].ai_soften: only AI mask kinds have AI edge refinement"),
+        (with_mask("{}"), "masks[0].components[0].kind: missing"),
+        (with_mask("{\"kind\": \"linear\", \"a\": [0, 0]}"), "masks[0].components[0].b: missing"),
+        (with_mask("{\"kind\": \"linear\", \"a\": [0], \"b\": [1, 1]}"), "masks[0].components[0].a: expected an array of 2 numbers"),
+        (with_mask("{\"kind\": \"radial\", \"a\": [0.5, 0.5], \"b\": [-0.1, 0.2]}"), "masks[0].components[0].b: radial radii must be >= 0"),
+        (with_mask("{\"kind\": \"luminance\"}"), "masks[0].components[0].range: missing"),
+        (with_mask("{\"kind\": \"luminance\", \"range\": [10, 101]}"), "masks[0].components[0].range[1]: 101 outside [0, 100]"),
+        (with_mask("{\"kind\": \"luminance\", \"range\": [10]}"), "masks[0].components[0].range: expected an array of 2 numbers"),
+        (with_colors("[[1, 2]]"), "masks[0].components[0].colors[0]: expected [r, g, b]"),
+        (with_colors("[[1, 2, 256]]"), "masks[0].components[0].colors[0][2]: 256 outside [0, 255]"),
+        (with_colors("[[1, 2, 3.5]]"), "masks[0].components[0].colors[0][2]: expected an integer 0..255"),
+        (with_colors("[[1,2,3],[1,2,3],[1,2,3],[1,2,3],[1,2,3],[1,2,3]]"), "masks[0].components[0].colors: at most 5 samples"),
+        (with_line("\"colors\": []"), "masks[0].components[0].colors: only color components have colors"),
+        (with_line("\"range\": [0, 1]"), "masks[0].components[0].range: only luminance and color components have a range"),
+        (with_line("\"bogus\": 1"), "masks[0].components[0]: unknown key \"bogus\""),
+        (with_line("\"amount\": -1"), "masks[0].components[0].amount: -1 outside [0, 100]"),
+        (with_line("\"feather\": 101"), "masks[0].components[0].feather: 101 outside [0, 100]"),
+        (with_line("\"op\": \"bad\""), "masks[0].components[0].op: unknown value \"bad\""),
+        (with_line("\"uid\": -1"), "masks[0].components[0].uid: expected an integer 0..4294967295"),
+        (with_mask("{\"kind\": \"sky\"},".repeat(7)), "masks[0].components: at most 6 components"),
+        ("{\"masks\": [${"{\"components\": []},".repeat(17)}]}", "masks: at most 16 groups"),
+    ] { assert refusal(text) == want }
+}
+
+priv fn with_spot(s: str) -> str { "{\"spots\": [{$s}]}" }
+
+priv fn with_heal(s: str) -> str { with_spot("\"kind\": \"heal\", \"center\": [0, 0], \"radius\": 0.05, $s") }
+
+priv fn with_path(s: str) -> str { with_spot("\"kind\": \"remove\", \"center\": [0, 0], \"radius\": 0.05, \"path\": [$s]") }
+
+test "control: bad spots" {
+    for (text, want) in [
+        ("{\"spots\": {}}", "spots: expected an array"),
+        ("{\"spots\": [1]}", "spots[0]: expected an object"),
+        (with_heal("\"bogus\": 1"), "spots[0]: unknown key \"bogus\""),
+        (with_spot("\"center\": [0, 0], \"radius\": 0.05"), "spots[0].kind: missing"),
+        (with_spot("\"kind\": \"bad\", \"center\": [0, 0], \"radius\": 0.05"), "spots[0].kind: unknown value \"bad\""),
+        (with_spot("\"kind\": \"heal\", \"radius\": 0.05"), "spots[0].center: missing"),
+        (with_spot("\"kind\": \"heal\", \"center\": [0, 0]"), "spots[0].radius: missing"),
+        (with_spot("\"kind\": \"heal\", \"center\": [0.5], \"radius\": 0.05"), "spots[0].center: expected an array of 2 numbers"),
+        (with_spot("\"kind\": \"heal\", \"center\": [0, 0], \"radius\": -0.01"), "spots[0].radius: -0.01 outside [0, 0.125]"),
+        (with_spot("\"kind\": \"heal\", \"center\": [0, 0], \"radius\": 0.126"), "spots[0].radius: 0.126 outside [0, 0.125]"),
+        (with_heal("\"feather\": 101"), "spots[0].feather: 101 outside [0, 100]"),
+        (with_heal("\"opacity\": -1"), "spots[0].opacity: -1 outside [0, 100]"),
+        (with_heal("\"source\": [0.1]"), "spots[0].source: expected an array of 2 numbers"),
+        (with_heal(""), "spots[0].source: missing (heal and clone copy from center + source)"),
+        (with_path("[0, 0]"), "spots[0].path: expected 0 or 2..32 points"),
+        (with_path("[0, 0], [1]"), "spots[0].path[1]: expected [x, y]"),
+        (with_path("[0.5, 0.5],".repeat(33)), "spots[0].path: at most 32 points"),
+        ("{\"spots\": [${"{},".repeat(33)}]}", "spots: at most 32 spots"),
+    ] { assert refusal(text) == want }
+}
+
+/// A spot with only its kind, center and radius has the values of a new spot of the retouch tool.
+test "control: defaults of a spot" {
+    let p = core.EditParams.defaults(false)
+    assert patch_error(mut p, "{\"spots\": [{\"kind\": \"remove\", \"center\": [0.5, 0.5], \"radius\": 0.05}, {\"kind\": \"heal\", \"center\": [0.2, 0.2], \"radius\": 0.01, \"source\": [0.1, 0], \"opacity\": 0}]}") == ""
+    assert p.spot_count == 2 && p.spots[0].opacity == 100.0 && p.spots[0].feather == 50.0 && p.spots[0].pupil == 50.0 && p.spots[0].darken == 50.0
+    assert p.spots[1].opacity == 0.0 && p.spots[1].source == [0.1, 0.0]
+}
+
+test "control: values" {
+    let c = edit_catalog()
+    let p = core.EditParams.defaults(false)
+    assert patch_error(mut p, "{\"exposure\": 0.5, \"hsl\": {\"red\": {\"saturation\": -20}}, \"curve_rgb\": [[0, 0], [0.5, 0.6], [1, 1]], \"grade_shadows\": {\"hue\": 210, \"saturation\": 20}, \"film\": {\"enabled\": true, \"stock\": \"kodak_portra_400\"}}") == ""
+    assert p.exposure == 0.5 && p.hsl[0].saturation == -20.0 && p.film.enabled && p.film.stock == core.stock_ref("kodak_portra_400")
+    // Names in any case, a shape by its name, an id of a LUT that the catalog does not have.
+    assert patch_error(mut p, "{\"lens_blur_shape\": \" Bubble \", \"profile_look\": \"VIVID\", \"hsl\": {\"Red\": {\"hue\": 3}}, \"film\": {\"format\": \"6X7\"}, \"camera_profile_id\": \"0xFF\"}") == ""
+    assert p.lens_blur_shape == 1.0 && p.profile_look == .Vivid && p.hsl[0] == core.HslAdjust { hue: 3.0, saturation: -20.0 } && p.film.format == .F6x7 && p.camera_profile_id == 255
+    assert patch_error(mut p, "{\"lens_blur_focus\": \"Band\", \"lens_blur_y\": 0.6}") == "" && p.blur_focus() == .Band && p.lens_blur_y == 0.6
+    assert patch_error(mut p, "{\"lens_blur_focus\": \"square\"}") != "" && p.blur_focus() == .Band
+    let full = c.edit_to_full_json(p)
+    assert (try std.json.Value.parse(full)).is_ok()
+    let q = core.EditParams.defaults(false)
+    assert patch_error(mut q, full) == "" && q == p
+
+    for (text, want) in [
+        ("{\"exposure\": 99}", "exposure: 99 outside [-5, 5]"),
+        ("{\"exposure\": \"1\"}", "exposure: expected a finite number"),
+        ("{\"bogus\": 1}", "unknown key: \"bogus\""),
+        ("{\"exposure\": 1, \"film\": {\"bogus\": 1}}", "film: unknown key \"bogus\""),
+        ("{\"curve_rgb\": [[0, 0], [0.5, 2]]}", "curve_rgb[1]: x and y must be in 0..1"),
+        ("{\"curve_r\": [[0, 0]]}", "curve_r: must have 2..16 points"),
+        ("{\"hsl\": {\"pink\": {}}}", "hsl: unknown band \"pink\""),
+        ("{\"grade_global\": {\"hue\": 361}}", "grade_global.hue: 361 outside [0, 360]"),
+        ("{\"crop\": {\"x\": 0.5}}", "crop: rectangle 0.5,0 1x1 must stay inside 0..1"),
+        ("{\"rotate_quarters\": 4}", "rotate_quarters: expected an integer 0..3"),
+        ("{\"flip_h\": 1}", "flip_h: expected true or false"),
+        ("{\"lut\": {\"id\": \"aa\"}}", "lut.id: unknown LUT 00000000000000aa"),
+        ("{\"film\": {\"enabled\": true}}", "film.stock: required when film.enabled is true"),
+        ("{\"film\": {\"stock\": \"nope\"}}", "film.stock: unknown stock id \"nope\""),
+        ("{\"film\": {\"grain\": 3.5}}", "film.grain: 3.5 outside [0, 3]"),
+        ("{\"film\": {\"grain_rgb\": [1, 2]}}", "film.grain_rgb: expected an array of 3 numbers"),
+        ("{\"bypass\": [\"nope\"]}", "bypass: expected an array of detail, basic, lut, curve, color, wheels, effects"),
+        ("[]", "patch must be a JSON object"),
+        ("{\"exposure\": 1", "invalid JSON: Expected_String_For_Object_Key"),
+    ] { assert refusal(text) == want }
+    assert patch_error(mut p, "{\"temperature\": 120}") == "temperature: 120 outside [-100, 100]"
+    let raw = core.EditParams.defaults(true)
+    let r = try c.edit_apply_patch_json(mut raw, "{\"temperature\": 1500}", true)
+    assert r is .Err(e) && e.text == "temperature: 1500 must be 0 or 2000..12000"
+    assert (try c.edit_apply_patch_json(mut raw, "{\"temperature\": 0, \"tint\": -150}", true)).is_ok()
+}
+
+/// The value at a path of keys, Null when one is missing.
+priv fn schema_at(v: std.json.Value, keys: [str]) -> std.json.Value {
+    if keys.is_empty() { return v.clone() }
+    if v.get_view(keys[0]) is .Some(x) { schema_at(x, keys[1..]) } else { .Null }
+}
+
+priv fn schema_count(fields: std.json.Value, path: str) -> u64 { schema_at(fields, path.split(" ")).len() }
+
+test "control: schema" {
+    let root = (try std.json.Value.parse(edit_catalog().edit_schema_json(false))).ok() ?? std.json.Value.Null
+    let fields = schema_at(root, ["fields"])
+    assert fields.len() > 60
+    for (path, want) in [("masks type", "array"), ("masks coordinates space", "stored normalized"), ("masks item fields components item fields kind type", "enum"), ("masks item fields components item fields op type", "enum"),
+        ("spots coordinates space", "stored normalized"), ("spots item fields kind type", "enum"), ("lut space type", "enum")] { assert schema_at(fields, path.split(" ")) == std.json.Value.Str { value: want.clone() } }
+    for (path, want) in [
+        ("masks max", 16.0f32), ("masks item fields adjust fields exposure min", -5.0), ("masks item fields adjust fields exposure max", 5.0), ("masks item fields adjust fields noise min", 0.0), ("masks item fields adjust fields noise max", 100.0),
+        ("masks item fields adjust fields color_hue min", 0.0), ("masks item fields adjust fields color_hue max", 360.0), ("masks item fields components item fields colors max", 5.0),
+        ("spots max", 32.0), ("spots item fields radius max", 0.125), ("spots item fields path max_points", 32.0), ("points max", 8.0), ("points item hue min", -100.0), ("points item hue max", 100.0),
+        ("points item variance min", 0.0), ("points item variance max", 100.0), ("crop angle min", -45.0), ("crop angle max", 45.0), ("crop angle default", 0.0), ("crop w default", 1.0),
+    ] { assert num(schema_at(fields, path.split(" "))) == .Some(want) }
+    assert schema_count(fields, "masks item fields components item fields kind values") == core.MaskKind.count() && schema_count(fields, "masks item fields components item fields op values") == core.MaskOp.count()
+    assert schema_count(fields, "spots item fields kind values") == core.RetouchKind.count() && schema_count(fields, "points required") == 3
+    for path in ["lens_blur_shape values", "brush_rev", "film fields pipeline_version read_only", "hsl", "exposure"] { assert !schema_at(fields, path.split(" ")).is_null() }
+}
+
+/// Bypassed stages and a group on the whole image survive the sidecar and the full state. An
+/// edit without them writes neither key.
+test "control: nodes" {
+    let p = core.EditParams.defaults(false)
+    let plain = edit_text(p)
+    assert !plain.contains("bypass") && !plain.contains("whole")
+    assert patch_error(mut p, "{\"exposure\": 0.5, \"bypass\": [\"basic\", \"wheels\"], \"masks\": [{\"name\": \"Node 1\", \"whole\": true, \"adjust\": {\"exposure\": 0.4}, \"components\": []}]}") == ""
+    assert p.bypass == std.Flags.of(core.Stage.Basic).with(.Wheels) && p.mask_groups[0].whole && p.mask_groups[0].acts()
+    assert edit_read(edit_text(p)) == p
+    let full = core.EditParams.defaults(false)
+    assert patch_error(mut full, edit_catalog().edit_to_full_json(p)) == "" && full == p
+    let r = p
+    r.resolve_bypass()
+    assert r.exposure == 0.0 && r.bypass.is_empty() && r.mask_count == 1
+}
+
+test "control: grading tools" {
+    let p = core.EditParams.defaults(false)
+    let patch = "{\"contrast_pivot\": 30, \"density\": -10, \"rolloff_highlights\": 40, \"rolloff_shadows\": 5, \"hue_hue\": [[0, 0.8], [0.083333336, 0.5], [0.9166667, 0.5]], \"sat_sat\": [[0.5, 0.6]]}"
+    assert patch_error(mut p, patch) == ""
+    assert p.contrast_pivot == 30.0 && p.density == -10.0 && p.rolloff_highlights == 40.0 && p.rolloff_shadows == 5.0
+    assert p.color_curves[0].count == 3 && p.color_curves[4].count == 1
+    let c = edit_catalog()
+    let full = c.edit_to_full_json(p)
+    for key in ["\"hue_hue\": [", "\"sat_sat\": [", "\"contrast_pivot\": 30", "\"density\": -10"] { assert full.contains(key) }
+    let q = core.EditParams.defaults(false)
+    assert patch_error(mut q, full) == "" && q == p
+    assert patch_error(mut p, "{\"hue_hue\": []}") == "" && p.color_curves[0].count == 0
+    let b = core.EditParams.defaults(false)
+    assert patch_error(mut b, "{\"density\": 101}") == "density: 101 outside [-100, 100]"
+    assert patch_error(mut b, "{\"hue_sat\": [[0, 2]]}") == "hue_sat[0]: x and y must be in 0..1"
+    assert patch_error(mut b, "{\"hue_sat\": [[0.5, 0.5], [0.4, 0.5]]}") == "hue_sat: x must increase"
+    assert patch_error(mut b, "{\"hue_sat\": [[0.5, 0.5]]}") == ""
+    let schema = c.edit_schema_json(false)
+    for key in ["\"contrast_pivot\"", "\"density\"", "\"rolloff_highlights\"", "\"rolloff_shadows\"", "\"color_curves\"", "\"hue_hue\"", "\"sat_sat\""] { assert schema.contains(key) }
+}

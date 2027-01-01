@@ -1,0 +1,67 @@
+/// The status bar at the bottom of the window.
+namespace app
+
+priv const STATUS_PAD: f32 = 10.0
+priv const STATUS_GAP: f32 = 16.0
+priv const STATUS_PAIR_GAP: f32 = 4.0
+
+pub fn App.status_bar(mut a: App, r: core.Rect) needs { AppSys } {
+    a.ui.draw_rect(r, a.ui.theme.panel)
+    a.ui.draw_hline(r.x, r.x + r.w, r.y, a.ui.theme.separator)
+    a.ui.push_clip(r)
+    defer a.ui.pop_clip()
+
+    let x = r.x + STATUS_PAD
+    let limit = r.x + r.w - STATUS_PAD
+    let develop = a.module is .Develop
+    if !develop && a.loupe {
+        if a.workspace_button("Color##loupe picker", core.rect(limit - 48.0, r.y, 48.0, r.h), a.picker.latched, true) { a.color_picker_toggle() }
+        a.ui.tooltip("Color picker  I · Alt/Option")
+        limit -= 56.0
+    }
+    let items: Vec<(str, str)> = []
+    if develop || a.loupe {
+        items.push(("", a.ai_status_text()))
+        if a.cat.photo(a.current) is .Some(p) {
+            items.push(("", catalog.photo_name(p)))
+            if a.current_index() is .Some(i) { items.push(("Image", "${i + 1} / ${a.ids.len()}")) }
+            if photo_size(p) is .Some((w, h)) { items.push(("Size", "$w × $h")) }
+        }
+        if !a.viewer.src.is_none() { items.push(("Zoom", zoom_text(a.viewer_current_zoom()))) }
+    } else {
+        // Grid: the file name only for a single selection.
+        let chosen = a.selected.len()
+        if chosen == 1 && a.cat.photo(a.selected.items_view()[0]) is .Some(p) { items.push(("", catalog.photo_name(p))) }
+        let n = a.ids.len()
+        items.push(("", if n == 1 { "1 photo" } else { "$n photos" }))
+        if chosen > 1 { items.push(("", "$chosen selected")) }
+    }
+    for (label, value) in items { x = status_item(mut a.ui, x, limit, r, label, value) }
+}
+
+/// "100%"
+fn zoom_text(zoom: f32) -> str { "${std.text.fmt_f32_fixed_ties_even(zoom * 100.0, 0)}%" }
+
+/// Full size of the photo in pixels, orientation applied.
+priv fn photo_size(p: catalog.Photo) -> Option<(u64, u64)> {
+    if !p.has_meta || p.meta.full_width == 0 { return .None }
+    if p.meta.orientation.index() >= core.Orientation.Transpose.index() { return .Some((p.meta.full_height, p.meta.full_width)) }
+    .Some((p.meta.full_width, p.meta.full_height))
+}
+
+/// One label and value pair at x. Gives the x of the next item; x stays when the item does not
+/// fit. The clip cuts a value that is too long.
+priv fn status_item(mut u: ui.Ui, x: f32, limit: f32, r: core.Rect, label: str, value: str) -> f32 needs { ui.Font } {
+    if value == "" { return x }
+    let size = u.theme.font_size_small
+    let cur = x
+    if label != "" {
+        let w = u.measure(label, size: size).x
+        if limit - cur < w + STATUS_PAIR_GAP + 16.0 { return x }
+        u.draw_text_rect(label, core.rect(cur, r.y, w + 1.0, r.h), u.theme.text_faint, size: size)
+        cur += w + STATUS_PAIR_GAP
+    }
+    let w = u.measure(value, size: size).x.min(limit - cur).max(0.0)
+    u.draw_text_rect(value, core.rect(cur, r.y, w + 1.0, r.h), u.theme.text_dim, size: size)
+    cur + w + STATUS_GAP
+}

@@ -1,0 +1,26 @@
+/// GHEST_THUMBLOG=1: one line per thumbnail stage (request, decode, render, worker, ready), in
+/// ms since the start.
+namespace app
+
+pub shareable service ThumbLog {
+    /// Lines are printed. Ask before you make a line that costs time.
+    fn on() -> bool
+    fn line(text: str)
+}
+
+pub layer ThumbLog.Live(enabled: bool): ThumbLog needs { std.sys.Stdio } {
+    let t0: i64 = core.now()
+    fn on() -> bool { enabled }
+    fn line(text: str) {
+        if enabled { std.sys.Stdio.eprintln("thumb ${std.text.fmt_f64_fixed(ms_since(t0), 0)} ${text}") }
+    }
+}
+
+/// Milliseconds since start, a time of core.now.
+pub fn ms_since(start: i64) -> f64 { (core.now() - start).to_f64() / 1.0e6 }
+
+/// 12.3, for the logs.
+pub fn one_digit(v: f64) -> str { std.text.fmt_f64_fixed(v, 1) }
+
+/// The hexadecimal number of a photo, as the logs print it.
+pub fn hex_id(id: catalog.PhotoId) -> str { std.text.fmt_hex_u64(id.raw, 0) }

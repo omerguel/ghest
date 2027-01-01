@@ -1,0 +1,56 @@
+namespace ui
+
+/// x in lo..hi. With lo > hi the result is hi; std clamp traps there.
+@inline
+priv fn clamped(x: f32, lo: f32, hi: f32) -> f32 { x.max(lo).min(hi) }
+
+// The f32 functions of std are up to 1.5 ulp off. These are f64 results rounded once, so the
+// same numbers come out on every platform.
+@inline
+priv fn exp32(x: f32) -> f32 { x.to_f64().exp().to_f32() }
+
+@inline
+priv fn sin32(x: f32) -> f32 { x.to_f64().sin().to_f32() }
+
+@inline
+priv fn cos32(x: f32) -> f32 { x.to_f64().cos().to_f32() }
+
+@inline
+priv fn ln32(x: f32) -> f32 { x.to_f64().ln().to_f32() }
+
+@inline
+priv fn atan32(y: f32, x: f32) -> f32 { std.f64.atan2(y.to_f64(), x.to_f64()).to_f32() }
+
+priv const PI: f32 = 3.14159265358979323846
+
+/// The unit vector at the angle a in radians, y down.
+@inline
+priv fn unit(a: f32) -> core.Vec2 { core.v2(cos32(a), sin32(a)) }
+
+@inline
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+pub fn smoothstep(t: f32) -> f32 {
+    let x = clamped(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+pub fn pow10(n: u64) -> f32 {
+    let p: f32 = 1.0
+    for _ in 0..n { p *= 10.0 }
+    p
+}
+
+pub fn round_to(v: f32, decimals: u64) -> f32 {
+    let p = pow10(decimals)
+    (v * p).round() / p
+}
+
+/// Remainder of x / y with the sign of x. This is the f32 formula of the Odin math package,
+/// not the exact remainder, so hues give the same bits.
+priv fn mod32(x: f32, y: f32) -> f32 {
+    let a = x.abs()
+    let n = a - (a / y).round() * y
+    if n < 0.0 { n += y }
+    if x < 0.0 { -n } else { n }
+}

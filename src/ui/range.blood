@@ -1,0 +1,116 @@
+namespace ui
+
+pub struct RangeOpts {
+    /// The revert icon and a double click on the label reset to it.
+    pub default: [f32; 2] = [0.0; 2]
+    /// Track colors left to right.
+    pub gradient: Option<[core.Color]> = .None
+    /// No effect now: no drag, no hover, a tick at each end.
+    pub dim: bool = false
+    /// Name in Search, Changed, collect. "" = label.
+    pub long: str = ""
+}
+
+/// Hit width of an end: the drag between the ends starts outside of it.
+priv const RANGE_GRAB: f32 = 9.0
+
+/// A row like a slider with two ends. A drag of an end moves it up to the other one, a drag
+/// between them moves both, and a press outside brings the near end. Whole numbers. The ends can
+/// be in any order in value. True when the value changed.
+pub fn Ui.range_slider(mut u: Ui, label: str, mut value: [f32; 2], lo: f32, hi: f32, o: RangeOpts = RangeOpts {}) -> bool needs { Font } {
+    let shown = if o.long.len() > 0 { u.row_gate(o.long, value != o.default) } else { u.row_gate(display_text(label), value != o.default) }
+    if !shown { return false }
+    let th = u.theme
+    let id = u.id(label)
+    let r = u.next_rect(th.row_h)
+    let rest = r
+    let label_r = cut_left(mut rest, th.slider_label_w)
+    let value_r = cut_right(mut rest, th.slider_value_w)
+    let margin = th.thumb_r + 2.0
+    let track = core.rect(rest.x + margin, r.y + r.h / 2.0 - th.track_h / 2.0, (rest.w - 2.0 * margin).max(1.0), th.track_h)
+    let span = hi - lo
+    let was = value
+    // The places of the low and of the high end in value.
+    let a: u64 = if value[0] <= value[1] { 0 } else { 1 }
+    let b = 1 - a
+    let xa = track.x + track_t(value[a], lo, span) * track.w
+    let xb = track.x + track_t(value[b], lo, span) * track.w
+
+    let held = false
+    let near: [f32; 2] = [0.0; 2]
+    if !o.dim {
+        if u.interact(sub_id(id, 1), label_r).double_clicked {
+            value = o.default
+            u.reverted = true
+        }
+        // Between the ends, then the two halves of the track.
+        let mid = core.rect(xa + RANGE_GRAB, rest.y, (xb - xa - 2.0 * RANGE_GRAB).max(0.0), rest.h)
+        let split = (xa + xb) / 2.0
+        let ends = [core.rect(rest.x, rest.y, split - rest.x, rest.h), core.rect(split, rest.y, rest.x + rest.w - split, rest.h)]
+        let both = u.interact(sub_id(id, 2), mid)
+        let low = u.interact(sub_id(id, 3), ends[0])
+        let high = u.interact(sub_id(id, 4), ends[1])
+        held = both.active || low.active || high.active
+        near[0] = u.hover_fade(sub_id(id, 3), both.hovered || both.active || low.hovered || low.active)
+        near[1] = u.hover_fade(sub_id(id, 4), both.hovered || both.active || high.hovered || high.active)
+        let m = lo + (u.input.mouse_pos.x - track.x) / track.w * span
+        let k: f32 = if u.input.modifiers.contains(.Shift) { 0.1 } else { 1.0 }
+        let d = u.input.mouse_delta.x * span / track.w * k
+        if both.pressed {
+            u.drag_value = value[a]
+        } else if both.active {
+            let w = value[b] - value[a]
+            u.drag_value = clamped(u.drag_value + d, lo, hi - w)
+            value[a] = round_to(u.drag_value, 0)
+            value[b] = value[a] + w
+        }
+        for (ia, i, x, from, to) in [(low, a, xa, lo, value[b]), (high, b, xb, value[a], hi)] {
+            if ia.pressed {
+                if (u.input.mouse_pos.x - x).abs() > RANGE_GRAB { value[i] = round_to(clamped(m, from, to), 0) }
+                u.drag_value = value[i]
+            } else if ia.active {
+                u.drag_value = clamped(u.drag_value + d, from, to)
+                value[i] = round_to(u.drag_value, 0)
+            }
+        }
+    }
+    if u.revert(sub_id(id, 5), value != o.default && !held, o.dim) { value = o.default }
+
+    let full = r
+    full.w += u.layout.gutter
+    let hot = u.hover_fade(id, !o.dim && (held || (u.active.is_none() && u.hoverable(full))))
+    let changed = value != o.default
+    draw_row_label(mut u, label, o.long, label_r, RowLabel { changed, dim: o.dim, hot })
+    draw_range(mut u, track, [track_t(value[a], lo, span), track_t(value[b], lo, span)], near, held, o)
+
+    let text = "${format_display(value[a], 0, false)}–${format_display(value[b], 0, false)}"
+    let c = if o.dim { th.text_disabled } else if changed { th.text_strong } else { th.text_value_rest }
+    let t = TextOpts { font: if changed && !o.dim { .Medium } else { .Regular }, size: th.font_size_value }
+    let size = u.measure(text, t)
+    u.draw_text(text, core.v2(value_r.x + value_r.w - 3.0 - size.x, value_r.y + (value_r.h - size.y) / 2.0), c, t)
+    value != was
+}
+
+/// The track with the part between the ends at places 0..1.
+priv fn draw_range(mut u: Ui, track: core.Rect, at: [f32; 2], near: [f32; 2], held: bool, o: RangeOpts) {
+    let th = u.theme
+    let snapped = u.snap_rect(track)
+    let cy = snapped.y + snapped.h / 2.0
+    let x = [u.snap(track.x + at[0] * track.w), u.snap(track.x + at[1] * track.w)]
+    if o.dim {
+        u.draw_rect(track, th.track_dim, radius: th.track_h / 2.0)
+        for v in x { u.draw_rect(core.rect(v - 1.0, cy - 3.0, 2.0, 6.0), th.text_disabled) }
+        return
+    }
+    let fill = core.rect(x[0], cy - th.track_fill_h / 2.0, x[1] - x[0], th.track_fill_h)
+    if o.gradient is .Some(g) && g.len() >= 2 {
+        let faint: Vec<core.Color> = Vec.with_capacity(g.len())
+        for c in g { faint.push(c.fade(0.3)) }
+        u.draw_gradient_h(track, faint)
+        u.draw_gradient_h(fill, g, whole: track)
+    } else {
+        u.draw_rect(track, th.track, radius: th.track_h / 2.0)
+        u.draw_rect(fill, th.track_fill, radius: th.track_fill_h / 2.0)
+    }
+    for i in 0..2u64 { u.draw_circle(core.v2(x[i], cy), th.thumb_r + near[i], if held && near[i] > 0.5 { th.accent } else { th.thumb }, border: u.px(), border_color: th.inset) }
+}

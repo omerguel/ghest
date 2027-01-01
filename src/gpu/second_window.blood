@@ -1,0 +1,82 @@
+/// The surface of a second window: its own layer and painter on the frame queue,
+/// outside begin_frame and end_frame.
+namespace gpu
+
+priv struct Aux {
+    surface: Option<mtl.Surface> = .None
+    painter: Painter = Painter {}
+    /// Last command buffer of each frame slot, retained.
+    cmds: [mtl.CommandBuffer; 3] = [mtl.CommandBuffer.none(); 3]
+    slot: u64 = 0
+    frame: u32 = 0
+    /// Between aux_begin and aux_render.
+    cmd: mtl.CommandBuffer = mtl.CommandBuffer.none()
+    pool: u64 = 0
+}
+
+/// native: the CAMetalLayer or the HWND of the window.
+pub fn Renderer.aux_init(mut r: Renderer, native: u64) needs { mtl.Gpu } {
+    // The surface has display sync on: without it each present here makes the main
+    // window miss refreshes.
+    let s = mtl.Gpu.new_surface(native, false)
+    if !s.is_none() { r.aux.surface = .Some(s) }
+}
+
+/// Call it before the window closes.
+pub fn Renderer.aux_destroy(mut r: Renderer) needs { mtl.Gpu } {
+    for c in r.aux.cmds { if !c.is_none() { c.wait(); c.release() } }
+    release_painter(mut r.aux.painter)
+    if r.aux.surface is .Some(s) { s.release() }
+    r.aux = Aux {}
+}
+
+/// Starts a frame of the second window: the command buffer for work that its draw list
+/// needs (text). Call aux_render after it. None when the GPU still has all frames of
+/// this window: try later.
+pub fn Renderer.aux_begin(mut r: Renderer) -> Option<mtl.CommandBuffer> needs { mtl.Gpu } {
+    if r.aux.surface.is_none() { return .None }
+    let old = r.aux.cmds[(r.aux.slot + 1) % FRAMES_IN_FLIGHT]
+    if !old.is_none() && !old.is_done() { return .None }
+    r.aux.pool = mtl.Gpu.pool_push()
+    r.aux.cmd = r.queue.commands()
+    .Some(r.aux.cmd)
+}
+
+/// Paints and presents the draw list, if it changed, and commits the frame. size is in
+/// pixels.
+pub fn Renderer.aux_render(mut r: Renderer, dl: core.DrawList, size: core.Vec2, dpi_scale: f32, clear_color: core.Color) needs { mtl.Gpu } {
+    let .Some(s) = r.aux.surface else { return }
+    let c = r.aux.cmd
+    if c.is_none() { return }
+    let slot = (r.aux.slot + 1) % FRAMES_IN_FLIGHT
+    let size: [u64; 2] = [clamp_size(size.x), clamp_size(size.y)]
+    if s.size() != size { s.resize(size[0], size[1]) }
+
+    resize_painter(mut r.aux.painter, r.pipes, size, true)
+    flatten(mut r.flat, r.textures, dl, size, dpi_scale)
+    let clear = color_p3(clear_color)
+    let h = frame_hash(r.flat, r.textures, size, clear)
+    let force = !r.aux.painter.valid || r.aux.painter.last_dpi != dpi_scale
+    if force || h != r.aux.painter.last_hash {
+        let d = s.next_drawable()
+        if !d.is_none() {
+            r.aux.frame += 1
+            let o = Pass { c, slot, target: r.aux.painter.target, clear, force, frame: r.aux.frame, show_dirty: r.debug.show_dirty_tiles }
+            let _ = encode_paint(mut r.aux.painter, r.pipes, r.textures, r.flat, o)
+            encode_composite(mut r.aux.painter, r.pipes, r.flat, Pass { target: d.texture(), ..o })
+            r.aux.painter.valid = true
+            r.aux.painter.last_hash = h
+            r.aux.painter.last_dpi = dpi_scale
+            c.present(d)
+            d.release()
+        }
+    }
+    c.commit()
+    r.aux.cmds[slot].release()
+    r.aux.cmds[slot] = c
+    r.aux.slot = slot
+    r.aux.cmd = mtl.CommandBuffer.none()
+    mtl.Gpu.pool_pop(r.aux.pool)
+}
+
+priv fn clamp_size(v: f32) -> u64 { std.num.min(upper(v, 1.0).to_u64(), MAX_TEXTURE_SIZE) }

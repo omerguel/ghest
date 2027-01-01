@@ -1,0 +1,393 @@
+/// Masks from AI models: Subject, Background (the inverse of Subject), People, Sky and Objects components, and the depth
+/// map of the lens blur. A model runs as a job on the photo's pixels at the develop tile size. The mask is cached per
+/// photo (catalog.ai_mask_path) and given to the develop source as the component's tile (Develop.set_ai_mask). The edit
+/// keeps only the component kind and uid. A missing model is downloaded first.
+namespace app
+
+/// An Objects prompt in tile content px: a box (x0, y0, x1, y1) or one point.
+@derive(Copy, Eq)
+pub enum AiPrompt { Box([f32; 4]), Point([f32; 2]) }
+
+/// A component that waits for the download of its model: what the button asked for.
+@derive(Copy)
+priv struct AiAdd {
+    kind: core.MaskKind
+    op: core.MaskOp
+    /// Mask to add to, None: a new mask.
+    group: Option<u64>
+    photo: catalog.PhotoId
+}
+
+/// A job that runs: the mask of component uid, or the depth map of the photo (DEPTH_UID).
+@derive(Copy)
+priv struct AiRun {
+    id: JobId
+    photo: catalog.PhotoId
+    src: develop.SourceId
+    uid: u32
+    model: ai.Kind
+    prompt: Option<AiPrompt>
+    /// Tile size.
+    cw: u64
+    ch: u64
+}
+
+/// Stands for the depth map where the others have the uid of a component.
+priv const DEPTH_UID: u32 = 0
+
+pub struct AiState {
+    priv jobs: Vec<AiRun> = []
+    /// Components (uid) of failed_photo whose mask failed: no retry until the photo is opened again.
+    priv failed: Set<u32> = Set.new()
+    priv failed_photo: catalog.PhotoId = catalog.NO_PHOTO
+    /// Model that downloads now.
+    pub download: Option<ai.Kind> = .None
+    /// A download failed or was canceled: no automatic retry until the button is pressed.
+    pub model_failed: Set<ai.Kind> = Set.new()
+    /// Component to add when its model is in.
+    priv after_model: Option<AiAdd> = .None
+    /// Last failure, shown in the status bar.
+    pub error: str = ""
+    /// The remove stroke whose patch is made now.
+    removing: Option<RemoveTarget> = .None
+    /// Remove strokes (RetouchSpot.remove_key) that failed: no retry until restart.
+    remove_failed: Set<(catalog.PhotoId, u64)> = Set.new()
+}
+
+/// One mask tile: from its cache file, or from a model on the preview of the photo.
+pub struct MaskJob {
+    /// The photo file.
+    path: str
+    cache: str
+    model: ai.Kind
+    prompt: Option<AiPrompt>
+    /// Background: the subject mask, inverted.
+    invert: bool
+    /// Tile size.
+    cw: u64
+    ch: u64
+    /// EXIF orientation: the model gets the photo upright.
+    turn: core.Orientation
+}
+
+/// No tile: the model did not run.
+pub struct MaskDone { tile: Option<Vec<u8>> }
+
+pub fn MaskJob.run(move j: MaskJob, id: JobId) -> MaskDone needs { Jobs, JobSys } {
+    let span = core.Trace.begin(.Ai, .Ai, "Mask", "", 0)
+    defer core.Trace.end(span)
+    MaskDone { tile: j.tile() }
+}
+
+priv fn MaskJob.tile(j: MaskJob) -> Option<Vec<u8>> needs { JobSys } {
+    let tile = read_mask_tile(j.cache, j.cw * j.ch)
+    if tile.is_none() {
+        // No post decode: model_rgb meters the frame, and the film person matte (a second decode and two models) is not
+        // needed here.
+        let photo = decode.load_sync(j.path, .Preview, 1024, false)
+        tile = ai_infer(photo.image, j.turn, j.model, j.cw, j.ch, j.prompt)
+        // The cache holds the mask of the model, for Background too.
+        if tile is .Some(t) { let _ = try std.sys.Fs.write_atomic(j.cache, t) }
+    }
+    if j.invert { tile.map { move t => inverted_mask(t) } } else { tile }
+}
+
+/// The cache file of a mask tile, when it has the size of the tile.
+fn read_mask_tile(path: str, size: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let tile = (try std.sys.Fs.read(path)).ok()?
+    if tile.len() == size { .Some(move tile) } else { .None }
+}
+
+fn inverted_mask(tile: [u8]) -> Vec<u8> { [255 - v for v in tile] }
+
+/// One model run on a decoded photo: the mask in the stored rows of the cw x ch tile. The model gets the photo upright
+/// (orientation o) and the mask is turned back. An Objects prompt (k = SamEncoder) is in tile content px. Any thread.
+/// None when it fails.
+pub fn ai_infer(image: core.PixelBuffer, o: core.Orientation, k: ai.Kind, cw: u64, ch: u64, prompt: Option<AiPrompt> = .None) -> Option<Vec<u8>> needs { JobSys } {
+    if image.width == 0 || image.pixels.is_empty() { return .None }
+    let p = develop.model_rgb_upright(image, cw, ch, o)
+    let mask = match prompt {
+        .None => try ai.mask(k, p.rgb, p.w, p.h)
+        .Some(.Point(at)) => try ai.sam_mask_point(p.rgb, p.w, p.h, develop.upright_point(core.v2(at[0], at[1]), cw, ch, o))
+        .Some(.Box(b)) => {
+            let from = develop.upright_point(core.v2(b[0], b[1]), cw, ch, o)
+            let to = develop.upright_point(core.v2(b[2], b[3]), cw, ch, o)
+            let lo = from.min(to)
+            let hi = from.max(to)
+            try ai.sam_mask(p.rgb, p.w, p.h, [lo.x, lo.y, hi.x, hi.y])
+        }
+    }
+    .Some(develop.stored_mask(mask.ok()?, cw, ch, o))
+}
+
+/// RGB floats 0..1 of a pixel buffer at w x h (box average). Linear raw data is encoded with the sRGB curve only: the
+/// primaries and the exposure stay, so the codes decode back to the same linear data. Upscale uses this round trip
+/// (enhance.blood). Models that read the picture take develop.model_rgb instead.
+pub fn pixel_rgb_floats(b: core.PixelBuffer, w: u64, h: u64) -> Vec<f32> {
+    let codes: Vec<f32> = [i.to_f32() / 65535.0 for i in 0..65536u64]
+    if b.is_raw { codes = [srgb_curve(v).min(1.0) for v in codes] }
+    let out: Vec<f32> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        let y0 = y * b.height / h
+        let y1 = std.num.max((y + 1) * b.height / h, y0 + 1)
+        for x in 0..w {
+            let x0 = x * b.width / w
+            let x1 = std.num.max((x + 1) * b.width / w, x0 + 1)
+            let sum: [f32; 3] = [0.0; 3]
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = (sy * b.width + sx) * 4
+                    for c in 0..3u64 { sum[c] += codes[b.pixels[i + c].to_u64()] }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)).to_f32()
+            for c in 0..3u64 { out.push(sum[c] / n) }
+        }
+    }
+    out
+}
+
+/// The model of an AI mask. Objects need the decoder too (ai_missing_model).
+pub fn ai_model_of(k: core.MaskKind) -> Option<ai.Kind> {
+    match k {
+        .Subject | .Background => .Some(.Subject)
+        .People => .Some(.People)
+        .Sky => .Some(.Sky)
+        .Objects => .Some(.SamEncoder)
+        .LinearGradient | .RadialGradient | .Brush | .LuminanceRange | .ColorRange => .None
+    }
+}
+
+/// The model that a component of a kind needs and that is missing.
+priv fn ai_missing_model(k: core.MaskKind) -> Option<ai.Kind> needs { ai.Models } {
+    let model = ai_model_of(k)?
+    if !ai.Models.present(model) { return .Some(model) }
+    if k == .Objects && !ai.Models.present(.SamDecoder) { .Some(.SamDecoder) } else { .None }
+}
+
+/// Starts a download of the model of k (no-op while one runs or it is in place).
+pub fn App.ai_download(mut a: App, k: ai.Kind) needs { AppSys } {
+    if a.ai.download.is_some() { return }
+    let _ = a.ai.model_failed.remove(k)
+    if ai.Downloads.start(k) { a.ai.download = .Some(k) } else { a.ai.after_model = .None }
+}
+
+/// True when the model of k is in place. Else its download starts (once; a failed one waits for the button).
+pub fn App.ai_ensure_model(mut a: App, k: ai.Kind) -> bool needs { AppSys } {
+    if ai.Models.present(k) { return true }
+    if !a.ai.model_failed.contains(k) { a.ai_download(k) }
+    false
+}
+
+/// Stops the download (the Cancel button of the create list).
+fn App.ai_cancel_download(mut a: App) needs { AppSys } {
+    ai.Downloads.cancel()
+    a.ai.after_model = .None
+    if a.ai.download is .Some(k) { let _ = a.ai.model_failed.insert(k) }
+}
+
+priv fn App.ai_on_download(mut a: App, end: ai.DownloadEnd) needs { AppSys } {
+    a.ai.download = .None
+    a.redraw()
+    let add = std.mem.take(mut a.ai.after_model)
+    if end.error is .Some(e) {
+        let _ = a.ai.model_failed.insert(end.kind)
+        if e != .Canceled {
+            a.ai.error = "${end.kind.name()} model: $e"
+            a.ui.toast(a.ai.error)
+        }
+        return
+    }
+    // The same photo and, for a component of a mask, that mask: else the request is of an edit that is not on screen now.
+    if add is .Some(c) && c.photo == a.edit.photo && !(c.group is .Some(g) && g >= a.edit.params.mask_count) { a.masks_ai_add(c.kind, c.op, c.group) }
+}
+
+/// Adds an AI component with blend mode op to a mask (None: a new mask); its mask comes from ai_sync. The models are
+/// downloaded first when they are missing; the component is added when the downloads end. Objects first wait for their
+/// box on the photo.
+fn App.masks_ai_add(mut a: App, kind: core.MaskKind, op: core.MaskOp, group: Option<u64>) needs { AppSys } {
+    if a.viewer.src.is_none() || a.edit.photo.is_none() || !ai.Models.available() { return }
+    if ai_missing_model(kind) is .Some(k) {
+        a.ai.after_model = .Some(AiAdd { kind, op, group, photo: a.edit.photo })
+        a.ai_download(k)
+    } else if kind == .Objects {
+        a.masks_pending(kind, op, group)
+    } else {
+        a.masks_add(kind, op, group)
+    }
+}
+
+/// The prompt of an Objects component and the cache name of its mask. A box of no size is a point.
+pub fn App.ai_objects_prompt(a: App, m: core.Mask, src: develop.SourceId) -> Option<(AiPrompt, str)> {
+    let (cw, ch) = a.dev.source(src)?.brush_content_size()
+    let size = core.v2(cw.to_f32(), ch.to_f32())
+    let from = core.v2(m.a[0], m.a[1]).mul(size)
+    let to = core.v2(m.b[0], m.b[1]).mul(size)
+    if (m.a[0] - m.b[0]).abs() <= 1.0e-6 && (m.a[1] - m.b[1]).abs() <= 1.0e-6 {
+        if from.x < 0.0 || from.y < 0.0 || from.x > size.x || from.y > size.y { return .None }
+        return .Some((.Point(from.to_array()), "objects-point-${m.uid}-${from.x.round().to_i64()}-${from.y.round().to_i64()}"))
+    }
+    let lo = from.min(to)
+    let hi = from.max(to)
+    // Boxes need at least 4 px on each side; points are handled above without it.
+    if hi.x - lo.x < 4.0 || hi.y - lo.y < 4.0 { return .None }
+    .Some((.Box([lo.x, lo.y, hi.x, hi.y]), "objects-${m.uid}-${lo.x.to_i64()}-${lo.y.to_i64()}-${hi.x.to_i64()}-${hi.y.to_i64()}"))
+}
+
+/// The box of Objects component uid was set: its mask runs again.
+fn App.ai_box_changed(mut a: App, uid: u32) {
+    a.dev.drop_ai_mask(a.viewer.src, uid)
+    let _ = a.ai.failed.remove(uid)
+}
+
+/// True when the box of the component of job j moved on (or the photo changed) since the job started: its result is not
+/// wanted.
+priv fn App.ai_stale(a: App, j: AiRun) -> bool {
+    if j.prompt.is_none() { return false }
+    if j.photo != a.edit.photo { return true }
+    for g in a.edit.params.mask_groups[0..a.edit.params.mask_count] {
+        for m in g.masks[0..g.count] {
+            if m.uid == j.uid { return !(a.ai_objects_prompt(m, a.viewer.src) is .Some((p, _)) && j.prompt == .Some(p)) }
+        }
+    }
+    true
+}
+
+/// True when the mask of a component of the photo on screen is being made or failed.
+priv fn App.ai_tried(a: App, uid: u32) -> bool { a.ai.failed.contains(uid) || a.ai.jobs.any({ j => j.photo == a.edit.photo && j.uid == uid }) }
+
+/// Starts the masks of the AI components of the photo on screen that have none yet (from the cache file, or by running
+/// the model), its depth map when the lens blur needs one, and its remove patches.
+pub fn App.ai_sync(mut a: App) needs { AppSys } {
+    let src = a.viewer.src
+    if src.is_none() || a.edit.photo.is_none() { return }
+    // A failed mask runs again when its photo is opened again.
+    if a.edit.photo != a.ai.failed_photo {
+        a.ai.failed_photo = a.edit.photo
+        a.ai.failed.clear()
+    }
+    for gi in 0..a.edit.params.mask_count {
+        for ci in 0..a.edit.params.mask_groups[gi].count {
+            let m = a.edit.params.mask_groups[gi].masks[ci]
+            let .Some(model) = ai_model_of(m.kind) else { continue }
+            if a.dev.has_ai_mask(src, m.uid) || a.ai_tried(m.uid) { continue }
+            if m.kind != .Objects {
+                a.ai_start(m.uid, model, model.name(), .None, m.kind == .Background)
+            } else if a.ai_objects_prompt(m, src) is .Some((prompt, name)) {
+                a.ai_start(m.uid, model, name, .Some(prompt), false)
+            }
+        }
+    }
+    if (a.edit.params.blur_needs_depth() || a.lens_depth) && !a.dev.has_depth(src) && !a.ai_tried(DEPTH_UID) {
+        a.ai_start(DEPTH_UID, .Depth, ai.Kind.Depth.name(), .None, false)
+    }
+    a.remove_sync()
+}
+
+/// Starts the job of component uid when its cache file (name) or its model is in place.
+priv fn App.ai_start(mut a: App, uid: u32, model: ai.Kind, name: str, prompt: Option<AiPrompt>, invert: bool) needs { AppSys } {
+    // The runtime loads on the first AI job, not on every Develop frame.
+    if !ai.Models.available() { return }
+    let photo = a.edit.photo
+    let src = a.viewer.src
+    let .Some(s) = a.dev.source(src) else { return }
+    let .Some(p) = a.cat.photo(photo) else { return }
+    let (cw, ch) = s.brush_content_size()
+    let j = MaskJob { path: p.path.clone(), cache: a.cat.ai_mask_path(p, name), model, prompt, invert, cw, ch, turn: s.orientation }
+    if !file_exists(j.cache) && !a.ai_ensure_model(model) { return }
+    a.ai.jobs.push(AiRun { id: Jobs.start(.Mask(move j)), photo, src, uid, model, prompt, cw, ch })
+}
+
+pub fn App.ai_on_mask(mut a: App, id: JobId, move r: MaskDone) needs { AppSys } {
+    let .Some(i) = a.ai.jobs.find_index({ j => j.id == id }) else { return }
+    let j = a.ai.jobs[i]
+    let _ = a.ai.jobs.try_remove(i)
+    a.redraw()
+    if move r.tile is .Some(tile) {
+        if j.uid == DEPTH_UID {
+            a.dev.set_depth(j.src, tile, j.cw, j.ch)
+        } else if !a.ai_stale(j) {
+            // Else the box moved on: the mask runs again from ai_sync.
+            a.dev.set_ai_mask(j.src, j.uid, move tile)
+        }
+    } else if j.photo == a.edit.photo {
+        let _ = a.ai.failed.insert(j.uid)
+        a.ui.toast(if j.uid == DEPTH_UID { "Depth map failed" } else { "Mask failed" })
+    }
+}
+
+/// Frame update: takes the end of a download.
+pub fn App.ai_update(mut a: App) needs { AppSys } {
+    if ai.Downloads.poll() is .Some(end) { a.ai_on_download(end) }
+    // The progress and the dots of the busy labels.
+    if a.ai_busy() || a.ai.removing.is_some() { a.ui.request_wake(0.1) }
+    // Models that are not in use give their memory back; a frame comes when the next one is due.
+    let next = ai.Models.unload_idle()
+    if next >= 0.0 { a.ui.request_wake(next + 0.5) }
+}
+
+/// Gives a source the AI masks of its edit. Separate sources (thumbnails and exports) do not run the viewer's ai_sync.
+/// Previews also use this to avoid showing unmasked pixels during a reload. False when a mask is missing.
+pub fn App.ai_attach_masks(mut a: App, src: develop.SourceId, id: catalog.PhotoId, params: core.EditParams, cache_only: bool = true) -> bool needs { AppSys } {
+    if params.mask_count == 0 { return true }
+    let .Some(s) = a.dev.source(src) else { return false }
+    let (cw, ch) = s.brush_content_size()
+    let ready = true
+    for g in params.mask_groups[0..params.mask_count] {
+        if !g.visible { continue }
+        for m in g.masks[0..g.count] {
+            if !m.visible || !m.kind.is_ai() || a.dev.has_ai_mask(src, m.uid) { continue }
+            let r = a.ai_mask_pixels(src, id, m, cw, ch, cache_only)
+            if r.error.is_empty() {
+                a.dev.set_ai_mask(src, m.uid, if m.kind == .Background { inverted_mask(r.px) } else { move r.px })
+            } else {
+                ready = false
+            }
+        }
+    }
+    ready
+}
+
+/// Gives a source its depth map from the cache file, when there is one. Previews and thumbnails use this only: they never
+/// run the model.
+pub fn App.ai_cached_depth(mut a: App, src: develop.SourceId, id: catalog.PhotoId) -> bool needs { AppSys } {
+    if a.dev.has_depth(src) { return false }
+    let .Some(s) = a.dev.source(src) else { return false }
+    let .Some(p) = a.cat.photo(id) else { return false }
+    let (cw, ch) = s.brush_content_size()
+    let .Some(map) = read_mask_tile(a.cat.ai_mask_path(p, ai.Kind.Depth.name()), cw * ch) else { return false }
+    a.dev.set_depth(src, map, cw, ch)
+    true
+}
+
+/// Gives an export source its depth map when the lens blur needs one. The export decodes the photo itself, so the map
+/// comes from the cache file or is computed here on the full decode (once; the cache keeps it).
+pub fn App.ai_export_depth(mut a: App, src: develop.SourceId, id: catalog.PhotoId, params: core.EditParams, image: core.PixelBuffer) needs { AppSys } {
+    if !params.blur_needs_depth() || a.dev.has_depth(src) || !ai.Models.available() || a.ai_cached_depth(src, id) || !ai.Models.present(.Depth) { return }
+    let .Some(s) = a.dev.source(src) else { return }
+    let .Some(p) = a.cat.photo(id) else { return }
+    let (cw, ch) = s.brush_content_size()
+    let .Some(map) = ai_infer(image, s.orientation, .Depth, cw, ch) else { return }
+    let _ = try std.sys.Fs.write_atomic(a.cat.ai_mask_path(p, ai.Kind.Depth.name()), map)
+    a.dev.set_depth(src, map, cw, ch)
+}
+
+/// Models that run or download.
+pub fn App.ai_busy(a: App) -> bool { a.ai.download.is_some() || !a.ai.jobs.is_empty() }
+
+/// True while a mask of a component kind is computing (the button shows it).
+priv fn App.masks_ai_busy(a: App, kind: core.MaskKind) -> bool { a.ai.jobs.any({ j => ai_model_of(kind) == .Some(j.model) && j.photo == a.edit.photo }) }
+
+/// Status bar text of the AI work ("" when idle).
+pub fn App.ai_status_text(a: App) -> str needs { AppSys } {
+    if a.ai.download is .Some(k) { return "Download ${k.name()} ${decimal(ai.Downloads.progress() * 100.0, 0)}%" }
+    if !a.ai.jobs.is_empty() { return "Mask" }
+    if a.remove_busy() { "Remove" } else { "" }
+}
+
+/// Label of an AI create button: the name, with dots while its mask computes.
+fn App.ai_label(a: App, kind: core.MaskKind) -> str {
+    if !a.masks_ai_busy(kind) { return mask_kind_name(kind) }
+    let dots = ["   ", ".  ", ".. ", "..."]
+    "${mask_kind_name(kind)}${dots[(a.ui.time * 3.0).to_u64() % 4]}"
+}

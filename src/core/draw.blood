@@ -1,0 +1,166 @@
+namespace core
+
+/// Renderer-owned texture handle. 0 is "no texture".
+@derive(Copy, Eq, Hash, Default)
+pub struct TextureId { pub id: u32 = 0 }
+
+pub const NO_TEXTURE: TextureId = TextureId {}
+
+@inline
+pub fn TextureId.is_none(t: TextureId) -> bool { t.id == 0 }
+
+/// One glyph quad in logical (point) coordinates. uv is in normalized atlas space.
+@derive(Copy, Eq)
+pub struct GlyphQuad { pub rect: Rect, pub uv: Rect }
+
+@derive(Copy)
+pub struct DrawRect {
+    pub rect: Rect
+    pub color: Color = CLEAR
+    pub radius: f32 = 0.0
+    /// 0 = filled only.
+    pub border_width: f32 = 0.0
+    pub border_color: Color = CLEAR
+}
+
+@derive(Copy)
+pub struct DrawImage {
+    pub rect: Rect
+    pub texture: TextureId
+    /// UNIT_RECT for the full texture.
+    pub uv: Rect = UNIT_RECT
+    pub tint: Color = WHITE
+    pub radius: f32 = 0.0
+    /// Content revision. Change it when the texture pixels change without a new id
+    /// (develop output, thumbnails). The painter uses it to find damaged tiles.
+    pub revision: u64 = 0
+    /// The viewer's photo, under the rest of the UI. In tiles where it is the top
+    /// command the window composite paints it, so a new uv or revision (a pan)
+    /// repaints only tiles with UI over it. The first one of a frame outside an
+    /// opacity group; Metal only (elsewhere a plain image).
+    pub under: bool = false
+}
+
+/// Glyphs first..first + count of DrawList.glyphs.
+@derive(Copy)
+pub struct DrawGlyphs {
+    /// Coverage atlas from the text engine.
+    pub atlas: TextureId
+    pub first: u32
+    pub count: u32
+    pub color: Color
+    /// Atlas generation; changes when the atlas resets.
+    pub revision: u64 = 0
+}
+
+@derive(Copy)
+pub struct DrawCircle {
+    pub center: Vec2
+    pub radius: f32
+    pub color: Color = CLEAR
+    pub border_width: f32 = 0.0
+    pub border_color: Color = CLEAR
+}
+
+@derive(Copy)
+pub struct DrawTriangle { pub p: [Vec2; 3], pub color: Color }
+
+@derive(Copy)
+pub struct DrawLine { pub a: Vec2, pub b: Vec2, pub width: f32, pub color: Color }
+
+/// Points first..first + count of DrawList.points.
+@derive(Copy)
+pub struct DrawPolyline {
+    pub first: u32
+    pub count: u32
+    pub width: f32
+    pub color: Color
+    /// Fill the area between the polyline and fill_base_y (for histograms).
+    pub fill: bool = false
+    pub fill_base_y: f32 = 0.0
+}
+
+/// Opacity group (alpha barrier). opacity applies to the group as a whole, so
+/// overlapping members do not show through each other.
+/// id and hash are optional hints. The painter finds damage by itself: it bins
+/// commands into screen tiles, hashes each tile's commands, and repaints only
+/// tiles whose hash changed (see ARCHITECTURE.md, "Painter").
+@derive(Copy)
+pub struct DrawLayer {
+    pub id: u64 = 0
+    pub hash: u64 = 0
+    pub rect: Rect
+    pub opacity: f32 = 1.0
+}
+
+@derive(Copy)
+pub enum DrawCmd {
+    Rect(DrawRect)
+    Image(DrawImage)
+    Glyphs(DrawGlyphs)
+    Line(DrawLine)
+    Polyline(DrawPolyline)
+    Circle(DrawCircle)
+    Triangle(DrawTriangle)
+    ClipPush(Rect)
+    ClipPop
+    LayerBegin(DrawLayer)
+    LayerEnd
+}
+
+/// Frame draw list. Coordinates are logical points, origin top-left.
+/// The renderer multiplies by dpi_scale. Glyph and polyline commands name
+/// ranges of glyphs and points, so a frame makes no small allocations.
+pub struct DrawList {
+    pub cmds: Vec<DrawCmd> = []
+    pub glyphs: Vec<GlyphQuad> = []
+    pub points: Vec<Vec2> = []
+}
+
+pub fn DrawList.reset(mut dl: DrawList) {
+    dl.cmds.clear()
+    dl.glyphs.clear()
+    dl.points.clear()
+}
+
+@inline
+pub fn DrawList.push(mut dl: DrawList, cmd: DrawCmd) { dl.cmds.push(cmd) }
+
+pub fn DrawList.rect(mut dl: DrawList, r: DrawRect) { dl.cmds.push(.Rect(r)) }
+
+pub fn DrawList.image(mut dl: DrawList, i: DrawImage) { dl.cmds.push(.Image(i)) }
+
+pub fn DrawList.line(mut dl: DrawList, l: DrawLine) { dl.cmds.push(.Line(l)) }
+
+pub fn DrawList.circle(mut dl: DrawList, c: DrawCircle) { dl.cmds.push(.Circle(c)) }
+
+pub fn DrawList.triangle(mut dl: DrawList, t: DrawTriangle) { dl.cmds.push(.Triangle(t)) }
+
+/// Adds a polyline over a copy of pts.
+pub fn DrawList.polyline(mut dl: DrawList, pts: [Vec2], width: f32, color: Color) {
+    let first = dl.points.len().to_u32()
+    append(mut dl.points, pts)
+    dl.cmds.push(.Polyline(DrawPolyline { first, count: pts.len().to_u32(), width, color }))
+}
+
+/// Adds the filled area between pts and the line y = base_y.
+pub fn DrawList.area(mut dl: DrawList, pts: [Vec2], base_y: f32, color: Color) {
+    let first = dl.points.len().to_u32()
+    append(mut dl.points, pts)
+    dl.cmds.push(.Polyline(DrawPolyline { first, count: pts.len().to_u32(), width: 0.0, color, fill: true, fill_base_y: base_y }))
+}
+
+/// Adds a run of glyph quads.
+pub fn DrawList.glyph_run(mut dl: DrawList, atlas: TextureId, quads: [GlyphQuad], color: Color, revision: u64) {
+    let first = dl.glyphs.len().to_u32()
+    append(mut dl.glyphs, quads)
+    dl.cmds.push(.Glyphs(DrawGlyphs { atlas, first, count: quads.len().to_u32(), color, revision }))
+}
+
+pub fn DrawList.clip_push(mut dl: DrawList, r: Rect) { dl.cmds.push(.ClipPush(r)) }
+
+pub fn DrawList.clip_pop(mut dl: DrawList) { dl.cmds.push(.ClipPop) }
+
+pub fn DrawList.layer_begin(mut dl: DrawList, l: DrawLayer) { dl.cmds.push(.LayerBegin(l)) }
+
+pub fn DrawList.layer_end(mut dl: DrawList) { dl.cmds.push(.LayerEnd) }

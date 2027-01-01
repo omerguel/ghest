@@ -1,0 +1,157 @@
+/// The dialogs: the ones that belong to no other feature, and the list of all of them.
+namespace app
+
+pub const MODAL_CONFIRM: str = "confirm remove"
+pub const MODAL_COPY: str = "copy settings"
+pub const MODAL_NAME: str = "collection name"
+pub const MODAL_PRESET: str = "preset name"
+pub const MODAL_EXPORT: str = "export"
+pub const MODAL_SETTINGS: str = "settings"
+pub const MODAL_DAMAGED: str = "catalog damaged"
+
+priv const ALL_MODALS: [str; 17] = [
+    MODAL_CONFIRM, MODAL_COPY, MODAL_NAME, MODAL_PRESET, MODAL_SMART, MODAL_EXPORT, MODAL_SETTINGS, MODAL_HDR, MODAL_PANO, MODAL_ENHANCE,
+    MODAL_PERSON, MODAL_STACK, MODAL_CAPTURE, MODAL_FOLDER_NAME, MODAL_DAMAGED, MODAL_IMPORT, MODAL_LAYOUT,
+]
+/// Dialogs with a text field that takes the keyboard at once.
+priv const NAME_MODALS: [str; 8] = [
+    MODAL_NAME, MODAL_PRESET, MODAL_SMART, MODAL_STACK, MODAL_CAPTURE, MODAL_FOLDER_NAME, MODAL_PERSON, MODAL_LAYOUT,
+]
+
+/// Opens a dialog in the next frame.
+pub fn App.request_modal(mut a: App, name: str) { a.modal_request = name.clone() }
+
+pub fn App.any_modal_open(a: App) -> bool {
+    for name in ALL_MODALS { if a.ui.popup_is_open(name) { return true } }
+    a.modal_request != ""
+}
+
+pub fn App.modals(mut a: App) needs { AppSys } {
+    if a.modal_request != "" {
+        let name = std.mem.replace(mut a.modal_request, "")
+        a.ui.modal_open(name)
+        a.focus_field = std.slice.any(NAME_MODALS, { m => m == name })
+    }
+    a.smart_modal()
+    a.confirm_modal()
+    a.copy_modal()
+    a.collection_name_modal()
+    a.preset_name_modal()
+    a.export_modal()
+    a.merge_modal()
+    a.enhance_modal()
+    a.faces_rename_modal()
+    a.settings_modal()
+    a.stack_modal()
+    a.capture_modal()
+    a.folder_name_modal()
+    a.damaged_modal()
+    a.import_modal()
+    a.dock_layout_modal()
+}
+
+/// Which button of a dialog was clicked.
+@derive(Copy, Eq)
+pub enum DialogButton { None, Cancel, Ok }
+
+/// The last row of a dialog: Cancel and the button that does it.
+pub fn App.dialog_buttons(mut a: App, ok: str) -> DialogButton needs { AppSys } {
+    a.ui.space(6.0)
+    a.ui.row(a.ui.theme.button_h, [.Fill, .Fixed(84.0), .Fixed(84.0)])
+    let _ = a.ui.next_rect()
+    let cancel = a.ui.button("Cancel")
+    let done = a.ui.button(ok, primary: true)
+    if done { .Ok } else if cancel { .Cancel } else { .None }
+}
+
+/// A dialog with one name field. The name when the user saves it; the dialog then closes.
+pub fn App.name_dialog(mut a: App, modal: str, field: str, mut text: str) -> Option<str> needs { AppSys } {
+    if !a.ui.modal_begin(modal, core.v2(300.0, 0.0)) { return .None }
+    if a.focus_field {
+        a.ui.set_focus(field)
+        a.focus_field = false
+    }
+    let res = a.ui.text_field(field, mut text, "Name")
+    let hit = a.dialog_buttons("Save")
+    if hit == .Cancel || res.cancelled { a.ui.modal_close() }
+    let name = text.trim()
+    let save = (hit == .Ok || (res.submitted && a.ui.key_pressed(.Enter))) && name != ""
+    if save { a.ui.modal_close() }
+    a.ui.modal_end()
+    if save { .Some(move name) } else { .None }
+}
+
+priv fn App.confirm_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_CONFIRM, core.v2(300.0, 0.0)) { return }
+    let n = a.confirm_ids.len()
+    a.ui.label(if n == 1 { "Remove from catalog?" } else { "Remove $n photos from catalog?" }, font: .Medium)
+    let hit = a.dialog_buttons("Remove")
+    if hit == .Cancel || a.ui.key_pressed(.Escape) { a.ui.modal_close() }
+    if hit == .Ok || a.ui.key_pressed(.Enter) {
+        let ids = std.mem.replace(mut a.confirm_ids, [])
+        a.remove_from_catalog(ids)
+        a.ui.modal_close()
+    }
+    a.ui.modal_end()
+}
+
+priv fn App.copy_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_COPY, core.v2(280.0, 0.0)) { return }
+    for g in catalog.EditGroup.values() {
+        let on = a.copy_groups.contains(g)
+        if a.ui.checkbox(g.label(), mut on) { if on { a.copy_groups.insert(g) } else { a.copy_groups.remove(g) } }
+    }
+    let hit = a.dialog_buttons("Copy")
+    if hit == .Cancel { a.ui.modal_close() }
+    if hit == .Ok || a.ui.key_pressed(.Enter) {
+        let groups = a.copy_groups
+        a.edit_copy(groups)
+        a.ui.modal_close()
+    }
+    a.ui.modal_end()
+}
+
+/// Name of a new collection, or a new name for one.
+priv fn App.collection_name_modal(mut a: App) needs { AppSys } {
+    let text = std.mem.replace(mut a.name_buf, "")
+    let name = a.name_dialog(MODAL_NAME, "name##collection", mut text)
+    a.name_buf = move text
+    let .Some(n) = name else { return }
+    if a.rename_index is .Some(i) {
+        a.cat.rename_collection(i, n)
+        return
+    }
+    let i = a.cat.add_collection(n)
+    let ids = a.target_ids()
+    if !ids.is_empty() { a.cat.collection_add(i, ids) }
+}
+
+priv fn App.preset_name_modal(mut a: App) needs { AppSys } {
+    let text = std.mem.replace(mut a.preset_name, "")
+    let name = a.name_dialog(MODAL_PRESET, "name##preset", mut text)
+    a.preset_name = move text
+    if name is .Some(n) { let _ = a.cat.preset_save(n, a.edit.params, catalog.copy_groups_default()) }
+}
+
+/// Shown at start when the catalog file could not be read: restore the newest backup or go on.
+priv fn App.damaged_modal(mut a: App) needs { AppSys } {
+    if !a.ui.modal_begin(MODAL_DAMAGED, core.v2(300.0, 0.0)) { return }
+    a.ui.label("Catalog could not be read", font: .Medium)
+    a.ui.space(6.0)
+    a.ui.row(a.ui.theme.button_h, [.Fill, .Fixed(130.0), .Fixed(84.0)])
+    let _ = a.ui.next_rect()
+    if a.ui.button("Restore Backup") {
+        if a.cat.restore_latest_backup() {
+            a.query_dirty = true
+            a.ids.clear()
+            a.index_of.clear()
+            a.current = catalog.NO_PHOTO
+            a.selected.clear()
+        } else {
+            a.ui.toast("No backup")
+        }
+        a.ui.modal_close()
+    }
+    if a.ui.button("Continue", primary: true) || a.ui.key_pressed(.Enter) || a.ui.key_pressed(.Escape) { a.ui.modal_close() }
+    a.ui.modal_end()
+}

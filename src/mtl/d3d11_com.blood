@@ -1,0 +1,589 @@
+/// COM and C side of the Direct3D 11 layer: vtable slots, constants, C structs and
+/// calls. The comments have the names of the Windows SDK, where all values come from.
+namespace mtl
+
+// Vtable slots.
+priv const DX_QUERY: u64 = 0 // IUnknown::QueryInterface
+priv const DX_RELEASE: u64 = 2 // IUnknown::Release
+priv const DX_CREATE_BUFFER: u64 = 3 // ID3D11Device::CreateBuffer
+priv const DX_CREATE_TEX2: u64 = 5 // ID3D11Device::CreateTexture2D
+priv const DX_CREATE_TEX3: u64 = 6 // ID3D11Device::CreateTexture3D
+priv const DX_CREATE_SRV: u64 = 7 // ID3D11Device::CreateShaderResourceView
+priv const DX_CREATE_UAV: u64 = 8 // ID3D11Device::CreateUnorderedAccessView
+priv const DX_CREATE_RTV: u64 = 9 // ID3D11Device::CreateRenderTargetView
+priv const DX_CREATE_LAYOUT: u64 = 11 // ID3D11Device::CreateInputLayout
+priv const DX_CREATE_VS: u64 = 12 // ID3D11Device::CreateVertexShader
+priv const DX_CREATE_PS: u64 = 15 // ID3D11Device::CreatePixelShader
+priv const DX_CREATE_CS: u64 = 18 // ID3D11Device::CreateComputeShader
+priv const DX_CREATE_BLEND: u64 = 20 // ID3D11Device::CreateBlendState
+priv const DX_CREATE_RASTER: u64 = 22 // ID3D11Device::CreateRasterizerState
+priv const DX_CREATE_SAMPLER: u64 = 23 // ID3D11Device::CreateSamplerState
+priv const DX_CREATE_QUERY: u64 = 24 // ID3D11Device::CreateQuery
+priv const DX_FORMAT_SUPPORT: u64 = 29 // ID3D11Device::CheckFormatSupport
+priv const DX_REMOVED_REASON: u64 = 39 // ID3D11Device::GetDeviceRemovedReason
+priv const DX_VS_CONSTS: u64 = 7 // ID3D11DeviceContext::VSSetConstantBuffers
+priv const DX_PS_VIEWS: u64 = 8 // ID3D11DeviceContext::PSSetShaderResources
+priv const DX_PS_SHADER: u64 = 9 // ID3D11DeviceContext::PSSetShader
+priv const DX_PS_SAMPLERS: u64 = 10 // ID3D11DeviceContext::PSSetSamplers
+priv const DX_VS_SHADER: u64 = 11 // ID3D11DeviceContext::VSSetShader
+priv const DX_MAP: u64 = 14 // ID3D11DeviceContext::Map
+priv const DX_UNMAP: u64 = 15 // ID3D11DeviceContext::Unmap
+priv const DX_PS_CONSTS: u64 = 16 // ID3D11DeviceContext::PSSetConstantBuffers
+priv const DX_LAYOUT: u64 = 17 // ID3D11DeviceContext::IASetInputLayout
+priv const DX_STREAMS: u64 = 18 // ID3D11DeviceContext::IASetVertexBuffers
+priv const DX_DRAW: u64 = 21 // ID3D11DeviceContext::DrawInstanced
+priv const DX_TOPOLOGY: u64 = 24 // ID3D11DeviceContext::IASetPrimitiveTopology
+priv const DX_VS_VIEWS: u64 = 25 // ID3D11DeviceContext::VSSetShaderResources
+priv const DX_VS_SAMPLERS: u64 = 26 // ID3D11DeviceContext::VSSetSamplers
+priv const DX_BEGIN: u64 = 27 // ID3D11DeviceContext::Begin
+priv const DX_END: u64 = 28 // ID3D11DeviceContext::End
+priv const DX_GET_DATA: u64 = 29 // ID3D11DeviceContext::GetData
+priv const DX_TARGETS: u64 = 33 // ID3D11DeviceContext::OMSetRenderTargets
+priv const DX_BLEND: u64 = 35 // ID3D11DeviceContext::OMSetBlendState
+priv const DX_DISPATCH: u64 = 41 // ID3D11DeviceContext::Dispatch
+priv const DX_DISPATCH_INDIRECT: u64 = 42 // ID3D11DeviceContext::DispatchIndirect
+priv const DX_RASTER: u64 = 43 // ID3D11DeviceContext::RSSetState
+priv const DX_VIEWPORTS: u64 = 44 // ID3D11DeviceContext::RSSetViewports
+priv const DX_SCISSORS: u64 = 45 // ID3D11DeviceContext::RSSetScissorRects
+priv const DX_COPY_REGION: u64 = 46 // ID3D11DeviceContext::CopySubresourceRegion
+priv const DX_COPY: u64 = 47 // ID3D11DeviceContext::CopyResource
+priv const DX_UPDATE: u64 = 48 // ID3D11DeviceContext::UpdateSubresource
+priv const DX_CLEAR_TARGET: u64 = 50 // ID3D11DeviceContext::ClearRenderTargetView
+priv const DX_CLEAR_UINT: u64 = 51 // ID3D11DeviceContext::ClearUnorderedAccessViewUint
+priv const DX_MIPS: u64 = 54 // ID3D11DeviceContext::GenerateMips
+priv const DX_CS_VIEWS: u64 = 67 // ID3D11DeviceContext::CSSetShaderResources
+priv const DX_CS_WRITES: u64 = 68 // ID3D11DeviceContext::CSSetUnorderedAccessViews
+priv const DX_CS_SHADER: u64 = 69 // ID3D11DeviceContext::CSSetShader
+priv const DX_CS_SAMPLERS: u64 = 70 // ID3D11DeviceContext::CSSetSamplers
+priv const DX_CS_CONSTS: u64 = 71 // ID3D11DeviceContext::CSSetConstantBuffers
+priv const DX_FLUSH: u64 = 111 // ID3D11DeviceContext::Flush
+priv const DX_PROTECT: u64 = 5 // ID3D11Multithread::SetMultithreadProtected
+priv const DX_BLOB_DATA: u64 = 3 // ID3D10Blob::GetBufferPointer
+priv const DX_BLOB_SIZE: u64 = 4 // ID3D10Blob::GetBufferSize
+priv const DX_PARENT: u64 = 6 // IDXGIAdapter1::GetParent
+priv const DX_ASSOCIATE: u64 = 8 // IDXGIFactory2::MakeWindowAssociation
+priv const DX_ADAPTERS: u64 = 12 // IDXGIFactory2::EnumAdapters1
+priv const DX_CREATE_SWAP: u64 = 15 // IDXGIFactory2::CreateSwapChainForHwnd
+priv const DX_ADAPTER_BY_PREFERENCE: u64 = 29 // IDXGIFactory6::EnumAdapterByGpuPreference
+priv const DX_ADAPTER_DESC: u64 = 10 // IDXGIAdapter1::GetDesc1
+priv const DX_GET_ADAPTER: u64 = 7 // IDXGIDevice::GetAdapter
+priv const DX_PRESENT: u64 = 8 // IDXGISwapChain2::Present
+priv const DX_GET_BUFFER: u64 = 9 // IDXGISwapChain2::GetBuffer
+priv const DX_RESIZE: u64 = 13 // IDXGISwapChain2::ResizeBuffers
+priv const DX_LATENCY: u64 = 31 // IDXGISwapChain2::SetMaximumFrameLatency
+priv const DX_WAITABLE: u64 = 33 // IDXGISwapChain2::GetFrameLatencyWaitableObject
+priv const DX_SHADER_DESC: u64 = 3 // ID3D11ShaderReflection::GetDesc
+priv const DX_SHADER_CONST: u64 = 5 // ID3D11ShaderReflection::GetConstantBufferByName
+priv const DX_SHADER_BIND: u64 = 6 // ID3D11ShaderReflection::GetResourceBindingDesc
+priv const DX_SHADER_INPUT: u64 = 7 // ID3D11ShaderReflection::GetInputParameterDesc
+priv const DX_SHADER_GROUP: u64 = 20 // ID3D11ShaderReflection::GetThreadGroupSize
+priv const DX_CONST_DESC: u64 = 0 // ID3D11ShaderReflectionConstantBuffer::GetDesc
+priv const DX_MESSAGE_CLEAR: u64 = 4 // ID3D11InfoQueue::ClearStoredMessages
+priv const DX_MESSAGE: u64 = 5 // ID3D11InfoQueue::GetMessage
+priv const DX_MESSAGE_COUNT: u64 = 8 // ID3D11InfoQueue::GetNumStoredMessages
+
+priv const DX_IID_FACTORY2: [u8; 16] = [0x1c, 0x3a, 0xc8, 0x50, 0x72, 0xe0, 0x48, 0x4c, 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0]
+priv const DX_IID_FACTORY6: [u8; 16] = [0x4f, 0x69, 0xb6, 0xc1, 0x09, 0xff, 0xa9, 0x44, 0xb0, 0x3c, 0x77, 0x90, 0x0a, 0x0a, 0x1d, 0x17]
+priv const DX_IID_ADAPTER1: [u8; 16] = [0x61, 0x8f, 0x03, 0x29, 0x39, 0x38, 0x26, 0x46, 0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05]
+priv const DX_IID_DXGI_DEVICE: [u8; 16] = [0xfa, 0x77, 0xec, 0x54, 0x77, 0x13, 0xe6, 0x44, 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c]
+priv const DX_IID_SWAP_CHAIN2: [u8; 16] = [0xc4, 0x2a, 0xbe, 0xa8, 0x9f, 0x19, 0x46, 0x49, 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7]
+priv const DX_IID_TEXTURE2D: [u8; 16] = [0xf2, 0xaa, 0x15, 0x6f, 0x08, 0xd2, 0x89, 0x4e, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c]
+priv const DX_IID_MULTITHREAD: [u8; 16] = [0x00, 0x4e, 0x7e, 0x9b, 0x2c, 0x34, 0x06, 0x41, 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]
+priv const DX_IID_INFO_QUEUE: [u8; 16] = [0xb6, 0xdb, 0x43, 0x65, 0x48, 0x1b, 0xf5, 0x42, 0xab, 0x82, 0xe9, 0x7e, 0xc7, 0x43, 0x26, 0xf6]
+priv const DX_IID_REFLECTION: [u8; 16] = [0xa1, 0x6c, 0x53, 0x8d, 0xca, 0x0c, 0x56, 0x49, 0xa8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84]
+
+priv const DX_USAGE_DYNAMIC: u32 = 2 // D3D11_USAGE_DYNAMIC
+priv const DX_USAGE_STAGING: u32 = 3 // D3D11_USAGE_STAGING
+priv const DX_BIND_VERTEX: u32 = 1 // D3D11_BIND_VERTEX_BUFFER
+priv const DX_BIND_CONST: u32 = 4 // D3D11_BIND_CONSTANT_BUFFER
+priv const DX_BIND_READ: u32 = 8 // D3D11_BIND_SHADER_RESOURCE
+priv const DX_BIND_TARGET: u32 = 32 // D3D11_BIND_RENDER_TARGET
+priv const DX_BIND_WRITE: u32 = 128 // D3D11_BIND_UNORDERED_ACCESS
+priv const DX_CPU_WRITE: u32 = 65536 // D3D11_CPU_ACCESS_WRITE
+priv const DX_CPU_READ: u32 = 131072 // D3D11_CPU_ACCESS_READ
+priv const DX_MISC_MIPS: u32 = 1 // D3D11_RESOURCE_MISC_GENERATE_MIPS
+priv const DX_MISC_INDIRECT: u32 = 16 // D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS
+priv const DX_MISC_RAW: u32 = 32 // D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS
+priv const DX_MAP_READ: u32 = 1 // D3D11_MAP_READ
+priv const DX_MAP_DISCARD: u32 = 4 // D3D11_MAP_WRITE_DISCARD
+priv const DX_DONT_FLUSH: u32 = 1 // D3D11_ASYNC_GETDATA_DONOTFLUSH
+priv const DX_EVENT: u32 = 0 // D3D11_QUERY_EVENT
+priv const DX_TIMESTAMP: u32 = 2 // D3D11_QUERY_TIMESTAMP
+priv const DX_DISJOINT: u32 = 3 // D3D11_QUERY_TIMESTAMP_DISJOINT
+priv const DX_SRV_2D: u32 = 4 // D3D11_SRV_DIMENSION_TEXTURE2D
+priv const DX_SRV_2D_ARRAY: u32 = 5 // D3D11_SRV_DIMENSION_TEXTURE2DARRAY
+priv const DX_SRV_3D: u32 = 8 // D3D11_SRV_DIMENSION_TEXTURE3D
+priv const DX_SRV_RAW: u32 = 11 // D3D11_SRV_DIMENSION_BUFFEREX
+priv const DX_UAV_BUFFER: u32 = 1 // D3D11_UAV_DIMENSION_BUFFER
+priv const DX_UAV_2D: u32 = 4 // D3D11_UAV_DIMENSION_TEXTURE2D
+priv const DX_UAV_2D_ARRAY: u32 = 5 // D3D11_UAV_DIMENSION_TEXTURE2DARRAY
+priv const DX_UAV_3D: u32 = 8 // D3D11_UAV_DIMENSION_TEXTURE3D
+priv const DX_RTV_2D: u32 = 4 // D3D11_RTV_DIMENSION_TEXTURE2D
+priv const DX_RAW_READ: u32 = 1 // D3D11_BUFFEREX_SRV_FLAG_RAW
+priv const DX_RAW_WRITE: u32 = 1 // D3D11_BUFFER_UAV_FLAG_RAW
+priv const DX_POINT: u32 = 0 // D3D11_FILTER_MIN_MAG_MIP_POINT
+priv const DX_LINEAR_MIP: u32 = 1 // D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR
+priv const DX_LINEAR: u32 = 20 // D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT
+priv const DX_WRAP: u32 = 1 // D3D11_TEXTURE_ADDRESS_WRAP
+priv const DX_CLAMP: u32 = 3 // D3D11_TEXTURE_ADDRESS_CLAMP
+priv const DX_BORDER: u32 = 4 // D3D11_TEXTURE_ADDRESS_BORDER
+priv const DX_NEVER: u32 = 1 // D3D11_COMPARISON_NEVER
+priv const DX_ONE: u32 = 2 // D3D11_BLEND_ONE
+priv const DX_INV_SRC_ALPHA: u32 = 6 // D3D11_BLEND_INV_SRC_ALPHA
+priv const DX_ADD: u32 = 1 // D3D11_BLEND_OP_ADD
+priv const DX_WRITE_ALL: u8 = 15 // D3D11_COLOR_WRITE_ENABLE_ALL
+priv const DX_SOLID: u32 = 3 // D3D11_FILL_SOLID
+priv const DX_CULL_NONE: u32 = 1 // D3D11_CULL_NONE
+priv const DX_PER_VERTEX: u32 = 0 // D3D11_INPUT_PER_VERTEX_DATA
+priv const DX_PER_INSTANCE: u32 = 1 // D3D11_INPUT_PER_INSTANCE_DATA
+priv const DX_TRIANGLES: u32 = 4 // D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+priv const DX_STRIP: u32 = 5 // D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+priv const DX_CAN_MIPS: u32 = 8192 // D3D11_FORMAT_SUPPORT_MIP_AUTOGEN
+priv const DX_CAN_TARGET: u32 = 16384 // D3D11_FORMAT_SUPPORT_RENDER_TARGET
+priv const DX_CAN_WRITE: u32 = 33554432 // D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW
+priv const DX_DEBUG: u32 = 2 // D3D11_CREATE_DEVICE_DEBUG
+priv const DX_BGRA: u32 = 32 // D3D11_CREATE_DEVICE_BGRA_SUPPORT
+priv const DX_DRIVER_UNKNOWN: u32 = 0 // D3D_DRIVER_TYPE_UNKNOWN
+priv const DX_DRIVER_HARDWARE: u32 = 1 // D3D_DRIVER_TYPE_HARDWARE
+priv const DX_LEVEL_11_1: u32 = 45312 // D3D_FEATURE_LEVEL_11_1
+priv const DX_SDK: u32 = 7 // D3D11_SDK_VERSION
+priv const DX_SIT_CONST: u32 = 0 // D3D_SIT_CBUFFER
+priv const DX_SIT_TBUFFER: u32 = 1 // D3D_SIT_TBUFFER
+priv const DX_SIT_TEXTURE: u32 = 2 // D3D_SIT_TEXTURE
+priv const DX_SIT_SAMPLER: u32 = 3 // D3D_SIT_SAMPLER
+priv const DX_SIT_RW_TYPED: u32 = 4 // D3D_SIT_UAV_RWTYPED
+priv const DX_SIT_STRUCTURED: u32 = 5 // D3D_SIT_STRUCTURED
+priv const DX_SIT_RW_STRUCTURED: u32 = 6 // D3D_SIT_UAV_RWSTRUCTURED
+priv const DX_SIT_RAW: u32 = 7 // D3D_SIT_BYTEADDRESS
+priv const DX_SIT_RW_RAW: u32 = 8 // D3D_SIT_UAV_RWBYTEADDRESS
+priv const DX_DIM_BUFFER: u32 = 1 // D3D_SRV_DIMENSION_BUFFER
+priv const DX_OPTIMIZE: u32 = 32768 // D3DCOMPILE_OPTIMIZATION_LEVEL3
+priv const DX_SCALE_STRETCH: u32 = 0 // DXGI_SCALING_STRETCH
+priv const DX_SCALE_NONE: u32 = 1 // DXGI_SCALING_NONE
+priv const DX_FLIP_DISCARD: u32 = 4 // DXGI_SWAP_EFFECT_FLIP_DISCARD
+priv const DX_ALPHA_IGNORE: u32 = 3 // DXGI_ALPHA_MODE_IGNORE
+priv const DX_SWAP_WAITABLE: u32 = 64 // DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+priv const DX_USE_TARGET: u32 = 32 // DXGI_USAGE_RENDER_TARGET_OUTPUT
+priv const DX_USE_READ: u32 = 16 // DXGI_USAGE_SHADER_INPUT
+priv const DX_NO_ALT_ENTER: u32 = 2 // DXGI_MWA_NO_ALT_ENTER
+priv const DX_HIGH_PERFORMANCE: u32 = 2 // DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
+priv const DX_SOFTWARE: u32 = 2 // DXGI_ADAPTER_FLAG_SOFTWARE
+priv const DX_WARNING: u32 = 2 // D3D11_MESSAGE_SEVERITY_WARNING
+priv const DX_R32_UINT: u32 = 42 // DXGI_FORMAT_R32_UINT
+priv const DX_R32_TYPELESS: u32 = 39 // DXGI_FORMAT_R32_TYPELESS
+
+// C structs. The name in the comment is the one of the SDK.
+@derive(Copy)
+@repr(C)
+priv struct DxBufferDesc { // D3D11_BUFFER_DESC
+    size: u32
+    usage: u32 = 0
+    bind: u32 = 0
+    cpu: u32 = 0
+    misc: u32 = 0
+    stride: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxTex2Desc { // D3D11_TEXTURE2D_DESC
+    w: u32
+    h: u32
+    levels: u32 = 1
+    layers: u32 = 1
+    format: u32
+    samples: u32 = 1
+    quality: u32 = 0
+    usage: u32 = 0
+    bind: u32 = 0
+    cpu: u32 = 0
+    misc: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxTex3Desc { // D3D11_TEXTURE3D_DESC
+    w: u32
+    h: u32
+    d: u32
+    levels: u32 = 1
+    format: u32
+    usage: u32 = 0
+    bind: u32 = 0
+    cpu: u32 = 0
+    misc: u32 = 0
+}
+
+/// a to d are the union: level, levels, first slice, slices of a texture; first
+/// element, elements, flags of a raw buffer.
+@derive(Copy)
+@repr(C)
+priv struct DxReadDesc { // D3D11_SHADER_RESOURCE_VIEW_DESC
+    format: u32
+    kind: u32
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    d: u32 = 0
+}
+
+/// a to c are the union: level, first slice, slices of a texture; first element,
+/// elements, flags of a raw buffer.
+@derive(Copy)
+@repr(C)
+priv struct DxWriteDesc { // D3D11_UNORDERED_ACCESS_VIEW_DESC
+    format: u32
+    kind: u32
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxTargetDesc { // D3D11_RENDER_TARGET_VIEW_DESC
+    format: u32
+    kind: u32
+    level: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxSamplerDesc { // D3D11_SAMPLER_DESC
+    filter: u32
+    u: u32
+    v: u32
+    w: u32
+    bias: f32 = 0.0
+    anisotropy: u32 = 1
+    compare: u32 = 1
+    border: [f32; 4] = [0.0; 4]
+    min_lod: f32 = 0.0
+    max_lod: f32
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxBlendTarget { // D3D11_RENDER_TARGET_BLEND_DESC
+    on: i32
+    src: u32
+    dst: u32
+    op: u32 = 1
+    src_a: u32
+    dst_a: u32
+    op_a: u32 = 1
+    mask: u8 = 15
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxBlendDesc { // D3D11_BLEND_DESC
+    alpha_to_coverage: i32 = 0
+    independent: i32 = 0
+    targets: [DxBlendTarget; 8]
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxRasterDesc { // D3D11_RASTERIZER_DESC
+    fill: u32
+    cull: u32
+    front_ccw: i32 = 0
+    bias: i32 = 0
+    bias_clamp: f32 = 0.0
+    slope: f32 = 0.0
+    depth_clip: i32
+    scissor: i32
+    multisample: i32 = 0
+    lines: i32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxInput { // D3D11_INPUT_ELEMENT_DESC
+    name: u64
+    index: u32 = 0
+    format: u32
+    slot: u32
+    offset: u32 = 0
+    step_kind: u32
+    step: u32
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxQueryDesc { // D3D11_QUERY_DESC
+    query: u32
+    misc: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxTicks { // D3D11_QUERY_DATA_TIMESTAMP_DISJOINT
+    frequency: u64 = 0
+    disjoint: i32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxMapped { // D3D11_MAPPED_SUBRESOURCE
+    data: u64 = 0
+    row: u32 = 0
+    image: u32 = 0
+}
+
+@derive(Copy, Eq)
+@repr(C)
+priv struct DxBox { // D3D11_BOX
+    x0: u32
+    y0: u32 = 0
+    z0: u32 = 0
+    x1: u32
+    y1: u32 = 1
+    z1: u32 = 1
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxViewport { // D3D11_VIEWPORT
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32
+    h: f32
+    near: f32 = 0.0
+    far: f32 = 1.0
+}
+
+@derive(Copy, Eq)
+@repr(C)
+priv struct DxRect { // RECT
+    x0: i32 = 0
+    y0: i32 = 0
+    x1: i32 = 0
+    y1: i32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxAdapterDesc { // DXGI_ADAPTER_DESC1
+    name: [u16; 128] = [0; 128]
+    vendor: u32 = 0
+    device: u32 = 0
+    subsystem: u32 = 0
+    revision: u32 = 0
+    video: u64 = 0
+    system: u64 = 0
+    shared: u64 = 0
+    luid: [u32; 2] = [0; 2]
+    flags: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxSwapDesc { // DXGI_SWAP_CHAIN_DESC1
+    w: u32
+    h: u32
+    format: u32
+    stereo: i32 = 0
+    samples: u32 = 1
+    quality: u32 = 0
+    usage: u32
+    count: u32
+    scaling: u32
+    effect: u32
+    alpha: u32
+    flags: u32
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxShaderDesc { // D3D11_SHADER_DESC
+    version: u32 = 0
+    creator: u64 = 0
+    flags: u32 = 0
+    consts: u32 = 0
+    binds: u32 = 0
+    inputs: u32 = 0
+    outputs: u32 = 0
+    rest: [u32; 31] = [0; 31]
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxBindDesc { // D3D11_SHADER_INPUT_BIND_DESC
+    name: u64 = 0
+    kind: u32 = 0
+    point: u32 = 0
+    count: u32 = 0
+    flags: u32 = 0
+    returns: u32 = 0
+    dimension: u32 = 0
+    samples: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxInputDesc { // D3D11_SIGNATURE_PARAMETER_DESC
+    name: u64 = 0
+    index: u32 = 0
+    register: u32 = 0
+    system: u32 = 0
+    component: u32 = 0
+    mask: u8 = 0
+    read_mask: u8 = 0
+    stream: u32 = 0
+    precision: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxConstDesc { // D3D11_SHADER_BUFFER_DESC
+    name: u64 = 0
+    kind: u32 = 0
+    variables: u32 = 0
+    size: u32 = 0
+    flags: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DxMessage { // D3D11_MESSAGE
+    category: u32 = 0
+    severity: u32 = 0
+    id: u32 = 0
+    text: u64 = 0
+    size: u64 = 0
+}
+
+/// What the layer calls outside of Blood. The ops with fp are COM methods: fp is
+/// dx_fn(object, slot) and this the object; one op serves all methods of its shape.
+priv shareable extern service Dx {
+    fn create_device(adapter: u64, driver: u32, software: u64, flags: u32, @ptr levels: [u32], n: u32, sdk: u32, mut dev: u64, mut level: u32, mut ctx: u64) -> i32 = "D3D11CreateDevice"
+    fn create_factory(@ptr iid: [u8], mut out: u64) -> i32 = "CreateDXGIFactory1"
+    fn compile(@ptr src: [u8], n: std.ffi.CSize, name: std.ffi.CStr, defines: u64, include: u64, entry: std.ffi.CStr, target: std.ffi.CStr, flags: u32, flags2: u32, mut code: u64, mut errors: u64) -> i32 = "D3DCompile"
+    fn reflect(@ptr code: [u8], n: std.ffi.CSize, @ptr iid: [u8], mut out: u64) -> i32 = "D3DReflect"
+    fn client_rect(window: u64, mut r: DxRect) -> i32 = "GetClientRect"
+    fn wait_one(handle: u64, ms: u32, alertable: i32) -> u32 = "WaitForSingleObjectEx"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn switch_thread() -> i32 = "SwitchToThread"
+    fn sleep(ms: u32) = "Sleep"
+    fn env(@ptr name: [u16], @ptr mut out: [u16], n: u32) -> u32 = "GetEnvironmentVariableW"
+
+    fn alloc(n: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn text_len(p: u64) -> u64 = "strlen"
+    fn fill(dst: u64, value: i32, n: std.ffi.CSize) -> u64 = "memset"
+    fn copy(dst: u64, src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn load64(mut dst: u64, src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn load_message(mut dst: DxMessage, src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn put_u8(dst: u64, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn put_u16(dst: u64, @ptr src: [u16], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn put_u32(dst: u64, @ptr src: [u32], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn put_f32(dst: u64, @ptr src: [f32], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn get_u8(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn get_u16(@ptr mut dst: [u16], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn get_u32(@ptr mut dst: [u32], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn get_f32(@ptr mut dst: [f32], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+
+    @indirect fn query(fp: u64, this: u64, @ptr iid: [u8], mut out: u64) -> i32
+    @indirect fn count(fp: u64, this: u64) -> u32
+    @indirect fn word(fp: u64, this: u64) -> u64
+    @indirect fn result(fp: u64, this: u64) -> i32
+    @indirect fn run(fp: u64, this: u64)
+
+    @indirect fn create_buffer(fp: u64, this: u64, d: DxBufferDesc, init: u64, mut out: u64) -> i32
+    @indirect fn create_tex2(fp: u64, this: u64, d: DxTex2Desc, init: u64, mut out: u64) -> i32
+    @indirect fn create_tex3(fp: u64, this: u64, d: DxTex3Desc, init: u64, mut out: u64) -> i32
+    @indirect fn create_read(fp: u64, this: u64, res: u64, d: DxReadDesc, mut out: u64) -> i32
+    @indirect fn create_write(fp: u64, this: u64, res: u64, d: DxWriteDesc, mut out: u64) -> i32
+    @indirect fn create_target(fp: u64, this: u64, res: u64, d: DxTargetDesc, mut out: u64) -> i32
+    @indirect fn create_layout(fp: u64, this: u64, @ptr d: [DxInput], n: u32, @ptr code: [u8], size: std.ffi.CSize, mut out: u64) -> i32
+    @indirect fn create_shader(fp: u64, this: u64, @ptr code: [u8], size: std.ffi.CSize, linkage: u64, mut out: u64) -> i32
+    @indirect fn create_blend(fp: u64, this: u64, d: DxBlendDesc, mut out: u64) -> i32
+    @indirect fn create_raster(fp: u64, this: u64, d: DxRasterDesc, mut out: u64) -> i32
+    @indirect fn create_sampler(fp: u64, this: u64, d: DxSamplerDesc, mut out: u64) -> i32
+    @indirect fn create_query(fp: u64, this: u64, d: DxQueryDesc, mut out: u64) -> i32
+    @indirect fn format_support(fp: u64, this: u64, format: u32, mut bits: u32) -> i32
+
+    @indirect fn set_many(fp: u64, this: u64, first: u32, n: u32, @ptr xs: [u64])
+    @indirect fn set_writes(fp: u64, this: u64, first: u32, n: u32, @ptr xs: [u64], counts: u64)
+    @indirect fn set_shader(fp: u64, this: u64, shader: u64, classes: u64, n: u32)
+    @indirect fn set_one(fp: u64, this: u64, x: u64)
+    @indirect fn set_u32(fp: u64, this: u64, x: u32)
+    @indirect fn set_streams(fp: u64, this: u64, first: u32, n: u32, @ptr buffers: [u64], @ptr strides: [u32], @ptr offsets: [u32])
+    @indirect fn set_targets(fp: u64, this: u64, n: u32, @ptr targets: [u64], depth: u64)
+    @indirect fn set_blend(fp: u64, this: u64, state: u64, factor: u64, mask: u32)
+    @indirect fn set_viewport(fp: u64, this: u64, n: u32, v: DxViewport)
+    @indirect fn set_scissor(fp: u64, this: u64, n: u32, r: DxRect)
+    @indirect fn draw(fp: u64, this: u64, n: u32, instances: u32, first: u32, base: u32)
+    @indirect fn dispatch(fp: u64, this: u64, x: u32, y: u32, z: u32)
+    @indirect fn dispatch_indirect(fp: u64, this: u64, args: u64, at: u32)
+    @indirect fn map(fp: u64, this: u64, res: u64, sub: u32, kind: u32, flags: u32, mut m: DxMapped) -> i32
+    @indirect fn unmap(fp: u64, this: u64, res: u64, sub: u32)
+    @indirect fn poll(fp: u64, this: u64, q: u64, out: u64, n: u32, flags: u32) -> i32
+    @indirect fn ticks(fp: u64, this: u64, q: u64, mut out: DxTicks, n: u32, flags: u32) -> i32
+    @indirect fn tick(fp: u64, this: u64, q: u64, mut out: u64, n: u32, flags: u32) -> i32
+    @indirect fn copy_all(fp: u64, this: u64, dst: u64, src: u64)
+    @indirect fn copy_level(fp: u64, this: u64, dst: u64, dst_sub: u32, x: u32, y: u32, z: u32, src: u64, src_sub: u32, whole: u64)
+    @indirect fn copy_box(fp: u64, this: u64, dst: u64, dst_sub: u32, x: u32, y: u32, z: u32, src: u64, src_sub: u32, b: DxBox)
+    @indirect fn update(fp: u64, this: u64, dst: u64, sub: u32, b: DxBox, data: u64, row: u32, image: u32)
+    @indirect fn update_u8(fp: u64, this: u64, dst: u64, sub: u32, b: DxBox, @ptr data: [u8], row: u32, image: u32)
+    @indirect fn update_u16(fp: u64, this: u64, dst: u64, sub: u32, b: DxBox, @ptr data: [u16], row: u32, image: u32)
+    @indirect fn update_u32(fp: u64, this: u64, dst: u64, sub: u32, b: DxBox, @ptr data: [u32], row: u32, image: u32)
+    @indirect fn update_f32(fp: u64, this: u64, dst: u64, sub: u32, b: DxBox, @ptr data: [f32], row: u32, image: u32)
+    @indirect fn clear_target(fp: u64, this: u64, target: u64, @ptr rgba: [f32])
+    @indirect fn clear_uint(fp: u64, this: u64, view_: u64, @ptr values: [u32])
+
+    @indirect fn adapter(fp: u64, this: u64, i: u32, mut out: u64) -> i32
+    @indirect fn adapter_by(fp: u64, this: u64, i: u32, preference: u32, @ptr iid: [u8], mut out: u64) -> i32
+    @indirect fn adapter_of(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn adapter_desc(fp: u64, this: u64, mut d: DxAdapterDesc) -> i32
+    @indirect fn protect(fp: u64, this: u64, on: i32) -> i32
+    @indirect fn create_swap(fp: u64, this: u64, dev: u64, window: u64, d: DxSwapDesc, full: u64, output: u64, mut out: u64) -> i32
+    @indirect fn associate(fp: u64, this: u64, window: u64, flags: u32) -> i32
+    @indirect fn present(fp: u64, this: u64, interval: u32, flags: u32) -> i32
+    @indirect fn swap_buffer(fp: u64, this: u64, i: u32, @ptr iid: [u8], mut out: u64) -> i32
+    @indirect fn swap_resize(fp: u64, this: u64, n: u32, w: u32, h: u32, format: u32, flags: u32) -> i32
+    @indirect fn latency(fp: u64, this: u64, n: u32) -> i32
+
+    @indirect fn shader_desc(fp: u64, this: u64, mut d: DxShaderDesc) -> i32
+    @indirect fn shader_bind(fp: u64, this: u64, i: u32, mut d: DxBindDesc) -> i32
+    @indirect fn shader_input(fp: u64, this: u64, i: u32, mut d: DxInputDesc) -> i32
+    @indirect fn shader_const(fp: u64, this: u64, name: u64) -> u64
+    @indirect fn shader_group(fp: u64, this: u64, mut x: u32, mut y: u32, mut z: u32) -> u32
+    @indirect fn const_desc(fp: u64, this: u64, mut d: DxConstDesc) -> i32
+    @indirect fn message(fp: u64, this: u64, i: u64, out: u64, mut size: u64) -> i32
+}
+
+@inline
+priv fn dx_size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+/// The method in a vtable slot of a COM object.
+@inline
+priv fn dx_fn(o: u64, slot: u64) -> u64 needs { Dx } {
+    let table: u64 = 0
+    let f: u64 = 0
+    let _ = Dx.load64(mut table, o, dx_size(8))
+    let _ = Dx.load64(mut f, table + slot * 8, dx_size(8))
+    f
+}
+
+/// Gives back one reference of a COM object; 0 = none.
+priv fn dx_free(o: u64) needs { Dx } { if o != 0 { let _ = Dx.count(dx_fn(o, DX_RELEASE), o) } }
+
+/// Another interface of a COM object, 0 = it has none.
+priv fn dx_query(o: u64, iid: [u8]) -> u64 needs { Dx } {
+    let out: u64 = 0
+    if o == 0 || Dx.query(dx_fn(o, DX_QUERY), o, iid, mut out) < 0 { 0 } else { out }
+}
+
+/// The text of a HRESULT for a message.
+priv fn dx_hr(hr: i32) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, hr.to_u32().to_u64(), 8)
+    s
+}
+
+priv fn dx_log(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("mtl: $s") }

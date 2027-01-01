@@ -1,0 +1,203 @@
+/// What the commands of the Nodes panel do to the graph. Each change that is not a drag is one
+/// history step; a new node is active at once and fits the view when it is outside.
+namespace app
+
+/// Makes node k active without a history step.
+fn App.nodes_select(mut a: App, k: u64) needs { AppSys } {
+    let p = a.edit.params
+    if !p.graph.has(k) || p.node == k { return }
+    p.select_node(k)
+    a.edit.params = p
+    let names = a.wb_names().len()
+    a.edit.wb_index = if p.temperature == 0.0 && p.tint == 0.0 { 0 } else { names - 1 }
+    a.redraw()
+}
+
+/// Fits the view next frame when the graph no longer fits wholly in the canvas.
+fn App.nodes_added(mut a: App, k: u64) needs { AppSys } {
+    let p = a.edit.params
+    if !p.graph.has(k) || a.nodes.canvas.w <= 1.0 { return }
+    let b = a.nodes.view_end().rect(a.nodes.canvas, graph_bounds(p.graph))
+    let c = a.nodes.canvas
+    if b.x < c.x + 12.0 || b.y < c.y + 12.0 || b.right() > c.right() - 12.0 || b.bottom() > c.bottom() - 12.0 {
+        a.nodes.fit_next = true
+        a.redraw()
+    }
+}
+
+fn App.node_add_serial(mut a: App, k: u64) needs { AppSys } {
+    if !a.edit.params.graph.has(k) { return }
+    let p = a.edit.params
+    let .Some(n) = p.graph.add_after(k) else { return }
+    a.edit_set(p, "Add Node")
+    a.nodes_select(n)
+    a.nodes_added(n)
+}
+
+fn App.node_add_before(mut a: App, k: u64) needs { AppSys } {
+    if !a.edit.params.graph.has(k) { return }
+    let p = a.edit.params
+    let .Some(n) = p.graph.add_before(k) else { return }
+    a.edit_set(p, "Add Node")
+    a.nodes_select(n)
+    a.nodes_added(n)
+}
+
+/// A node before all that reads the photo.
+fn App.node_add_first(mut a: App) needs { AppSys } {
+    let p = a.edit.params
+    let .Some(n) = p.graph.add_first() else { return }
+    a.edit_set(p, "Add Node")
+    a.nodes_select(n)
+    a.nodes_added(n)
+}
+
+fn App.node_append(mut a: App) needs { AppSys } {
+    let p = a.edit.params
+    let .Some(n) = p.graph.append() else { return }
+    a.edit_set(p, "Add Node")
+    a.nodes_select(n)
+    a.nodes_added(n)
+}
+
+fn App.node_add_branch(mut a: App, k: u64, kind: core.NodeKind) needs { AppSys } {
+    if kind == .Grade || !a.edit.params.graph.has(k) { return }
+    let p = a.edit.params
+    let .Some(n) = p.graph.add_branch(k, kind) else { return }
+    a.edit_set(p, "Add Node")
+    a.nodes_select(n)
+    a.nodes_added(n)
+}
+
+fn App.node_add_outside(mut a: App, k: u64) needs { AppSys } {
+    if !a.edit.params.graph.has(k) { return }
+    let p = a.edit.params
+    let .Some(n) = p.graph.add_outside(k) else { return }
+    a.edit_set(p, "Add Node")
+    a.nodes_select(n)
+    a.nodes_added(n)
+}
+
+/// A node without wires at a place of the graph.
+fn App.node_add_free(mut a: App, at: core.Vec2) needs { AppSys } {
+    let p = a.edit.params
+    let .Some(n) = p.graph.add(.Grade, at) else { return }
+    a.edit_set(p, "Add Node")
+    a.nodes_select(n)
+    a.nodes_added(n)
+}
+
+/// Deletes node k with its masks. False for the last node.
+fn App.node_delete(mut a: App, k: u64) -> bool needs { AppSys } {
+    let p = a.edit.params
+    if !p.remove_node(k) { return false }
+    a.edit_set(p, "Delete Node")
+    true
+}
+
+/// Takes node k out of its wires. The node stays.
+fn App.node_extract(mut a: App, k: u64) needs { AppSys } {
+    if !a.edit.params.graph.has(k) { return }
+    let p = a.edit.params
+    p.graph.extract(k)
+    a.edit_set(p, "Extract Node")
+}
+
+fn App.node_toggle_off(mut a: App, k: u64) needs { AppSys } {
+    if !a.edit.params.graph.has(k) { return }
+    let p = a.edit.params
+    p.graph.nodes[k].off = !p.graph.nodes[k].off
+    a.edit_set(p, if p.graph.nodes[k].off { "Bypass Node" } else { "Enable Node" })
+}
+
+fn App.node_enable_all(mut a: App) needs { AppSys } {
+    let p = a.edit.params
+    for k in p.graph.list() { p.graph.nodes[k].off = false }
+    a.edit_set(p, "Enable All")
+}
+
+/// Alt+D: all off when any node is on, else all on.
+fn App.node_toggle_all(mut a: App) needs { AppSys } {
+    let p = a.edit.params
+    let all_off = p.graph.list().all({ k => p.graph.nodes[k].off })
+    for k in p.graph.list() { p.graph.nodes[k].off = !all_off }
+    a.edit_set(p, if all_off { "Enable All" } else { "Bypass All" })
+}
+
+fn App.node_reset(mut a: App, k: u64) needs { AppSys } {
+    if !a.edit.params.graph.has(k) { return }
+    let p = a.edit.params
+    p.set_node_grade(k, core.Grade {})
+    a.edit_set(p, "Reset Node")
+}
+
+/// Resets the grades and switches of all nodes. The graph and the masks stay.
+fn App.node_reset_all(mut a: App) needs { AppSys } {
+    let p = a.edit.params
+    p.set_grade(core.Grade {})
+    for k in p.graph.list() {
+        if k != p.node { p.graph.nodes[k].grade = core.Grade {} }
+        p.graph.nodes[k].off = false
+        p.graph.nodes[k].amount = 100.0
+    }
+    a.edit_set(p, "Reset All")
+}
+
+fn App.node_rename(mut a: App, k: u64, name: str) needs { AppSys } {
+    if !a.edit.params.graph.has(k) { return }
+    let p = a.edit.params
+    let t = name.trim()
+    if p.graph.nodes[k].title() == t { return }
+    p.graph.nodes[k].set_title(t)
+    a.edit_set(p, "Rename Node")
+}
+
+fn App.node_set_amount(mut a: App, k: u64, amount: f32) needs { AppSys } {
+    if !a.edit.params.graph.has(k) { return }
+    a.edit.params.graph.nodes[k].amount = std.num.clamp(amount, 0.0, 100.0)
+    a.edit.changed_at = a.ui.input.time
+    a.redraw()
+}
+
+fn App.node_copy_grade(mut a: App, k: u64) {
+    if a.edit.params.graph.has(k) { a.nodes.clip_grade = .Some(a.edit.params.node_grade(k)) }
+}
+
+fn App.node_paste_grade(mut a: App, k: u64) needs { AppSys } {
+    let .Some(g) = a.nodes.clip_grade else { return }
+    if !a.edit.params.graph.has(k) { return }
+    let p = a.edit.params
+    p.set_node_grade(k, g)
+    a.edit_set(p, "Paste Grade")
+}
+
+fn App.node_set_blend(mut a: App, k: u64, input: u64, b: core.Blend) needs { AppSys } {
+    let p = a.edit.params
+    if !p.graph.has(k) || input >= p.graph.nodes[k].count || p.graph.nodes[k].blend[input] == b { return }
+    p.graph.nodes[k].blend[input] = b
+    a.edit_set(p, "Blend Mode")
+}
+
+fn App.node_tidy(mut a: App) needs { AppSys } {
+    let p = a.edit.params
+    p.graph.tidy()
+    a.edit_set(p, "Tidy Up")
+    a.nodes.fit_next = true
+    a.redraw()
+}
+
+/// Connects from to pin. One history step; False when the wire is not possible.
+fn App.node_connect(mut a: App, from: core.Wire, to: core.Pin, name: str = "Connect Wire") -> bool needs { AppSys } {
+    let p = a.edit.params
+    if !p.graph.connect(from, to) { return false }
+    a.edit_set(p, name)
+    true
+}
+
+/// Takes the wire off pin.
+fn App.node_disconnect_wire(mut a: App, pin: core.Pin) needs { AppSys } {
+    let p = a.edit.params
+    if p.graph.wire(pin) == .None { return }
+    let _ = p.graph.connect(.None, pin)
+    a.edit_set(p, "Delete Wire")
+}

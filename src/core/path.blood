@@ -1,0 +1,23 @@
+/// Paths with the rules of the system that runs the app: '/' on macOS, '\' and '/' on Windows.
+/// The functions of std.path without `_in` have the rules of macOS on each system, so the app
+/// uses these.
+namespace core
+
+/// The path of a name in a folder. A name that is an absolute path stays as it is.
+pub fn join_path(dir: str, name: str) -> str {
+    // "C:" from a text field is the drive, not its working folder.
+    if std.os.target() is .Windows && dir.len() == 2 && dir.byte(1) == ':' { return join_path("$dir\\", name) }
+    std.path.join_in(std.path.host_flavor(), dir, name)
+}
+
+/// The folder of a path, "" when it has none.
+pub fn parent_path(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+/// The last part of a path, "" when it has none.
+pub fn file_name(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? "" }
+
+/// The text after the last dot of the file name, "" when there is no dot.
+pub fn extension(path: str) -> str { std.path.extension_in(std.path.host_flavor(), path) ?? "" }
+
+/// The path without "." and "..", with one separator between its parts, '\' on Windows.
+pub fn clean_path(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }

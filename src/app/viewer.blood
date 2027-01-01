@@ -1,0 +1,625 @@
+/// The large photo view of Loupe and Develop: the develop render of the best ready source of the
+/// current photo (sources.blood), zoom and pan, and colors under the mouse.
+namespace app
+
+/// A small copy of a develop source for the CPU.
+pub struct Sample {
+    pub pixels: Vec<u16> = []
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub transfer: core.Transfer = core.Transfer.SRGB
+    pub primaries: core.Primaries = core.Primaries.SRGB
+    pub is_raw: bool = false
+    pub kind: SrcKind = SrcKind.Preview
+}
+
+/// A texture of develop that the painter knows.
+@derive(Copy)
+pub struct OutTex {
+    pub ptr: mtl.Texture = mtl.Texture.none()
+    pub id: core.TextureId = core.NO_TEXTURE
+    pub rev: u64 = 0
+    pub key: u64 = 0
+}
+
+/// A film render that costs more than a frame runs in parts (Develop.render_view split): its
+/// inputs stay until it is done.
+@derive(Copy)
+struct PendingRender {
+    active: bool = false
+    src: develop.SourceId = develop.SourceId {}
+    params: core.EditParams = core.EditParams {}
+    view: develop.View = develop.View {}
+    /// Parts done. They stay after the last one.
+    parts: u64 = 0
+}
+
+/// What the main view drew last: a render in parts keeps it on screen until its last part is
+/// done.
+@derive(Copy)
+pub struct Shown {
+    pub ok: bool = false
+    pub src: develop.SourceId = develop.SourceId {}
+    /// Image rect in view pixels.
+    pub ir: core.Rect = core.Rect {}
+    pub dst: core.Rect = core.Rect {}
+    pub uv: core.Rect = core.Rect {}
+    pub id: core.TextureId = core.NO_TEXTURE
+    pub rev: u64 = 0
+    pub view_rect: core.Rect = core.Rect {}
+    pub view: develop.View = develop.View {}
+    pub params: core.EditParams = core.EditParams {}
+}
+
+pub struct Viewer {
+    pub photo: catalog.PhotoId = catalog.NO_PHOTO
+    /// Owned by the source cache.
+    pub src: develop.SourceId = develop.SourceId {}
+    /// None: no source is ready.
+    pub kind: Option<SrcKind> = .None
+    pub src_raw: bool = false
+    priv orientation: core.Orientation = core.Orientation.Normal
+    pub as_shot_temp: f32 = 0.0
+    priv main: OutTex = OutTex {}
+    /// Copy for the split view.
+    pub before: OutTex = OutTex {}
+    /// Device px per image px, 0 = fit.
+    pub zoom: f32 = 0.0
+    /// View center in the frame, 0..1.
+    pub pan: [f32; 2] = [0.5; 2]
+    pub view: develop.View = develop.View {}
+    /// Params of the last main render, and their hash.
+    pub params: core.EditParams = core.EditParams {}
+    params_key: u64 = 0
+    priv pending: PendingRender = PendingRender {}
+    /// Points.
+    pub view_rect: core.Rect = core.Rect {}
+    /// Points, frame of the image in the view.
+    pub image_rect: core.Rect = core.Rect {}
+    pub hist_until: f64 = 0.0
+    /// The last image drawn, kept while a full render is in progress.
+    pub shown: Shown = Shown {}
+    /// Until this time shown stays on screen while the next photo loads.
+    priv hold_until: f64 = 0.0
+}
+
+/// A photo with cache files is there after some frames: no empty view between two photos.
+priv const HOLD: f64 = 0.25
+/// The same for a photo that loads again.
+priv const HOLD_SAME: f64 = 3.0
+
+/// A zoom step of a notch or more (wheel) while a render in parts at another zoom has done one
+/// part: that render starts again at the new zoom.
+priv const RESTART_ZOOM: f32 = 1.1
+
+pub fn Viewer.is_full(v: Viewer) -> bool { v.kind is .Some(.Full) }
+
+/// Seconds that the last picture stays while the next photo loads.
+fn Viewer.hold_left(v: Viewer, now: f64) -> f64 { v.hold_until - now }
+
+/// A render in parts is not done: params are those of the one before it.
+fn Viewer.in_parts(v: Viewer) -> bool { v.pending.active }
+
+/// The last render was in parts.
+fn Viewer.was_in_parts(v: Viewer) -> bool { v.pending.parts > 0 }
+
+priv fn App.viewer_reset(mut a: App) needs { AppSys } {
+    if !a.viewer.src.is_none() { a.dev.trim_source(a.viewer.src) }
+    a.viewer.src = develop.SourceId {}
+    a.viewer.kind = .None
+    a.viewer.photo = catalog.NO_PHOTO
+    a.viewer.main.key = 0
+    a.viewer.before.key = 0
+}
+
+pub fn App.viewer_close(mut a: App) needs { AppSys } {
+    a.viewer_reset()
+    a.sources_set_current(catalog.NO_PHOTO)
+}
+
+pub fn App.viewer_destroy(mut a: App) needs { AppSys } {
+    a.viewer_close()
+    a.picker.probe.release()
+    a.sources_destroy()
+    a.gpu.unregister_texture(a.viewer.main.id)
+    a.gpu.unregister_texture(a.viewer.before.id)
+    if !a.viewer.before.ptr.is_none() { a.viewer.before.ptr.release() }
+    a.viewer = Viewer {}
+}
+
+pub fn App.viewer_open(mut a: App, id: catalog.PhotoId) needs { AppSys } {
+    if id == a.viewer.photo || a.cold_holding() { return }
+    a.viewer.hold_until = if a.viewer.photo.is_none() { 0.0 } else { a.ui.input.time + HOLD }
+    a.viewer_reset()
+    if a.cat.at(id).is_none() { return }
+    a.timing_start(id)
+    a.viewer.photo = id
+    a.viewer.zoom = 0.0
+    a.viewer.pan = [0.5, 0.5]
+    a.viewer.image_rect = core.Rect {}
+    a.sources_set_current(id)
+    a.viewer_pick()
+}
+
+/// The photo loads again: its last picture stays, at the same place.
+pub fn App.viewer_hold(mut a: App, zoom: f32, pan: [f32; 2]) needs { AppSys } {
+    a.viewer.zoom = zoom
+    a.viewer.pan = pan
+    a.viewer.hold_until = a.ui.input.time + HOLD_SAME
+}
+
+/// Zoom and crop need full resolution now, not after the settle time.
+pub fn App.viewer_request_full(mut a: App) needs { AppSys } { if !a.viewer.photo.is_none() && !a.viewer.is_full() { a.sources_want_full() } }
+
+pub fn App.viewer_loading(a: App) -> bool { !a.viewer.photo.is_none() && a.sources_loading() }
+
+/// Eyedropper and auto tone sample of the photo shown.
+pub fn App.viewer_sample(a: App) -> Option<view Sample> {
+    let .Some(e) = a.srcs.entry(a.viewer.photo) else { return .None }
+    if e.sample.w > 0 { .Some(e.sample) } else { .None }
+}
+
+/// Once per frame: shows full resolution when it is uploaded, else the preview.
+pub fn App.viewer_pick(mut a: App) needs { AppSys } {
+    let id = a.viewer.photo
+    a.srcs.touch(id, a.frame)
+    let .Some(e) = a.srcs.entry(id) else { return }
+    let from: SrcKind = if e.full.is_ready() { .Full } else if e.preview.is_ready() { .Preview } else { return }
+    if from == .Preview && a.viewer.src.is_none() && a.viewer.shown.ok && a.ui.input.time < a.viewer.hold_until && a.sources_wait_full(e) { return }
+    let s = e.slot(from)
+    let kind: SrcKind = if a.preview_complete(e) { .Full } else { from }
+    // The look of a raw source comes from its meter.
+    if from == .Full && s.raw { let _ = a.apply_look(s.src, id) }
+    if s.src == a.viewer.src && a.viewer.kind == .Some(kind) {
+        if from == .Full && a.viewer.shown.src == s.src { a.sources_full_shown(id) }
+        return
+    }
+    a.timing_note(id, "${kind.label()} shown")
+    if !a.viewer.src.is_none() && a.viewer.src != s.src { a.dev.trim_source(a.viewer.src) }
+    a.viewer.src = s.src
+    a.viewer.kind = .Some(kind)
+    a.viewer.src_raw = s.raw
+    a.viewer.orientation = s.orientation
+    a.viewer.as_shot_temp = s.as_shot_temp
+    a.viewer.main.key = 0
+    a.viewer.before.key = 0
+    a.redraw()
+}
+
+/// Params as the current source can show them: a raw photo shown from its embedded JPEG uses the
+/// as-shot white balance (kelvin values mean nothing there).
+pub fn App.source_params(a: App, p: core.EditParams) -> core.EditParams {
+    let out = p
+    if a.edit.is_raw && !a.viewer.src_raw {
+        // Only the first node has Kelvin values. The active node stays: the renderer keeps its input.
+        let g = out.node_grade(0)
+        g.temperature = 0.0
+        g.tint = 0.0
+        out.set_node_grade(0, g)
+    }
+    out
+}
+
+/// Whole device pixels of a length in points, at least 1.
+pub fn device_px(points: f32, scale: f32) -> u64 { (points * scale).round().max(1.0).to_u64() }
+
+pub fn App.make_view(a: App, r: core.Rect) -> develop.View needs { AppSys } {
+    let s = a.ui.input.dpi_scale
+    develop.View {
+        size: [device_px(r.w, s), device_px(r.h, s)], zoom: a.viewer.zoom, pan: a.viewer.pan, show_full_for_crop: a.crop.active
+        show_clipping: a.show_clipping && !a.color_picker_enabled(), false_color: a.false_color && !a.color_picker_enabled(), overlay: a.masks_overlay(), spot_view: a.retouch_spot_view()
+        lens_depth: a.lens_depth, hdr_headroom: 1.0, proof: a.proof_view()
+        nearest_zoom: if a.viewer_pixels() { a.pixel_smooth } else { [0.0; 2] }
+        curve_histogram: a.module is .Develop && a.curve_shown(), curve_histogram_hold: !a.ui.active.is_none()
+    }
+}
+
+/// The shown texels are the pixels of the photo (full resolution, not a preview or a reduced
+/// texture): only then the nearest filter and the pixel grid.
+pub fn App.viewer_pixels(a: App) -> bool { a.viewer.is_full() && a.dev.texels_are_pixels(a.viewer.src) }
+
+/// Frame of the image in view px, empty when the source is gone.
+pub fn App.view_image_rect(a: App, src: develop.SourceId, p: core.EditParams, view: develop.View) -> core.Rect needs { AppSys } {
+    if a.dev.placed(src, p, view) is .Some(at) { at.image_rect() } else { core.Rect {} }
+}
+
+/// Renders params into r and draws it. False while no source is loaded.
+pub fn App.viewer_draw(mut a: App, r: core.Rect, params: core.EditParams) -> bool needs { AppSys } {
+    a.viewer.view_rect = r
+    if a.viewer.src.is_none() {
+        a.viewer_draw_placeholder(r)
+        return false
+    }
+    let src = a.viewer.src
+    let view = a.make_view(r)
+    let film_on = a.dev.film_active(params, false)
+    // A film render that costs more than a frame (a new stock, the coarse field after an
+    // exposure-side change, a new zoom) runs in parts over 2 to 4 frames while the last image
+    // stays. A part keeps the inputs it started with; a change meanwhile goes into the next
+    // render, so every render finishes and each frame does one part.
+    if a.viewer.pending.active && (a.viewer.pending.src != src || !a.viewer.shown.ok) { a.viewer.pending.active = false }
+    if a.viewer.pending.active && a.viewer.pending.parts <= 1 && a.viewer.pending.params == params {
+        let fit = a.viewer_fit_zoom()
+        let from = if a.viewer.pending.view.zoom > 0.0 { a.viewer.pending.view.zoom } else { fit }
+        let to = if view.zoom > 0.0 { view.zoom } else { fit }
+        if from.max(to) >= RESTART_ZOOM * from.min(to) { a.viewer.pending.active = false }
+    }
+    if !a.viewer.pending.active && a.detail_turn() && a.viewer.shown.ok && a.viewer.shown.src == src && a.viewer.shown.view == view {
+        a.viewer_draw_shown()
+        return true
+    }
+    let rp = if a.viewer.pending.active { a.viewer.pending.params } else { params }
+    let rv = if a.viewer.pending.active { a.viewer.pending.view } else { view }
+    let split = film_on && a.viewer.shown.ok && a.viewer.shown.src == src && a.module is .Develop
+    Gprof.tick()
+    let span = core.Trace.begin(.Main, .Photo, "Photo", "", 0)
+    let res = a.dev.render_view(mut a.cmd, src, rp, a.cat.brush(a.viewer.photo), rv, split)
+    a.gpu.set_frame_commands(a.cmd)
+    core.Trace.end(span)
+    if !res.done {
+        if !a.viewer.pending.active { a.viewer.pending = PendingRender { active: true, src, params: rp, view: rv } }
+        a.viewer.pending.parts += 1
+        a.viewer_draw_shown()
+        return true
+    }
+    if !a.viewer.pending.active { a.viewer.pending.parts = 0 }
+    a.viewer.pending.active = false
+    if res.tex.is_none() { return false }
+    // Strips ahead of a zoomed view, or newer inputs than this render.
+    if res.more || rp != params || rv != view { a.redraw() }
+    let ir = a.view_image_rect(src, rp, rv)
+    a.viewer.view = rv
+    a.viewer.params = rp
+    let s = a.ui.input.dpi_scale
+    a.viewer.image_rect = core.rect(r.x + ir.x / s, r.y + ir.y / s, ir.w / s, ir.h / s)
+    if res.tex != a.viewer.main.ptr {
+        a.gpu.unregister_texture(a.viewer.main.id)
+        a.viewer.main = OutTex { ptr: res.tex, id: a.gpu.register_texture(res.tex), rev: a.viewer.main.rev }
+    }
+    a.viewer.params_key = core.HASH_SEED
+    core.hash_mix(mut a.viewer.params_key, rp)
+    let k = a.viewer.params_key
+    core.hash_mix(mut k, src)
+    core.hash_mix(mut k, rv)
+    // The film engine finished its start.
+    core.hash_mix(mut k, film_on)
+    // A LUT table came or went.
+    core.hash_mix(mut k, a.dev.cube_generation())
+    if k != a.viewer.main.key {
+        a.viewer.main.key = k
+        a.viewer.main.rev += 1
+        // The histogram of this render is ready a little later.
+        a.viewer.hist_until = a.ui.input.time + 0.25
+    }
+    a.viewer_timing(ir)
+    if !a.viewer.is_full() && a.frame_px().x < ir.w { a.sources_view_needs_full() }
+    // Only the image part of the view (the rest of the view texture is transparent), on whole
+    // pixels, so a new render repaints fewer tiles. Texel of view px p: p + res.offset (the cache
+    // of the zoomed view).
+    let w = view.size[0].to_f32()
+    let h = view.size[1].to_f32()
+    let x0 = ir.x.floor().max(0.0).min(w)
+    let y0 = ir.y.floor().max(0.0).min(h)
+    let x1 = (ir.x + ir.w).ceil().max(0.0).min(w)
+    let y1 = (ir.y + ir.h).ceil().max(0.0).min(h)
+    if x1 > x0 && y1 > y0 {
+        let dst = core.rect(r.x + x0 / s, r.y + y0 / s, (x1 - x0) / s, (y1 - y0) / s)
+        let info = res.tex.info()
+        let tw = info.width.to_f32()
+        let th = info.height.to_f32()
+        let uv = core.rect((x0 + res.offset[0].to_f32()) / tw, (y0 + res.offset[1].to_f32()) / th, (x1 - x0) / tw, (y1 - y0) / th)
+        a.ui.draw_image(dst, a.viewer.main.id, uv: uv, version: a.viewer.main.rev, under: true)
+        a.viewer.shown = Shown { ok: true, src, ir, dst, uv, id: a.viewer.main.id, rev: a.viewer.main.rev, view_rect: r, view: rv, params: rp }
+    } else {
+        a.viewer.shown.ok = false
+        a.viewer.shown.src = develop.SourceId {}
+    }
+    if a.pixel_grid && a.viewer_pixels() { a.viewer_draw_grid(r, src, rp, rv) }
+    true
+}
+
+/// The last image again. The next frame goes on with the render.
+priv fn App.viewer_draw_shown(mut a: App) needs { AppSys } {
+    a.ui.draw_image(a.viewer.shown.dst, a.viewer.shown.id, uv: a.viewer.shown.uv, version: a.viewer.shown.rev, under: true)
+    a.redraw()
+}
+
+/// Notes the first, the sharp and the full image of a photo. ir: image rect of the render.
+priv fn App.viewer_timing(mut a: App, ir: core.Rect) needs { AppSys } {
+    if !a.timing_enabled() { return }
+    let id = a.viewer.photo
+    let full = a.viewer.is_full()
+    a.timing_mark(id, .First, "source")
+    if a.viewer.zoom <= 0.0 && (full || a.frame_px().x >= ir.w * 0.9) { a.timing_mark(id, .Sharp, if full { "full" } else { "preview" }) }
+    if full { a.timing_mark(id, .Full, "full") }
+}
+
+/// Pixel grid: one line per texel edge of the source, mapped through the view (crop, straighten
+/// and orientation included), fading in with zoom. Drawn over the image only; exports never see
+/// it.
+pub fn App.viewer_draw_grid(mut a: App, origin: core.Rect, src: develop.SourceId, params: core.EditParams, view: develop.View) needs { AppSys } {
+    let s = a.ui.input.dpi_scale
+    let .Some(at) = a.dev.placed(src, params, view) else { return }
+    let t = ((at.l.scale - a.pixel_zoom[0]) / (a.pixel_zoom[1] - a.pixel_zoom[0]).max(1e-3)).max(0.0).min(1.0)
+    let fade = t * t * (3.0 - 2.0 * t)
+    if fade <= 0.0 { return }
+
+    let ir = at.image_rect()
+    let n = a.dev.texel_size(src)
+    let m = at.texel_to_view()
+    let inv = m.inverse()
+
+    // Texel range under the visible part of the image (in view px).
+    let x0 = ir.x.max(0.0)
+    let y0 = ir.y.max(0.0)
+    let x1 = (ir.x + ir.w).min(view.size[0].to_f32())
+    let y1 = (ir.y + ir.h).min(view.size[1].to_f32())
+    if x1 <= x0 || y1 <= y0 { return }
+    let lo = inv.apply(core.v2(x0, y0))
+    let hi = lo
+    for c in [core.v2(x1, y0), core.v2(x0, y1), core.v2(x1, y1)] {
+        let q = inv.apply(c)
+        lo = lo.min(q)
+        hi = hi.max(q)
+    }
+    let tx0 = lo.x.floor().max(0.0)
+    let tx1 = hi.x.ceil().min(n[0].to_f32())
+    let ty0 = lo.y.floor().max(0.0)
+    let ty1 = hi.y.ceil().min(n[1].to_f32())
+
+    a.ui.push_clip(core.rect(origin.x + x0 / s, origin.y + y0 / s, (x1 - x0) / s, (y1 - y0) / s))
+    let color = core.rgba(0.5, 0.5, 0.5, 0.6 * fade)
+    let o = origin.pos()
+    let x = tx0
+    while x <= tx1 {
+        a.ui.draw_line(grid_point(m.apply(core.v2(x, ty0)), o, s), grid_point(m.apply(core.v2(x, ty1)), o, s), 1.0 / s, color)
+        x += 1.0
+    }
+    let y = ty0
+    while y <= ty1 {
+        a.ui.draw_line(grid_point(m.apply(core.v2(tx0, y)), o, s), grid_point(m.apply(core.v2(tx1, y)), o, s), 1.0 / s, color)
+        y += 1.0
+    }
+    a.ui.pop_clip()
+}
+
+/// View px -> points at the center of the device pixel that holds p, so a line of one device
+/// pixel sits on one pixel row or column.
+priv fn grid_point(p: core.Vec2, origin: core.Vec2, s: f32) -> core.Vec2 { core.v2(origin.x + (p.x.floor() + 0.5) / s, origin.y + (p.y.floor() + 0.5) / s) }
+
+/// Renders before into Viewer.before at the size of r, when its params or view change. The copy
+/// keeps it for the frames that the Develop view renders over it.
+pub fn App.viewer_before(mut a: App, r: core.Rect, before: core.EditParams) needs { AppSys } {
+    let src = a.viewer.src
+    let view = a.make_view(r)
+    let k = core.HASH_SEED
+    core.hash_mix(mut k, src)
+    core.hash_mix(mut k, before)
+    core.hash_mix(mut k, view)
+    if k == a.viewer.before.key && !a.viewer.before.ptr.is_none() { return }
+    Gprof.tick()
+    let tex = a.dev.render(mut a.cmd, src, before, a.cat.brush(a.viewer.photo), view)
+    if !tex.is_none() { tex = a.dev.pixel_view(mut a.cmd, src, before, view, develop.ViewResult { tex, done: true }).tex }
+    a.gpu.set_frame_commands(a.cmd)
+    if tex.is_none() { return }
+    let info = tex.info()
+    let old = if a.viewer.before.ptr.is_none() { [0u64, 0] } else { develop.texture_size(a.viewer.before.ptr) }
+    if old != [info.width, info.height] {
+        a.gpu.unregister_texture(a.viewer.before.id)
+        if !a.viewer.before.ptr.is_none() { a.viewer.before.ptr.release() }
+        a.viewer.before.ptr = view_copy_texture(info.width, info.height)
+        a.viewer.before.id = a.gpu.register_texture(a.viewer.before.ptr)
+    }
+    copy_view_texture(a.cmd, tex, a.viewer.before.ptr, info.width, info.height)
+    a.viewer.before.key = k
+    a.viewer.before.rev += 1
+    // The before render used the target of the view: no old image to keep, and a render in parts
+    // starts again.
+    a.viewer.shown = Shown {}
+    a.viewer.pending.active = false
+}
+
+/// No thumbnail while the first source decodes: the photo appears once, at the preview
+/// resolution.
+priv fn App.viewer_draw_placeholder(mut a: App, r: core.Rect) needs { AppSys } {
+    if a.cat.photo(a.viewer.photo) is .Some(p) && p.missing {
+        a.ui.draw_text_rect("Photo not found", r, a.ui.theme.text_faint, align: .Center, size: a.ui.theme.font_size)
+        return
+    }
+    let left = a.viewer.hold_left(a.ui.input.time)
+    let last = a.viewer.shown
+    if left <= 0.0 || !last.ok || last.view_rect != r { return }
+    a.ui.draw_image(last.dst, last.id, uv: last.uv, version: last.rev, under: true)
+    a.wake_in(left)
+}
+
+// Zoom and pan
+
+/// Size of the cropped frame at 1:1 in device pixels.
+fn App.frame_px(a: App) -> core.Vec2 needs { AppSys } {
+    let view = a.viewer.view
+    view.zoom = 1.0
+    let r = a.view_image_rect(a.viewer.src, a.viewer.params, view)
+    core.v2(r.w.max(1.0), r.h.max(1.0))
+}
+
+/// Size of the view in device pixels.
+priv fn Viewer.view_px(v: Viewer) -> core.Vec2 { core.v2(v.view.size[0].to_f32(), v.view.size[1].to_f32()) }
+
+pub fn App.viewer_fit_zoom(a: App) -> f32 needs { AppSys } {
+    if a.viewer.src.is_none() { return 1.0 }
+    let f = a.frame_px()
+    let v = a.viewer.view_px()
+    (v.x / f.x).min(v.y / f.y)
+}
+
+pub fn App.viewer_current_zoom(a: App) -> f32 needs { AppSys } { if a.viewer.zoom > 0.0 { a.viewer.zoom } else { a.viewer_fit_zoom() } }
+
+pub fn App.viewer_zoom_fit(mut a: App) {
+    a.viewer.zoom = 0.0
+    a.viewer.pan = [0.5, 0.5]
+}
+
+/// Sets the zoom and keeps the image point under anchor (points) in place.
+pub fn App.viewer_set_zoom(mut a: App, z: f32, anchor: core.Vec2) needs { AppSys } {
+    if a.viewer.src.is_none() { return }
+    if z <= a.viewer_fit_zoom() * 1.001 {
+        a.viewer_zoom_fit()
+        return
+    }
+    let zoom = z.min(ZOOM_MAX)
+    let cur = a.view_image_rect(a.viewer.src, a.viewer.params, a.viewer.view)
+    let at = anchor.sub(a.viewer.view_rect.pos()).scale(a.ui.input.dpi_scale)
+    let qx = ((at.x - cur.x) / cur.w.max(1.0)).max(0.0).min(1.0)
+    let qy = ((at.y - cur.y) / cur.h.max(1.0)).max(0.0).min(1.0)
+    let size = a.frame_px().scale(zoom)
+    let v = a.viewer.view_px()
+    a.viewer.zoom = zoom
+    a.viewer.pan = [qx + (v.x / 2.0 - at.x) / size.x, qy + (v.y / 2.0 - at.y) / size.y]
+    a.viewer_clamp_pan()
+}
+
+pub fn App.viewer_clamp_pan(mut a: App) needs { AppSys } {
+    if a.viewer.zoom <= 0.0 || a.viewer.src.is_none() { return }
+    let size = a.frame_px().scale(a.viewer.zoom)
+    let v = a.viewer.view_px()
+    a.viewer.pan = [clamp_pan(a.viewer.pan[0], size.x, v.x), clamp_pan(a.viewer.pan[1], size.y, v.y)]
+}
+
+/// The view center on one axis, so that the image fills the view or sits in its middle.
+pub fn clamp_pan(pan: f32, image: f32, view: f32) -> f32 {
+    if image <= view { return 0.5 }
+    let half = view / 2.0 / image
+    pan.max(half).min(1.0 - half)
+}
+
+/// Moves the image by delta points.
+pub fn App.viewer_pan_by(mut a: App, delta: core.Vec2) needs { AppSys } {
+    if a.viewer.zoom <= 0.0 || a.viewer.src.is_none() { return }
+    let size = a.frame_px().scale(a.viewer.zoom)
+    let d = delta.scale(a.ui.input.dpi_scale).div(size)
+    a.viewer.pan = [a.viewer.pan[0] - d.x, a.viewer.pan[1] - d.y]
+    a.viewer_clamp_pan()
+}
+
+pub fn App.viewer_toggle_zoom(mut a: App, anchor: core.Vec2) needs { AppSys } {
+    if a.viewer.zoom > 0.0 {
+        a.viewer_zoom_fit()
+    } else {
+        a.viewer_request_full()
+        a.viewer_set_zoom(1.0, anchor)
+    }
+}
+
+/// Visible part of the frame, 0..1 (for the navigator). None at fit.
+pub fn App.viewer_visible_frame(a: App) -> Option<core.Rect> needs { AppSys } {
+    if a.viewer.zoom <= 0.0 || a.viewer.src.is_none() { return .None }
+    let cur = a.view_image_rect(a.viewer.src, a.viewer.params, a.viewer.view)
+    let v = a.viewer.view_px()
+    let x0 = (-cur.x / cur.w).max(0.0).min(1.0)
+    let y0 = (-cur.y / cur.h).max(0.0).min(1.0)
+    let x1 = ((v.x - cur.x) / cur.w).max(0.0).min(1.0)
+    let y1 = ((v.y - cur.y) / cur.h).max(0.0).min(1.0)
+    .Some(core.rect(x0, y0, x1 - x0, y1 - y0))
+}
+
+// Eyedropper
+
+/// Linear Rec.2020.
+priv fn sample_to_2020(p: core.Primaries, c: [f64; 3]) -> [f32; 3] {
+    let v = develop.to_rec2020(p).apply(c)
+    [v[0].to_f32(), v[1].to_f32(), v[2].to_f32()]
+}
+
+/// Linear Rec.2020 color of the source under a point of the view (points), an average of 5 x 5
+/// pixels of the sample.
+pub fn App.viewer_sample_at(a: App, pt: core.Vec2, params: core.EditParams) -> Option<[f32; 3]> needs { AppSys } {
+    let .Some(s) = a.viewer_sample() else { return .None }
+    let .Some(at) = a.dev.placed(a.viewer.src, params, a.viewer.view) else { return .None }
+    let q = at.view_to_image(pt.sub(a.viewer.view_rect.pos()).scale(a.ui.input.dpi_scale))
+    let size = a.dev.image_size(a.viewer.src, params)
+    let mid = size.scale(0.5)
+    let (c, sn) = develop.cos_sin(params.crop.angle_deg * develop.DEG)
+    let d = q.mul(size).sub(mid)
+    let on = core.v2(c * d.x + sn * d.y, -sn * d.x + c * d.y).add(mid).div(size)
+    if on.x < 0.0 || on.y < 0.0 || on.x > 1.0 || on.y > 1.0 { return .None }
+    let sp = develop.stored_from_oriented(a.viewer.orientation, params).apply(on)
+
+    let cx = std.num.clamp((sp.x * s.w.to_f32()).to_i64(), 0, s.w.to_i64() - 1)
+    let cy = std.num.clamp((sp.y * s.h.to_f32()).to_i64(), 0, s.h.to_i64() - 1)
+    let acc: [f32; 3] = [0.0; 3]
+    let n: f32 = 0.0
+    for y in std.num.max(cy - 2, 0)..std.num.min(cy + 3, s.h.to_i64()) {
+        for x in std.num.max(cx - 2, 0)..std.num.min(cx + 3, s.w.to_i64()) {
+            let i = (y.to_u64() * s.w + x.to_u64()) * 4
+            for k in 0..3u64 { acc[k] += a.colors.linearize(s.pixels[i + k], s.transfer, s.primaries) }
+            n += 1.0
+        }
+    }
+    if n == 0.0 { return .None }
+    .Some(sample_to_2020(s.primaries, [(acc[0] / n).to_f64(), (acc[1] / n).to_f64(), (acc[2] / n).to_f64()]))
+}
+
+/// Average of mid-tone pixels (gray world) in linear Rec.2020.
+pub fn App.viewer_sample_average(a: App) -> Option<[f32; 3]> {
+    let .Some(s) = a.viewer_sample() else { return .None }
+    let acc: [f64; 3] = [0.0; 3]
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.w * s.h {
+        let c: [f32; 3] = [0.0; 3]
+        for k in 0..3u64 { c[k] = a.colors.linearize(s.pixels[i * 4 + k], s.transfer, s.primaries) }
+        i += 3
+        let m = c[0].max(c[1]).max(c[2])
+        if m < 0.02 || m > 0.92 { continue }
+        for k in 0..3u64 { acc[k] += c[k].to_f64() }
+        n += 1
+    }
+    if n < 16 { return .None }
+    let k = n.to_f64()
+    .Some(sample_to_2020(s.primaries, [acc[0] / k, acc[1] / k, acc[2] / k]))
+}
+
+/// How far rgb is from gray after the white balance of p.
+priv fn wb_error(p: core.EditParams, raw: bool, as_shot: f32, rgb: [f64; 3]) -> f64 {
+    let c = develop.white_balance(p, raw, as_shot).apply(rgb)
+    if c[1] <= 1e-6 || c[0] <= 1e-6 || c[2] <= 1e-6 { return 1e9 }
+    let r = (c[0] / c[1]).ln()
+    let b = (c[2] / c[1]).ln()
+    r * r + b * b
+}
+
+/// Temperature and tint that make rgb neutral, in the units of the params.
+pub fn App.neutral_wb(a: App, rgb: [f32; 3], base: core.EditParams) -> (f32, f32) needs { AppSys } {
+    let raw = a.wb_kelvin()
+    let c = [rgb[0].to_f64(), rgb[1].to_f64(), rgb[2].to_f64()]
+    let p = base
+    let (t_lo, t_hi) = if raw { (2000.0f32, 12000.0f32) } else { (-100.0f32, 100.0f32) }
+    let (n_lo, n_hi) = if raw { (-150.0f32, 150.0f32) } else { (-100.0f32, 100.0f32) }
+    let best_t = p.temperature
+    let best_n = p.tint
+    let best: f64 = 1e300
+    let steps: u64 = 24
+    for _ in 0..4u64 {
+        for i in 0..steps + 1 {
+            for j in 0..steps + 1 {
+                p.temperature = t_lo + (t_hi - t_lo) * i.to_f32() / steps.to_f32()
+                p.tint = n_lo + (n_hi - n_lo) * j.to_f32() / steps.to_f32()
+                if raw && p.temperature == 0.0 { p.temperature = 1.0 }
+                let e = wb_error(p, raw, a.viewer.as_shot_temp, c)
+                if e < best {
+                    best = e
+                    best_t = p.temperature
+                    best_n = p.tint
+                }
+            }
+        }
+        let dt = (t_hi - t_lo) / steps.to_f32() * 1.5
+        let dn = (n_hi - n_lo) / steps.to_f32() * 1.5
+        t_lo = best_t - dt
+        t_hi = best_t + dt
+        n_lo = best_n - dn
+        n_hi = best_n + dn
+    }
+    (best_t.round(), best_n.round())
+}
